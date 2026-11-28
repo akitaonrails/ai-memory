@@ -1492,21 +1492,30 @@ se aplica quando uma chamada nova do map é cortada no orçamento de saída do
 provedor (resposta truncada): repetir a chamada no mesmo tamanho truncaria de
 novo, então o bloco é refeito em duas metades, em ordem, recursivamente, com o
 mesmo estado de divisão — um bloco de uma parte só não tem nada menor para
-refazer, então a truncagem se propaga e a sessão falha como antes. Nenhum dos
-dois casos grava checkpoint para o bloco que falhou, e cada metade concluída
-grava a sua. O ajuste é registrado em warn apenas com contagens, nunca texto
-de observação. O reduce funde as extrações até que o prompt final da página
-caiba em `max_input_tokens` (no máximo oito níveis). A página publicada leva um
-`consolidation_marker` no frontmatter: uma queda entre publicação e limpeza dos
-checkpoints reconcilia sem outra chamada ao LLM, enquanto uma página escrita pelo
-agente nunca é reconciliada nem sobrescrita.
+refazer, então a truncagem se propaga e a sessão falha como antes. A mesma
+divisão se aplica a uma chamada nova do reduce cortada da mesma forma: um
+grupo com mais de uma extração é refeito em duas metades, em ordem,
+recursivamente, cada metade gravando checkpoint sob a própria fingerprint —
+um grupo de uma única extração não tem nada menor para refazer, então a
+extração passa adiante sem mudança (sem nova chamada, sem checkpoint). Nenhum
+dos casos grava checkpoint para o item que falhou, e cada metade
+concluída grava a sua. O ajuste — os casos de cobertura e de truncagem do map
+e os de truncagem do reduce — é registrado em warn apenas com contagens, nunca
+texto de observação. O reduce funde as extrações até que o prompt final da
+página caiba em `max_input_tokens` (no máximo oito níveis). A página publicada
+leva um `consolidation_marker` no frontmatter: uma queda entre publicação e
+limpeza dos checkpoints reconcilia sem outra chamada ao LLM, enquanto uma
+página escrita pelo agente nunca é reconciliada nem sobrescrita.
 
-Se o planejamento recusar a sessão — mais de 64 blocos de map, ou uma parte só
-cuja requisição estimada não cabe no teto — a sessão é consolidada pela chamada
+Se o planejamento recusar a sessão — mais de 64 blocos de map após o empacotamento (ou
+após o laço de divisão por metade), ou uma parte só cuja requisição estimada não
+cabe no teto — a sessão é consolidada pela chamada
 única, a projeção que omite observações (o comportamento antes do map-reduce): a
 troca acontece antes de qualquer chamada ao LLM e um warn é registrado com a
-sessão, a contagem de blocos planejados e o teto, apenas contagens, nunca texto
-de observação. Checkpoints de map-reduce anterior são deixados intactos.
+sessão, a causa (`too-many-blocks` ou `part-does-not-fit`) e apenas contagens — a
+contagem de blocos planejados e o teto para a primeira, a contagem de caracteres
+da parte e o teto para a segunda — nunca texto de observação. Checkpoints de
+map-reduce anterior são deixados intactos.
 Falhas de `ChunkDoesNotFit` no meio do processamento — uma rodada de reduce que
 nem reduz a contagem nem o tamanho renderizado, e um grupo de reduce que não
 cabe sozinho — continuam terminais.
@@ -1514,13 +1523,17 @@ cabe sozinho — continuam terminais.
 Estágios concluídos ficam em `consolidation_chunk_progress`, com chave
 `(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints vêm
 de conteúdo (versões dos prompts, modelo, texto e ids das observações, posição no
-estágio e, em uma metade re-mapeada, o marcador de divisão), nunca de
-timestamp; as linhas são removidas após a publicação. Uma metade re-mapeada
+estágio e, em uma metade re-mapeada, o marcador de divisão — em uma metade de um
+grupo de reduce, o marcador de divisão e a posição da metade na divisão), nunca
+de timestamp; as linhas são removidas após a publicação. Uma metade re-mapeada
 grava checkpoint com fingerprint próprio, que nunca aliasa o de um bloco
 normal, e o bloco que falhou cobertura não grava nenhum — uma retomada reusa
 os sub-blocos prontos sem nova chamada ao LLM. Um bloco cortado no orçamento
 de saída é refeito da mesma forma e também não grava checkpoint; numa retomada,
-as metades que ele re-mapeou são reutilizadas a partir dos seus checkpoints.
+as metades que ele re-mapeou são reutilizadas a partir dos seus checkpoints. O
+mesmo se aplica a um grupo de reduce cortado no orçamento de saída: uma metade
+dividida grava checkpoint sob a própria fingerprint, e o grupo que falhou não
+grava nenhum.
 Um checkpoint de outro escopo é invisível para uma retomada. A chave não pode
 ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
 uma parte mínima do map mais os prompts fixos, com a margem de segurança

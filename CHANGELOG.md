@@ -153,14 +153,22 @@ version in [`docs/changelog/`](docs/changelog/):
   halves, in order, recursively, with the same split state and the same
   sub-block fingerprints (the truncated block records no checkpoint; each
   finished half records its own). A one-part block had nothing smaller to
-  retry, so its truncation still propagated. A session too large for the map
-  plan — more than 64 blocks, or a single part that did not fit the ceiling —
-  fell back to the single-call prompt instead of failing with
-  `ChunkDoesNotFit`: the switch happened before any LLM call, a warn was
-  logged with the session, the planned block count and the cap, and the
-  projection that omitted the observations was used as before. Mid-process
-  `ChunkDoesNotFit` failures (a reduce round that did not shrink, a
-  single-input reduce group that did not fit) still failed terminally.
+  retry, so its truncation still propagated. A reduce group whose fresh call
+  was cut off at the provider's output budget was re-run the same way: a
+  group with more than one extraction was re-run as its two halves, in order,
+  recursively, each finished half checkpointing under its own sub-group
+  fingerprint (the truncated group records no checkpoint); a group with a
+  single extraction had nothing smaller to retry, so the extraction passed
+  through unchanged — no re-call, no checkpoint — and the session kept its
+  page. A session too large for the map plan — more than 64 blocks, or a
+  single part that did not fit the ceiling — fell back to the single-call
+  prompt instead of failing with `ChunkDoesNotFit`: the switch happened
+  before any LLM call, a warn was logged with the session, the cause and
+  counts only (the planned block count and the cap, or the part's character
+  count and the ceiling), and the projection that omitted the observations
+  was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round
+  that did not shrink, a single-input reduce group that did not fit) still
+  failed terminally.
 
 ## [3.6.5] - 2026-11-28
 
