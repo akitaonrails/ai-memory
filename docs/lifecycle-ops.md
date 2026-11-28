@@ -1574,12 +1574,28 @@ input ids unaccounted is re-run as its two halves, in order, recursively, and
 at the limit — a one-part block, or any reduce group — the unaccounted ids join
 `no_durable_fact_ids` (an id both cited and listed leaves the list, one listed
 twice or outside the stage input drops out), so the session keeps its page.
+The same halving applies when a fresh map call is cut off at the provider's
+output budget (a truncated response): retrying at the same size would truncate
+again, so the block is re-run as its two halves, in order, recursively, with
+the same split state — a one-part block has nothing smaller to retry, so its
+truncation propagates and the session fails as before. Either split records no
+checkpoint for the block that failed, and each finished half records its own.
 The repair is logged at warn level with counts only, never observation text.
 Reduce stages merge extractions until the final page prompt fits
 `max_input_tokens` (at most eight levels). The published page carries a
 `consolidation_marker` in its frontmatter: a crash between publication and
 checkpoint cleanup reconciles without another LLM call, while a page written by
 the agent is never reconciled or overwritten.
+
+If planning refuses the session — more than 64 map blocks, or a single part
+whose estimated request cannot fit the ceiling — the session is consolidated
+through the single-call prompt instead, the projection that omits observations
+(the behaviour before map-reduce): the switch happens before any LLM call and
+a warn is logged with the session, the planned block count and the cap, only
+counts, never observation text. Checkpoints from a previous map-reduce run are
+left alone. Mid-process `ChunkDoesNotFit` failures — a reduce round that
+neither shrinks the count nor the rendered size, and a reduce group that does
+not fit on its own — stay terminal.
 
 Completed stages live in `consolidation_chunk_progress`, keyed by
 `(workspace_id, project_id, session_id, chunk_fingerprint)`. Fingerprints come
@@ -1588,7 +1604,9 @@ and for a re-mapped half the split marker), never from a timestamp; rows are
 pruned after publication. A re-mapped half checkpoints under its own
 fingerprint, which never aliases a plain block's, and the block that failed
 coverage records none — so a resume reuses finished sub-blocks without another
-LLM call. A checkpoint from
+LLM call. A block cut off at the output budget is re-run the same way and records no
+checkpoint either; on a resume the halves it re-mapped are reused from their
+checkpoints. A checkpoint from
 another scope is invisible to a resume. The key must not exceed
 `max_input_tokens`, and a positive value must leave room for one minimal map
 part plus the fixed stage prompts at the configured safety margin.

@@ -148,6 +148,19 @@ version in [`docs/changelog/`](docs/changelog/):
   under their own fingerprints, so a resume reused them without another LLM
   call. Grounding stayed strict: an id cited outside the stage input still
   failed terminally. (#2558)
+- A map-reduce stage whose fresh map call was cut off at the provider's output
+  budget no longer failed the session: the block was re-mapped as its two
+  halves, in order, recursively, with the same split state and the same
+  sub-block fingerprints (the truncated block records no checkpoint; each
+  finished half records its own). A one-part block had nothing smaller to
+  retry, so its truncation still propagated. A session too large for the map
+  plan — more than 64 blocks, or a single part that did not fit the ceiling —
+  fell back to the single-call prompt instead of failing with
+  `ChunkDoesNotFit`: the switch happened before any LLM call, a warn was
+  logged with the session, the planned block count and the cap, and the
+  projection that omitted the observations was used as before. Mid-process
+  `ChunkDoesNotFit` failures (a reduce round that did not shrink, a
+  single-input reduce group that did not fit) still failed terminally.
 
 ## [3.6.5] - 2026-11-28
 

@@ -85,7 +85,10 @@ pub enum ConsolidatorError {
     IncompleteCoverage(String),
 
     /// A single map block or reduce group still exceeds the char ceiling on
-    /// its own. Silently truncating it would lose evidence.
+    /// its own — or, mid-process, the reduce made no progress. Planning-time
+    /// refusals (too many blocks, a part too large) do not surface this
+    /// variant: the caller falls back to the single-call path. Silently
+    /// truncating it would lose evidence.
     #[error("consolidation chunk does not fit the configured input ceiling")]
     ChunkDoesNotFit,
 
@@ -220,6 +223,18 @@ enum SessionPagePlan {
     /// A crash after publication was reconciled from the anchor marker:
     /// the existing page is reported and no write is needed.
     NoWrite(ConsolidationOutcome),
+}
+
+/// The outcome of a map-reduce run. `PlanningRefused` is not an error: it
+/// tells the caller to fall back to the single-call path (the projection that
+/// omits observations, the behaviour before map-reduce).
+enum ChunkedOutcome {
+    /// The pipeline ran (or reconciled) and produced a page plan. Boxed: it
+    /// is by far the largest variant.
+    Plan(Box<SessionPagePlan>),
+    /// Map-block planning refused the session (too many blocks, or a single
+    /// part too large for the ceiling).
+    PlanningRefused { planned: usize },
 }
 /// Fixed, short delay between consolidation retries. Deliberately not
 /// tenacity-style escalating backoff — see the cognee #2840 lesson in
@@ -695,10 +710,10 @@ impl Consolidator {
                     StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
                     other => other.into(),
                 })?;
-            return self
+            match self
                 .consolidate_session_chunked(
                     session_id,
-                    path,
+                    path.clone(),
                     ws,
                     proj,
                     agent_kind,
@@ -706,9 +721,25 @@ impl Consolidator {
                     &current_body,
                     instructions.as_deref(),
                     &existing_titles,
-                    operation_id,
+                    operation_id.clone(),
                 )
-                .await;
+                .await
+            {
+                Ok(ChunkedOutcome::Plan(plan)) => return Ok(*plan),
+                // Planning refused (too many blocks, or a part that does not
+                // fit the ceiling): fall back to the single-call path instead
+                // of failing terminally. The projection that omitted these
+                // observations is the pre-map-reduce behaviour. Counts only.
+                Ok(ChunkedOutcome::PlanningRefused { planned }) => {
+                    warn!(
+                        session = %session_id,
+                        planned_blocks = planned,
+                        cap = MAX_MAP_BLOCKS,
+                        "map-reduce planning refused the session; falling back to the single-call path"
+                    );
+                }
+                Err(e) => return Err(e),
+            }
         }
         let mut request = assemble_single_request(&plan, &projected, self.budgets);
         request.system = Some(crate::with_output_language(
@@ -1649,24 +1680,20 @@ impl Consolidator {
             .collect())
     }
 
-    /// Map every block in order. A checkpoint whose fingerprint matches is
-    /// reused verbatim (still validated); otherwise one structured call runs
-    /// and its validated (or coverage-repaired) output is durably recorded
-    /// before the next block. A fresh call that leaves ids unaccounted is
+    /// Map every planned block in order. A checkpoint whose fingerprint
+    /// matches is reused verbatim (still validated); otherwise one structured
+    /// call runs and its validated (or coverage-repaired) output is durably
+    /// recorded before the next block. A fresh call that leaves ids
+    /// unaccounted — or is cut off at the provider's output budget — is
     /// retried as the block's two halves, in order, recursively; the failed
     /// block records no checkpoint, and each finished sub-block records its
     /// own so a resume reuses them without another LLM call.
     async fn chunked_map_extractions(
         &self,
         run: &ChunkedRun,
+        blocks: &[MapBlock],
     ) -> ConsolidatorResult<Vec<EvidenceExtraction>> {
         let cfg = self.chunking_config()?;
-        let blocks = plan_map_blocks(
-            run.session,
-            &run.observations,
-            cfg,
-            self.budgets.max_input_chars,
-        )?;
         let checkpoints = self.chunked_load_checkpoints(run).await?;
         let mut all = Vec::new();
         for (idx, block) in blocks.iter().enumerate() {
@@ -1689,12 +1716,16 @@ impl Consolidator {
 
     /// One map block or split sub-block: reuse its checkpoint when present,
     /// otherwise run one structured call and recover from coverage holes.
-    /// Grounding failures always propagate. A result that left ids
+    /// Grounding failures always propagate. A fresh call that leaves ids
     /// unaccounted is retried as the parts' two halves while at least two
-    /// parts remain; a one-part block has nothing smaller to retry, so its
-    /// holes are normalized into `no_durable_fact_ids` and the repaired
-    /// result is what the checkpoint stores. Only a result that passes
-    /// validation — fresh or repaired — is ever recorded.
+    /// parts remain, and a call cut off at the provider's output budget is
+    /// re-run the same way — retrying at the same size would truncate again.
+    /// Either split recursively with the same `split = true` state; a failed
+    /// parent records no checkpoint and each finished half records its own.
+    /// One-part blocks have nothing smaller to retry, so their coverage holes
+    /// are normalized into `no_durable_fact_ids` and a truncated one-part call
+    /// propagates the error. Only a result that passes validation — fresh or
+    /// repaired — is ever recorded.
     // The split recursion threads the whole stage context (run, config,
     // checkpoints, block position) plus its own parts and split state.
     #[allow(clippy::too_many_arguments)]
@@ -1741,13 +1772,60 @@ impl Consolidator {
             split,
             "map-reduce map call starting"
         );
-        let mut result: ExtractionResult = complete_structured_with_retry(
+        let mut result: ExtractionResult = match complete_structured_with_retry(
             &*self.llm,
             request,
             run.operation_id.clone(),
             CONSOLIDATION_LLM_RETRY_DELAY,
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if let LlmError::TruncatedResponse { .. } = err
+                    && parts.len() >= 2
+                {
+                    // The output budget cut the call off mid-JSON. Retrying at
+                    // the same size would truncate again, so re-map the block
+                    // as its two halves with the same split state as a coverage
+                    // repair; the truncated parent records no checkpoint and
+                    // each half records its own.
+                    debug!(
+                        session = %run.session,
+                        chunk = chunk_no,
+                        parts = parts.len(),
+                        split,
+                        "map call truncated at the output budget; splitting the block"
+                    );
+                    let mid = parts.len() / 2;
+                    // Boxed so the async recursion has a finite future.
+                    let mut extracted = Box::pin(self.map_block_with_coverage_recovery(
+                        run,
+                        cfg,
+                        checkpoints,
+                        &parts[..mid],
+                        chunk_no,
+                        total_chunks,
+                        true,
+                    ))
+                    .await?;
+                    extracted.extend(
+                        Box::pin(self.map_block_with_coverage_recovery(
+                            run,
+                            cfg,
+                            checkpoints,
+                            &parts[mid..],
+                            chunk_no,
+                            total_chunks,
+                            true,
+                        ))
+                        .await?,
+                    );
+                    return Ok(extracted);
+                }
+                return Err(err.into());
+            }
+        };
         if let Err(err) = validate_extraction_result(&result, &allowed) {
             match err {
                 ConsolidatorError::IncompleteCoverage(_) if parts.len() >= 2 => {
@@ -2050,9 +2128,11 @@ impl Consolidator {
         }
     }
 
-    /// Reconcile → map → reduce → final → publish → prune, for the
+    /// Reconcile, plan, then map → reduce → final → publish → prune, for the
     /// single-page entry points (`memory_consolidate` and the SessionEnd
-    /// worker).
+    /// worker). Planning is deliberately the last step before the LLM —
+    /// the reconcile runs first so a page already published by map-reduce is
+    /// reported, never rewritten by the single-call fallback.
     #[allow(clippy::too_many_arguments)]
     async fn consolidate_session_chunked(
         &self,
@@ -2066,7 +2146,7 @@ impl Consolidator {
         instructions: Option<&str>,
         existing_titles: &[String],
         operation_id: LlmOperationId,
-    ) -> ConsolidatorResult<SessionPagePlan> {
+    ) -> ConsolidatorResult<ChunkedOutcome> {
         let run = ChunkedRun {
             ws,
             proj,
@@ -2081,16 +2161,32 @@ impl Consolidator {
                 session = %session_id,
                 "map-reduce reconcile: the session page is already published; skipping the pipeline and pruning its checkpoints"
             );
-            return Ok(SessionPagePlan::NoWrite(ConsolidationOutcome {
-                path,
-                dry_run: false,
-                new_title: title,
-                new_body_markdown: body,
-                page_id: None,
-                tags: Vec::new(),
-            }));
+            return Ok(ChunkedOutcome::Plan(Box::new(SessionPagePlan::NoWrite(
+                ConsolidationOutcome {
+                    path,
+                    dry_run: false,
+                    new_title: title,
+                    new_body_markdown: body,
+                    page_id: None,
+                    tags: Vec::new(),
+                },
+            ))));
         }
-        let extractions = self.chunked_map_extractions(&run).await?;
+        let cfg = self.chunking_config()?;
+        let blocks = match plan_map_blocks(
+            session_id,
+            &run.observations,
+            cfg,
+            self.budgets.max_input_chars,
+        ) {
+            Ok(blocks) => blocks,
+            Err(refusal) => {
+                return Ok(ChunkedOutcome::PlanningRefused {
+                    planned: refusal.planned,
+                });
+            }
+        };
+        let extractions = self.chunked_map_extractions(&run, &blocks).await?;
         let extractions = self
             .chunked_reduce_extractions(
                 &run,
@@ -2121,7 +2217,7 @@ impl Consolidator {
             chunked_source_ids(&run, &extractions),
         )
         .await
-        .map(SessionPagePlan::Write)
+        .map(|prepared| ChunkedOutcome::Plan(Box::new(SessionPagePlan::Write(prepared))))
     }
 }
 
@@ -2158,12 +2254,27 @@ struct MapBlock {
     parts: Vec<ChunkPart>,
 }
 
+/// Why map-block planning refused a session. The two causes: the greedy packing
+/// (or the halving loop after it) produced more blocks than
+/// [`MAX_MAP_BLOCKS`], or a single part whose estimated request exceeds the
+/// ceiling on its own. Both are plan-time refusals — the caller falls back to
+/// the single-call path instead of failing terminally. The field carries only
+/// counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MapBlockPlanningRefusal {
+    /// Total blocks the greedy packing produced before any halving. A
+    /// diagnostic count for the fallback warning, never observation text.
+    planned: usize,
+}
+
 const MAP_PROMPT_VERSION: u32 = 1;
 const REDUCE_PROMPT_VERSION: u32 = 1;
 const FINAL_PROMPT_VERSION: u32 = 1;
 /// Marks a map checkpoint recorded for a half of a split block. Not a
 /// prompt version: the prompts are unchanged, so plain-block fingerprints
-/// and their checkpoints stay valid.
+/// and their checkpoints stay valid. Used for both split causes — a fresh
+/// reply that leaves ids unaccounted, and a fresh call cut off at the
+/// provider's output budget.
 const MAP_SPLIT_MARKER: &str = "coverage-halves-v1";
 const MAX_CHUNK_PART_CHARS: usize = 12_000;
 const MAX_EXTRACTIONS_PER_STAGE: usize = 10;
@@ -2364,12 +2475,16 @@ fn build_map_request(
 
 /// Pack parts greedily by target chars, then halve any block whose complete
 /// estimated request still exceeds the ceiling. Output order is input order.
+/// Returns a [`MapBlockPlanningRefusal`] — never a terminal error — when the
+/// plan cannot be made: the greedy packing (or the halving loop after it)
+/// exceeds [`MAX_MAP_BLOCKS`], or a single part does not fit the ceiling on
+/// its own. Callers fall back to the single-call path.
 fn plan_map_blocks(
     session_id: SessionId,
     observations: &[Observation],
     cfg: &ChunkingConfig,
     ceiling_chars: usize,
-) -> ConsolidatorResult<Vec<MapBlock>> {
+) -> Result<Vec<MapBlock>, MapBlockPlanningRefusal> {
     let parts = plan_map_parts(observations);
     let mut blocks: Vec<Vec<ChunkPart>> = Vec::new();
     let mut current: Vec<ChunkPart> = Vec::new();
@@ -2386,8 +2501,9 @@ fn plan_map_blocks(
     if !current.is_empty() {
         blocks.push(current);
     }
-    if blocks.len() > MAX_MAP_BLOCKS {
-        return Err(ConsolidatorError::ChunkDoesNotFit);
+    let planned = blocks.len();
+    if planned > MAX_MAP_BLOCKS {
+        return Err(MapBlockPlanningRefusal { planned });
     }
     let mut out = Vec::new();
     for block in blocks {
@@ -2396,13 +2512,13 @@ fn plan_map_blocks(
             let request = build_map_request(session_id, &block, usize::MAX, usize::MAX);
             if estimated_request_chars::<ExtractionResult>(&request) <= ceiling_chars {
                 if out.len() >= MAX_MAP_BLOCKS {
-                    return Err(ConsolidatorError::ChunkDoesNotFit);
+                    return Err(MapBlockPlanningRefusal { planned });
                 }
                 out.push(MapBlock { parts: block });
                 continue;
             }
             if block.len() == 1 {
-                return Err(ConsolidatorError::ChunkDoesNotFit);
+                return Err(MapBlockPlanningRefusal { planned });
             }
             let mid = block.len() / 2;
             let mut first = block;
@@ -2429,7 +2545,10 @@ fn map_block_fingerprint(cfg: &ChunkingConfig, parts: &[ChunkPart]) -> String {
 /// one block can never alias the fingerprint of a plain block (or of the
 /// parent it was split from) built from the same parts. Parts embed their
 /// observation id, so sub-blocks at different positions hash apart unless
-/// their content is genuinely identical.
+/// their content is genuinely identical. This fingerprint is shared by both
+/// split causes — incomplete coverage and a call truncated at the output
+/// budget — and each sub-block checkpoints here, so a resume reuses a
+/// finished half without another LLM call.
 fn map_subblock_fingerprint(cfg: &ChunkingConfig, parts: &[ChunkPart]) -> String {
     let payload = serde_json::json!({
         "stage": format!("map-v{MAP_PROMPT_VERSION}"),

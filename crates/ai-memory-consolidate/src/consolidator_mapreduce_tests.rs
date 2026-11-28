@@ -330,6 +330,9 @@ struct StagedLlm {
     /// When non-zero, the Nth map call fails with an Auth error instead of
     /// replying (simulating a process crash mid split-block).
     fail_map_call: AtomicUsize,
+    /// When non-zero, the Nth map call fails with a truncated-response error
+    /// instead of replying (the provider ran out of output budget mid-JSON).
+    truncate_map_call: AtomicUsize,
     /// When non-zero, the Nth map call cites an id outside its stage input
     /// (a grounding break, which must stay terminal on every path).
     bad_map_call: AtomicUsize,
@@ -356,6 +359,7 @@ impl StagedLlm {
             bad_map: AtomicBool::new(false),
             incomplete_when_ids_at_least: AtomicUsize::new(0),
             fail_map_call: AtomicUsize::new(0),
+            truncate_map_call: AtomicUsize::new(0),
             bad_map_call: AtomicUsize::new(0),
             weird_no_durable_map: AtomicBool::new(false),
             incomplete_reduce: AtomicBool::new(false),
@@ -406,6 +410,13 @@ impl LlmProvider for StagedLlm {
             let call_no = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let ids = observation_ids_in_map_request(&user);
             self.map_request_ids.lock().unwrap().push(ids.clone());
+            let trunc_at = self.truncate_map_call.load(Ordering::SeqCst);
+            if trunc_at > 0 && call_no == trunc_at {
+                return Err(LlmError::TruncatedResponse {
+                    model: "staged".into(),
+                    completion_tokens: Some(8192),
+                });
+            }
             if self.bad_map.swap(false, Ordering::SeqCst) {
                 return Ok(extraction_reply(vec!["not-an-observation".into()]));
             }
@@ -1024,6 +1035,216 @@ async fn chunked_failed_parent_block_records_no_checkpoint() {
 }
 
 #[tokio::test]
+async fn chunked_truncated_map_block_refits_as_halves_and_publishes() {
+    // The middle 2-part block is the second map call: a truncation there is
+    // re-mapped as its two halves, in order, instead of failing the session.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.truncate_map_call.store(2, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("a truncated map block must re-map as its two halves, not fail");
+    assert_eq!(
+        llm.calls(),
+        (5, 0, 1),
+        "block 1, the truncated block, its two halves, and block 3"
+    );
+    let seq = llm.map_requests();
+    let shapes: Vec<usize> = seq.iter().map(Vec::len).collect();
+    assert_eq!(
+        shapes,
+        vec![1, 2, 1, 1, 1],
+        "the truncated block is followed by its halves, in order"
+    );
+    assert_eq!(seq[2], vec![seq[1][0].clone()], "the left half runs first");
+    assert_eq!(
+        seq[3],
+        vec![seq[1][1].clone()],
+        "the right half runs second"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must still be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    assert_eq!(
+        page_source_count(&store, outcome.page_id.unwrap()),
+        3,
+        "page_sources must cover every id the (half) blocks cited"
+    );
+}
+
+#[tokio::test]
+async fn chunked_truncated_parent_records_no_checkpoint() {
+    // The truncated parent block itself must never checkpoint: a resume would
+    // reuse the very result that was cut off mid-JSON. The halves checkpoint
+    // under their own sub-block fingerprints.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.truncate_map_call.store(2, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki, llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    assert_eq!(llm.calls().0, 5);
+    let cfg = ChunkingConfig {
+        target_chars: 6_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let parts = plan_map_parts(
+        &store
+            .reader
+            .observations_for_session_in_scope(ws, proj, session)
+            .await
+            .unwrap(),
+    );
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    let keys: Vec<String> = rows.into_iter().map(|r| r.chunk_fingerprint).collect();
+    let parent_parts = vec![parts[1].clone(), parts[2].clone()];
+    assert!(
+        !keys.contains(&map_block_fingerprint(&cfg, &parent_parts)),
+        "the truncated parent block must not checkpoint"
+    );
+    assert!(
+        keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
+        "control: the complete single-part block checkpoints"
+    );
+    assert!(keys.contains(&map_subblock_fingerprint(&cfg, &[parts[1].clone()])));
+    assert!(keys.contains(&map_subblock_fingerprint(&cfg, &[parts[2].clone()])));
+}
+
+#[tokio::test]
+async fn chunked_truncated_single_part_block_fails_closed() {
+    // A truncated one-part block has nothing smaller to re-map, so the error
+    // propagates and no page is published.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    // Block 1 is a single part; the truncation lands on it.
+    llm.truncate_map_call.store(1, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("a truncated one-part block must fail closed");
+    assert!(matches!(
+        error,
+        ConsolidatorError::Llm(LlmError::TruncatedResponse { .. })
+    ));
+    assert_eq!(llm.calls().0, 1, "a one-part block has nothing to split");
+    assert_eq!(llm.calls().2, 0);
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published when a one-part block truncates"
+    );
+    assert!(
+        store
+            .writer
+            .load_consolidation_chunks(ws, proj, session)
+            .await
+            .unwrap()
+            .is_empty(),
+        "no checkpoint may be recorded for the truncated block"
+    );
+}
+
+#[tokio::test]
+async fn oversize_session_falls_back_to_the_single_call_path() {
+    // One observation past the cap on planned blocks: the map plan refuses the
+    // session, and the consolidation must fall back to the single-call path
+    // (one call in the single-page schema, no markers) instead of failing.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..=MAX_MAP_BLOCKS).map(|_| 900).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 2_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("a session that plans past the cap must fall back, not fail");
+    assert_eq!(
+        llm.calls(),
+        (0, 0, 1),
+        "no map or reduce calls; one single-call final"
+    );
+    let page = wiki.read_page(ws, proj, &outcome.path).unwrap();
+    assert!(
+        page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_none(),
+        "the single-call path writes no consolidation marker"
+    );
+}
+
+#[tokio::test]
+async fn session_with_a_part_that_cannot_fit_falls_back_to_the_single_call_path() {
+    // One observation whose part exceeds the ceiling on its own: the map plan
+    // refuses the session, and the consolidation falls back to the single-call
+    // path.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    let consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        llm.clone(),
+        ws,
+        proj,
+    )
+    .with_prompt_limits(4_000, 32_000, 0.8)
+    .with_chunking(2_000, 0.8);
+    let outcome = consolidator
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("a session with a part that cannot fit must fall back, not fail");
+    assert_eq!(
+        llm.calls(),
+        (0, 0, 1),
+        "no map or reduce calls; one single-call final"
+    );
+    let page = wiki.read_page(ws, proj, &outcome.path).unwrap();
+    assert!(
+        page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_none(),
+        "the single-call path writes no consolidation marker"
+    );
+}
+
+#[tokio::test]
 async fn chunked_single_part_incomplete_coverage_normalizes_and_publishes() {
     // Every reply drops one id: a one-part block cannot split, so its hole
     // becomes `no_durable_fact_ids` and the session still gets its page.
@@ -1457,8 +1678,8 @@ fn plan_map_blocks_rejects_input_exceeding_max_map_blocks() {
     };
     let err = plan_map_blocks(SessionId::new(), &observations, &cfg, 20_000)
         .err()
-        .expect("exceeding MAX_MAP_BLOCKS must fail closed");
-    assert!(matches!(err, ConsolidatorError::ChunkDoesNotFit));
+        .expect("exceeding MAX_MAP_BLOCKS must refuse the plan");
+    assert!(err.planned > MAX_MAP_BLOCKS);
 }
 
 /// Provider whose reduce stage echoes two distinct extractions back verbatim
