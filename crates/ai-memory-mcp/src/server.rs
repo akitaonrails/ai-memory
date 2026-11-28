@@ -1988,7 +1988,10 @@ struct ReadPageArgs {
     #[serde(default)]
     workspace: Option<String>,
     /// Set to `"global"` to read from the reserved cross-project global
-    /// scope. Cannot be combined with `workspace` or `project`.
+    /// scope, or `"profile"` to read a cross-project profile entry (same
+    /// target as `memory_write_page` / `memory_delete_page` with
+    /// `scope: "profile"`; paths are placed under `profile/` if needed).
+    /// Cannot be combined with `workspace` or `project`.
     #[serde(default)]
     scope: Option<String>,
     /// Opt-in: also walk the link graph outward from this page and return the
@@ -6592,9 +6595,33 @@ impl AiMemoryServer {
                     })?
                     .as_tuple()
             }
+            Some("profile") => {
+                if args
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(McpError::invalid_params(
+                        "scope: \"profile\" cannot be combined with workspace/project/project_id",
+                        None,
+                    ));
+                }
+                // Same target as write/delete with scope: "profile" (lookup only).
+                self.profile_target_ids(&parts, &aps_actor, false).await?
+            }
             Some(other) => {
                 return Err(McpError::invalid_params(
-                    format!("unknown scope '{other}': the only supported value is \"global\""),
+                    format!(
+                        "unknown scope '{other}': the supported values are \"global\" and \"profile\""
+                    ),
                     None,
                 ));
             }
@@ -6634,8 +6661,14 @@ impl AiMemoryServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let page_path = if let Some(p) = path {
-            PagePath::new(p)
-                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?
+            let raw = PagePath::new(p)
+                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?;
+            // Mirror write/delete: scope: "profile" entries live under profile/.
+            if requested_scope == Some("profile") {
+                profile_page_path(raw)?
+            } else {
+                raw
+            }
         } else if let Some(query) = query {
             let hits = self
                 .reader
