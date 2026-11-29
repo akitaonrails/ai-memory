@@ -349,10 +349,17 @@ struct StagedLlm {
     /// When non-zero, the Nth reduce call fails with an Auth error instead of
     /// replying (a non-truncation LLM failure, which must stay terminal).
     fail_reduce_call: AtomicUsize,
+    /// When non-zero, the Nth reduce call cites an id outside its stage input
+    /// (a grounding break, which must recover the same way truncation does).
+    bad_reduce_call: AtomicUsize,
+    /// When set, every reduce call cites an id outside its stage input (a
+    /// provider that fails grounding systematically).
+    bad_reduce_always: AtomicBool,
     /// When set, map and reduce replies carry a 2,500-char body.
     big_body: AtomicBool,
     /// When non-zero, the Nth map call cites an id outside its stage input
-    /// (a grounding break, which must stay terminal on every path).
+    /// (a grounding break, which must be discarded and the block re-run as
+    /// its two halves).
     bad_map_call: AtomicUsize,
     /// When set, every map call cites an id outside its stage input (a
     /// provider that fails grounding systematically).
@@ -383,6 +390,8 @@ impl StagedLlm {
             truncate_map_call_b: AtomicUsize::new(0),
             truncate_reduce_call: AtomicUsize::new(0),
             fail_reduce_call: AtomicUsize::new(0),
+            bad_reduce_call: AtomicUsize::new(0),
+            bad_reduce_always: AtomicBool::new(false),
             big_body: AtomicBool::new(false),
             bad_map_call: AtomicUsize::new(0),
             bad_map_always: AtomicBool::new(false),
@@ -487,6 +496,10 @@ impl LlmProvider for StagedLlm {
             let fail_at = self.fail_reduce_call.load(Ordering::SeqCst);
             if fail_at > 0 && call_no == fail_at {
                 return Err(LlmError::Auth("reduce auth failure".into()));
+            }
+            let bad_at = self.bad_reduce_call.load(Ordering::SeqCst);
+            if (bad_at > 0 && call_no == bad_at) || self.bad_reduce_always.load(Ordering::SeqCst) {
+                return Ok(extraction_reply(vec![FOREIGN_OBSERVATION_ID.into()]));
             }
             if self.incomplete_reduce.swap(false, Ordering::SeqCst) {
                 return Ok(incomplete_coverage_reply(ids));
@@ -2629,5 +2642,310 @@ async fn chunked_truncated_reduce_group_resumes_from_finished_half() {
         page_source_count(&store, outcome.page_id.unwrap()),
         200,
         "every observation id must stay grounded after the resume"
+    );
+}
+
+// ── Map-reduce split recovery, reduce ungrounded ─────────────────────────────
+
+#[tokio::test]
+async fn chunked_reduce_ungrounded_group_splits_and_publishes() {
+    // The first reduce group's reply is not grounded in its input: it is
+    // discarded whole — no id or extraction is salvaged — and the group is
+    // re-run as its two halves, in order. The page still publishes, and no
+    // id outside the session's own observations reaches page_sources.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_reduce_call.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("an ungrounded reduce group must re-run as its two halves, not fail");
+    assert_eq!(
+        llm.calls(),
+        (46, 7, 1),
+        "46 map calls, one discarded reduce call + its two halves + the other four groups, one final"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must still be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    let sources = page_source_ids(&store, outcome.page_id.unwrap());
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let obs_ids: Vec<String> = observations.iter().map(|o| o.id.to_string()).collect();
+    assert_eq!(
+        sources.len(),
+        200,
+        "every observation id must stay grounded"
+    );
+    assert!(
+        sources.iter().all(|id| obs_ids.contains(id)),
+        "no id outside the session's own observations may reach page_sources: {sources:?}"
+    );
+}
+
+#[tokio::test]
+async fn chunked_reduce_ungrounded_single_extraction_group_passes_through_and_publishes() {
+    // A singleton reduce group whose reply is not grounded keeps the
+    // extraction unchanged — no extra call, no checkpoint — and the session
+    // still publishes.
+    let tmp = tempfile::tempdir().unwrap();
+    // The first observation is tiny; the other three are ~3,200 chars, so the
+    // map plan yields [obs0+obs1], [obs2], [obs3]: three blocks, three
+    // extractions — the first two in one group, the third a singleton.
+    let sizes: Vec<usize> = vec![5, 400, 400, 400];
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.big_body.store(true, Ordering::SeqCst);
+    // Call 2 is the singleton group: the first group (two extractions)
+    // succeeds, then the singleton breaks grounding.
+    llm.bad_reduce_call.store(2, Ordering::SeqCst);
+    let consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        llm.clone(),
+        ws,
+        proj,
+    )
+    .with_prompt_limits(5_500, 32_000, 0.8)
+    .with_chunking(2_000, 0.8);
+    let outcome = consolidator
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("an ungrounded single-extraction reduce group must pass through, not fail");
+    assert_eq!(
+        llm.calls(),
+        (3, 3, 1),
+        "3 map calls, 2 reduce calls for round 1 (the second one is the singleton whose bad \
+         reply passes through, no retry), 1 reduce call for the merged round, one final"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the page must still be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    assert_eq!(
+        page_source_count(&store, outcome.page_id.unwrap()),
+        4,
+        "every observation id must stay grounded"
+    );
+}
+
+#[tokio::test]
+async fn chunked_reduce_ungrounded_parent_records_no_checkpoint() {
+    // Same layout as the publish test, but the final call fails so the run
+    // leaves its checkpoints behind (a published page clears them). The
+    // group whose reply was discarded must record no row, nor under its
+    // plain group fingerprint nor under a sub-group fingerprint, while each
+    // finished half records its own.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_reduce_call.store(1, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki, llm.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    let ids_by_block = llm.map_requests();
+    let extractions: Vec<EvidenceExtraction> = ids_by_block
+        .iter()
+        .map(|ids| EvidenceExtraction {
+            observation_ids: ids.clone(),
+            kind: ExtractionKind::Fact,
+            title: "Grounded evidence".into(),
+            summary: "A grounded claim.".into(),
+            body_markdown: "A short grounded note.".into(),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        })
+        .collect();
+    let cfg = ChunkingConfig {
+        target_chars: 1_400 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let groups = plan_reduce_groups(session, &extractions, &cfg, 21_600).unwrap();
+    let parent_group = &groups[0];
+    let parent_extractions: Vec<EvidenceExtraction> = parent_group
+        .iter()
+        .map(|i| extractions[*i].clone())
+        .collect();
+    let mid = parent_group.len() / 2;
+    let parent_fp = reduce_group_fingerprint(&cfg, 1, 1, groups.len(), &parent_extractions);
+    let parent_sub_fp =
+        reduce_subgroup_fingerprint(&cfg, 1, 1, groups.len(), "0", &parent_extractions);
+    let left_fp =
+        reduce_subgroup_fingerprint(&cfg, 1, 1, groups.len(), "0", &parent_extractions[..mid]);
+    let right_fp =
+        reduce_subgroup_fingerprint(&cfg, 1, 1, groups.len(), "1", &parent_extractions[mid..]);
+    assert_ne!(parent_fp, left_fp);
+    assert_ne!(parent_fp, right_fp);
+    let second_group = &groups[1];
+    let second_extractions: Vec<EvidenceExtraction> = second_group
+        .iter()
+        .map(|i| extractions[*i].clone())
+        .collect();
+    let second_fp = reduce_group_fingerprint(&cfg, 1, 2, groups.len(), &second_extractions);
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    let keys: Vec<String> = rows.into_iter().map(|r| r.chunk_fingerprint).collect();
+    assert!(
+        !keys.contains(&parent_fp),
+        "the discarded parent group must not checkpoint under its plain group fingerprint"
+    );
+    assert!(
+        !keys.contains(&parent_sub_fp),
+        "the discarded parent group must not checkpoint under a sub-group fingerprint either"
+    );
+    assert!(
+        keys.contains(&left_fp),
+        "the left half must checkpoint under its own fingerprint"
+    );
+    assert!(
+        keys.contains(&right_fp),
+        "the right half must checkpoint under its own fingerprint"
+    );
+    assert!(
+        keys.contains(&second_fp),
+        "control: a complete group checkpoints"
+    );
+}
+
+#[tokio::test]
+async fn chunked_reduce_ungrounded_split_resumes_from_finished_half() {
+    // Run 1 crashes inside the split: the parent goes ungrounded, the left
+    // half completes and checkpoints, the right half crashes with an Auth
+    // error. Run 2 must reuse the map checkpoints and the finished left half
+    // — no call for either — and re-run only the parent, the unfinished right
+    // half and the other groups.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let first = Arc::new(StagedLlm::new());
+    first.bad_reduce_call.store(1, Ordering::SeqCst);
+    first.fail_reduce_call.store(3, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the run that crashes inside the split group must fail");
+    assert!(matches!(error, ConsolidatorError::Llm(LlmError::Auth(_))));
+    assert_eq!(
+        first.calls().1,
+        3,
+        "parent discarded, left half checkpointed, right half crashes"
+    );
+    // A fresh process: the finished left half must come from its checkpoint.
+    let second = Arc::new(StagedLlm::new());
+    second.bad_reduce_call.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("the resume must finish from checkpoints");
+    assert_eq!(
+        second.calls().0,
+        0,
+        "all map checkpoints reuse without a call"
+    );
+    assert_eq!(
+        second.calls().1,
+        6,
+        "parent re-runs (it never checkpointed), the left half comes from its checkpoint, \\
+         the right half and the other groups run"
+    );
+    assert_eq!(second.calls().2, 1);
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must be written after the resume");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    assert_eq!(
+        page_source_count(&store, outcome.page_id.unwrap()),
+        200,
+        "every observation id must stay grounded after the resume"
+    );
+}
+
+#[tokio::test]
+async fn chunked_reduce_systemic_grounding_breaks_fail_closed_without_a_page() {
+    // Every reduce reply is ungrounded: each group splits, each leaf is a
+    // singleton whose input passes through unchanged, so the round makes no
+    // progress and the strict-shrink rule fails closed — no empty page, no
+    // final call.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_reduce_always.store(true, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("systematic grounding breaks must fail closed");
+    assert!(matches!(error, ConsolidatorError::ChunkDoesNotFit));
+    let (maps, reduces, finals) = llm.calls();
+    assert_eq!(finals, 0, "no final call when the reduce never shrinks");
+    assert_eq!(
+        maps, 46,
+        "the run must reach the reduce: got {maps} map and {reduces} reduce calls"
+    );
+    assert!(reduces > 0, "no after-map reduce work was performed");
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published when every reduce reply breaks grounding"
+    );
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        46,
+        "only the 46 map blocks may checkpoint; no reduce row may be recorded"
     );
 }

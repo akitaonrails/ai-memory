@@ -1569,16 +1569,21 @@ observation id, and pack those parts into blocks toward that target; a single
 larger part opens its own block. Every call is hard-capped by
 `max_input_tokens`. Grounding stays strict for a call that already landed: an id
 cited outside its stage's input, or an empty, ceiling-breaking or out-of-range
-extraction, fails the job terminally for a reused checkpoint and for a reduce
-group. A fresh map reply that breaks grounding is recovered the same way a
-coverage hole is: the reply is discarded whole — no id or extraction is
-salvaged — and the block is re-run as its two halves, in order, recursively,
-with the same split state and sub-block fingerprints; a one-part block has
-nothing smaller to retry, so its reply is discarded and the part is dropped
-from that run without a checkpoint (a resume asks for it again), and the
-session keeps its page — unless such drops are more than half the session's
-map parts, which signals a systematic provider failure, and the job then fails
-terminally instead of publishing a page with little or no evidence. A coverage hole does
+extraction, fails the job terminally for a reused checkpoint. A fresh map reply
+that breaks grounding is recovered the same way a coverage hole is: the reply is
+discarded whole — no id or extraction is salvaged — and the block is re-run as its
+two halves, in order, recursively, with the same split state and sub-block
+fingerprints; a one-part block has nothing smaller to retry, so its reply is
+discarded and the part is dropped from that run without a checkpoint (a resume asks
+for it again), and the session keeps its page — unless such drops are more than half
+the session's map parts, which signals a systematic provider failure, and the job
+then fails terminally instead of publishing a page with little or no evidence. A
+fresh reduce reply that breaks grounding is recovered the same way a truncated fresh
+reduce call is: the reply is discarded whole — no id or extraction is salvaged — and
+the group is re-run as its two halves, in order, recursively, with the same split
+state and sub-group fingerprints; a group with a single extraction has nothing
+smaller to retry, so the extraction passes through unchanged (no re-call, no
+checkpoint), and the session keeps its page. A coverage hole does
 not: a map block whose fresh reply leaves input ids unaccounted is re-run as
 its two halves, in order, recursively, and at the limit — a one-part block, or
 any reduce group — the unaccounted ids join `no_durable_fact_ids` (an id both
@@ -1595,8 +1600,9 @@ checkpointing under its own fingerprint — a group with a single extraction has
 nothing smaller to retry, so the extraction passes through unchanged (no re-call,
 no checkpoint). Each split records no checkpoint for the item that failed,
 and each finished half records its own. The repair — map coverage splits, map
-grounding splits, map truncation splits and reduce truncation splits alike — is
-logged at warn level with counts only, never observation text. Reduce stages merge extractions until
+grounding splits, map truncation splits, reduce truncation splits and reduce
+grounding splits alike — is logged at warn level with counts only, never
+observation text. Reduce stages merge extractions until
 the final page prompt fits `max_input_tokens` (at most eight levels). The
 published page carries a `consolidation_marker` in its frontmatter: a crash
 between publication and checkpoint cleanup reconciles without another LLM
@@ -1626,9 +1632,9 @@ coverage — or whose reply was discarded for grounding — records none, so a
 resume reuses finished sub-blocks without another LLM call. A block cut off at
 the output budget is re-run the same way and records no
 checkpoint either; on a resume the halves it re-mapped are reused from their
-checkpoints. The same applies to a reduce group cut off at the output budget:
-a split half checkpoints under its own fingerprint, and the group that failed
-records none. A checkpoint from
+checkpoints. The same applies to a reduce group cut off at the output budget, and to a
+group whose fresh reply was discarded for grounding: a split half checkpoints
+under its own fingerprint, and the group that failed records none. A checkpoint from
 another scope is invisible to a resume. The key must not exceed
 `max_input_tokens`, and a positive value must leave room for one minimal map
 part plus the fixed stage prompts at the configured safety margin.

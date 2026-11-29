@@ -2006,12 +2006,13 @@ impl Consolidator {
     /// ceiling — not merely one reduce request. Depth is bounded at
     /// [`MAX_REDUCE_DEPTH`]; a list that cannot shrink fails closed. A
     /// fresh group whose coverage came back incomplete is normalized (its
-    /// unaccounted ids become `no_durable_fact_ids`), never failed.
-    /// A group cut off at the provider's output budget is re-run as its two
-    /// halves, in order, recursively — each half records its own checkpoint
-    /// and is reused on a resume — while a group with a single extraction is
-    /// kept unchanged (no re-call, no checkpoint). The strict-shrink rule
-    /// and the depth bound do not change.
+    /// unaccounted ids become `no_durable_fact_ids`), never failed. A group
+    /// cut off at the provider's output budget and a group whose fresh reply
+    /// is not grounded in its input are re-run as its two halves, in order,
+    /// recursively — each half records its own checkpoint and is reused on a
+    /// resume — while a group with a single extraction is kept unchanged
+    /// (no re-call, no checkpoint). The strict-shrink rule and the depth
+    /// bound do not change.
     async fn chunked_reduce_extractions(
         &self,
         run: &ChunkedRun,
@@ -2072,13 +2073,15 @@ impl Consolidator {
     }
 
     /// One reduce group or split sub-group: reuse its checkpoint when present,
-    /// otherwise run one structured call and recover from truncation. A fresh
-    /// call that is cut off at the provider's output budget is re-run as the
-    /// group's two halves, in order, recursively; the truncated parent records
-    /// no checkpoint and each finished half records its own. A group with a
-    /// single extraction is kept unchanged — no re-call, no checkpoint.
-    /// Grounding failures always propagate. A coverage hole is normalized
-    /// (the unaccounted ids become `no_durable_fact_ids`), never failed.
+    /// otherwise run one structured call and recover from a truncated output
+    /// budget or an ungrounded reply. A fresh call cut off at the provider's
+    /// output budget, or a fresh reply not grounded in the group's input, is
+    /// re-run as the group's two halves, in order, recursively; the parent
+    /// records no checkpoint and each finished half records its own. A group
+    /// with a single extraction is kept unchanged — no re-call, no checkpoint.
+    /// A checkpoint reused on resume is validated and fails closed. A coverage
+    /// hole is normalized (the unaccounted ids become `no_durable_fact_ids`),
+    /// never failed.
     /// The split recursion threads the group position (`path` — "0", "1",
     /// "00", "01", …) alongside the stage context.
     // The split recursion threads the whole stage context (run, config,
@@ -2205,9 +2208,7 @@ impl Consolidator {
         };
         if let Err(err) = validate_extraction_result(&result, &allowed) {
             match err {
-                // A reduce group is never split further: its coverage holes
-                // are normalized so the session keeps its page. Grounding
-                // failures stay terminal.
+                // Coverage holes normalize so the session keeps its page.
                 ConsolidatorError::IncompleteCoverage(_) => {
                     let adjusted = normalize_coverage(&mut result, &allowed);
                     validate_extraction_result(&result, &allowed)?;
@@ -2221,6 +2222,69 @@ impl Consolidator {
                         input = allowed.len(),
                         "reduce coverage incomplete: unaccounted ids treated as without a durable fact"
                     );
+                }
+                ConsolidatorError::UngroundedExtractions(_) if extractions.len() >= 2 => {
+                    // A fresh reply not grounded in this group's input is
+                    // discarded whole — no id or extraction is salvaged — and
+                    // the group is re-run as its two halves, recursively, with
+                    // the same split state and sub-group fingerprints as a
+                    // truncation split. The parent records no checkpoint; each
+                    // finished half records its own. Counts only — the error's
+                    // detail carries ids and never enters the log.
+                    warn!(
+                        session = %run.session,
+                        stage = "reduce",
+                        depth,
+                        group = group_no,
+                        extractions = extractions.len(),
+                        path,
+                        cause = "ungrounded-extractions",
+                        "reduce output ungrounded; splitting the group"
+                    );
+                    let mid = extractions.len() / 2;
+                    // Boxed so the async recursion has a finite future.
+                    let mut extracted = Box::pin(self.reduce_group_with_recovery(
+                        run,
+                        cfg,
+                        checkpoints,
+                        depth,
+                        group_no,
+                        total_groups,
+                        &extractions[..mid],
+                        &format!("{path}0"),
+                    ))
+                    .await?;
+                    extracted.extend(
+                        Box::pin(self.reduce_group_with_recovery(
+                            run,
+                            cfg,
+                            checkpoints,
+                            depth,
+                            group_no,
+                            total_groups,
+                            &extractions[mid..],
+                            &format!("{path}1"),
+                        ))
+                        .await?,
+                    );
+                    return Ok(extracted);
+                }
+                ConsolidatorError::UngroundedExtractions(_) => {
+                    // One extraction: nothing smaller to re-run. Keep the
+                    // input unchanged — no re-call, no checkpoint — so the
+                    // session keeps its page. Counts only — never observation
+                    // text or the ids the error names.
+                    warn!(
+                        session = %run.session,
+                        stage = "reduce",
+                        depth,
+                        group = group_no,
+                        extractions = extractions.len(),
+                        path,
+                        cause = "ungrounded-extractions",
+                        "reduce output ungrounded; keeping the single-extraction group unchanged"
+                    );
+                    return Ok(extractions.to_vec());
                 }
                 err => return Err(err),
             }
@@ -2510,8 +2574,9 @@ const FINAL_PROMPT_VERSION: u32 = 1;
 const MAP_SPLIT_MARKER: &str = "coverage-halves-v1";
 /// Marks a reduce checkpoint recorded for a half of a split group. Not a
 /// prompt version: the prompts are unchanged, so plain-group fingerprints
-/// and their checkpoints stay valid. Used for the only split cause in
-/// reduce — a call cut off at the output budget.
+/// and their checkpoints stay valid. Used for both split causes in reduce —
+/// a call cut off at the output budget and a fresh reply not grounded in
+/// the group's input.
 const REDUCE_SPLIT_MARKER: &str = "truncation-halves-v1";
 const MAX_CHUNK_PART_CHARS: usize = 12_000;
 const MAX_EXTRACTIONS_PER_STAGE: usize = 10;
@@ -3047,8 +3112,10 @@ fn build_final_request_single(
 /// failures are the recovery signal for a fresh map block as well: the
 /// reply is discarded whole and the block is re-run as its two halves, or —
 /// one part only — the part is dropped without a checkpoint, and the session
-/// fails closed when such drops are more than half its parts. A
-/// reused checkpoint or a reduce group still propagates grounding failures
+/// fails closed when such drops are more than half its parts — and for a
+/// fresh reduce group as well: the reply is discarded whole and the group is
+/// re-run as its two halves, or — a single extraction — the group is kept
+/// unchanged. A reused checkpoint still propagates grounding failures
 /// untouched, and terminal. This function itself is unchanged by that
 /// recovery: reused checkpoints and repaired results are still validated
 /// against it, and a normalized result passes it verbatim. Error details

@@ -180,8 +180,14 @@ version in [`docs/changelog/`](docs/changelog/):
   without a checkpoint, and the session kept its page; when such drops were
   more than half the session's map parts, the job failed terminally instead of
   publishing a page with little or no evidence. Grounding stayed strict for
-  a reused checkpoint and for a reduce stage, which still propagated it
-  terminally. (#2565)
+  a reused checkpoint; a fresh reduce reply that was not grounded in its
+  group's input was discarded whole and the group was re-run as its two
+  halves, in order, recursively, with the same split state and sub-group
+  fingerprints (the discarded group recorded no checkpoint; each finished
+  half recorded its own, so a resume reused them without another LLM call).
+  A one-extraction group had nothing smaller to retry, so the extraction
+  passed through unchanged — no re-call, no checkpoint — and the session
+  kept its page. (#2565)
 
 ## [3.6.5] - 2026-11-28
 

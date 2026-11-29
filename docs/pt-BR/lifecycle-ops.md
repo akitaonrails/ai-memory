@@ -1483,7 +1483,7 @@ abre seu próprio bloco. Toda chamada tem teto rígido em `max_input_tokens`.
 O grounding continua estrito para o que já foi gravado ou reutilizado: um id
 citado fora do input do estágio, ou uma extração vazia, acima do teto ou com
 confiança fora da faixa, derruba a tarefa de forma terminal — um checkpoint
-reaproveitado e um grupo de reduce comportam-se assim. Uma resposta nova do map
+reaproveitado comporta-se assim. Uma resposta nova do map
 que quebra o grounding é recuperada do mesmo modo que um buraco de cobertura: a
 resposta é descartada por inteiro — nenhum id nem extração é aproveitado — e o
 bloco é refeito em duas metades, em ordem, recursivamente, com o mesmo estado de
@@ -1492,8 +1492,15 @@ nada menor para refazer, então a resposta é descartada e a parte sai daquela
 execução sem checkpoint (uma retomada pede de novo), e a sessão mantém sua
 página — a menos que essas quedas passem de metade das partes do map da sessão,
 o que indica falha sistemática do provedor, e então a tarefa falha de forma
-terminal em vez de publicar uma página com pouca ou nenhuma evidência. Buraco de cobertura não
-derruba: um bloco do map cuja resposta nova deixa ids do input sem contagem é
+terminal em vez de publicar uma página com pouca ou nenhuma evidência. Uma
+resposta nova do reduce que quebra o grounding é recuperada do mesmo modo que
+uma chamada nova do reduce cortada no orçamento de saída: a resposta é
+descartada por inteiro — nenhum id nem extração é aproveitado — e o grupo é
+refeito em duas metades, em ordem, recursivamente, com o mesmo estado de divisão
+e as mesmas fingerprints de sub-grupo; um grupo com uma única extração não tem
+nada menor para refazer, então a extração passa adiante sem mudança (sem nova
+chamada, sem checkpoint), e a sessão mantém sua página. Buraco de cobertura
+não derruba: um bloco do map cuja resposta nova deixa ids do input sem contagem é
 refeito em duas metades, em ordem, recursivamente, e no limite — um bloco de uma
 parte só, ou qualquer grupo do reduce — os ids sem contagem entram em
 `no_durable_fact_ids` (um id citado e listado ao mesmo tempo sai da lista; um
@@ -1510,9 +1517,9 @@ recursivamente, cada metade gravando checkpoint sob a própria fingerprint —
 um grupo de uma única extração não tem nada menor para refazer, então a
 extração passa adiante sem mudança (sem nova chamada, sem checkpoint). Nenhum
 dos casos grava checkpoint para o item que falhou, e cada metade
-concluída grava a sua. O ajuste — os casos de cobertura, grounding e truncagem do map e o de
-truncagem do reduce — é registrado em warn apenas com contagens, nunca texto
-de observação. O reduce funde as extrações até que o prompt final da
+concluída grava a sua. O ajuste — os casos de cobertura, grounding e truncagem do map e os de
+truncagem e grounding do reduce — é registrado em warn apenas com contagens,
+nunca texto de observação. O reduce funde as extrações até que o prompt final da
 página caiba em `max_input_tokens` (no máximo oito níveis). A página publicada
 leva um `consolidation_marker` no frontmatter: uma queda entre publicação e
 limpeza dos checkpoints reconcilia sem outra chamada ao LLM, enquanto uma
@@ -1543,9 +1550,9 @@ grounding — não grava nenhum, e uma retomada reusa os sub-blocos prontos sem
 nova chamada ao LLM. Um bloco cortado no orçamento
 de saída é refeito da mesma forma e também não grava checkpoint; numa retomada,
 as metades que ele re-mapeou são reutilizadas a partir dos seus checkpoints. O
-mesmo se aplica a um grupo de reduce cortado no orçamento de saída: uma metade
-dividida grava checkpoint sob a própria fingerprint, e o grupo que falhou não
-grava nenhum.
+mesmo se aplica a um grupo de reduce cortado no orçamento de saída, e a um grupo
+cuja resposta nova foi descartada por grounding: uma metade dividida grava
+checkpoint sob a própria fingerprint, e o grupo que falhou não grava nenhum.
 Um checkpoint de outro escopo é invisível para uma retomada. A chave não pode
 ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
 uma parte mínima do map mais os prompts fixos, com a margem de segurança
