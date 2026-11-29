@@ -1702,10 +1702,11 @@ impl Consolidator {
     /// matches is reused verbatim (still validated); otherwise one structured
     /// call runs and its validated (or coverage-repaired) output is durably
     /// recorded before the next block. A fresh call that leaves ids
-    /// unaccounted — or is cut off at the provider's output budget — is
-    /// retried as the block's two halves, in order, recursively; the failed
-    /// block records no checkpoint, and each finished sub-block records its
-    /// own so a resume reuses them without another LLM call.
+    /// unaccounted, whose reply is not grounded in the block's input, or
+    /// that is cut off at the provider's output budget is retried as the
+    /// block's two halves, in order, recursively; the failed block records
+    /// no checkpoint, and each finished sub-block records its own so a
+    /// resume reuses them without another LLM call.
     async fn chunked_map_extractions(
         &self,
         run: &ChunkedRun,
@@ -1733,17 +1734,21 @@ impl Consolidator {
     }
 
     /// One map block or split sub-block: reuse its checkpoint when present,
-    /// otherwise run one structured call and recover from coverage holes.
-    /// Grounding failures always propagate. A fresh call that leaves ids
-    /// unaccounted is retried as the parts' two halves while at least two
-    /// parts remain, and a call cut off at the provider's output budget is
-    /// re-run the same way — retrying at the same size would truncate again.
-    /// Either split recursively with the same `split = true` state; a failed
-    /// parent records no checkpoint and each finished half records its own.
+    /// otherwise run one structured call and recover from coverage holes,
+    /// grounding breaks, and calls cut off at the provider's output budget.
+    /// A fresh call that leaves ids unaccounted is retried as the parts' two
+    /// halves while at least two parts remain; a fresh reply whose extractions
+    /// are not grounded in the block's input is discarded whole — no ids,
+    /// no extractions are salvaged — and re-run the same way; and a call cut
+    /// off at the provider's output budget is re-run the same way, since
+    /// retrying at the same size would truncate again. Any of the three
+    /// splits recurses with the same `split = true` state; a failed parent
+    /// records no checkpoint and each finished half records its own.
     /// One-part blocks have nothing smaller to retry, so their coverage holes
-    /// are normalized into `no_durable_fact_ids` and a truncated one-part call
-    /// propagates the error. Only a result that passes validation — fresh or
-    /// repaired — is ever recorded.
+    /// are normalized into `no_durable_fact_ids`, an ungrounded reply is
+    /// discarded and recorded with the one id marked as without a durable
+    /// fact, and a truncated one-part call propagates the error. Only a
+    /// result that passes validation — fresh or repaired — is ever recorded.
     // The split recursion threads the whole stage context (run, config,
     // checkpoints, block position) plus its own parts and split state.
     #[allow(clippy::too_many_arguments)]
@@ -1883,6 +1888,72 @@ impl Consolidator {
                         .await?,
                     );
                     return Ok(extracted);
+                }
+                ConsolidatorError::UngroundedExtractions(_) if parts.len() >= 2 => {
+                    // A fresh reply not grounded in this block's input is
+                    // discarded whole — no id or extraction is salvaged — and
+                    // the block is re-run as its two halves, recursively, with
+                    // the same split state and sub-block fingerprints as a
+                    // coverage hole. The parent records no checkpoint; each
+                    // finished half records its own. Counts only — the error's
+                    // detail carries ids and never enters the log.
+                    warn!(
+                        session = %run.session,
+                        stage = "map",
+                        chunk = chunk_no,
+                        parts = parts.len(),
+                        cause = "ungrounded-extractions",
+                        split,
+                        "map output ungrounded; splitting the block"
+                    );
+                    let mid = parts.len() / 2;
+                    // Boxed so the async recursion has a finite future.
+                    let mut extracted = Box::pin(self.map_block_with_coverage_recovery(
+                        run,
+                        cfg,
+                        checkpoints,
+                        &parts[..mid],
+                        chunk_no,
+                        total_chunks,
+                        true,
+                    ))
+                    .await?;
+                    extracted.extend(
+                        Box::pin(self.map_block_with_coverage_recovery(
+                            run,
+                            cfg,
+                            checkpoints,
+                            &parts[mid..],
+                            chunk_no,
+                            total_chunks,
+                            true,
+                        ))
+                        .await?,
+                    );
+                    return Ok(extracted);
+                }
+                ConsolidatorError::UngroundedExtractions(_) => {
+                    // One part: nothing smaller to re-map. Discard the reply
+                    // whole and record the one id as without a durable fact,
+                    // so the session keeps its page. The empty result is
+                    // validated before the checkpoint. Counts only — never
+                    // observation text or the ids the error names.
+                    let id = parts[0].observation_id.clone();
+                    result = ExtractionResult {
+                        extractions: Vec::new(),
+                        rationale: String::new(),
+                        no_durable_fact_ids: vec![id],
+                    };
+                    validate_extraction_result(&result, &allowed)?;
+                    warn!(
+                        session = %run.session,
+                        stage = "map",
+                        chunk = chunk_no,
+                        parts = parts.len(),
+                        cause = "ungrounded-extractions",
+                        split,
+                        "map output ungrounded; recording the one-part block with no durable fact"
+                    );
                 }
                 ConsolidatorError::IncompleteCoverage(_) => {
                     // One part: no smaller unit to re-map, so the unaccounted
@@ -2951,16 +3022,19 @@ fn build_final_request_single(
     }
 }
 
-/// Fail closed on ungrounded or incomplete map/reduce output. Grounding
-/// failures are terminal and the callers propagate them untouched. Coverage
+/// Fail closed on ungrounded or incomplete map/reduce output. Coverage
 /// failures are the callers' recovery signal: a fresh map block re-runs as
 /// its two halves, and a one-part block or a reduce group repairs itself
-/// through [`normalize_coverage`], so a session keeps its page. This
-/// function itself is unchanged by that recovery: reused checkpoints and
-/// repaired results are still validated against it, and a normalized
-/// result passes it verbatim. Error details name ids, never observation
-/// bodies; `redacted_error_summary` drops them entirely before the queue
-/// or MCP sees them.
+/// through [`normalize_coverage`], so a session keeps its page. Grounding
+/// failures are the recovery signal for a fresh map block as well: the
+/// reply is discarded whole and the block is re-run as its two halves, or —
+/// one part only — the one id is recorded as without a durable fact. A
+/// reused checkpoint or a reduce group still propagates grounding failures
+/// untouched, and terminal. This function itself is unchanged by that
+/// recovery: reused checkpoints and repaired results are still validated
+/// against it, and a normalized result passes it verbatim. Error details
+/// name ids, never observation bodies; `redacted_error_summary` drops them
+/// entirely before the queue or MCP sees them.
 fn validate_extraction_result(
     result: &ExtractionResult,
     allowed_ids: &HashSet<String>,

@@ -331,7 +331,6 @@ struct StagedLlm {
     reduce_calls: AtomicUsize,
     final_calls: AtomicUsize,
     fail_final: AtomicBool,
-    bad_map: AtomicBool,
     /// When non-zero and a map request shows at least this many distinct
     /// observation ids, the reply accounts for all but one id. Sticky.
     incomplete_when_ids_at_least: AtomicUsize,
@@ -375,7 +374,6 @@ impl StagedLlm {
             reduce_calls: AtomicUsize::new(0),
             final_calls: AtomicUsize::new(0),
             fail_final: AtomicBool::new(false),
-            bad_map: AtomicBool::new(false),
             incomplete_when_ids_at_least: AtomicUsize::new(0),
             fail_map_call: AtomicUsize::new(0),
             truncate_map_call: AtomicUsize::new(0),
@@ -440,9 +438,6 @@ impl LlmProvider for StagedLlm {
                     model: "staged".into(),
                     completion_tokens: Some(8192),
                 });
-            }
-            if self.bad_map.swap(false, Ordering::SeqCst) {
-                return Ok(extraction_reply(vec!["not-an-observation".into()]));
             }
             let fail_at = self.fail_map_call.load(Ordering::SeqCst);
             if fail_at > 0 && call_no == fail_at {
@@ -856,12 +851,32 @@ async fn chunked_agent_page_landing_during_the_run_prunes_checkpoints() {
 }
 
 #[tokio::test]
-async fn chunked_validation_failure_is_returned_on_the_first_call() {
+async fn chunked_invalid_reused_checkpoint_fails_closed() {
+    // A checkpoint recorded before this run is still validated: before any
+    // LLM call, an ungrounded entry must stay terminal. The map itself is
+    // never touched.
     let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900]).await;
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let cfg = ChunkingConfig {
+        target_chars: 6_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let parts = plan_map_parts(&observations);
+    let fingerprint = map_block_fingerprint(&cfg, &[parts[0].clone()]);
+    let reply =
+        serde_json::to_string(&extraction_reply(vec![FOREIGN_OBSERVATION_ID.into()])).unwrap();
+    store
+        .writer
+        .record_consolidation_chunk(ws, proj, session, fingerprint, reply)
+        .await
+        .unwrap();
     let llm = Arc::new(StagedLlm::new());
-    llm.bad_map.store(true, Ordering::SeqCst);
-    let error = staged_consolidator(&store, wiki, llm.clone(), ws, proj, 6_000)
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
         .consolidate_session(
             session,
             false,
@@ -870,13 +885,21 @@ async fn chunked_validation_failure_is_returned_on_the_first_call() {
             None,
         )
         .await
-        .expect_err("an ungrounded extraction must fail closed");
+        .expect_err("an invalid checkpoint must fail closed");
     assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
-    assert_eq!(llm.calls().0, 1, "validation fails before any retry");
-    assert_eq!(llm.calls().2, 0);
+    assert_eq!(
+        llm.calls(),
+        (0, 0, 0),
+        "validation happens before any LLM call"
+    );
     assert_eq!(
         redacted_error_summary(&error),
         "consolidation failed: class=ungrounded-extractions status=none"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published when a checkpoint cannot be validated"
     );
 }
 
@@ -889,6 +912,26 @@ fn page_source_count(store: &ai_memory_store::Store, page_id: ai_memory_core::Pa
         |row| row.get(0),
     )
     .unwrap()
+}
+
+/// Reads the observation ids recorded in `page_sources` for one page.
+fn page_source_ids(store: &ai_memory_store::Store, page_id: ai_memory_core::PageId) -> Vec<String> {
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT observation_id FROM page_sources WHERE page_id = ?1 ORDER BY observation_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([page_id.as_bytes()], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap();
+    rows.into_iter()
+        .map(|row| {
+            ai_memory_core::ObservationId::from_slice(&row.unwrap())
+                .unwrap()
+                .to_string()
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1390,14 +1433,16 @@ async fn chunked_duplicated_and_foreign_no_durable_ids_normalize() {
 }
 
 #[tokio::test]
-async fn chunked_grounding_break_on_a_splittable_block_stays_terminal() {
+async fn chunked_grounding_break_on_a_splittable_block_splits_and_publishes() {
+    // Call 2 is the two-part block: the reply citing an id outside the stage
+    // input is discarded whole — no id or extraction is salvaged — and the
+    // block is re-run as its two halves. The page still publishes, and no
+    // id outside the session's own observations reaches page_sources.
     let tmp = tempfile::tempdir().unwrap();
     let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
     let llm = Arc::new(StagedLlm::new());
-    // Call 2 is the two-part block: coverage recovery must not launder an
-    // id cited outside the stage input.
     llm.bad_map_call.store(2, Ordering::SeqCst);
-    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
         .consolidate_session(
             session,
             false,
@@ -1406,22 +1451,227 @@ async fn chunked_grounding_break_on_a_splittable_block_stays_terminal() {
             None,
         )
         .await
-        .expect_err("a cited id outside the stage input must fail closed");
-    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+        .expect("a grounding break on a splittable block must split, not fail");
     assert_eq!(
-        llm.calls().0,
-        2,
-        "no split retries run for a grounding break"
+        llm.calls(),
+        (5, 0, 1),
+        "the first block, the broken parent, its two halves, and the last block"
     );
-    assert_eq!(llm.calls().2, 0);
+    let seq = llm.map_requests();
+    let shapes: Vec<usize> = seq.iter().map(Vec::len).collect();
     assert_eq!(
-        redacted_error_summary(&error),
-        "consolidation failed: class=ungrounded-extractions status=none"
+        shapes,
+        vec![1, 2, 1, 1, 1],
+        "the broken parent is followed by its halves, in order"
     );
-    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert_eq!(seq[2], vec![seq[1][0].clone()], "the left half runs first");
+    assert_eq!(
+        seq[3],
+        vec![seq[1][1].clone()],
+        "the right half runs second"
+    );
+    let sources = page_source_ids(&store, outcome.page_id.unwrap());
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let obs_ids: Vec<String> = observations.iter().map(|o| o.id.to_string()).collect();
+    assert_eq!(
+        sources.len(),
+        3,
+        "every observation the halves cited must reach page_sources"
+    );
     assert!(
-        wiki.read_page(ws, proj, &path).is_err(),
-        "no page may be published when grounding fails"
+        sources.iter().all(|id| obs_ids.contains(id)),
+        "no id outside the session's own observations may reach page_sources: {sources:?}"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+}
+
+#[tokio::test]
+async fn chunked_one_part_grounding_break_records_no_fact_and_publishes() {
+    // obs0 is a single small part in its own block; obs1 is a normal
+    // observation in another one-part block. The discarded block leaves its
+    // id without a durable fact: the page is still written and the id never
+    // reaches page_sources.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let parts = plan_map_parts(&observations);
+    assert_eq!(
+        parts[0].part_total, 1,
+        "control: the discarded block is one part"
+    );
+    let discarded = parts[0].observation_id.clone();
+    let kept: Vec<String> = observations
+        .iter()
+        .map(|o| o.id.to_string())
+        .filter(|id| id != &discarded)
+        .collect();
+    let llm = Arc::new(StagedLlm::new());
+    // Call 1 is the one-part block: its ungrounded reply must be discarded
+    // whole, never laundered into extractions or coverage.
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("a one-part grounding break must publish the page, not fail");
+    assert_eq!(
+        llm.calls(),
+        (2, 0, 1),
+        "the discarded block, then the other block, then the final"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    let sources = page_source_ids(&store, outcome.page_id.unwrap());
+    assert_eq!(
+        sources, kept,
+        "the discarded block's id must not reach page_sources; the other block's id stays"
+    );
+}
+
+#[tokio::test]
+async fn chunked_grounding_break_parent_records_no_checkpoint() {
+    // The halves checkpoint; the block whose reply was discarded must never
+    // record a row, neither under its plain block fingerprint nor under a
+    // sub-block fingerprint, or a resume would reuse the very result that
+    // failed validation.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    // Call 2 is the two-part block: a grounding break splits it; the
+    // interrupted run leaves the parent row absent and each half present.
+    llm.bad_map_call.store(2, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    assert_eq!(llm.calls().0, 5);
+    let cfg = ChunkingConfig {
+        target_chars: 6_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let parts = plan_map_parts(&observations);
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    let keys: Vec<String> = rows.into_iter().map(|r| r.chunk_fingerprint).collect();
+    let parent_parts = vec![parts[1].clone(), parts[2].clone()];
+    assert!(
+        !keys.contains(&map_block_fingerprint(&cfg, &parent_parts)),
+        "the discarded parent block must not checkpoint under its block fingerprint"
+    );
+    assert!(
+        !keys.contains(&map_subblock_fingerprint(&cfg, &parent_parts)),
+        "the discarded parent block must not checkpoint under a sub-block fingerprint either"
+    );
+    assert!(
+        keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
+        "control: the complete single-part block checkpoints"
+    );
+    assert!(keys.contains(&map_subblock_fingerprint(&cfg, &[parts[1].clone()])));
+    assert!(keys.contains(&map_subblock_fingerprint(&cfg, &[parts[2].clone()])));
+}
+
+#[tokio::test]
+async fn chunked_grounding_break_split_resumes_from_finished_half() {
+    // The parent block breaks grounding, the left half finishes and
+    // checkpoints, then the right half dies with an Auth error. A fresh run
+    // must reuse the left half from its checkpoint — no LLM call for it —
+    // and re-run only the parent (never checkpointed), the unfinished right
+    // half and the last block.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let first = Arc::new(StagedLlm::new());
+    first.bad_map_call.store(2, Ordering::SeqCst);
+    first.fail_map_call.store(4, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the run that crashes inside the split must fail");
+    assert!(matches!(error, ConsolidatorError::Llm(_)));
+    assert_eq!(first.calls().0, 4);
+    let first_seq = first.map_requests();
+    assert_eq!(
+        first_seq[2..4].to_vec(),
+        vec![vec![first_seq[1][0].clone()], vec![first_seq[1][1].clone()],],
+        "the left half checkpoints first, then the crash lands on the right half"
+    );
+    // A fresh process: the finished left half must come from its checkpoint.
+    let second = Arc::new(StagedLlm::new());
+    // The parent re-runs and breaks grounding again; the left half is
+    // reused from its checkpoint, so it never appears in the request log.
+    second.bad_map_call.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("the resume must finish from checkpoints");
+    assert_eq!(
+        second.calls().0,
+        3,
+        "reused: the first block and the finished left half cost no call"
+    );
+    let seq = second.map_requests();
+    assert_eq!(
+        seq.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![2, 1, 1],
+        "only the parent, the unfinished half and the last block are re-run"
+    );
+    assert_eq!(
+        seq[0], first_seq[1],
+        "control: the parent block re-runs (it never checkpointed)"
+    );
+    assert_eq!(seq[1], vec![seq[0][1].clone()], "the right half runs");
+    assert_eq!(
+        wiki.read_page(ws, proj, &outcome.path).unwrap().body,
+        "Grounded by the evidence section."
+    );
+    assert_eq!(
+        page_source_count(&store, outcome.page_id.unwrap()),
+        3,
+        "every cited id reaches page_sources after the resume"
     );
 }
 

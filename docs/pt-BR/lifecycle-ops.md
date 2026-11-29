@@ -1480,14 +1480,22 @@ alvo de empacotamento dos estágios, não um teto por chamada. O map divide corp
 em partes ordenadas de no máximo 12.000 caracteres, mantendo o id de cada
 observação, e empacota essas partes em blocos até esse alvo; uma parte maior
 abre seu próprio bloco. Toda chamada tem teto rígido em `max_input_tokens`.
-O grounding continua estrito: um id citado fora do input do estágio, ou uma
-extração vazia, acima do teto ou com confiança fora da faixa, derruba a tarefa
-de forma terminal. Buraco de cobertura não derruba: um bloco do map cuja
-resposta nova deixa ids do input sem contagem é refeito em duas metades, em
-ordem, recursivamente, e no limite — um bloco de uma parte só, ou qualquer
-grupo do reduce — os ids sem contagem entram em `no_durable_fact_ids` (um id
-citado e listado ao mesmo tempo sai da lista; um listado duas vezes ou fora do
-input do estágio é descartado), e a sessão mantém sua página. A mesma divisão
+O grounding continua estrito para o que já foi gravado ou reutilizado: um id
+citado fora do input do estágio, ou uma extração vazia, acima do teto ou com
+confiança fora da faixa, derruba a tarefa de forma terminal — um checkpoint
+reaproveitado e um grupo de reduce comportam-se assim. Uma resposta nova do map
+que quebra o grounding é recuperada do mesmo modo que um buraco de cobertura: a
+resposta é descartada por inteiro — nenhum id nem extração é aproveitado — e o
+bloco é refeito em duas metades, em ordem, recursivamente, com o mesmo estado de
+divisão e as mesmas fingerprints de sub-bloco; um bloco de uma parte só não tem
+nada menor para refazer, então a resposta é descartada e o único id é registrado
+como sem fato durável, e a sessão mantém sua página. Buraco de cobertura não
+derruba: um bloco do map cuja resposta nova deixa ids do input sem contagem é
+refeito em duas metades, em ordem, recursivamente, e no limite — um bloco de uma
+parte só, ou qualquer grupo do reduce — os ids sem contagem entram em
+`no_durable_fact_ids` (um id citado e listado ao mesmo tempo sai da lista; um
+listado duas vezes ou fora do input do estágio é descartado), e a sessão
+mantém sua página. A mesma divisão
 se aplica quando uma chamada nova do map é cortada no orçamento de saída do
 provedor (resposta truncada): repetir a chamada no mesmo tamanho truncaria de
 novo, então o bloco é refeito em duas metades, em ordem, recursivamente, com o
@@ -1499,9 +1507,9 @@ recursivamente, cada metade gravando checkpoint sob a própria fingerprint —
 um grupo de uma única extração não tem nada menor para refazer, então a
 extração passa adiante sem mudança (sem nova chamada, sem checkpoint). Nenhum
 dos casos grava checkpoint para o item que falhou, e cada metade
-concluída grava a sua. O ajuste — os casos de cobertura e de truncagem do map
-e os de truncagem do reduce — é registrado em warn apenas com contagens, nunca
-texto de observação. O reduce funde as extrações até que o prompt final da
+concluída grava a sua. O ajuste — os casos de cobertura, grounding e truncagem do map e o de
+truncagem do reduce — é registrado em warn apenas com contagens, nunca texto
+de observação. O reduce funde as extrações até que o prompt final da
 página caiba em `max_input_tokens` (no máximo oito níveis). A página publicada
 leva um `consolidation_marker` no frontmatter: uma queda entre publicação e
 limpeza dos checkpoints reconcilia sem outra chamada ao LLM, enquanto uma
@@ -1527,8 +1535,9 @@ estágio e, em uma metade re-mapeada, o marcador de divisão — em uma metade d
 grupo de reduce, o marcador de divisão e a posição da metade na divisão), nunca
 de timestamp; as linhas são removidas após a publicação. Uma metade re-mapeada
 grava checkpoint com fingerprint próprio, que nunca aliasa o de um bloco
-normal, e o bloco que falhou cobertura não grava nenhum — uma retomada reusa
-os sub-blocos prontos sem nova chamada ao LLM. Um bloco cortado no orçamento
+normal, e o bloco que falhou cobertura — ou cuja resposta foi descartada por
+grounding — não grava nenhum, e uma retomada reusa os sub-blocos prontos sem
+nova chamada ao LLM. Um bloco cortado no orçamento
 de saída é refeito da mesma forma e também não grava checkpoint; numa retomada,
 as metades que ele re-mapeou são reutilizadas a partir dos seus checkpoints. O
 mesmo se aplica a um grupo de reduce cortado no orçamento de saída: uma metade

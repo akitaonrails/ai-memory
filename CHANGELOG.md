@@ -168,7 +168,18 @@ version in [`docs/changelog/`](docs/changelog/):
   count and the ceiling), and the projection that omitted the observations
   was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round
   that did not shrink, a single-input reduce group that did not fit) still
-  failed terminally. (#2565)
+  failed terminally. A fresh map reply that was not grounded in its block's
+  input — an id cited outside the stage input, an extraction with no id, an
+  empty title or body, out-of-range confidence, or more extractions than the
+  stage ceiling — no longer failed the session: the reply was discarded whole
+  and the block was re-mapped as its two halves, in order, recursively, with
+  the same split state and sub-block fingerprints (the discarded block
+  recorded no checkpoint; each finished half recorded its own, so a resume
+  reused them without another LLM call). A one-part block had nothing smaller
+  to retry, so its reply was discarded and the one id was recorded as without
+  a durable fact, and the session kept its page. Grounding stayed strict for
+  a reused checkpoint and for a reduce stage, which still propagated it
+  terminally. (#2565)
 
 ## [3.6.5] - 2026-11-28
 

@@ -1567,13 +1567,20 @@ the packing target for stages, not a per-call ceiling. Map stages split bodies
 into ordered parts of at most 12,000 characters, still naming every
 observation id, and pack those parts into blocks toward that target; a single
 larger part opens its own block. Every call is hard-capped by
-`max_input_tokens`. Grounding stays strict: an id cited outside its stage's
-input, or an empty, ceiling-breaking or out-of-range extraction, fails the job
-terminally. A coverage hole does not: a map block whose fresh reply leaves
-input ids unaccounted is re-run as its two halves, in order, recursively, and
-at the limit — a one-part block, or any reduce group — the unaccounted ids join
-`no_durable_fact_ids` (an id both cited and listed leaves the list, one listed
-twice or outside the stage input drops out), so the session keeps its page.
+`max_input_tokens`. Grounding stays strict for a call that already landed: an id
+cited outside its stage's input, or an empty, ceiling-breaking or out-of-range
+extraction, fails the job terminally for a reused checkpoint and for a reduce
+group. A fresh map reply that breaks grounding is recovered the same way a
+coverage hole is: the reply is discarded whole — no id or extraction is
+salvaged — and the block is re-run as its two halves, in order, recursively,
+with the same split state and sub-block fingerprints; a one-part block has
+nothing smaller to retry, so its reply is discarded and the one id recorded as
+without a durable fact, and the session keeps its page. A coverage hole does
+not: a map block whose fresh reply leaves input ids unaccounted is re-run as
+its two halves, in order, recursively, and at the limit — a one-part block, or
+any reduce group — the unaccounted ids join `no_durable_fact_ids` (an id both
+cited and listed leaves the list, one listed twice or outside the stage input
+drops out), so the session keeps its page.
 The same halving applies when a fresh map call is cut off at the provider's
 output budget (a truncated response): retrying at the same size would truncate
 again, so the block is re-run as its two halves, in order, recursively, with
@@ -1585,8 +1592,8 @@ checkpointing under its own fingerprint — a group with a single extraction has
 nothing smaller to retry, so the extraction passes through unchanged (no re-call,
 no checkpoint). Each split records no checkpoint for the item that failed,
 and each finished half records its own. The repair — map coverage splits, map
-truncation splits and reduce truncation splits alike — is logged at warn level
-with counts only, never observation text. Reduce stages merge extractions until
+grounding splits, map truncation splits and reduce truncation splits alike — is
+logged at warn level with counts only, never observation text. Reduce stages merge extractions until
 the final page prompt fits `max_input_tokens` (at most eight levels). The
 published page carries a `consolidation_marker` in its frontmatter: a crash
 between publication and checkpoint cleanup reconciles without another LLM
@@ -1612,8 +1619,9 @@ and for a re-mapped half the split marker — for a half of a reduce group, the
 split marker and the half's position in the split), never from a timestamp;
 rows are pruned after publication. A re-mapped half checkpoints under its own
 fingerprint, which never aliases a plain block's, and the block that failed
-coverage records none — so a resume reuses finished sub-blocks without another
-LLM call. A block cut off at the output budget is re-run the same way and records no
+coverage — or whose reply was discarded for grounding — records none, so a
+resume reuses finished sub-blocks without another LLM call. A block cut off at
+the output budget is re-run the same way and records no
 checkpoint either; on a resume the halves it re-mapped are reused from their
 checkpoints. The same applies to a reduce group cut off at the output budget:
 a split half checkpoints under its own fingerprint, and the group that failed
