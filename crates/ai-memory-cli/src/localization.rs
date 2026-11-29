@@ -116,6 +116,17 @@ pub(crate) fn diagnostic(i18n: &Localizer, text: impl std::fmt::Display) -> Stri
     crate::commands::show::terminal_text(&i18n.diagnostic(&text.to_string()))
 }
 
+/// Whether a confirmation answer means yes in any shipped interface language:
+/// `y`/`yes`, Portuguese `s`/`sim`, or Spanish `s`/`si`/`sí`, ignoring case and
+/// surrounding whitespace. One list keeps every prompt accepting the same words
+/// whatever language rendered it.
+pub(crate) fn is_affirmative(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_lowercase().as_str(),
+        "y" | "yes" | "s" | "sim" | "si" | "sí"
+    )
+}
+
 /// A catalog line printed by `ai-memory run` and the commands that recover,
 /// resume or report its workstreams. Their values are server or transcript
 /// text (workstream, project and session names, journaled failure reasons),
@@ -244,6 +255,19 @@ fn parse_error(error: &clap::Error, i18n: &Localizer) -> String {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn is_affirmative_accepts_yes_in_every_shipped_language() {
+        for yes in [
+            "y", "Y", "yes", "YES\n", " Yes ", "s", "S", "sim", "SIM", "si", "Si", "sí", "Sí",
+            "SÍ\n",
+        ] {
+            assert!(is_affirmative(yes), "{yes:?}");
+        }
+        for other in ["", "n", "no", "não", "nao", "sin", "yess", "1", "sí sí"] {
+            assert!(!is_affirmative(other), "{other:?}");
+        }
+    }
 
     /// GHSA-6pmr item 3: a configuration parse error echoes the offending
     /// source line, which can hold the bearer. `failure_report` is the single

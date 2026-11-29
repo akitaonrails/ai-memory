@@ -685,10 +685,7 @@ fn confirm(i18n: &ai_memory_core::i18n::Localizer, agents: usize) -> Result<Answ
 /// a number outside the plan, so a typo never wires an agent nobody chose.
 fn parse_answer(answer: &str, agents: usize) -> Result<Answer> {
     let answer = answer.trim();
-    if matches!(
-        answer,
-        "y" | "Y" | "yes" | "YES" | "Yes" | "s" | "S" | "sim" | "SIM" | "Sim"
-    ) {
+    if crate::localization::is_affirmative(answer) {
         return Ok(Answer::All);
     }
     let numbers: Vec<&str> = answer
@@ -1683,6 +1680,13 @@ mod tests {
     fn the_prompt_answer_picks_all_some_or_none_of_the_agents() {
         assert_eq!(parse_answer("y\n", 3).unwrap(), Answer::All);
         assert_eq!(parse_answer("Yes", 1).unwrap(), Answer::All);
+        for spanish in ["s", "si", "Sí", "SÍ\n"] {
+            assert_eq!(
+                parse_answer(spanish, 2).unwrap(),
+                Answer::All,
+                "{spanish:?}"
+            );
+        }
         assert_eq!(
             parse_answer("3, 1 3\n", 3).unwrap(),
             Answer::Only(vec![1, 3])
