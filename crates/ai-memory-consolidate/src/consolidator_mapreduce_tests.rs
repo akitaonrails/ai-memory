@@ -2693,6 +2693,18 @@ async fn chunked_reduce_ungrounded_group_splits_and_publishes() {
         sources.iter().all(|id| obs_ids.contains(id)),
         "no id outside the session's own observations may reach page_sources: {sources:?}"
     );
+    // page_sources intersects with the session's observations, so it would
+    // hide a salvaged foreign id; the final prompt renders every merged
+    // extraction's ids and would not.
+    let final_user = llm.final_user.lock().unwrap().clone();
+    assert!(
+        final_user.contains(&obs_ids[0]),
+        "control: the final prompt renders the merged extractions' observation ids"
+    );
+    assert!(
+        !final_user.contains(FOREIGN_OBSERVATION_ID),
+        "nothing from the discarded reply may reach the merged extractions"
+    );
 }
 
 #[tokio::test]
@@ -2745,6 +2757,162 @@ async fn chunked_reduce_ungrounded_single_extraction_group_passes_through_and_pu
         page_source_count(&store, outcome.page_id.unwrap()),
         4,
         "every observation id must stay grounded"
+    );
+}
+
+#[tokio::test]
+async fn chunked_reduce_ungrounded_single_extraction_group_records_no_checkpoint() {
+    // Same layout as the singleton publish test, but the final call fails so
+    // the run leaves its checkpoints behind (a published page clears them).
+    // The singleton whose reply was discarded passes through without a row:
+    // 3 map rows plus the two grounded reduce groups, and no row carries the
+    // discarded reply's foreign id.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = vec![5, 400, 400, 400];
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.big_body.store(true, Ordering::SeqCst);
+    llm.bad_reduce_call.store(2, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    let consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        llm.clone(),
+        ws,
+        proj,
+    )
+    .with_prompt_limits(5_500, 32_000, 0.8)
+    .with_chunking(2_000, 0.8);
+    consolidator
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    assert_eq!(llm.calls(), (3, 3, 1));
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| !r.extraction_json.contains(FOREIGN_OBSERVATION_ID)),
+        "the discarded singleton reply must never be checkpointed"
+    );
+    assert_eq!(
+        rows.len(),
+        5,
+        "3 map rows and 2 reduce rows: the passed-through singleton records none"
+    );
+}
+
+#[tokio::test]
+async fn chunked_invalid_reused_reduce_checkpoint_fails_closed() {
+    // A recorded reduce checkpoint that no longer validates is terminal: the
+    // ungrounded recovery applies only to fresh replies. Run 1 leaves every
+    // checkpoint behind; the first reduce group's row is then replaced with
+    // one citing a foreign id, and run 2 must fail before any LLM call.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let first = Arc::new(StagedLlm::new());
+    first.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    let extractions: Vec<EvidenceExtraction> = first
+        .map_requests()
+        .iter()
+        .map(|ids| EvidenceExtraction {
+            observation_ids: ids.clone(),
+            kind: ExtractionKind::Fact,
+            title: "Grounded evidence".into(),
+            summary: "A grounded claim.".into(),
+            body_markdown: "A short grounded note.".into(),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        })
+        .collect();
+    let cfg = ChunkingConfig {
+        target_chars: 1_400 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let groups = plan_reduce_groups(session, &extractions, &cfg, 21_600).unwrap();
+    let group_extractions: Vec<EvidenceExtraction> =
+        groups[0].iter().map(|i| extractions[*i].clone()).collect();
+    let group_fp = reduce_group_fingerprint(&cfg, 1, 1, groups.len(), &group_extractions);
+    let keys: Vec<String> = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.chunk_fingerprint)
+        .collect();
+    assert!(
+        keys.contains(&group_fp),
+        "control: run 1 checkpointed the group"
+    );
+    let tampered = ExtractionResult {
+        extractions: vec![EvidenceExtraction {
+            observation_ids: vec![FOREIGN_OBSERVATION_ID.into()],
+            kind: ExtractionKind::Fact,
+            title: "Foreign".into(),
+            summary: "Cites an id outside the group.".into(),
+            body_markdown: "Foreign note.".into(),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        }],
+        rationale: String::new(),
+        no_durable_fact_ids: Vec::new(),
+    };
+    store
+        .writer
+        .record_consolidation_chunk(
+            ws,
+            proj,
+            session,
+            group_fp,
+            serde_json::to_string(&tampered).unwrap(),
+        )
+        .await
+        .unwrap();
+    let second = Arc::new(StagedLlm::new());
+    let error = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("an invalid reused reduce checkpoint must fail closed");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        second.calls(),
+        (0, 0, 0),
+        "every map block is reused and the bad reduce row fails before any call"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published"
     );
 }
 
