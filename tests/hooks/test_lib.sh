@@ -2114,6 +2114,18 @@ run_devin_hook hooks/devin/session-end.sh "$DEVIN_BARE" "   	" set ""
 assert_eq "devin sh whitespace pin clears slot on session-end" "missing" \
     "$([ -e "$DEVIN_SLOT" ] && printf present || printf missing)"
 
+printf 'new-slot' >"$DEVIN_SLOT"
+printf 'old-slot' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+assert_eq "devin sh keeps a fallback after a different ID is retired" "yes" \
+    "$(curl_hook_lines | grep -Fq '&session_id=new-slot' && printf yes || printf no)"
+printf 'new-slot' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+_am_after_retirement=$(cat "$DEVIN_SLOT")
+assert_eq "devin sh replaces a retired fallback" "yes" \
+    "$([ "${_am_after_retirement#devin-}" != "$_am_after_retirement" ] && printf yes || printf no)"
+rm -f "$DEVIN_SLOT.retired"
+
 # 5. Every Devin POSIX script forwards payloads consistently.
 DEVIN_SCRIPT_COUNT=0
 for _am_devin_script in hooks/devin/*.sh; do

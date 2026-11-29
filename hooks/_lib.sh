@@ -1059,6 +1059,10 @@ ai_memory_session_id_qs() {
     if [ "$event" != "session-start" ] && [ -f "$file" ]; then
         sid=$(sed -n '1p' "$file" 2>/dev/null)
         [ -n "$(printf '%s' "$sid" | tr -d '[:space:]')" ] || sid=""
+        if [ -n "$sid" ] && [ -f "$file.retired" ] \
+            && [ "$(sed -n '1p' "$file.retired" 2>/dev/null)" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")

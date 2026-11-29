@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved the fallback IDs of newly starting Devin and ZCode sessions
+  during concurrent `finalize-session` cleanup. ([#2519](https://github.com/akitaonrails/ai-memory/pull/2519))
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

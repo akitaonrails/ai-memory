@@ -1033,6 +1033,10 @@ function Get-AiMemorySessionIdQuery {
     $SessionId = $null
     if ($Event -ne "session-start" -and (Test-Path $Path -PathType Leaf)) {
         $SessionId = (Get-Content $Path -TotalCount 1 -ErrorAction SilentlyContinue)
+        if ($SessionId -and (Test-Path -LiteralPath "$Path.retired" -PathType Leaf) -and
+            $SessionId -ceq (Get-Content -LiteralPath "$Path.retired" -TotalCount 1 -ErrorAction SilentlyContinue)) {
+            $SessionId = $null
+        }
     }
     if ([string]::IsNullOrWhiteSpace($SessionId)) {
         $SessionId = New-AiMemorySessionId -Agent $Agent
