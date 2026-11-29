@@ -168,7 +168,7 @@ version in [`docs/changelog/`](docs/changelog/):
   count and the ceiling), and the projection that omitted the observations
   was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round
   that did not shrink, a single-input reduce group that did not fit) still
-  failed terminally.
+  failed terminally. (#2565)
 
 ## [3.6.5] - 2026-11-28
 
