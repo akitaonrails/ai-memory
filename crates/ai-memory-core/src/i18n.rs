@@ -65,17 +65,25 @@ pub enum Language {
     /// Brazilian Portuguese.
     #[serde(rename = "pt-BR", alias = "pt", alias = "pt_BR")]
     PortugueseBrazil,
+    /// Argentine Spanish, also served to every other Spanish locale.
+    #[serde(rename = "es-AR", alias = "es", alias = "es_AR")]
+    SpanishArgentina,
 }
 
 impl Language {
     /// All compiled interface languages. Keep router-owned catalogs in sync with this list.
-    pub const ALL: &[Self] = &[Self::English, Self::PortugueseBrazil];
+    pub const ALL: &[Self] = &[
+        Self::English,
+        Self::PortugueseBrazil,
+        Self::SpanishArgentina,
+    ];
 
     /// Canonical HTML/HTTP language tag.
     pub const fn tag(self) -> &'static str {
         match self {
             Self::English => "en",
             Self::PortugueseBrazil => "pt-BR",
+            Self::SpanishArgentina => "es-AR",
         }
     }
 
@@ -136,7 +144,9 @@ impl FromStr for Language {
         match normalized.as_str() {
             "en" | "en-us" | "en-gb" | "c" | "posix" => Ok(Self::English),
             "pt" | "pt-br" => Ok(Self::PortugueseBrazil),
-            _ => Err("supported languages: en, pt-BR"),
+            // Every Spanish locale gets the one Spanish catalog.
+            tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
+            _ => Err("supported languages: en, pt-BR, es-AR"),
         }
     }
 }
@@ -517,6 +527,9 @@ fn bundle(language: Language) -> FluentBundle<FluentResource> {
         Language::PortugueseBrazil => {
             unic_langid::LanguageIdentifier::from_str("pt-BR").unwrap_or_default()
         }
+        Language::SpanishArgentina => {
+            unic_langid::LanguageIdentifier::from_str("es-AR").unwrap_or_default()
+        }
     };
     let mut bundle = FluentBundle::new_concurrent(vec![tag]);
     // Paths, flags and identifiers must remain copyable in terminal output.
@@ -613,6 +626,13 @@ fn sources(language: Language) -> [&'static str; 5] {
             include_str!("../locales/pt-BR/cli-help.ftl"),
             include_str!("../locales/pt-BR/diagnostics.ftl"),
         ],
+        Language::SpanishArgentina => [
+            include_str!("../locales/es-AR/common.ftl"),
+            include_str!("../locales/es-AR/web.ftl"),
+            include_str!("../locales/es-AR/cli.ftl"),
+            include_str!("../locales/es-AR/cli-help.ftl"),
+            include_str!("../locales/es-AR/diagnostics.ftl"),
+        ],
     }
 }
 
@@ -698,7 +718,21 @@ mod tests {
         for value in ["en", "en_US.UTF-8", "C", "C.UTF-8", "POSIX"] {
             assert_eq!(value.parse(), Ok(Language::English));
         }
-        assert!("fr".parse::<Language>().is_err());
+        for value in [
+            "es-AR",
+            "es_AR.UTF-8",
+            "es",
+            "ES-ar",
+            "es_AR@variant",
+            "es-MX",
+            "es_ES.UTF-8",
+            "es-419",
+        ] {
+            assert_eq!(value.parse(), Ok(Language::SpanishArgentina), "{value}");
+        }
+        for value in ["fr", "est", "eo", "pt-PT"] {
+            assert!(value.parse::<Language>().is_err(), "{value}");
+        }
     }
 
     #[test]
@@ -713,6 +747,10 @@ mod tests {
             ("pt-BR;q=NaN", Language::English),
             ("pt-BR;q=2", Language::English),
             ("pt-BR;q=oops", Language::English),
+            ("es-AR, en;q=0.8", Language::SpanishArgentina),
+            ("es-MX,es;q=0.9,en;q=0.8", Language::SpanishArgentina),
+            ("es-419;q=0.9,pt-BR;q=0.8", Language::SpanishArgentina),
+            ("es;q=0.4,pt-BR;q=0.6", Language::PortugueseBrazil),
             ("", Language::English),
         ] {
             assert_eq!(Language::negotiate(header), expected, "{header}");
