@@ -176,8 +176,10 @@ version in [`docs/changelog/`](docs/changelog/):
   the same split state and sub-block fingerprints (the discarded block
   recorded no checkpoint; each finished half recorded its own, so a resume
   reused them without another LLM call). A one-part block had nothing smaller
-  to retry, so its reply was discarded and the one id was recorded as without
-  a durable fact, and the session kept its page. Grounding stayed strict for
+  to retry, so its reply was discarded and the part was dropped from that run
+  without a checkpoint, and the session kept its page; when such drops were
+  more than half the session's map parts, the job failed terminally instead of
+  publishing a page with little or no evidence. Grounding stayed strict for
   a reused checkpoint and for a reduce stage, which still propagated it
   terminally. (#2565)
 

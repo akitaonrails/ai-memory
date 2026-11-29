@@ -354,6 +354,9 @@ struct StagedLlm {
     /// When non-zero, the Nth map call cites an id outside its stage input
     /// (a grounding break, which must stay terminal on every path).
     bad_map_call: AtomicUsize,
+    /// When set, every map call cites an id outside its stage input (a
+    /// provider that fails grounding systematically).
+    bad_map_always: AtomicBool,
     /// The next map call replies with zero extractions and a
     /// `no_durable_fact_ids` that repeats an input id and names one id
     /// outside the stage input. Consumed once.
@@ -382,6 +385,7 @@ impl StagedLlm {
             fail_reduce_call: AtomicUsize::new(0),
             big_body: AtomicBool::new(false),
             bad_map_call: AtomicUsize::new(0),
+            bad_map_always: AtomicBool::new(false),
             weird_no_durable_map: AtomicBool::new(false),
             incomplete_reduce: AtomicBool::new(false),
             map_request_ids: std::sync::Mutex::new(Vec::new()),
@@ -444,7 +448,7 @@ impl LlmProvider for StagedLlm {
                 return Err(LlmError::Auth("crash mid split-block".into()));
             }
             let bad_at = self.bad_map_call.load(Ordering::SeqCst);
-            if bad_at > 0 && call_no == bad_at {
+            if (bad_at > 0 && call_no == bad_at) || self.bad_map_always.load(Ordering::SeqCst) {
                 return Ok(extraction_reply(vec![FOREIGN_OBSERVATION_ID.into()]));
             }
             if self.weird_no_durable_map.swap(false, Ordering::SeqCst) {
@@ -1493,11 +1497,11 @@ async fn chunked_grounding_break_on_a_splittable_block_splits_and_publishes() {
 }
 
 #[tokio::test]
-async fn chunked_one_part_grounding_break_records_no_fact_and_publishes() {
+async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
     // obs0 is a single small part in its own block; obs1 is a normal
-    // observation in another one-part block. The discarded block leaves its
-    // id without a durable fact: the page is still written and the id never
-    // reaches page_sources.
+    // observation in another one-part block. The discarded block is dropped
+    // without a checkpoint: the page is still written (one drop out of two
+    // parts is not more than half) and the id never reaches page_sources.
     let tmp = tempfile::tempdir().unwrap();
     let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
     let observations = store
@@ -1544,6 +1548,101 @@ async fn chunked_one_part_grounding_break_records_no_fact_and_publishes() {
         sources, kept,
         "the discarded block's id must not reach page_sources; the other block's id stays"
     );
+}
+
+#[tokio::test]
+async fn chunked_one_part_grounding_break_records_no_checkpoint() {
+    // Same layout as the publish test, but the final call fails so the run
+    // leaves its checkpoints behind (a published page clears them). The
+    // dropped one-part block must have none, so a resume asks for it again;
+    // the other block keeps its own as a control.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let parts = plan_map_parts(&observations);
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    assert_eq!(llm.calls(), (2, 0, 1));
+    let cfg = ChunkingConfig {
+        target_chars: 1_200 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let keys: Vec<String> = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.chunk_fingerprint)
+        .collect();
+    assert!(
+        !keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
+        "the dropped one-part block must not checkpoint, so a resume asks again"
+    );
+    assert!(
+        keys.contains(&map_block_fingerprint(&cfg, &[parts[1].clone()])),
+        "control: the grounded block checkpoints"
+    );
+}
+
+#[tokio::test]
+async fn chunked_systemic_grounding_breaks_fail_closed_without_a_page() {
+    // Every map reply is ungrounded: the blocks are one, two and one part
+    // long; the two-part block splits and each of the four parts is dropped
+    // at the one-part limit. More than half the
+    // session's parts dropped means the provider is failing systematically,
+    // so the job fails closed before reduce or final — no empty page, no
+    // checkpoint for any dropped part.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_always.store(true, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("systematic grounding breaks must fail closed");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        redacted_error_summary(&error),
+        "consolidation failed: class=ungrounded-extractions status=none"
+    );
+    assert_eq!(
+        llm.calls(),
+        (5, 0, 0),
+        "one-part block, two-part parent, its two halves, last block; no reduce, no final"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published when most parts came back ungrounded"
+    );
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "no dropped part may checkpoint");
 }
 
 #[tokio::test]

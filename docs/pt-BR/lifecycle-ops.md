@@ -1488,8 +1488,11 @@ que quebra o grounding é recuperada do mesmo modo que um buraco de cobertura: a
 resposta é descartada por inteiro — nenhum id nem extração é aproveitado — e o
 bloco é refeito em duas metades, em ordem, recursivamente, com o mesmo estado de
 divisão e as mesmas fingerprints de sub-bloco; um bloco de uma parte só não tem
-nada menor para refazer, então a resposta é descartada e o único id é registrado
-como sem fato durável, e a sessão mantém sua página. Buraco de cobertura não
+nada menor para refazer, então a resposta é descartada e a parte sai daquela
+execução sem checkpoint (uma retomada pede de novo), e a sessão mantém sua
+página — a menos que essas quedas passem de metade das partes do map da sessão,
+o que indica falha sistemática do provedor, e então a tarefa falha de forma
+terminal em vez de publicar uma página com pouca ou nenhuma evidência. Buraco de cobertura não
 derruba: um bloco do map cuja resposta nova deixa ids do input sem contagem é
 refeito em duas metades, em ordem, recursivamente, e no limite — um bloco de uma
 parte só, ou qualquer grupo do reduce — os ids sem contagem entram em

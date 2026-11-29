@@ -1574,8 +1574,11 @@ group. A fresh map reply that breaks grounding is recovered the same way a
 coverage hole is: the reply is discarded whole — no id or extraction is
 salvaged — and the block is re-run as its two halves, in order, recursively,
 with the same split state and sub-block fingerprints; a one-part block has
-nothing smaller to retry, so its reply is discarded and the one id recorded as
-without a durable fact, and the session keeps its page. A coverage hole does
+nothing smaller to retry, so its reply is discarded and the part is dropped
+from that run without a checkpoint (a resume asks for it again), and the
+session keeps its page — unless such drops are more than half the session's
+map parts, which signals a systematic provider failure, and the job then fails
+terminally instead of publishing a page with little or no evidence. A coverage hole does
 not: a map block whose fresh reply leaves input ids unaccounted is re-run as
 its two halves, in order, recursively, and at the limit — a one-part block, or
 any reduce group — the unaccounted ids join `no_durable_fact_ids` (an id both
