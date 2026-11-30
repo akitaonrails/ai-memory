@@ -36,10 +36,10 @@ pub struct EvalServer {
 pub enum EvalEmbeddings {
     /// Deterministic zero-LLM mode: no embedder at all (vectors OFF).
     None,
-    /// In-process local embeddings (all-MiniLM-L6-v2), i.e. vectors ON.
-    /// The model files must already sit in the given models root; the
-    /// harness seeds the server's data dir from there so the server never
-    /// fetches.
+    /// In-process local embeddings (all-MiniLM-L6-v2 unless the config env
+    /// sets `AI_MEMORY_EMBEDDING_MODEL`), i.e. vectors ON. The model files
+    /// must already sit in the given models root; the harness seeds the
+    /// server's data dir from there so the server never fetches.
     Local,
 }
 
@@ -102,14 +102,22 @@ impl EvalServer {
         let bind = format!("127.0.0.1:{port}");
 
         if embeddings == EvalEmbeddings::Local {
-            let src = models_root
-                .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?
-                .join("all-MiniLM-L6-v2");
-            let dest = data_dir_path.join("models/all-MiniLM-L6-v2");
-            std::fs::create_dir_all(&dest)?;
-            for entry in std::fs::read_dir(&src).context("reading model dir")? {
-                let entry = entry?;
-                std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+            // Seed every fetched model, not only the default, so a config
+            // that picks another local model through `AI_MEMORY_EMBEDDING_MODEL`
+            // starts without a download either.
+            let root = models_root
+                .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?;
+            for model in std::fs::read_dir(root).context("reading models root")? {
+                let model = model?;
+                if !model.file_type()?.is_dir() {
+                    continue;
+                }
+                let dest = data_dir_path.join("models").join(model.file_name());
+                std::fs::create_dir_all(&dest)?;
+                for entry in std::fs::read_dir(model.path()).context("reading model dir")? {
+                    let entry = entry?;
+                    std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+                }
             }
         }
         let mut cmd = Command::new(server_bin);
