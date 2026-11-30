@@ -362,9 +362,9 @@ ships something ai-memory does not, it is named.
   point-in-time queries. On aging you keep per-tier decay curves, extractive
   compression, DBSCAN cold-cluster dedup, access boosts, and 0.4–0.75-band
   contradiction detection, done **zero-LLM by default, reversibly**
-  (`restore-page`), and **off by default**; you give up its Cloudflare/Milvus
-  sync, runtime custom-ontology DDL, ONNX DeBERTa NLI, and `v12.7` `ungrounded`
-  flagging on deleted sources.
+  (`restore-page`), and **off by default** (`memory_lint` also flags `ungrounded`
+  compiled pages once all `page_sources` observations are pruned); you give up
+  its Cloudflare/Milvus sync, runtime custom-ontology DDL, and ONNX DeBERTa NLI.
 - **From Supermemory / LiquidLM (a hosted memory API):** you trade a cloud
   vault and a managed multimodal RAG service for a self-contained binary whose
   memory lives in git-versioned markdown you own and works zero-LLM by
@@ -436,7 +436,8 @@ ships something ai-memory does not, it is named.
   ai-memory keeps git-backed Markdown as the live store in one SQLite binary,
   captures sessions zero-LLM across 20+ harnesses, stamps origin `trust_class`
   (`3.6`), and records optional client-checked `source_files: [{path, commit}]`
-  (`3.4`) without server-side AST symbol indexing.
+  (`3.4`) surfaced by `ai-memory lint` (`code_stale`) and `ai-memory check-diff`
+  (`3.7`) without server-side AST symbol indexing.
 - **From Caura (`backend-v3.56.8`, governed multi-agent fleet memory):** a
   different buyer. Caura optimizes org-scale fleet governance (agent/team/org
   visibility scopes, four trust tiers, audit log, PII flagging, plus November's
@@ -483,11 +484,11 @@ ships something ai-memory does not, it is named.
   round-robining (Hindsight v1.3) remains an unscheduled candidate.
 - **Origin provenance and client-checked file links ship; server AST code
   indexing does not.** Pages record observation provenance (`page_sources`,
-  3.5), immutable origin `trust_class` blocking `tool_result`-only `_rules/`
-  writes (3.6), and optional `source_files: [{path, commit}]` for client-side
-  staleness checks (3.4). Unlike `ClickHouse/loom`, the server does not parse
-  code symbols or auto-retire memories on git commits; zero-LLM `memory_lint`
-  checks over `source_files` and `page_sources` are unscheduled candidates.
+  3.5), non-escalating origin `trust_class` blocking `tool_result`-only `_rules/`
+  writes (3.6/3.7), and optional `source_files: [{path, commit}]` (3.4) checked
+  zero-LLM by `memory_lint` / `ai-memory lint` (`ungrounded` and `code_stale`)
+  and `ai-memory check-diff` (3.7). Unlike `ClickHouse/loom`, the server does
+  not parse code symbols or auto-retire memories on git commits.
 - **Document extraction is optional and text-first.** The standalone importer
   turns one explicit local text/Markdown, text-layer PDF, DOCX, PPTX, XLSX,
   VTT, or SRT file into attributed, sanitized markdown with

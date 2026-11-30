@@ -162,6 +162,21 @@ Ele não tem feed de exclusões ou snapshot entre chamadas. Reconcilie remoçõe
 e considere atualizações concorrentes em um cache local. Detalhes de endpoints e
 erros estão em [frontend-api.md](frontend-api.md).
 
+### Leia vínculos de arquivos de origem
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Retorna um array JSON de `{path, title, tier, kind, source_files: [{path, commit}]}`
+para cada página mais recente e não expirada em `workspace/project` cujo
+frontmatter declara `source_files`. Ambos `workspace` e `project` são
+obrigatórios (sem criação automática, falha fechada em escopo ausente ou parcial,
+filtrado pela permissão de leitura do chamador). Ferramentas clientes como
+`ai-memory lint` e `ai-memory check-diff` comparam os caminhos e commits
+retornados contra um checkout git local sem conceder ao servidor acesso aos
+arquivos do repositório.
+
 ## Ciclo de vida a partir do código
 
 Excluir, restaurar e expurgar memória ocorre por meio de duas superfícies. A exclusão de uma

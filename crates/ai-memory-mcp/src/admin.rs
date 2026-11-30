@@ -4220,7 +4220,14 @@ struct LintRequest {
     /// is configured).
     #[serde(default)]
     no_llm: bool,
+    /// Optional client-computed `source_files` drift from a local checkout.
+    /// Cross-checked against `(workspace, project)`'s live `source_files`.
+    #[serde(default)]
+    code_stale: Vec<ai_memory_consolidate::CodeStaleDrift>,
 }
+
+/// Cap on client-computed `code_stale` entries accepted per `POST /admin/lint`.
+pub const MAX_CLIENT_CODE_STALE: usize = 512;
 
 fn default_workspace() -> String {
     DEFAULT_WORKSPACE_NAME.to_string()
@@ -4234,6 +4241,16 @@ async fn handle_lint(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<LintRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if req.code_stale.len() > MAX_CLIENT_CODE_STALE {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "code_stale exceeds maximum of {MAX_CLIENT_CODE_STALE} items"
+                )
+            })),
+        ));
+    }
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
 
     run_lint(
@@ -4259,6 +4276,8 @@ async fn handle_lint(
             contradiction_band_min: state.contradiction_band_min,
             contradiction_band_max: state.contradiction_band_max,
             keep_llm_findings: false,
+            repo_root: None,
+            client_code_stale: req.code_stale,
         },
     )
     .await

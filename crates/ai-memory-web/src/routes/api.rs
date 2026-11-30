@@ -77,6 +77,7 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(session_observations_handler),
         )
         .route("/graph", axum::routing::get(graph_handler))
+        .route("/source-files", axum::routing::get(source_files_handler))
         .route(
             "/workspaces/{workspace}/projects/{project}/graph",
             axum::routing::get(project_graph_handler),
@@ -168,6 +169,33 @@ async fn graph_handler(
     Ok(with_no_store(
         Json(serde_json::json!({ "edges": edges })).into_response(),
     ))
+}
+
+/// Latest unexpired pages in `workspace/project` whose frontmatter declares
+/// `source_files`. Enforces `ProjectAccess::Read` (no-create, fail-closed on
+/// missing or partial scope) and `readable_repository_filter` (#708).
+async fn source_files_handler(
+    State(state): State<Arc<WebState>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    Query(query): Query<SourceFilesQuery>,
+) -> Result<Response, Response> {
+    let viewer = viewer_of(viewer);
+    let (Some(workspace), Some(project)) = (
+        trimmed_opt(query.workspace.as_deref()),
+        trimmed_opt(query.project.as_deref()),
+    ) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "workspace and project must be provided together",
+        ));
+    };
+    let (workspace_id, project_id) = lookup_project(&state, workspace, project, viewer).await?;
+    let pages = state
+        .reader
+        .pages_with_source_files(workspace_id, project_id, viewer)
+        .await
+        .map_err(internal_error)?;
+    Ok(with_no_store(Json(pages).into_response()))
 }
 
 /// In-project link graph: latest unexpired pages and the resolved
@@ -1542,6 +1570,14 @@ struct ProjectListQuery {
 
 #[derive(Debug, Deserialize)]
 struct GraphQuery {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SourceFilesQuery {
     #[serde(default)]
     workspace: Option<String>,
     #[serde(default)]

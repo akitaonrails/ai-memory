@@ -2972,6 +2972,34 @@ pub struct DanglingCrossLink {
     pub project_exists: bool,
 }
 
+/// A compiled latest unexpired page whose recorded `page_sources` observations
+/// have all been pruned or purged from `observations`. Surfaced by `memory_lint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UngroundedPage {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Number of recorded `page_sources` rows for this page version, none of
+    /// which still match a surviving `observations` row in the same scope.
+    pub pruned_source_count: u32,
+}
+
+/// A latest unexpired page whose frontmatter carries non-empty `source_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageWithSourceFiles {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Memory tier.
+    pub tier: ai_memory_core::Tier,
+    /// Optional explicit frontmatter `kind` (e.g. `rule`, `decision`, `gotcha`).
+    pub kind: Option<String>,
+    /// Validated repository file references `{ path, commit }` from frontmatter.
+    pub source_files: Vec<ai_memory_core::PageSource>,
+}
+
 /// A page related to another through the link graph — used by the
 /// page-view "references / referenced by" panel. Body is omitted; just
 /// enough to render a clickable row.
@@ -12251,6 +12279,178 @@ impl ReaderPool {
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Compiled latest unexpired knowledge pages in `(workspace_id, project_id)`
+    /// whose recorded `page_sources` rows (V112) no longer match any surviving
+    /// `observations` row in the same scope.
+    ///
+    /// Pre-V112 and manually written pages have zero `page_sources` rows and
+    /// are excluded (`EXISTS` requires at least one recorded source). Session
+    /// summaries (`sessions/*`) and lint reports (`_lint/*`) are excluded.
+    ///
+    /// # Errors
+    /// Propagates SQL errors from the read pool.
+    pub async fn ungrounded_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<UngroundedPage>> {
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let sql = format!(
+                "SELECT p.path, p.title, \
+                        (SELECT COUNT(*) FROM page_sources ps_cnt \
+                          WHERE ps_cnt.page_id = p.id \
+                            AND ps_cnt.workspace_id = p.workspace_id \
+                            AND ps_cnt.project_id = p.project_id) AS pruned_source_count \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl} \
+                   AND p.path NOT GLOB 'sessions/*' \
+                   AND p.path NOT GLOB '_lint/*' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM page_sources ps \
+                       WHERE ps.page_id = p.id \
+                         AND ps.workspace_id = p.workspace_id \
+                         AND ps.project_id = p.project_id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM page_sources ps2 \
+                       JOIN observations o \
+                         ON o.id = ps2.observation_id \
+                        AND o.workspace_id = ps2.workspace_id \
+                        AND o.project_id = ps2.project_id \
+                       WHERE ps2.page_id = p.id \
+                         AND ps2.workspace_id = p.workspace_id \
+                         AND ps2.project_id = p.project_id \
+                   ) \
+                 ORDER BY p.path ASC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let now = now_us();
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), now],
+                |row| {
+                    let path: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let count: i64 = row.get(2)?;
+                    Ok(UngroundedPage {
+                        path,
+                        title,
+                        pruned_source_count: u32::try_from(count.max(0)).unwrap_or(u32::MAX),
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Latest unexpired pages in `(workspace_id, project_id)` whose frontmatter
+    /// declares at least one valid `source_files` entry, filtered by `viewer`'s
+    /// repository read access (`readable_repository_filter`).
+    ///
+    /// # Errors
+    /// Propagates SQL or tier-decoding errors from the read pool.
+    pub async fn pages_with_source_files(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        viewer: Option<UserId>,
+    ) -> StoreResult<Vec<PageWithSourceFiles>> {
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let (visible, visible_params) = readable_repository_filter("p.project_id", viewer, 4);
+            let sql = format!(
+                "SELECT p.path, p.title, p.tier, p.frontmatter_json \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl}{visible} \
+                   AND json_type(p.frontmatter_json, '$.source_files') = 'array' \
+                   AND json_array_length(p.frontmatter_json, '$.source_files') > 0 \
+                 ORDER BY p.path ASC"
+            );
+            let mut bound: Vec<Value> = vec![
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Integer(now_us()),
+            ];
+            bound.extend(visible_params);
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let tier_raw: String = row.get(2)?;
+                let fm_raw: String = row.get(3)?;
+                Ok((path, title, tier_raw, fm_raw))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (path, title, tier_raw, fm_raw) = row?;
+                let tier = tier_raw
+                    .parse::<ai_memory_core::Tier>()
+                    .map_err(StoreError::from)?;
+                let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_raw) else {
+                    continue;
+                };
+                let kind = fm
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let Some(arr) = fm.get("source_files").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                let mut source_files = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Ok(raw_source) =
+                        serde_json::from_value::<ai_memory_core::PageSource>(item.clone())
+                    else {
+                        continue;
+                    };
+                    let rel_path = raw_source.path.trim();
+                    let commit = raw_source.commit.trim().to_ascii_lowercase();
+                    if !rel_path.is_empty()
+                        && rel_path
+                            .chars()
+                            .take(ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN + 1)
+                            .count()
+                            <= ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN
+                        && !rel_path.chars().any(char::is_control)
+                        && !rel_path.contains('\\')
+                        && !rel_path
+                            .split('/')
+                            .any(|seg| matches!(seg, "" | "." | ".."))
+                        && (7..=64).contains(&commit.len())
+                        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        source_files.push(ai_memory_core::PageSource {
+                            path: rel_path.to_owned(),
+                            commit,
+                        });
+                    }
+                }
+                if !source_files.is_empty() {
+                    out.push(PageWithSourceFiles {
+                        path,
+                        title,
+                        tier,
+                        kind,
+                        source_files,
+                    });
+                }
             }
             Ok(out)
         })

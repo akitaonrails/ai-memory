@@ -25,6 +25,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added zero-LLM `ungrounded` and `code_stale` findings to `memory_lint` /
+  `ai-memory lint`, `GET /api/v1/source-files`, and `ai-memory check-diff`.
+  `memory_lint` flags compiled knowledge pages whose `page_sources` observations
+  have all been pruned or purged (`ungrounded`, skipping pre-V112 and manual
+  pages without `page_sources`) and reports repository file drift (`code_stale`:
+  missing or modified since the recorded commit) from a local git checkout or
+  client-submitted `POST /admin/lint` payload cross-checked against the
+  project's stored `source_files`. `ai-memory check-diff` intersects changed git
+  files against `GET /api/v1/source-files`, sorting `_rules/`, `decisions/`, and
+  `gotchas/` matches first.
+
 - Upgraded native Open Knowledge Format (OKF) bundle conformance, validation,
   and `export-okf` projections to OKF v0.3
   (`open-knowledge-format/open-knowledge-format`) while keeping existing OKF

@@ -57,6 +57,7 @@ dependencies = [
  "figment",
  "flate2",
  "fs2",
+ "git2",
  "http",
  "jiff",
  "jsonc-parser",

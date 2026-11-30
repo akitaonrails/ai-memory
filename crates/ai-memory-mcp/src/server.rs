@@ -4995,6 +4995,8 @@ impl AiMemoryServer {
                 contradiction_band_min: self.contradiction_band_min,
                 contradiction_band_max: self.contradiction_band_max,
                 keep_llm_findings: false,
+                repo_root: None,
+                client_code_stale: Vec::new(),
             },
         )
         .await

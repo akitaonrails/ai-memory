@@ -317,6 +317,8 @@ pub enum Command {
     ForgetSweep(ForgetSweepArgs),
     /// Run the M8 lint pass (stale / duplicates + optional LLM contradiction).
     Lint(LintArgs),
+    /// Match changed git files against memory pages that reference them in `source_files`.
+    CheckDiff(CheckDiffArgs),
     /// Run the rule-based curator report.
     Curator(CuratorArgs),
     /// Run a read-only auto-improvement telemetry report.
@@ -3283,6 +3285,29 @@ pub struct LintArgs {
     /// then from the current directory's name.
     #[arg(long)]
     pub project: Option<String>,
+    /// Git repository checkout to inspect for `source_files` drift (defaults to discovering from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+}
+
+/// Arguments for `check-diff`.
+#[derive(Debug, Args)]
+pub struct CheckDiffArgs {
+    /// Git revision (or `A..B` range) to diff from; defaults to uncommitted changes against `HEAD`, falling back to `HEAD~1..HEAD`.
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+    /// Git repository checkout to inspect (defaults to discovering from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    /// Workspace name. Defaults to the nearest `.ai-memory.toml` marker's `workspace`, else `default`.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Project name. When omitted, taken from the nearest `.ai-memory.toml` marker's `project`, then from the git remote, then from the current directory's name.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Emit only machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `curator`.

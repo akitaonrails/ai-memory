@@ -1110,6 +1110,7 @@ restore                     reindex              install-hooks
 hook                        install-mcp          commit
 checkpoints                 restore-page         llm-test
 forget-sweep                lint                 curator
+check-diff
 auto-improve-report         auto-improve         finalize-session
 recover                     pending-writes       embed
 generate-auth-token         setup-agent          bootstrap

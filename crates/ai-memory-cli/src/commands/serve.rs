@@ -3234,6 +3234,8 @@ async fn run_scheduled_lint_tick(
                     // A scope whose LLM call fails keeps its last findings.
                     ScheduledLintPass::Llm => true,
                 },
+                repo_root: None,
+                client_code_stale: Vec::new(),
             },
         )
         .await

@@ -166,6 +166,20 @@ It has no deletion feed or snapshot across calls. Reconcile removals separately
 and account for concurrent updates in a local cache. Endpoint details and
 errors are in [frontend-api.md](frontend-api.md).
 
+### Read source-file links
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Returns a JSON array of `{path, title, tier, kind, source_files: [{path, commit}]}`
+for every latest unexpired page in `workspace/project` whose frontmatter
+declares `source_files`. Both `workspace` and `project` are required (no-create,
+fail-closed on missing or partial scope, filtered by the caller's read grant).
+Client tools such as `ai-memory lint` and `ai-memory check-diff` compare the
+returned paths and commits against a local git checkout without granting the
+server access to repository files.
+
 ## Lifecycle from code
 
 Deleting, restoring and purging memory goes through two surfaces. A page
