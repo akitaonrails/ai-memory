@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   with verified workspace metadata. Kept existing prompt IDs and boundary
   replay identities, including inherited prompt timestamps; unavailable
   arguments still obey capture exclusions
-  (#1133).
+  (#2570).
 
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
   preview and repair ended sessions missing a summary, so observation
