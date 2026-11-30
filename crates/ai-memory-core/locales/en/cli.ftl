@@ -835,3 +835,4 @@ cli-http-launch-endpoint-hint = The configured endpoint { $value0 } did not retu
 cli-http-launch-route-hint = The endpoint { $value0 } returned the expected health JSON, but rejected the managed-workstream request. Check that the server supports managed workstreams and that the proxy forwards this route and HTTP method. The HTTP error below is the original launch failure.
 cli-http-server-response-empty = { $method } { $path }: server returned { $status }
 cli-http-unexpected-json = expected a JSON response matching this command; the server returned an incompatible response
+cli-http-launch-response-hint = The endpoint { $value0 } returned the expected health JSON, but the CLI could not read the managed-workstream response. The operation may have completed. Inspect the server or proxy response before retrying. Original response details follow.

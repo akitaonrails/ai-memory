@@ -10910,6 +10910,159 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn managed_launch_diagnoses_foreign_service_without_starting_harness() {
+        use ai_memory_core::i18n::{Language, Localizer};
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|| async { axum::response::Html("<html>foreign</html>") }),
+            )
+            .route(
+                "/workstream/runs",
+                post(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::METHOD_NOT_ALLOWED
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let captured_args = temp.path().join("captured-args");
+        config.server_url = server_url;
+        config.auth.bearer_token = None;
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        args.require_server = true;
+        args.env = vec![(
+            "CAPTURED_ARGS".to_string(),
+            captured_args.display().to_string(),
+        )];
+
+        for (index, language) in [Language::English, Language::PortugueseBrazil]
+            .into_iter()
+            .enumerate()
+        {
+            config.language = language;
+            config.i18n = Localizer::new(language);
+            let error =
+                run_from_with_wiring(&config, args.clone(), &repo, &WireOverrides::default())
+                    .await
+                    .unwrap_err();
+            assert!(!captured_args.exists(), "harness must not start");
+            assert_eq!(posts.load(Ordering::SeqCst), index + 1);
+            if language == Language::English {
+                let message = format!("{error:#}");
+                assert!(message.contains("Another service may"), "{message}");
+                assert!(
+                    message.contains("opening managed workstream; the agent was not started"),
+                    "{message}"
+                );
+                assert!(
+                    message
+                        .contains("POST /workstream/runs: server returned 405 Method Not Allowed"),
+                    "{message}"
+                );
+                assert!(!message.contains("405 Method Not Allowed:"), "{message}");
+                assert!(!message.contains("<html>foreign</html>"), "{message}");
+            } else {
+                let report = crate::localization::failure_report(
+                    &crate::localization::localize_failure(error, language),
+                );
+                assert!(
+                    report.contains("Outro serviço pode estar usando"),
+                    "{report}"
+                );
+                assert!(report.contains("405 Method Not Allowed"), "{report}");
+                assert!(!report.contains("Another service may"), "{report}");
+                assert!(!report.contains("<html>foreign</html>"), "{report}");
+            }
+        }
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_launch_diagnoses_healthy_200_incompatible_json_without_claiming_rejection() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let count = posts.clone();
+        let app = Router::new()
+            .route(
+                "/healthz",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"status":"ok"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/workstream/runs",
+                post(move || async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"unexpected":true}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let (temp, mut config, mut args) = offline_run_fixture(0).await;
+        let repo = temp.path().join("repo");
+        let home = temp.path().join("home");
+        let captured_args = temp.path().join("captured-args");
+        config.server_url = server_url;
+        config.auth.bearer_token = None;
+        config.runtime_env = crate::config::RuntimeEnv::for_checkout_tests(
+            repo.to_string_lossy(),
+            home.to_string_lossy(),
+            None,
+            false,
+        );
+        args.require_server = true;
+        args.env = vec![(
+            "CAPTURED_ARGS".to_string(),
+            captured_args.display().to_string(),
+        )];
+
+        let error = run_from_with_wiring(&config, args, &repo, &WireOverrides::default())
+            .await
+            .unwrap_err();
+        server.abort();
+        assert!(!captured_args.exists(), "harness must not start");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("could not read the managed-workstream response"),
+            "{message}"
+        );
+        assert!(message.contains("may have completed"), "{message}");
+        assert!(
+            message.contains("opening managed workstream; the agent was not started"),
+            "{message}"
+        );
+        assert!(message.contains("parsing JSON body from POST"), "{message}");
+        assert!(
+            !message.contains("rejected the managed-workstream request"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn selected_checkout_refuses_its_invalid_profile_before_any_server_request() {
         let (temp, mut config, mut args) = offline_run_fixture(0).await;
         let repo = temp.path().join("repo");

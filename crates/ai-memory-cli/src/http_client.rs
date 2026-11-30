@@ -140,7 +140,16 @@ pub(crate) async fn diagnose_launch_error(
     endpoint: &ServerEndpoint,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    diagnose_launch_error_with_timeout(endpoint, error, PROBE_TIMEOUT).await
+}
+
+async fn diagnose_launch_error_with_timeout(
+    endpoint: &ServerEndpoint,
+    error: anyhow::Error,
+    timeout: Duration,
+) -> anyhow::Error {
     let response = error.downcast_ref::<ServerResponseError>();
+    let unexpected_json = error.downcast_ref::<UnexpectedJsonResponse>().is_some();
     let structured_domain_error = response.is_some_and(|response| {
         serde_json::from_str::<serde_json::Value>(response.body())
             .is_ok_and(|body| body.get("error").is_some())
@@ -149,8 +158,8 @@ pub(crate) async fn diagnose_launch_error(
         matches!(
             response.status(),
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-        )
-    }) || error.downcast_ref::<UnexpectedJsonResponse>().is_some();
+        ) || response.status().is_redirection()
+    }) || unexpected_json;
     if !suspicious {
         return error;
     }
@@ -160,18 +169,19 @@ pub(crate) async fn diagnose_launch_error(
     };
     // This public probe deliberately carries no bearer or URL credentials and
     // never follows redirects. Timeout also covers a stalled response body.
-    let probe = tokio::time::timeout(Duration::from_secs(2), async {
+    let probe = tokio::time::timeout(timeout, async {
         let response = http_client().get(health_url).send().await.ok()?;
         Some(validate_healthz(response).await)
     })
     .await;
     let key = match probe {
-        Ok(Some(Ok(()))) if structured_domain_error => return error,
-        Ok(Some(Ok(()))) => "cli-http-launch-route-hint",
-        Ok(Some(Err(_))) => "cli-http-launch-endpoint-hint",
-        _ => return error,
+        Ok(Some(HealthzValidation::Healthy)) if structured_domain_error => return error,
+        Ok(Some(HealthzValidation::Healthy)) if unexpected_json => "cli-http-launch-response-hint",
+        Ok(Some(HealthzValidation::Healthy)) => "cli-http-launch-route-hint",
+        Ok(Some(HealthzValidation::Unexpected(_))) => "cli-http-launch-endpoint-hint",
+        Ok(Some(HealthzValidation::Transport(_))) | Ok(None) | Err(_) => return error,
     };
-    let endpoint_display = crate::commands::show::terminal_body(&endpoint_identity);
+    let endpoint_display = crate::commands::show::terminal_text(&endpoint_identity);
     error.context(endpoint.i18n.one(key, endpoint_display))
 }
 
@@ -186,16 +196,26 @@ impl fmt::Display for UnexpectedJsonResponse {
 
 impl std::error::Error for UnexpectedJsonResponse {}
 
+/// Outcome of validating the bounded public `/healthz` contract.
+pub(crate) enum HealthzValidation {
+    /// Endpoint returned 2xx JSON containing `"status": "ok"` within 1 KiB.
+    Healthy,
+    /// Endpoint answered, but violated the `/healthz` contract.
+    Unexpected(String),
+    /// Transport error while reading the response body.
+    Transport(String),
+}
+
 /// Validate the bounded public health contract without exposing foreign bodies.
-pub(crate) async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String> {
+pub(crate) async fn validate_healthz(mut response: reqwest::Response) -> HealthzValidation {
     if response.status().is_redirection() {
-        return Err(format!(
+        return HealthzValidation::Unexpected(format!(
             "HTTP {} redirect, which ai-memory does not follow",
             response.status()
         ));
     }
     if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
+        return HealthzValidation::Unexpected(format!("HTTP {}", response.status()));
     }
     if !response
         .headers()
@@ -204,22 +224,27 @@ pub(crate) async fn validate_healthz(mut response: reqwest::Response) -> Result<
         .and_then(|value| value.split(';').next())
         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
     {
-        return Err("expected Content-Type application/json".to_owned());
+        return HealthzValidation::Unexpected("expected Content-Type application/json".to_owned());
     }
     // A foreign listener can return a whole page (or a stream). Bound its
     // body and never echo it into the terminal.
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => return HealthzValidation::Transport(error.to_string()),
+        };
         if body.len().saturating_add(chunk.len()) > 1024 {
-            return Err("health response exceeds 1024 bytes".to_owned());
+            return HealthzValidation::Unexpected("health response exceeds 1024 bytes".to_owned());
         }
         body.extend_from_slice(&chunk);
     }
     if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value["status"] == "ok")
     {
-        Ok(())
+        HealthzValidation::Healthy
     } else {
-        Err("expected JSON with status \"ok\"".to_owned())
+        HealthzValidation::Unexpected("expected JSON with status \"ok\"".to_owned())
     }
 }
 
@@ -627,17 +652,6 @@ pub async fn post_json_with_query<B: Serialize, T: DeserializeOwned>(
         .await
         .map_err(|e| augment_connect_error(e, endpoint, &url))?;
     let resp = require_success(&endpoint.i18n, reqwest::Method::POST, resp).await?;
-    if resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
-    {
-        return Err(anyhow::Error::new(UnexpectedJsonResponse(
-            endpoint.i18n.clone(),
-        )));
-    }
     resp.json::<T>().await.map_err(|error| {
         let is_decode = error.is_decode();
         let error = anyhow::Error::new(error)
@@ -1004,13 +1018,47 @@ mod tests {
 
     #[tokio::test]
     async fn launch_diagnosis_preserves_structured_and_auth_failures() {
-        // An unavailable diagnostic endpoint must not change a structured error.
-        let endpoint = ServerEndpoint::from_pair(Some("http://127.0.0.1:1".into()), None);
+        use std::sync::atomic::AtomicUsize;
+
+        // An unavailable diagnostic endpoint must leave a suspicious error unchanged.
+        let unreachable = no_answer_endpoint();
         for (status, body) in [
             (
                 reqwest::StatusCode::NOT_FOUND,
                 r#"{"error":"missing project"}"#,
             ),
+            (reqwest::StatusCode::METHOD_NOT_ALLOWED, ""),
+        ] {
+            let original = server_response_error_for_test(
+                reqwest::Method::POST,
+                "/workstream/runs",
+                status,
+                body.into(),
+            );
+            let before = original.to_string();
+            let error = diagnose_launch_error(&unreachable, original).await;
+            assert_eq!(error.to_string(), before);
+            assert_eq!(
+                error.downcast_ref::<ServerResponseError>().unwrap().body(),
+                body
+            );
+        }
+
+        // Non-suspicious status codes must not even probe `/healthz`.
+        let health_hits = Arc::new(AtomicUsize::new(0));
+        let hits = health_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/healthz",
+            axum::routing::get(move || {
+                hits.fetch_add(1, Ordering::SeqCst);
+                async { axum::response::Html("<html>foreign</html>") }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        for (status, body) in [
             (reqwest::StatusCode::CONFLICT, "held lease"),
             (reqwest::StatusCode::UNAUTHORIZED, "unauthorized"),
             (reqwest::StatusCode::FORBIDDEN, "forbidden"),
@@ -1029,6 +1077,8 @@ mod tests {
                 body
             );
         }
+        assert_eq!(health_hits.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 
     #[tokio::test]
@@ -1095,9 +1145,133 @@ mod tests {
         let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
         let result: Result<serde_json::Value> = post_json(&endpoint, "/workstream/runs", &()).await;
         let error = diagnose_launch_error(&endpoint, result.unwrap_err()).await;
-        assert!(format!("{error:#}").contains("Another service may"));
+        let message = format!("{error:#}");
+        assert!(message.contains("Another service may"), "{message}");
+        assert!(message.contains("parsing JSON body from POST"), "{message}");
         assert!(error.downcast_ref::<UnexpectedJsonResponse>().is_some());
+        assert!(error.downcast_ref::<reqwest::Error>().is_some());
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn launch_diagnosis_handles_3xx_redirect_on_launch_request() {
+        for (status, healthy, expected) in [
+            (reqwest::StatusCode::FOUND, false, "Another service may"),
+            (
+                reqwest::StatusCode::TEMPORARY_REDIRECT,
+                true,
+                "proxy forwards",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = axum::Router::new().route(
+                "/healthz",
+                axum::routing::get(move || async move {
+                    if healthy {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            r#"{"status":"ok"}"#,
+                        )
+                    } else {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/html")],
+                            "<html>foreign</html>",
+                        )
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+            let original = server_response_error_for_test(
+                reqwest::Method::POST,
+                "/workstream/runs",
+                status,
+                String::new(),
+            );
+            let error = diagnose_launch_error(&endpoint, original).await;
+            let message = format!("{error:#}");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(
+                error
+                    .downcast_ref::<ServerResponseError>()
+                    .unwrap()
+                    .status(),
+                status
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn launch_diagnosis_uses_response_hint_for_healthy_200_decode_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/workstream/runs",
+                axum::routing::post(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"other":true}"#,
+                    )
+                }),
+            )
+            .route(
+                "/healthz",
+                axum::routing::get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"status":"ok"}"#,
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let result: Result<PrepareFixture> = post_json(&endpoint, "/workstream/runs", &()).await;
+        let error = diagnose_launch_error(&endpoint, result.unwrap_err()).await;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("could not read the managed-workstream response"),
+            "{message}"
+        );
+        assert!(message.contains("may have completed"), "{message}");
+        assert!(message.contains("parsing JSON body from POST"), "{message}");
+        assert!(
+            !message.contains("rejected the managed-workstream request"),
+            "{message}"
+        );
+        assert!(error.downcast_ref::<UnexpectedJsonResponse>().is_some());
+        assert!(error.downcast_ref::<reqwest::Error>().is_some());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn launch_diagnosis_leaves_original_error_on_mid_body_health_transport_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n{\"status\"",
+                )
+                .await
+                .unwrap();
+        });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let original = server_response_error_for_test(
+            reqwest::Method::POST,
+            "/workstream/runs",
+            reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            String::new(),
+        );
+        let before = original.to_string();
+        let error = diagnose_launch_error(&endpoint, original).await;
+        assert_eq!(error.to_string(), before);
         server.abort();
     }
 
@@ -1140,6 +1314,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn post_json_accepts_valid_json_with_html_content_type() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/workstream/runs",
+            axum::routing::post(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/html")],
+                    r#"{"prepared":true}"#,
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+        let response: serde_json::Value =
+            post_json(&endpoint, "/workstream/runs", &()).await.unwrap();
+        assert_eq!(response["prepared"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn successful_post_does_not_require_a_health_route() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1163,6 +1358,7 @@ mod tests {
             for key in [
                 "cli-http-launch-endpoint-hint",
                 "cli-http-launch-route-hint",
+                "cli-http-launch-response-hint",
             ] {
                 let message = i18n.one(key, "http://example.test/prefix/");
                 assert!(message.contains("http://example.test/prefix/"), "{message}");
@@ -1224,12 +1420,15 @@ mod tests {
             String::new(),
         );
         let before = original.to_string();
+        let started = Instant::now();
         let error = tokio::time::timeout(
-            Duration::from_secs(4),
-            diagnose_launch_error(&endpoint, original),
+            Duration::from_secs(2),
+            diagnose_launch_error_with_timeout(&endpoint, original, Duration::from_millis(150)),
         )
         .await
         .unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(2), "elapsed: {elapsed:?}");
         assert_eq!(error.to_string(), before);
         server.abort();
     }

@@ -1247,8 +1247,9 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
         Err(error) => return SetupProbe::Unreachable(error.to_string()),
     };
     match crate::http_client::validate_healthz(response).await {
-        Ok(()) => SetupProbe::Healthy,
-        Err(reason) => SetupProbe::Unexpected(reason),
+        crate::http_client::HealthzValidation::Healthy => SetupProbe::Healthy,
+        crate::http_client::HealthzValidation::Unexpected(reason) => SetupProbe::Unexpected(reason),
+        crate::http_client::HealthzValidation::Transport(error) => SetupProbe::Unreachable(error),
     }
 }
 

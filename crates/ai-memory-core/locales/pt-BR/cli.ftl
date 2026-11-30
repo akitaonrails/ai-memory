@@ -835,3 +835,4 @@ cli-http-launch-endpoint-hint = O endereço configurado { $value0 } não retorno
 cli-http-launch-route-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas recusou a solicitação de workstream gerenciado. Verifique se o servidor oferece suporte a workstreams gerenciados e se o proxy encaminha essa rota e método HTTP. O erro HTTP abaixo é a falha original da inicialização.
 cli-http-server-response-empty = { $method } { $path }: o servidor retornou { $status }
 cli-http-unexpected-json = era esperada uma resposta JSON compatível com este comando; o servidor retornou uma resposta incompatível
+cli-http-launch-response-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas a CLI não conseguiu ler a resposta do workstream gerenciado. A operação pode ter sido concluída. Inspecione a resposta do servidor ou proxy antes de tentar novamente. Os detalhes da resposta original aparecem abaixo.
