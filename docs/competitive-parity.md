@@ -86,7 +86,7 @@ coding-agent plugins, and three late-2026 entrants (`ClickHouse/loom` OSS,
 | **Honcho** (`v3.6.2` / `v3.7.0` tag; Plastic Labs) | **No: different problem.** Models the *human*; we remember the *project* | If misused for coding continuity: file-first git truth, zero-LLM, single-binary self-host, per-project scoping, no mandatory LLM egress | User-psychology reasoning engine (Deriver/Dreamer/Dialectic), `dream_runs` representation history, Postgres RLS multi-tenancy, managed cloud |
 | **LiquidLM** (`@liquidlm/cli` `0.1.8`; hosted memory API) | **Weak: different job.** Cloud "second brain" with multimodal RAG | Data ownership (markdown+git), zero-LLM default, single-binary self-host, automatic hook capture, per-project team sharing, no subscription spend | Multimodal ingestion (video/audio/PDF/Office), web app + grounded chat, managed hosting, GitHub-sync connector (its server is closed-source; CLI, SDKs, and skill adapters are MIT) |
 | **Engram** (`v3.7.2`; self-hosted coding-agent store) | **Yes**, same lane | Hand-editable git-markdown **wiki** as truth (vs SQLite + prompt-excluded compressed sync chunks), automatic tool-observation capture and compilation (Engram ships hooks for session binding, prompts, subagent handbacks, and compaction, while keeping durable `mem_*` observations agent-curated), typed claim-once handoff batons, cross-project messaging, OIDC/DB auth, published retrieval numbers | Engram's optional self-hosted Go + PostgreSQL `engram cloud serve` chunk-replication server and `engram run -d` daemon UX |
-| **EverOS** (`v1.8.0` + `everos-mcp` `v0.2.0`) | **Yes** for zero-LLM/single-binary/team; **no** if you want its 1-bit ANN tier or user-profile track | Zero-LLM default (EverOS requires an LLM for capture/distillation), one binary vs Python + LanceDB, 20+-harness lifecycle capture, typed handoffs/messaging (`ai-memory` 3.2/3.4 matched foreground embedding slot isolation and `[llm.<task>]` profiles) | 1-bit `IVF_RQ` LanceDB index and optional Milvus backend, published QA (LoCoMo 94.61% re-judged, LongMemEval-S 94.00) and throughput (14–16 hybrid RPS) benchmarks, `user.md` `do_not_record` + 2-session `pending` profile gate |
+| **EverOS** (`v1.8.0` + `everos-mcp` `v0.2.0`) | **Yes** for zero-LLM/single-binary/team; **no** if you want its 1-bit ANN tier | Zero-LLM default (EverOS requires an LLM for capture/distillation), one binary vs Python + LanceDB, 20+-harness lifecycle capture, typed handoffs/messaging (`ai-memory` 3.2/3.4/3.7 matched foreground embedding slot isolation, `[llm.<task>]` profiles, and `[profile] do_not_record` + `profile/_do_not_record.md` + `min_sessions` corroboration) | 1-bit `IVF_RQ` LanceDB index and optional Milvus backend, published QA (LoCoMo 94.61% re-judged, LongMemEval-S 94.00) and throughput (14–16 hybrid RPS) benchmarks |
 | **memU** (PyPI `memu-cli` `0.10.0`; `main` unreleased) | **Partly**: same file-first instinct, different default | Zero-LLM capture/retrieval by default, one binary with Streamable HTTP MCP + 20+ native hooks (memU still has no MCP server, and `main #808` deleted `memu-agent` unknown-agent detection), git-versioned truth | Turnkey Markdown skill-distillation packaging and hosted memu.so cloud |
 | **tigerless-labs/agent-memory** (`0.1.0` badge, no release) | **Yes** for true zero-LLM capture, multi-harness breadth, and server/team features | True zero-LLM capture and summaries (its "No API key" mode spawns host `claude -p`/`codex`/`muse`/`hermes` CLIs as headless LLM distillers), one Rust binary vs unreleased Python `uv` checkout, 20+ harnesses vs 4, HTTP server + auth + git commits + claim-once handoffs + cross-project messaging | `mem read --level outline` heading-outline rung and its in-repo 120-episode write-strategy experiment harness |
 | **ClickHouse Loom** (`v1.3.0`, Apache-2.0 OSS) | **Yes** for single-binary file-first project memory; **no** if you need server-side AST symbol-staleness retirement or SQL analytics | One binary on SQLite + git-markdown truth (vs Docker + ClickHouse Keeper lease fences or synchronous HA Postgres in front of ClickHouse), zero-LLM session capture (`memory.set_from_messages` needs an LLM key), claim-once handoffs, no hook `Read`/`Grep` shunting | Server-indexed symbol token-hash staleness (`fresh`/`moved`/`changed`/`missing` with `retire_removed`), monotonic `source_class` floor on all writes, two-person `proposer != reviewer` gate, Parquet/RAG `knowledge.synthesize` |
@@ -313,7 +313,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Monotonic `trust_class` non-escalation on full-page overwrite (ClickHouse Loom v1.3 `source_class`) | SHIPPED (3.7) | `memory_write_page` (including `memory_restore_page`) and `memory_write_pages_batch` cap `trust_class` against superseded live versions, decay/reconcile tombstones, and deleted-page audit lineage so MCP overwrites cannot promote `tool_result` or `model_generated` pages |
 | Opt-in compact MCP tool profile (MemPalace `/mcp/light`; agentmemory `core`) | SHIPPED (3.7) | Opt-in `/mcp?profile=core`, `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and `serve --mcp-tool-profile core` expose 8 daily tools (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`), fail closed on unknown `?profile=` values, and refuse non-core `tools/call` invocations at runtime |
 | Same-project `similar_existing_pages` advisory on `memory_write_page` (basic-memory v0.24/v1.0.0) | SHIPPED (3.7) | Zero-LLM same-`(workspace_id, project_id)` weighted-BM25 hint returning up to 3 overlapping live durable pages on new-page creation (omitted on overwrites, restores, `sessions/*`, `profile/*`, and internal namespaces) so agents merge or patch instead of duplicating |
-| `_profile` `do_not_record` + 2-session `pending` corroboration gate (EverOS v1.7.0) | EVALUATE (unscheduled) | Honor explicit user opt-outs during profile harvesting and hold one-off inferred habits in `pending` until corroborated by a second session |
+| `_profile` `do_not_record` + 2-session `pending` corroboration gate (EverOS v1.7.0) | SHIPPED (3.7) | Server `[profile] do_not_record` gates pre-LLM harvest and convergence, per-scope `profile/_do_not_record.md` blocks matching topics permanently without entering the digest or leaking across operators in `share = "user"`, and `[profile] min_sessions` (default 2) holds project-scoped habits in `waiting` until corroborated by a second session or curated source |
 | Fair per-project LLM slot scheduling with foreground priority (Hindsight v1.1/v1.3) | EVALUATE (unscheduled) | Prioritize foreground `memory_query(answer=true)` calls and round-robin background LLM jobs across `(workspace, project)` so large backfills cannot starve active repos |
 | Reversible secret vault / hook Secret Sealing (OpenViking v0.5.6/`main`) | DECLINE | Storing reversible plaintext secrets inside the memory server violates our irreversible pre-persistence secret-scrubbing boundary (`ai-jail` and OS keychains own runtime secret isolation) |
 | Browser-spawned headless CLI session resume (claude-mem v15.19) | DECLINE | Violates read-only `/web` (`clippy.toml`) and turns any loopback/token slip into local code execution |
@@ -336,7 +336,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Obsidian vault export | ALREADY | The wiki is already markdown in git; open `<data_dir>/wiki/<ws>/<project>` as a vault |
 | Importing old transcripts | ALREADY | `backfill` replays native transcripts through `/hook`, sanitized |
 | Commit ↔ session linking | PARTLY SHIPPED (3.4 `source_files` on pages + managed-run git checkpoints); deeper linking MEASURE-FIRST (unscheduled) | Client-checked `{path, commit}` references keep the server zero-AST |
-| Project profile resource | ALREADY | `memory_briefing` plus the cross-project profile (`harvest_prompts = "interactive"` in 3.5) |
+| Project profile resource | ALREADY | `memory_briefing` plus the cross-project profile (`harvest_prompts = "interactive"` in 3.5; `do_not_record` and `min_sessions` in 3.7) |
 | Migration importers from other tools | SHIPPED for agentmemory vault/export (3.0) and claude-mem SQLite families (3.4); Mem0/Supermemory demand-gated (unscheduled) | Importers live in `companions/ai-memory-importer`, never in core |
 | Benchmark rigor | PARTLY SHIPPED; `strict recall-all@5` + full 470-q QA run EVALUATE (unscheduled) | Pipeline and component numbers, exact SHA-256 dataset pins, `coding-v1`, `abstention`, and `retrieval-compare` ship today; adding `strict recall-all@5` / `fractional recall@5` beside `hit@5` (matching agentmemory's 2026-10-28 report) and running the full 470-question paid QA set remain unscheduled |
 
@@ -368,11 +368,13 @@ borrowing candidates**, not committed plans.
   lint`, `GET /api/v1/source-files`, `ai-memory check-diff`, non-escalating
   `trust_class` lineage caps across MCP overwrites and tombstones,
   same-project `similar_existing_pages` hints on new `memory_write_page`
-  creations, and the opt-in 8-tool `core` MCP profile (`/mcp?profile=core`,
+  creations, `[profile] do_not_record` + per-scope `profile/_do_not_record.md`
+  exclusions plus `[profile] min_sessions` multi-session corroboration, and the
+  opt-in 8-tool `core` MCP profile (`/mcp?profile=core`,
   `mcp-bridge --profile core`, `install-mcp --tool-profile core`,
   `serve --mcp-tool-profile core`) with runtime `call_tool` refusal of non-core
   tools (ClickHouse Loom v1.3, mcp-memory-service v12.7, Trail-Code,
-  basic-memory v1.0.0, MemPalace, agentmemory; 3.7).
+  basic-memory v1.0.0, EverOS v1.7, MemPalace, agentmemory; 3.7).
 
 **Unscheduled evaluation candidates** (gaps or small borrowings worth weighing
 if prioritized):
@@ -383,11 +385,9 @@ if prioritized):
 2. **One reproducible full-set end-to-end QA receipt** plus **`strict
    recall-all@5` / `fractional recall@5`** in `ai-memory-eval` (agentmemory
    2026-10-28, Hindsight AMB `sdebench`).
-3. **`_profile` `do_not_record` + 2-session `pending` corroboration gate**
-   (EverOS v1.7.0).
-4. **Fair per-project LLM slot scheduling with foreground priority** (Hindsight
+3. **Fair per-project LLM slot scheduling with foreground priority** (Hindsight
    v1.1/v1.3).
-5. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
+4. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
     git-history bootstrap on first run (Hindsight), terminal-visible brief
     receipt / token-cost audit (Cognee `1.8`, Letta Code), one-way import from
     `~/.claude/.../memory/`, read-only MCP connection mode (OpenViking, Zep),

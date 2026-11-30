@@ -325,6 +325,8 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 | `enabled` | `auto` | `AI_MEMORY_PROFILE__ENABLED` | `auto`, `true` or `false`. Auto turns the profile on for a single-operator server and off for a multi-user one. |
 | `share` | `auto` | `AI_MEMORY_PROFILE__SHARE` | Where the profile lives: `auto`, `global`, `workspace`, `user` or `off`. |
 | `min_projects` | `2` (`DEFAULT_MIN_PROJECTS`) | `AI_MEMORY_PROFILE__MIN_PROJECTS` | Distinct projects a choice must appear in to become an entry. |
+| `min_sessions` | `2` (`DEFAULT_MIN_SESSIONS`) | `AI_MEMORY_PROFILE__MIN_SESSIONS` | Distinct corroborating sessions or curated sources (`>= 1`) a project-scoped statement needs before automatic harvesting promotes it into `profile/`. |
+| `do_not_record` | `[]` | `AI_MEMORY_PROFILE__DO_NOT_RECORD` | Server-wide topics or phrases (TOML list or comma-separated env string) that automatic profile harvesting never sends to the LLM classifier, stores in `profile_candidates`, or converges into `profile/`. Per-profile exclusions can also live in `profile/_do_not_record.md`. |
 | `inject_on_session_start` | `true` | `AI_MEMORY_PROFILE__INJECT_ON_SESSION_START` | Deliver the profile digest at SessionStart. |
 | `digest_max_bytes` | `3000` (`DEFAULT_DIGEST_MAX_BYTES`) | `AI_MEMORY_PROFILE__DIGEST_MAX_BYTES` | Digest budget in UTF-8 bytes, clamped to 1500 through 12000. |
 | `baseline_max_bytes` | `6000` (`DEFAULT_BASELINE_MAX_BYTES`) | `AI_MEMORY_PROFILE__BASELINE_MAX_BYTES` | Digest budget for a project with no pages yet, clamped to 2000 through 20000. |

@@ -423,12 +423,13 @@ ships something ai-memory does not, it is named.
   host CLI (`claude -p`/`codex`/`muse`/`hermes`) as a headless distiller
   (`tigerless-labs/agent-memory`), and instead of running a Python stack.
   ai-memory matches EverOS's foreground/background local-embedding slot split
-  (`3.2`) and `[llm.<task>]` per-task routing (`3.4`). You give up memU's
+  (`3.2`), `[llm.<task>]` per-task routing (`3.4`), and `do_not_record`
+  exclusions plus multi-session profile corroboration (`3.7`). You give up memU's
   turnkey skill-distillation packaging and memu.so cloud (note memU deleted
   `memu-agent` on `main`, while PyPI `memu-cli 0.10.0` remains latest stable
   with no MCP server), and EverOS `v1.8.0`'s 1-bit `IVF_RQ` LanceDB index,
-  optional Milvus backend, `do_not_record` user-profile track, and published
-  end-to-end QA and throughput benchmarks.
+  optional Milvus backend, and published end-to-end QA and throughput
+  benchmarks.
 - **From ClickHouse Loom (`v1.3.0`) or Trail-Code (`0.30.5`) (code-linked
   memory):** `ClickHouse/loom` (Apache-2.0 OSS) tracks symbol token-hash
   staleness (`fresh`/`moved`/`changed`/`missing`) and monotonic `source_class`

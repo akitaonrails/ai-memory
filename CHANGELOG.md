@@ -25,6 +25,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[profile] do_not_record`, per-scope `profile/_do_not_record.md`
+  permanent topic exclusions, and `[profile] min_sessions` (default `2`)
+  multi-session corroboration for automatic cross-project profile harvesting.
+  Topics or phrases in `[profile] do_not_record` (`AI_MEMORY_PROFILE__DO_NOT_RECORD`)
+  are dropped before LLM classification, skipped when storing `profile_candidates`,
+  and blocked at convergence; rules in `profile/_do_not_record.md` stay confined
+  to their profile scope (`share = "user"` isolates each operator's exclusions),
+  block matching candidates permanently even when repeated later or stated as
+  general, and never appear in the SessionStart digest, `ai-memory profile list`,
+  or `ai-memory profile apply`. Project-scoped habits now require at least
+  `min_sessions` (`AI_MEMORY_PROFILE__MIN_SESSIONS`) distinct corroborating
+  sessions or curated sources before promotion, with `/admin/profile/status` and
+  `ai-memory profile review` reporting `min_sessions`, `sessions_needed`, and
+  `blocked` items.
+
 - Added an opt-in compact `core` MCP tool profile (`/mcp?profile=core`,
   `ai-memory mcp-bridge --profile core`, `ai-memory install-mcp --tool-profile core`,
   and `ai-memory serve --mcp-tool-profile core`) while keeping default `/mcp`

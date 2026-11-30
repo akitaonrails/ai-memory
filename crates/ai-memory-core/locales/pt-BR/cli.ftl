@@ -454,6 +454,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }escopo: nenhuma entrada de perfil ainda
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }resumo no início da sessão: { $value0 } (base para novos projetos: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }todos os projetos contribuem
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projetos que não contribuem ([profile] contribute = false):
 cli-profile-listing-the-profile = listando o perfil
@@ -474,6 +475,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, faltam mais { $value3 }{ $value4 })
 cli-profile-edited-by-hand-left-alone = Editada manualmente, mantida sem alterações: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Esquecida, permanece fora até ser declarada novamente: { $value0 }
+cli-profile-blocked-by-do-not-record = Bloqueada permanentemente por do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Corrija uma entrada errada: `ai-memory profile forget <path>`; reformule editando a página (assim ela permanece sob seu controle).
 cli-profile-rebuilding-the-profile = reconstruindo o perfil
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Perfil { $value0 } reconstruído: { $value1 } { $value2 ->

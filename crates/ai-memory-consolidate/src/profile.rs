@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ai_memory_core::profile::{
-    EffectiveProfileShare, PROFILE_CATEGORIES, PROFILE_PATH_PREFIX, ProfileCandidateSource,
-    ProfileEntry, ProfileGenerality, ProfileSettings, is_metadata_field,
+    DEFAULT_MIN_SESSIONS, EffectiveProfileShare, PROFILE_CATEGORIES, PROFILE_DO_NOT_RECORD_PATH,
+    PROFILE_PATH_PREFIX, ProfileCandidateSource, ProfileEntry, ProfileGenerality, ProfileSettings,
+    is_metadata_field, is_profile_control_page, parse_do_not_record_page,
 };
 use ai_memory_core::{
     ActorContext, AutoImproveProposalId, IdentityKey, PagePath, Tier, UserId, WorkspaceId,
@@ -1194,6 +1195,50 @@ pub fn topic_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     ratio
 }
 
+/// Whether a candidate statement, quote, or topic key matches any exclusion
+/// rule from `[profile] do_not_record` or `profile/_do_not_record.md`.
+///
+/// Each non-empty rule is checked both as a normalized whole-word phrase in
+/// `statement` or `quote` and by Jaccard topic-token overlap against
+/// `topic_key_str` (`>= TOPIC_OVERLAP_THRESHOLD`).
+#[must_use]
+pub fn matches_do_not_record(
+    statement: &str,
+    quote: &str,
+    topic_key_str: &str,
+    rules: &[String],
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let stmt_padded = padded_lower(statement);
+    let quote_padded = padded_lower(quote);
+    let candidate_tokens = {
+        let from_key = key_tokens(topic_key_str);
+        if from_key.is_empty() {
+            topic_tokens(statement)
+        } else {
+            from_key
+        }
+    };
+    for rule in rules {
+        let rule_padded = padded_lower(rule);
+        let phrase = rule_padded.trim();
+        if !phrase.is_empty()
+            && (has_phrase(&stmt_padded, phrase) || has_phrase(&quote_padded, phrase))
+        {
+            return true;
+        }
+        let rule_tokens = topic_tokens(rule);
+        if !rule_tokens.is_empty()
+            && topic_similarity(&candidate_tokens, &rule_tokens) >= TOPIC_OVERLAP_THRESHOLD
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// The profile category a statement belongs to.
 #[must_use]
 pub fn category_for(statement: &str) -> &'static str {
@@ -1371,9 +1416,28 @@ pub struct WaitingGroup {
     pub projects: usize,
     /// Projects still needed.
     pub needs: usize,
+    /// Distinct corroborating sessions/sources still needed.
+    #[serde(default)]
+    pub sessions_needed: usize,
     /// Distinct contributors still needed (a team profile admits a statement
     /// only on evidence from more than one operator; 0 otherwise).
     pub contributors_needed: usize,
+}
+
+/// Admission thresholds and permanent topic exclusions for [`converge_with_options`].
+#[derive(Debug, Clone)]
+pub struct ConvergeOptions<'a> {
+    /// Distinct independent projects a project-scoped choice must appear in.
+    pub min_projects: u32,
+    /// Distinct corroborating sessions/sources a project-scoped statement must
+    /// appear in before promotion.
+    pub min_sessions: u32,
+    /// Distinct operators a statement needs evidence from (1 for personal, 2
+    /// for team profiles).
+    pub min_contributors: usize,
+    /// Server-wide permanent topic/phrase exclusions (`[profile] do_not_record`),
+    /// combined at convergence time with any per-scope `profile/_do_not_record.md`.
+    pub do_not_record: &'a [String],
 }
 
 /// What a convergence decided.
@@ -1388,6 +1452,9 @@ pub struct ConvergePlan {
     /// Paths of entries the user removed whose topic has no newer evidence;
     /// they stay removed.
     pub forgotten: Vec<String>,
+    /// Normalized statements/tags permanently blocked by `do_not_record` or
+    /// `profile/_do_not_record.md`.
+    pub blocked: Vec<String>,
     /// Groups below the bar.
     pub waiting: Vec<WaitingGroup>,
 }
@@ -1599,9 +1666,50 @@ pub fn converge(
     min_projects: u32,
     min_contributors: usize,
 ) -> ConvergePlan {
-    let min_projects = usize::try_from(min_projects.max(1)).unwrap_or(1);
+    converge_with_options(
+        candidates,
+        existing_pages,
+        ledger,
+        &ConvergeOptions {
+            min_projects,
+            min_sessions: DEFAULT_MIN_SESSIONS,
+            min_contributors,
+            do_not_record: &[],
+        },
+    )
+}
+
+fn record_blocked(blocked: &mut Vec<String>, item: &str) {
+    if !item.is_empty() && !blocked.iter().any(|existing| existing == item) {
+        blocked.push(item.to_owned());
+    }
+}
+
+/// Decide which entries a scope should hold using full [`ConvergeOptions`]
+/// (`min_projects`, `min_sessions`, `min_contributors`, and permanent
+/// `do_not_record` rules combined with any per-scope `profile/_do_not_record.md`
+/// in `existing_pages`). Pure: same inputs, same plan.
+#[must_use]
+pub fn converge_with_options(
+    candidates: &[&ProfileCandidateRow],
+    existing_pages: &[ProfileScopePage],
+    ledger: &[ProfileLedgerEntry],
+    options: &ConvergeOptions<'_>,
+) -> ConvergePlan {
+    let min_projects = usize::try_from(options.min_projects.max(1)).unwrap_or(1);
+    let min_sessions = usize::try_from(options.min_sessions.max(1)).unwrap_or(1);
+    let min_contributors = options.min_contributors;
+
+    let mut effective_do_not_record: Vec<String> = options.do_not_record.to_vec();
+    for page in existing_pages {
+        if is_profile_control_page(&page.path) {
+            effective_do_not_record.extend(parse_do_not_record_page(&page.body));
+        }
+    }
+
     let mut existing: Vec<ExistingEntry> = existing_pages
         .iter()
+        .filter(|page| !is_profile_control_page(&page.path))
         .map(ExistingEntry::from_page)
         .collect();
     let ledger_topics: BTreeMap<&str, BTreeSet<String>> = ledger
@@ -1615,33 +1723,50 @@ pub fn converge(
     }
     let removed: Vec<(&ProfileLedgerEntry, BTreeSet<String>)> = ledger
         .iter()
-        .filter(|entry| !existing.iter().any(|e| e.path == entry.path))
+        .filter(|entry| {
+            !is_profile_control_page(&entry.path) && !existing.iter().any(|e| e.path == entry.path)
+        })
         .map(|entry| (entry, key_tokens(&entry.topic_key)))
         .collect();
     let mut taken: BTreeSet<String> = existing.iter().map(|e| e.path.clone()).collect();
+    taken.insert(PROFILE_DO_NOT_RECORD_PATH.to_owned());
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     let mut plan = ConvergePlan::default();
 
-    let (stack_rows, statement_rows): (Vec<&ProfileCandidateRow>, Vec<&ProfileCandidateRow>) =
-        candidates
-            .iter()
-            .copied()
-            // A page's metadata field (`**Status:** Accepted`) describes the
-            // page, not a habit. Statements no longer start on one, but
-            // candidates harvested before that still sit in the store. The
-            // same holds for a page line that does not state a rule.
-            .filter(|row| {
-                row.candidate.source != ProfileCandidateSource::Page
-                    || (!is_metadata_field(&row.candidate.statement)
-                        && page_states_a_rule(
-                            row.candidate
-                                .source_ref
-                                .strip_prefix("page:")
-                                .unwrap_or_default(),
-                            &row.candidate.statement,
-                        ))
-            })
-            .partition(|row| row.candidate.source == ProfileCandidateSource::Stack);
+    let mut stack_rows: Vec<&ProfileCandidateRow> = Vec::new();
+    let mut statement_rows: Vec<&ProfileCandidateRow> = Vec::new();
+    for row in candidates.iter().copied() {
+        // A page's metadata field (`**Status:** Accepted`) describes the
+        // page, not a habit. Statements no longer start on one, but
+        // candidates harvested before that still sit in the store. The
+        // same holds for a page line that does not state a rule.
+        if row.candidate.source == ProfileCandidateSource::Page
+            && (is_metadata_field(&row.candidate.statement)
+                || !page_states_a_rule(
+                    row.candidate
+                        .source_ref
+                        .strip_prefix("page:")
+                        .unwrap_or_default(),
+                    &row.candidate.statement,
+                ))
+        {
+            continue;
+        }
+        if matches_do_not_record(
+            &row.candidate.statement,
+            &row.candidate.quote,
+            &row.candidate.topic_key,
+            &effective_do_not_record,
+        ) {
+            record_blocked(&mut plan.blocked, &row.candidate.statement);
+            continue;
+        }
+        if row.candidate.source == ProfileCandidateSource::Stack {
+            stack_rows.push(row);
+        } else {
+            statement_rows.push(row);
+        }
+    }
 
     // Stack signals: one entry per language seen in enough projects.
     let mut by_tag: BTreeMap<String, Vec<&ProfileCandidateRow>> = BTreeMap::new();
@@ -1658,6 +1783,7 @@ pub fn converge(
                 statement: format!("Usual stack: {tag}"),
                 projects: projects.len(),
                 needs: min_projects - projects.len(),
+                sessions_needed: 0,
                 contributors_needed: 0,
             });
             continue;
@@ -1722,6 +1848,7 @@ pub fn converge(
         // agent's brief to its workers) is one piece of evidence, not one per
         // project (#1148).
         let independent = independent_projects(&group);
+        let sessions = corroborating_sources(&group);
         let general = group
             .iter()
             .any(|m| m.row.candidate.generality == ProfileGenerality::General);
@@ -1743,6 +1870,11 @@ pub fn converge(
         } else {
             min_projects.saturating_sub(independent)
         };
+        let sessions_short = if general {
+            0
+        } else {
+            min_sessions.saturating_sub(sessions)
+        };
         // Only a team profile counts people; a personal one (or a single-user
         // server, where evidence carries no contributor) needs none.
         let contributors_short = if min_contributors > 1 {
@@ -1750,11 +1882,12 @@ pub fn converge(
         } else {
             0
         };
-        if projects_short > 0 || contributors_short > 0 {
+        if projects_short > 0 || sessions_short > 0 || contributors_short > 0 {
             plan.waiting.push(WaitingGroup {
                 statement: newest.row.candidate.statement.clone(),
                 projects: independent,
                 needs: projects_short,
+                sessions_needed: sessions_short,
                 contributors_needed: contributors_short,
             });
             continue;
@@ -1774,7 +1907,7 @@ pub fn converge(
         // candidate recorded as general by an older, looser rule would
         // otherwise bring a removed entry back the next time its one project
         // repeats the sentence.
-        let said_again_at = if independent >= min_projects {
+        let said_again_at = if independent >= min_projects && sessions >= min_sessions {
             newest.row.candidate.observed_at
         } else {
             group
@@ -1920,6 +2053,51 @@ fn independent_projects(group: &[Member<'_>]) -> usize {
         }
     }
     projects.len()
+}
+
+/// How many distinct corroborating sessions/sources back a statement group.
+///
+/// Prompt candidates count once per distinct session (`source_ref`, e.g.
+/// `"session:<id>"`), so repeating a rule inside one session — even across
+/// two projects — counts once, while repeating it in a second interactive
+/// session in the same project (`min_projects = 1`) or another project counts
+/// twice. Curated page candidates count once per `(project, source_ref)` after
+/// collapsing verbatim copies of the same `(quote, source_ref)` across projects.
+fn corroborating_sources(group: &[Member<'_>]) -> usize {
+    let mut prompt_sessions: BTreeSet<&str> = BTreeSet::new();
+    let mut copied_pages: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut page_sources: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut other_sources: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut sorted: Vec<&Member<'_>> = group.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.row
+            .candidate
+            .observed_at
+            .cmp(&b.row.candidate.observed_at)
+            .then_with(|| a.row.project.cmp(&b.row.project))
+            .then_with(|| a.row.candidate.source_ref.cmp(&b.row.candidate.source_ref))
+    });
+    for member in sorted {
+        let candidate = &member.row.candidate;
+        match candidate.source {
+            ProfileCandidateSource::Prompt => {
+                prompt_sessions.insert(candidate.source_ref.as_str());
+            }
+            ProfileCandidateSource::Page => {
+                let copy_key = (
+                    normalized_quote(&candidate.quote),
+                    candidate.source_ref.as_str(),
+                );
+                if copied_pages.insert(copy_key) {
+                    page_sources.insert((project_label(member.row), candidate.source_ref.as_str()));
+                }
+            }
+            ProfileCandidateSource::Stack => {
+                other_sources.insert((project_label(member.row), candidate.source_ref.as_str()));
+            }
+        }
+    }
+    prompt_sessions.len() + page_sources.len() + other_sources.len()
 }
 
 /// Route an admitted entry: skip it when its page is hand-edited, count it
@@ -2332,6 +2510,7 @@ pub async fn run_profile_pass(
             &mut classify_budget,
             max_tokens,
             skip_automation,
+            &config.settings.do_not_record,
         )
         .await
         {
@@ -2454,6 +2633,7 @@ async fn harvest_project(
     classify_budget: &mut usize,
     max_tokens: u32,
     skip_automation: bool,
+    do_not_record: &[String],
 ) -> Result<(usize, usize, usize), ai_memory_store::StoreError> {
     let (prompts, pages, tags) = reader
         .profile_harvest_inputs(
@@ -2489,16 +2669,29 @@ async fn harvest_project(
         }
         let session_ref = format!("session:{}", prompt.session_id);
         if llm.is_some() {
-            pending.extend(sentences(&text).into_iter().filter(|s| has_marker(s)).map(
-                |sentence| PendingSentence {
-                    sentence,
-                    observed_at: prompt.created_at,
-                    session_ref: session_ref.clone(),
-                    contributor: prompt.contributor.clone(),
-                },
-            ));
+            pending.extend(
+                sentences(&text)
+                    .into_iter()
+                    .filter(|s| {
+                        has_marker(s) && !matches_do_not_record(s, s, &topic_key(s), do_not_record)
+                    })
+                    .map(|sentence| PendingSentence {
+                        sentence,
+                        observed_at: prompt.created_at,
+                        session_ref: session_ref.clone(),
+                        contributor: prompt.contributor.clone(),
+                    }),
+            );
         } else {
             for found in detect_preferences(&text) {
+                if matches_do_not_record(
+                    &found.statement,
+                    &found.quote,
+                    &topic_key(&found.statement),
+                    do_not_record,
+                ) {
+                    continue;
+                }
                 candidates.push(candidate_from(
                     ProfileCandidateSource::Prompt,
                     session_ref.clone(),
@@ -2529,7 +2722,14 @@ async fn harvest_project(
                     Some(found) => found,
                     None => classify_sentence(&sentence.sentence),
                 };
-                if let Some(found) = found {
+                if let Some(found) = found
+                    && !matches_do_not_record(
+                        &found.statement,
+                        &found.quote,
+                        &topic_key(&found.statement),
+                        do_not_record,
+                    )
+                {
                     candidates.push(candidate_from(
                         ProfileCandidateSource::Prompt,
                         sentence.session_ref.clone(),
@@ -2567,7 +2767,15 @@ async fn harvest_project(
             applies_to: None,
             confidence: None,
         };
-        if found.statement.is_empty() || !page_states_a_rule(&page.path, &found.statement) {
+        if found.statement.is_empty()
+            || !page_states_a_rule(&page.path, &found.statement)
+            || matches_do_not_record(
+                &found.statement,
+                &found.quote,
+                &topic_key(&found.statement),
+                do_not_record,
+            )
+        {
             continue;
         }
         candidates.push(candidate_from(
@@ -2583,7 +2791,11 @@ async fn harvest_project(
     // Stack signals: one candidate per language the project shows.
     let observed_at = mark.observations_until.max(mark.pages_until);
     if observed_at > 0 {
-        for tag in tags.iter().filter(|t| LANGUAGE_TAGS.contains(&t.as_str())) {
+        for tag in tags
+            .iter()
+            .filter(|t| LANGUAGE_TAGS.contains(&t.as_str()))
+            .filter(|t| !matches_do_not_record(t, t, t, do_not_record))
+        {
             candidates.push(NewProfileCandidate {
                 source: ProfileCandidateSource::Stack,
                 source_ref: format!("stack:{tag}"),
@@ -2804,12 +3016,16 @@ async fn converge_target(
         None => (Vec::new(), Vec::new()),
     };
     let rows: Vec<&ProfileCandidateRow> = target.candidates.iter().collect();
-    let plan = converge(
+    let plan = converge_with_options(
         &rows,
         &existing_pages,
         &ledger,
-        config.settings.min_projects,
-        min_contributors(target.share, config.distinguishes_operators),
+        &ConvergeOptions {
+            min_projects: config.settings.min_projects,
+            min_sessions: config.settings.min_sessions,
+            min_contributors: min_contributors(target.share, config.distinguishes_operators),
+            do_not_record: &config.settings.do_not_record,
+        },
     );
     report.entries_unchanged += plan.unchanged;
     report
@@ -2978,6 +3194,10 @@ pub struct ProfileReview {
     pub hand_edited: Vec<String>,
     /// Removed entries that stay removed until said again.
     pub forgotten: Vec<String>,
+    /// Normalized statements/tags permanently blocked by `do_not_record` or
+    /// `profile/_do_not_record.md`.
+    #[serde(default)]
+    pub blocked: Vec<String>,
 }
 
 /// The review of one profile: the workspace's when `share = "workspace"`,
@@ -3015,6 +3235,15 @@ pub async fn profile_review(
         None if share == EffectiveProfileShare::Global => {
             ai_memory_store::lookup_global_scope(reader).await?
         }
+        None if share == EffectiveProfileShare::User => {
+            match reader
+                .find_workspace(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned())
+                .await?
+            {
+                Some(ws) => ai_memory_store::lookup_profile_scope(reader, share, ws, user).await?,
+                None => None,
+            }
+        }
         None => None,
     };
     let (pages, ledger) = match scope {
@@ -3025,17 +3254,22 @@ pub async fn profile_review(
         }
         None => (Vec::new(), Vec::new()),
     };
-    let plan = review_plan(
+    let plan = review_plan_with_options(
         target.as_ref().map_or(&[][..], |t| &t.candidates[..]),
         &pages,
         &ledger,
-        config.settings.min_projects,
-        min_contributors(share, config.distinguishes_operators),
+        &ConvergeOptions {
+            min_projects: config.settings.min_projects,
+            min_sessions: config.settings.min_sessions,
+            min_contributors: min_contributors(share, config.distinguishes_operators),
+            do_not_record: &config.settings.do_not_record,
+        },
     );
     review.waiting = plan.waiting;
     review.pending_updates = plan.writes.into_iter().map(|w| w.path).collect();
     review.hand_edited = plan.skipped_manual;
     review.forgotten = plan.forgotten;
+    review.blocked = plan.blocked;
     let mut entries: Vec<ReviewEntry> = pages
         .iter()
         .filter_map(|page| {
@@ -3083,14 +3317,29 @@ pub fn review_plan(
     min_projects: u32,
     min_contributors: usize,
 ) -> ConvergePlan {
-    let rows: Vec<&ProfileCandidateRow> = candidates.iter().collect();
-    converge(
-        &rows,
+    review_plan_with_options(
+        candidates,
         existing_pages,
         ledger,
-        min_projects,
-        min_contributors,
+        &ConvergeOptions {
+            min_projects,
+            min_sessions: DEFAULT_MIN_SESSIONS,
+            min_contributors,
+            do_not_record: &[],
+        },
     )
+}
+
+/// [`review_plan`] with full [`ConvergeOptions`].
+#[must_use]
+pub fn review_plan_with_options(
+    candidates: &[ProfileCandidateRow],
+    existing_pages: &[ProfileScopePage],
+    ledger: &[ProfileLedgerEntry],
+    options: &ConvergeOptions<'_>,
+) -> ConvergePlan {
+    let rows: Vec<&ProfileCandidateRow> = candidates.iter().collect();
+    converge_with_options(&rows, existing_pages, ledger, options)
 }
 
 /// Distinct operators a statement needs evidence from before it enters
@@ -4380,5 +4629,151 @@ mod tests {
         assert_eq!(groups.len(), 400);
         assert!(groups.iter().all(|g| g.len() == 10));
         assert!(comparisons <= 4_000, "comparisons: {comparisons}");
+    }
+
+    #[test]
+    fn matches_do_not_record_checks_whole_word_phrases_and_topic_overlap() {
+        let rules = vec!["salary".to_owned(), "pnpm".to_owned(), "rust".to_owned()];
+        assert!(matches_do_not_record(
+            "Never discuss salary figures.",
+            "Never discuss salary figures.",
+            &topic_key("Never discuss salary figures."),
+            &rules,
+        ));
+        // Restated statement without "salary" still matches the user's quote.
+        assert!(matches_do_not_record(
+            "Exclude compensation details.",
+            "Always leave salary numbers out.",
+            &topic_key("Exclude compensation details."),
+            &rules,
+        ));
+        // Stack candidate tag match.
+        assert!(matches_do_not_record("rust", "rust", "rust", &rules));
+        // Substring inside another word ("rustic") must not match whole-word "rust".
+        assert!(!matches_do_not_record(
+            "Prefer rustic color themes.",
+            "Prefer rustic color themes.",
+            &topic_key("Prefer rustic color themes."),
+            &rules,
+        ));
+        assert!(!matches_do_not_record(
+            "Always run pytest before pushing.",
+            "Always run pytest before pushing.",
+            &topic_key("Always run pytest before pushing."),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn single_repo_min_sessions_corroboration_and_crossed_session_guard() {
+        let statement = "Always run cargo clippy before pushing.";
+        let first = row("alpha", statement, day(1), ProfileGenerality::Project);
+        let single_repo_opts = ConvergeOptions {
+            min_projects: 1,
+            min_sessions: 2,
+            min_contributors: 1,
+            do_not_record: &[],
+        };
+
+        // Session 1 alone in `alpha`: meets `min_projects = 1` (`needs == 0`)
+        // but needs a second session (`sessions_needed == 1`).
+        let plan = converge_with_options(&[&first], &[], &[], &single_repo_opts);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.waiting.len(), 1);
+        assert_eq!(plan.waiting[0].needs, 0);
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // Repeating in the SAME session still counts as 1 session.
+        let mut same_session = row(
+            "alpha",
+            statement,
+            day(1) + 600_000_000,
+            ProfileGenerality::Project,
+        );
+        same_session.candidate.source_ref = first.candidate.source_ref.clone();
+        let plan = converge_with_options(&[&first, &same_session], &[], &[], &single_repo_opts);
+        assert!(plan.writes.is_empty());
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // Session 2 in `alpha` (even 10 minutes later) corroborates and promotes!
+        let second = row(
+            "alpha",
+            statement,
+            day(1) + 600_000_000,
+            ProfileGenerality::Project,
+        );
+        let plan = converge_with_options(&[&first, &second], &[], &[], &single_repo_opts);
+        assert_eq!(plan.writes.len(), 1);
+
+        // Crossed-session guard (`min_projects = 2`, `min_sessions = 2`):
+        // one SessionId spanning both `alpha` and `beta` > 1 hour apart has
+        // `independent_projects == 2` yet `corroborating_sources == 1`.
+        let mut beta_same_session = row("beta", statement, day(3), ProfileGenerality::Project);
+        beta_same_session.candidate.source_ref = first.candidate.source_ref.clone();
+        let plan = converge(&[&first, &beta_same_session], &[], &[], 2, 1);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.waiting.len(), 1);
+        assert_eq!(plan.waiting[0].projects, 2);
+        assert_eq!(plan.waiting[0].needs, 0);
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // A second distinct session in `beta` promotes it.
+        let beta_second_session = row("beta", statement, day(4), ProfileGenerality::Project);
+        let plan = converge(&[&first, &beta_second_session], &[], &[], 2, 1);
+        assert_eq!(plan.writes.len(), 1);
+    }
+
+    #[test]
+    fn do_not_record_page_blocks_permanently_and_is_never_a_destination_entry() {
+        let control = ProfileScopePage {
+            path: PROFILE_DO_NOT_RECORD_PATH.to_owned(),
+            title: "Do not record".to_owned(),
+            body: "# Exclusions\n\n- pnpm\n- rust\n".to_owned(),
+            frontmatter: serde_json::json!({}),
+        };
+        let general_pnpm = row(
+            "alpha",
+            "In all my projects, always use pnpm.",
+            day(10),
+            ProfileGenerality::General,
+        );
+        let mut stack_a = row("alpha", "rust", day(1), ProfileGenerality::Project);
+        stack_a.candidate.source = ProfileCandidateSource::Stack;
+        let mut stack_b = row("beta", "rust", day(2), ProfileGenerality::Project);
+        stack_b.candidate.source = ProfileCandidateSource::Stack;
+        let allowed = row(
+            "alpha",
+            "In all my projects, always run pytest.",
+            day(10),
+            ProfileGenerality::General,
+        );
+        // Even with a prior `profile forget` ledger entry older than `day(10)`,
+        // `_do_not_record.md` blocks permanently instead of re-admitting.
+        let ledger = [ProfileLedgerEntry {
+            path: "profile/tools/in-all-my-projects-always-use-pnpm.md".to_owned(),
+            topic_key: general_pnpm.candidate.topic_key.clone(),
+            written_at: day(3),
+        }];
+
+        let plan = converge(
+            &[&general_pnpm, &stack_a, &stack_b, &allowed],
+            std::slice::from_ref(&control),
+            &ledger,
+            2,
+            1,
+        );
+        assert_eq!(plan.writes.len(), 1, "{:?}", plan.writes);
+        assert_eq!(
+            plan.writes[0].statement,
+            "In all my projects, always run pytest."
+        );
+        assert!(plan.skipped_manual.is_empty(), "{:?}", plan.skipped_manual);
+        assert_eq!(
+            plan.blocked,
+            vec![
+                "In all my projects, always use pnpm.".to_owned(),
+                "rust".to_owned(),
+            ]
+        );
     }
 }

@@ -1001,7 +1001,13 @@ brief_on_project_change = false
 # "auto", means global on a single-operator server and user on a multi-user one.
 #
 # min_projects is the number of distinct projects a choice must appear in to
-# become an entry. inject_on_session_start delivers the digest at SessionStart.
+# become an entry, and min_sessions is the number of distinct corroborating
+# sessions or curated sources a project-scoped statement needs (useful with a
+# single-repo min_projects floor of 1 so one-off comments wait for a second
+# session). do_not_record lists server-wide topics or phrases that automatic
+# harvesting never classifies, stores, or converges (per-profile exclusions can
+# also live in `profile/_do_not_record.md`). inject_on_session_start delivers
+# the digest at SessionStart.
 # digest_max_bytes caps that digest (clamped to 1500 through 12000) and
 # baseline_max_bytes caps it for a project with no pages yet (clamped to 2000
 # through 20000). apply_max_lines is the most lines `ai-memory profile apply`
@@ -1017,6 +1023,8 @@ brief_on_project_change = false
 # enabled = "auto"
 # share = "auto"
 # min_projects = 2
+# min_sessions = 2
+# do_not_record = []
 # inject_on_session_start = true
 # digest_max_bytes = 3000
 # baseline_max_bytes = 6000
