@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Extended Antigravity native history imports to include visible JSONL
+  responses and typed execution records, and discovered App/IDE SQLite stores
+  with verified workspace metadata. Kept existing prompt IDs and boundary
+  replay identities, including inherited prompt timestamps; unavailable
+  arguments still obey capture exclusions
+  (#1133).
+
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
   preview and repair ended sessions missing a summary, so observation
   retention can prune their old capture after the rule-based page is saved.

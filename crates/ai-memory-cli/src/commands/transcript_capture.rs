@@ -539,6 +539,49 @@ mod tests {
         );
     }
 
+    #[test]
+    fn antigravity_execution_without_arguments_respects_capture_exclusions() {
+        for tool in ["view_file", "run_command", "grep_search"] {
+            let mut call = event(
+                WorkstreamEventKind::ToolCall,
+                "",
+                &format!("{tool}: [arguments unavailable]"),
+                json!({"tool": tool, "tool_call_id": "ag-step-1", "arguments_unavailable": true}),
+            );
+            call.agent = AgentKind::AntigravityCli;
+            let mut output = result("EXCLUDED_CONTENT_CANARY", None);
+            output.agent = AgentKind::AntigravityCli;
+            output.metadata = json!({"tool_call_id": "ag-step-1"});
+            let events = [call, output];
+            let restricted = checkout(Some("private/**"));
+            let capture = TranscriptCapture::for_checkout(restricted.path(), restricted.path());
+            let decisions = capture.decide(&events);
+            assert!(!matches!(decisions[1], EventCapture::Keep), "{tool}");
+            let plain = checkout(None);
+            let capture = TranscriptCapture::for_checkout(plain.path(), plain.path());
+            let mut recovered = events[0].clone();
+            recovered.metadata["tool"] = json!("view_file");
+            recovered.metadata["arguments_unavailable"] = json!(false);
+            recovered.content = format!(
+                "view_file: {}",
+                json!({"TargetFile": plain.path().join("public.txt")})
+            );
+            assert_eq!(
+                kinds(&capture.decide(&[recovered.clone(), events[1].clone()])),
+                ["keep", "keep"]
+            );
+            recovered.content = format!(
+                "view_file: {}",
+                json!({"TargetFile": restricted.path().join("private/secret.txt")})
+            );
+            let capture = TranscriptCapture::for_checkout(restricted.path(), restricted.path());
+            assert_eq!(
+                kinds(&capture.decide(&[recovered, events[1].clone()])),
+                ["drop", "drop"]
+            );
+        }
+    }
+
     /// Without ids, a result takes the strictest decision of its turn, so a
     /// reordered pair cannot leak; the next user turn starts clean.
     #[test]

@@ -922,7 +922,7 @@ async fn import_exported_transcript(
     let i18n = &endpoint.i18n;
     let sid = native_session_id;
     let agent = harness.agent_kind().as_str();
-    let resolved = resolve_occurred_at(&transcript.events);
+    let resolved = resolve_import_occurred_at(harness, &transcript.events);
     let mut items = Vec::with_capacity(transcript.events.len() + 2);
     items.push(hook_item(
         endpoint,
@@ -1086,6 +1086,43 @@ struct ResolvedOccurredAt {
     /// The latest valid event time — the session-end's `occurred_at`, same
     /// reasoning as `earliest`.
     latest: Option<String>,
+}
+
+// Antigravity used to export only prompts. Adding older model records must
+// not change the retained boundary ingest identity of an existing import.
+// Keep prompt-derived boundaries and inherited prompt times: inserting model
+// events must not change a prompt's previously retained replay identity.
+fn resolve_import_occurred_at(
+    harness: ManagedHarness,
+    events: &[NewWorkstreamEvent],
+) -> ResolvedOccurredAt {
+    let mut resolved = resolve_occurred_at(events);
+    if harness == ManagedHarness::Antigravity {
+        let prompts: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.kind == WorkstreamEventKind::Message && event.role.as_deref() == Some("user")
+            })
+            .cloned()
+            .collect();
+        if !prompts.is_empty() {
+            let previous = resolve_occurred_at(&prompts);
+            resolved.earliest = previous.earliest;
+            resolved.latest = previous.latest;
+            for ((index, _), occurred_at) in events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| {
+                    event.kind == WorkstreamEventKind::Message
+                        && event.role.as_deref() == Some("user")
+                })
+                .zip(previous.per_event)
+            {
+                resolved.per_event[index] = occurred_at;
+            }
+        }
+    }
+    resolved
 }
 
 /// Resolve each event's effective `occurred_at`, letting one missing or
@@ -1719,6 +1756,52 @@ mod tests {
             occurred_at: None,
             metadata: serde_json::Value::Null,
         }
+    }
+
+    #[test]
+    fn antigravity_expansion_preserves_prompt_boundary_replay_identity() {
+        let mut prompt = event(WorkstreamEventKind::Message, Some("user"), "prompt");
+        prompt.occurred_at = Some("2026-09-10T12:00:00Z".into());
+        let mut earlier = event(WorkstreamEventKind::Message, Some("assistant"), "earlier");
+        earlier.occurred_at = Some("2026-09-10T11:00:00Z".into());
+        let mut later = earlier.clone();
+        later.occurred_at = Some("2026-09-10T13:00:00Z".into());
+        let old = resolve_occurred_at(std::slice::from_ref(&prompt));
+        let events = [earlier, prompt, later];
+        let expanded = resolve_import_occurred_at(ManagedHarness::Antigravity, &events);
+        assert_eq!(expanded.earliest, old.earliest);
+        assert_eq!(expanded.latest, old.latest);
+        assert_eq!(expanded.per_event, resolve_occurred_at(&events).per_event);
+        let other = resolve_import_occurred_at(ManagedHarness::Codex, &events);
+        assert_ne!(other.earliest, old.earliest);
+        assert_ne!(other.latest, old.latest);
+        let response_only = resolve_import_occurred_at(ManagedHarness::Antigravity, &events[..1]);
+        assert_eq!(response_only.earliest, expanded.per_event[0]);
+    }
+
+    #[test]
+    fn antigravity_expansion_preserves_missing_and_invalid_prompt_times() {
+        let mut earlier = event(WorkstreamEventKind::Message, Some("assistant"), "answer");
+        earlier.occurred_at = Some("2026-09-10T11:00:00Z".into());
+        let missing = event(WorkstreamEventKind::Message, Some("user"), "missing time");
+        let mut invalid = missing.clone();
+        invalid.occurred_at = Some("invalid".into());
+        let mut valid = missing.clone();
+        valid.occurred_at = Some("2026-09-10T12:00:00Z".into());
+        let previous = resolve_occurred_at(&[missing.clone(), invalid.clone(), valid.clone()]);
+        let expanded = resolve_import_occurred_at(
+            ManagedHarness::Antigravity,
+            &[earlier.clone(), missing.clone(), invalid.clone(), valid],
+        );
+        assert_eq!(expanded.earliest, previous.earliest);
+        assert_eq!(expanded.latest, previous.latest);
+        assert_eq!(expanded.per_event[1..], previous.per_event);
+        assert_eq!(expanded.per_event[0], earlier.occurred_at);
+        let unresolved =
+            resolve_import_occurred_at(ManagedHarness::Antigravity, &[earlier, missing, invalid]);
+        assert_eq!(unresolved.earliest, None);
+        assert_eq!(unresolved.latest, None);
+        assert_eq!(unresolved.per_event[1..], [None, None]);
     }
 
     #[test]
