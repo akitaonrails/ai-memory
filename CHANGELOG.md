@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated `zip` to 9.1.3 and the Candle crates to 0.11.1, replacing the
+  temporary git pin of `zip` with the crates.io release.
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
