@@ -695,3 +695,93 @@ async fn health_page_has_no_write_route() {
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
     }
 }
+
+#[tokio::test]
+async fn health_page_localizes_llm_scheduler_and_recent_runs_in_en_and_pt_br() {
+    use ai_memory_llm::{LlmOperationId, LlmSchedulerConfig, LlmSlotScheduler, LlmWorkload};
+
+    let f = fixture().await;
+    let health = ProviderHealth::default();
+    let scheduler = LlmSlotScheduler::new(LlmSchedulerConfig {
+        max_concurrent: 4,
+        max_background_per_project: 2,
+    });
+    let routes = health.wrap_llm_providers_scheduled(
+        ai_memory_llm::LlmProviders {
+            default: Some(Arc::new(FailingLlm)),
+            overrides: Default::default(),
+        },
+        Some(RETRY_HINT.into()),
+        scheduler.clone(),
+    );
+    let _ = routes
+        .default
+        .as_ref()
+        .unwrap()
+        .complete_with_operation_id(
+            ChatRequest::user_prompt("ping"),
+            LlmOperationId::for_workload(LlmWorkload::Consolidation),
+        )
+        .await;
+    let _permit = scheduler.acquire(LlmWorkload::QueryAnswer, None).await;
+
+    let sources = HealthSources {
+        ingest: Arc::new(IngestMetrics::default()),
+        providers: health,
+        probe: Arc::new(FixedProbe(ProcessState::default())),
+    };
+    let router = app(&f, AuthLevel::Root, Some(sources), Recall::default());
+
+    let en_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/web/health")
+                .header(header::ACCEPT_LANGUAGE, "en")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(en_resp.status(), StatusCode::OK);
+    let en_bytes = axum::body::to_bytes(en_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let en_body = String::from_utf8(en_bytes.to_vec()).unwrap();
+    assert!(
+        en_body.contains("LLM scheduler and recent runs"),
+        "{en_body}"
+    );
+    assert!(
+        en_body.contains("foreground 1 in flight, 0 waiting"),
+        "{en_body}"
+    );
+    assert!(en_body.contains("consolidation (failed,"), "{en_body}");
+    assert!(!en_body.contains(PLANTED_PROVIDER), "{en_body}");
+
+    let pt_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/web/health")
+                .header(header::ACCEPT_LANGUAGE, "pt-BR")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pt_resp.status(), StatusCode::OK);
+    let pt_bytes = axum::body::to_bytes(pt_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let pt_body = String::from_utf8(pt_bytes.to_vec()).unwrap();
+    assert!(
+        pt_body.contains("Agendador de LLM e execuções recentes"),
+        "{pt_body}"
+    );
+    assert!(
+        pt_body.contains("primeiro plano 1 em execução, 0 aguardando"),
+        "{pt_body}"
+    );
+    assert!(pt_body.contains("consolidation (falhou,"), "{pt_body}");
+    assert!(!pt_body.contains(PLANTED_PROVIDER), "{pt_body}");
+}

@@ -3554,7 +3554,12 @@ fn configure_consolidator(
         .default
         .as_ref()
         .map(|llm| llm_retry_hint(llm.name(), llm.model()));
-    let providers = provider_health.wrap_llm_providers(providers, retry_hint);
+    let llm_scheduler = ai_memory_llm::LlmSlotScheduler::new(ai_memory_llm::LlmSchedulerConfig {
+        max_concurrent: config.llm_max_concurrent,
+        max_background_per_project: config.llm_max_background_per_project,
+    });
+    let providers =
+        provider_health.wrap_llm_providers_scheduled(providers, retry_hint, llm_scheduler);
     server = server.with_llm_providers(providers.clone());
 
     let consolidator = providers.get(LlmWorkload::Consolidation).map(|llm| {

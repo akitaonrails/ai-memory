@@ -25,6 +25,20 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added fair per-project round-robin session consolidation claiming (V117
+  `idx_session_consolidation_jobs_project_started`), a server-wide priority-aware
+  LLM slot scheduler (`llm_max_concurrent`, default `4`, `0` = unlimited;
+  `llm_max_background_per_project`, default `2`), and a bounded 50-entry
+  content-free LLM run-history ring (`providers.llm_scheduler` and
+  `providers.recent_runs`) on root-only `GET /admin/status` and `/web/health`.
+  `session_consolidation::claim_next` alternates across `(workspace_id,
+  project_id)` scopes so a large backfill in one repository cannot starve newly
+  ended sessions elsewhere. `LlmSlotScheduler` reserves one slot for interactive
+  foreground workloads (`query_answer`, `rerank`) when `llm_max_concurrent >= 2`,
+  dispatches queued foreground calls ahead of background maintenance, caps
+  per-project background concurrency, and wakes queued background projects in
+  round-robin order.
+
 - Added `[profile] do_not_record`, per-scope `profile/_do_not_record.md`
   permanent topic exclusions, and `[profile] min_sessions` (default `2`)
   multi-session corroboration for automatic cross-project profile harvesting.

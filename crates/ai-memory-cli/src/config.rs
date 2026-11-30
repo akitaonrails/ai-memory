@@ -508,6 +508,18 @@ pub struct Config {
     /// server does, to keep it busy while many repositories bootstrap.
     /// Set with `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
     pub bootstrap_max_concurrent: usize,
+    /// Server-wide cap on concurrent LLM calls across all workloads (`0` =
+    /// unlimited). Defaults to 4 (`ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT`).
+    /// When `>= 2`, one slot is reserved for interactive foreground calls
+    /// (`QueryAnswer`, `Rerank`), and foreground waiters wake ahead of
+    /// background waiters. Set with `AI_MEMORY_LLM_MAX_CONCURRENT`.
+    pub llm_max_concurrent: usize,
+    /// Maximum concurrent background LLM calls for one `(workspace, project)`
+    /// scope. Defaults to 2
+    /// (`ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT`). Validated to
+    /// be at least 1 when `llm_max_concurrent > 0`. Set with
+    /// `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT`.
+    pub llm_max_background_per_project: usize,
     /// Optional reasoning / thinking effort. Omitted when unset so the
     /// model default applies. Env: `AI_MEMORY_LLM_REASONING_EFFORT`.
     /// Values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
@@ -1702,6 +1714,8 @@ impl Default for Config {
             llm_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
             llm_request_metadata_headers: false,
             bootstrap_max_concurrent: 1,
+            llm_max_concurrent: ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT,
+            llm_max_background_per_project: ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT,
             llm_reasoning_effort: None,
             llm_api_key_file: None,
             llm_headers: Vec::new(),
@@ -3282,6 +3296,12 @@ impl Config {
             anyhow::bail!(
                 "bootstrap_max_concurrent must be at least 1 (got 0); \
                  AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs"
+            );
+        }
+        if config.llm_max_concurrent > 0 && config.llm_max_background_per_project == 0 {
+            anyhow::bail!(
+                "llm_max_background_per_project must be at least 1 (got 0); \
+                 AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT caps concurrent background calls per project"
             );
         }
         // Below the transient circuit floor a quota-exhausted primary would be
@@ -5177,6 +5197,35 @@ mod tests {
             cfg.profile.max_output_tokens,
             ai_memory_core::profile::DEFAULT_MAX_OUTPUT_TOKENS,
             "the template leaves max_output_tokens unset, so the 2k default applies"
+        );
+        assert_eq!(
+            cfg.llm_max_concurrent,
+            ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT
+        );
+        assert_eq!(
+            cfg.llm_max_background_per_project,
+            ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT
+        );
+    }
+
+    #[test]
+    fn llm_scheduler_limits_load_and_validate_per_project_cap() {
+        let cfg =
+            load_with_toml("llm_max_concurrent = 8\nllm_max_background_per_project = 3\n").unwrap();
+        assert_eq!(cfg.llm_max_concurrent, 8);
+        assert_eq!(cfg.llm_max_background_per_project, 3);
+
+        // Unlimited mode (llm_max_concurrent = 0) allows any per-project value.
+        let unlimited =
+            load_with_toml("llm_max_concurrent = 0\nllm_max_background_per_project = 0\n").unwrap();
+        assert_eq!(unlimited.llm_max_concurrent, 0);
+
+        let err = load_with_toml("llm_max_concurrent = 4\nllm_max_background_per_project = 0\n")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("llm_max_background_per_project must be at least 1"),
+            "{err}"
         );
     }
 

@@ -479,14 +479,19 @@ ships something ai-memory does not, it is named.
   limited to one slot and a second slot remains available for query embedding.
   Hosted providers retain their existing concurrency policy; the LLM reranker
   remains separately bounded and fail-open.
-- **Per-task LLM profiles and fallback chains now ship (3.4).** Root-only status
-  JSON reports bounded calls, outcomes, latency, estimated tokens, and
-  provider-reported usage per internal workload without recording prompts or
-  outputs, and `[llm.<task>]` routes consolidation, bootstrap, auto-improve,
-  experience, dream, lint, profile, rerank, and query answers to dedicated
-  providers and fallback chains (with `llm_quota_cooldown_secs` in 3.5 and
-  queued-consolidation quota pause in 3.6.4). Fair cross-project LLM slot
-  round-robining (Hindsight v1.3) remains an unscheduled candidate.
+- **Per-task LLM profiles, fallback chains, and fair per-project slot scheduling
+  now ship (3.4–3.7).** Root-only status JSON and `/web/health` report bounded
+  calls, outcomes, latency, estimated tokens, provider-reported usage, live
+  `llm_scheduler` slot counts, and a 50-entry content-free `recent_runs` ring
+  without recording prompts or outputs. `[llm.<task>]` routes consolidation,
+  bootstrap, auto-improve, experience, dream, lint, profile, rerank, and query
+  answers to dedicated providers and fallback chains (with
+  `llm_quota_cooldown_secs` in 3.5 and queued-consolidation quota pause in
+  3.6.4). `LlmSlotScheduler` (`llm_max_concurrent`,
+  `llm_max_background_per_project`) reserves a slot for foreground interactive
+  calls (`query_answer`, `rerank`), caps per-project background calls, and
+  round-robins queued background projects alongside `session_consolidation::claim_next`
+  (3.7, inspired by Hindsight v1.3 and mcp-memory-service v13.1).
 - **Origin provenance and client-checked file links ship; server AST code
   indexing does not.** Pages record observation provenance (`page_sources`,
   3.5), non-escalating origin `trust_class` blocking `tool_result`-only `_rules/`

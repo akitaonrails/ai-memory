@@ -134,6 +134,13 @@ impl LlmWorkload {
         }
     }
 
+    /// Whether this workload serves an interactive foreground request
+    /// (`QueryAnswer` or `Rerank`) rather than background or batch work.
+    #[must_use]
+    pub const fn is_foreground(self) -> bool {
+        matches!(self, Self::QueryAnswer | Self::Rerank)
+    }
+
     pub(crate) const fn index(self) -> usize {
         self as usize
     }
@@ -667,6 +674,14 @@ mod tests {
         }
         assert_eq!(LlmWorkload::from_config_key("auto-improve"), None);
         assert_eq!(LlmWorkload::from_config_key("Query_Answer"), None);
+    }
+
+    #[test]
+    fn foreground_workloads_cover_interactive_query_paths_only() {
+        for workload in LlmWorkload::ALL {
+            let expected = matches!(workload, LlmWorkload::QueryAnswer | LlmWorkload::Rerank);
+            assert_eq!(workload.is_foreground(), expected, "{workload:?}");
+        }
     }
 
     #[test]

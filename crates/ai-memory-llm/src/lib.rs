@@ -100,6 +100,7 @@ pub mod opencode;
 pub mod provider;
 pub mod reranker;
 pub mod routes;
+pub mod scheduler;
 pub mod types;
 
 mod api_key_file;
@@ -141,9 +142,9 @@ pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, Fallback
 pub use gemini::{GeminiProvider, vertex_base_url};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
-    CandidateHealth, LlmTaskChainHealthSnapshot, LlmWorkloadHealthSnapshot, ProviderHealth,
-    ProviderHealthSnapshot, ProviderHealthStatus, ProviderRoleHealthSnapshot,
-    error_status_and_message,
+    CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
+    LlmWorkloadHealthSnapshot, MAX_RECENT_LLM_RUNS, ProviderHealth, ProviderHealthSnapshot,
+    ProviderHealthStatus, ProviderRoleHealthSnapshot, error_status_and_message,
 };
 #[cfg(feature = "local-embeddings")]
 pub use local::{
@@ -170,6 +171,10 @@ pub use provider::{LlmProvider, complete_structured, complete_structured_with_op
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
+pub use scheduler::{
+    DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT, DEFAULT_LLM_MAX_CONCURRENT, LlmSchedulerConfig,
+    LlmSchedulerSnapshot, LlmSlotPermit, LlmSlotScheduler, ScheduledLlmProvider,
+};
 pub use stored_token::StoredOAuthToken;
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, LlmSubject, LlmWorkload,

@@ -314,7 +314,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Opt-in compact MCP tool profile (MemPalace `/mcp/light`; agentmemory `core`) | SHIPPED (3.7) | Opt-in `/mcp?profile=core`, `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and `serve --mcp-tool-profile core` expose 8 daily tools (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`), fail closed on unknown `?profile=` values, and refuse non-core `tools/call` invocations at runtime |
 | Same-project `similar_existing_pages` advisory on `memory_write_page` (basic-memory v0.24/v1.0.0) | SHIPPED (3.7) | Zero-LLM same-`(workspace_id, project_id)` weighted-BM25 hint returning up to 3 overlapping live durable pages on new-page creation (omitted on overwrites, restores, `sessions/*`, `profile/*`, and internal namespaces) so agents merge or patch instead of duplicating |
 | `_profile` `do_not_record` + 2-session `pending` corroboration gate (EverOS v1.7.0) | SHIPPED (3.7) | Server `[profile] do_not_record` gates pre-LLM harvest and convergence, per-scope `profile/_do_not_record.md` blocks matching topics permanently without entering the digest or leaking across operators in `share = "user"`, and `[profile] min_sessions` (default 2) holds project-scoped habits in `waiting` until corroborated by a second session or curated source |
-| Fair per-project LLM slot scheduling with foreground priority (Hindsight v1.1/v1.3) | EVALUATE (unscheduled) | Prioritize foreground `memory_query(answer=true)` calls and round-robin background LLM jobs across `(workspace, project)` so large backfills cannot starve active repos |
+| Fair per-project LLM slot scheduling with foreground priority + run-history ring (Hindsight v1.1/v1.3; mcp-memory-service v13.1) | SHIPPED (3.7) | `session_consolidation::claim_next` claims jobs in per-`(workspace_id, project_id)` round-robin order; `LlmSlotScheduler` (`llm_max_concurrent`, `llm_max_background_per_project`) reserves one slot for foreground `QueryAnswer` and `Rerank` calls when `max_concurrent >= 2`, dispatches foreground waiters first, and round-robins queued background projects; `/admin/status` and `/web/health` expose `llm_scheduler` and a 50-entry content-free `recent_runs` ring to root |
 | Reversible secret vault / hook Secret Sealing (OpenViking v0.5.6/`main`) | DECLINE | Storing reversible plaintext secrets inside the memory server violates our irreversible pre-persistence secret-scrubbing boundary (`ai-jail` and OS keychains own runtime secret isolation) |
 | Browser-spawned headless CLI session resume (claude-mem v15.19) | DECLINE | Violates read-only `/web` (`clippy.toml`) and turns any loopback/token slip into local code execution |
 | Editable browser viewer (edit / forget / bulk forget) | DECLINE | The web UI is read-only by design (`frontend-api.md` §10); mutations go through MCP and the CLI |
@@ -369,12 +369,14 @@ borrowing candidates**, not committed plans.
   `trust_class` lineage caps across MCP overwrites and tombstones,
   same-project `similar_existing_pages` hints on new `memory_write_page`
   creations, `[profile] do_not_record` + per-scope `profile/_do_not_record.md`
-  exclusions plus `[profile] min_sessions` multi-session corroboration, and the
+  exclusions plus `[profile] min_sessions` multi-session corroboration, fair
+  per-project session consolidation + `LlmSlotScheduler` foreground priority and
+  50-entry content-free `recent_runs` telemetry, and the
   opt-in 8-tool `core` MCP profile (`/mcp?profile=core`,
   `mcp-bridge --profile core`, `install-mcp --tool-profile core`,
   `serve --mcp-tool-profile core`) with runtime `call_tool` refusal of non-core
-  tools (ClickHouse Loom v1.3, mcp-memory-service v12.7, Trail-Code,
-  basic-memory v1.0.0, EverOS v1.7, MemPalace, agentmemory; 3.7).
+  tools (ClickHouse Loom v1.3, mcp-memory-service v12.7/v13.1, Trail-Code,
+  basic-memory v1.0.0, EverOS v1.7, Hindsight v1.3, MemPalace, agentmemory; 3.7).
 
 **Unscheduled evaluation candidates** (gaps or small borrowings worth weighing
 if prioritized):
@@ -385,9 +387,7 @@ if prioritized):
 2. **One reproducible full-set end-to-end QA receipt** plus **`strict
    recall-all@5` / `fractional recall@5`** in `ai-memory-eval` (agentmemory
    2026-10-28, Hindsight AMB `sdebench`).
-3. **Fair per-project LLM slot scheduling with foreground priority** (Hindsight
-   v1.1/v1.3).
-4. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
+3. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
     git-history bootstrap on first run (Hindsight), terminal-visible brief
     receipt / token-cost audit (Cognee `1.8`, Letta Code), one-way import from
     `~/.claude/.../memory/`, read-only MCP connection mode (OpenViking, Zep),
