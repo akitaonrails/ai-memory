@@ -6134,18 +6134,28 @@ impl AiMemoryServer {
                 .into_iter()
                 .collect(),
             // Operator-authored writes without a `session_id` set
-            // `operator_authored`; writes tied to a session derive their class
-            // from the session's observations recorded in `page_sources` (#2164).
+            // `operator_authored` on fresh paths while `write_page_non_escalating`
+            // caps overwrites and tombstone/delete recreations to prior lineage;
+            // writes tied to a session derive their class from the session's
+            // observations recorded in `page_sources` (#2164).
             trust_class: session_id
                 .is_none()
                 .then_some(ai_memory_core::TrustClass::OperatorAuthored),
         };
-        let written = match precondition {
-            None => wiki
+        let written = match (session_id.is_none(), precondition) {
+            (true, None) => wiki
+                .write_page_non_escalating(request)
+                .await
+                .map(ai_memory_wiki::ConditionalWrite::Written),
+            (false, None) => wiki
                 .write_page(request)
                 .await
                 .map(ai_memory_wiki::ConditionalWrite::Written),
-            Some(precondition) => wiki.write_page_if(request, precondition).await,
+            (true, Some(precondition)) => {
+                wiki.write_page_if_non_escalating(request, precondition)
+                    .await
+            }
+            (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
             Self::with_manifest_warning(
@@ -6388,7 +6398,7 @@ impl AiMemoryServer {
         }
 
         let written = wiki
-            .apply_batch_if(requests)
+            .apply_batch_if_non_escalating(requests)
             .await
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         let ids = match written {

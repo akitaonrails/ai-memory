@@ -11,6 +11,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Security
+
+- Prevented `trust_class` provenance escalation on MCP page overwrites and
+  recreations. `memory_write_page` calls without `session_id` (including
+  `memory_restore_page`) and `memory_write_pages_batch` now cap the written
+  version's `trust_class` against any superseded live version, decay or
+  reconcile tombstone, or previously deleted page at that path, so overwriting
+  or deleting and recreating a `tool_result` or `model_generated` page through
+  MCP cannot promote it to `operator_authored`. Fresh paths still receive
+  `operator_authored`, and `/admin/write-page` and on-disk hand edits still lift
+  a page's trust class.
+
 ### Added
 
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
