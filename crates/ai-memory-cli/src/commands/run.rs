@@ -1000,7 +1000,7 @@ async fn run_once_with_wiring(
         Ok(prepared) => prepared,
         Err(error) => {
             interrupt_task.abort();
-            return Err(error);
+            return Err(crate::http_client::diagnose_launch_error(&endpoint, error).await);
         }
     };
     if or_new {
