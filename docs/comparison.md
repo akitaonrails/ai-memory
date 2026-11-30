@@ -91,7 +91,7 @@ setup.
 | Paper-backed pages | **Hindsight** (Vectorize) | "Mental models" (`Pages`) an agent boots from; belief-strength consolidation; open-weight `hs-rerank-1` (MIT, 114M default reranker) and `hs-decide-1-flash`; hooks for 22 coding agents (`v0.9.0`), OKF `Observation Tree` projection, and default-on multimodal Knowledge Banks | Postgres/Oracle 23ai primary in OSS (proprietary Rust Memlake in Cloud); needs an LLM (local via Ollama/llama.cpp, subscription, or Hindsight Inference); `Pages` and the OKF tree are generated projections of the database rather than git-versioned truth. ai-memory ships belief-strength `confidence` + an opt-in LLM "dream" rewrite over a zero-LLM file-first core |
 | Fact-row store with hook capture | doobidoo/mcp-memory-service | SQLite(+vec), local ONNX embeddings/rerank/NLI, hook capture + tag-polled inbox, `as_of` temporal queries, `ungrounded` source-deletion flags, one-way vault export, published numbers | Stores fact rows where ai-memory stores git-versioned wiki **pages**, and retrofitted per-store scoping over shared tables (6 GHSAs closed in v12.3–v13.0) where ai-memory keys every row by `(workspace_id, project_id, path)` |
 | Platform-native | Claude Code auto-memory, Codex CLI & Gemini CLI local memory | Zero setup, built into the host CLI | Machine-local, **no sync**, single-agent silos (Cursor removed its automated Memories beta in v2.1.x in favor of explicit rules and `AGENTS.md`), no cross-harness tool-lifecycle store, no team sharing |
-| **File-first wiki (ai-memory)** | ai-memory, basic-memory, OKF | Human-editable markdown truth + derived index; cross-agent; zero-LLM default; ai-memory emits OKF v0.3 (backward-compatible with v0.2); `basic-memory` v1.0.0 GA unifies 12 `bm_*` tools with mandatory `project`, conditional writes, `as_of`, and OKF v0.2 | No local zero-LLM cross-encoder reranker yet (`decisions-choice` requires an OpenAI key); LLM-optional means no VLM fact-extraction sophistication |
+| **File-first wiki (ai-memory)** | ai-memory, basic-memory, OKF | Human-editable markdown truth + derived index; cross-agent; zero-LLM default with opt-in local `hs-rerank-1` cross-encoder reranking; ai-memory emits OKF v0.3 (backward-compatible with v0.2); `basic-memory` v1.0.0 GA unifies 12 `bm_*` tools with mandatory `project`, conditional writes, `as_of`, and OKF v0.2 | Local cross-encoder reranker is opt-in rather than default-on; LLM-optional means no VLM fact-extraction sophistication |
 | File-first wiki (LLM-leaning) | **memU**, **EverOS**, **tigerless-labs/agent-memory** | Markdown source of truth + derived SQLite(+LanceDB/FastEmbed) indexes; offline consolidation and skill distillation; EverOS v1.8.0 ships 1-bit `IVF_RQ` vectors, `everos-mcp` v0.2.0, and throughput/QA benchmarks | LLM-required for capture/distillation (`tigerless-labs/agent-memory` spawns host `claude -p`/`codex`/`muse`/`hermes` CLIs instead of an API key); Python stacks vs one zero-LLM binary; memU has no MCP server and deleted `memu-agent` on `main` |
 | Self-hosted coding-agent store | **Engram** | Single Go binary, SQLite+FTS5, lifecycle hooks across Claude Code/Codex/OpenCode/Pi (session binding, prompt capture, subagent handbacks, compaction), `org` scope, `mem_session_summary` handoffs, prompt-excluded git chunk sync, optional self-hosted Postgres `engram cloud serve` | Durable `mem_*` observations remain agent-curated (no raw built-in tool-call capture), and SQLite + compressed sync chunks are the truth rather than a hand-editable git-markdown wiki with typed claim-once handoff batons and cross-project messaging |
 | Code-linked shared memory | **ClickHouse Loom**, **Trail-Code** | `ClickHouse/loom` v1.3.0 (Apache-2.0 OSS) links memories to symbol token hashes (`fresh`/`moved`/`changed`/`missing`), enforces monotonic `source_class` provenance, and exports OKF v0.2 bundles; `Trail-Code` (`0.30.5`, MIT) pairs a 28-language tree-sitter code map with git-committed `.trail/learnings/*.md` notes | Loom requires Docker + ClickHouse Keeper leases (or synchronous HA Postgres in front of ClickHouse) and an LLM key for session extraction; Trail-Code never captures sessions automatically at runtime and has no FTS/vector search over learnings or handoff batons; ai-memory stays a single SQLite + git-markdown binary with client-checked `source_files` references |
@@ -295,7 +295,7 @@ ships something ai-memory does not, it is named.
   image memory, the two-way Claude `MEMORY.md` bridge, PaaS deploy templates,
   an npm package (ai-memory installs natively on Linux, macOS and Windows in
   two commands via `install.sh` or `install.ps1` then `ai-memory setup`, with
-  no `npx` route), and its opt-in local cross-encoder reranker. Its 2026-10-28
+  no `npx` route). Both ship opt-in local cross-encoder rerankers. Its 2026-10-28
   BM25 component evaluation (84.7% strict recall-all@5, 96.2% any-hit@5) and
   our pipeline numbers are not like-for-like. To move your data, the
   `ai-memory-importer` companion reads agentmemory's Obsidian vault
@@ -354,7 +354,8 @@ ships something ai-memory does not, it is named.
   ceremony), one self-contained Rust binary without a Python runtime,
   git-committed supersession history, claim-once handoffs, cross-project
   messaging, self-hosted multi-user auth without a Cloud tier, and published
-  retrieval benchmarks. You give up its local zero-cost reranker, `bm_man` tool
+  retrieval benchmarks. Both offer local zero-cost reranking (`reranker = "local"`
+  in ai-memory, off by default); you give up `bm_man` tool
   manual pages, live Cloud team co-editing, and `main`'s MCP-served skills.
 - **From mcp-memory-service (`v13.1.0`):** the switch is fact-rows to
   git-versioned wiki pages (human-editable markdown truth, vs its `v12.8`
@@ -392,9 +393,10 @@ ships something ai-memory does not, it is named.
   shape ships on 2.4 (`confidence` + opt-in "dream" rewrite, never deleting a
   source, off by default and eval-gated). Both share memory across coding agents
   in one repository. You give up its git-history ingestion, its 22-agent hook
-  package (`v0.9.0`), its default-on MIT `hs-rerank-1` local cross-encoder and
-  `hs-decide-1-flash` decision model, default-on multimodal Knowledge Banks, and
-  published QA / `sdebench` benchmarks.
+  package (`v0.9.0`), default-on `hs-rerank-1` reranking (ai-memory ships
+  `hs-rerank-1` opt-in via `reranker = "local"` so the default startup downloads
+  nothing) and `hs-decide-1-flash` decision model, default-on multimodal
+  Knowledge Banks, and published QA / `sdebench` benchmarks.
 - **From OpenViking (`v0.5.6`):** you trade a multi-backend Python+Rust stack
   (Postgres/`pgvector`, MySQL, Redis) under AGPLv3 plus a non-OSI anti-rewrite
   README clause that needs a VLM for a zero-LLM single binary under MIT.
@@ -529,7 +531,7 @@ ships something ai-memory does not, it is named.
   added an opt-in per-session `/retrievals` dashboard beside `/web`'s recall
   trace, while the terminal session itself shows no compact card listing
   injected memories (unlike Cognee 1.8's local `recall-receipts.jsonl`).
-- **Retrieval through capture, and no local zero-LLM reranker.** Through the
+- **Retrieval through capture, and local cross-encoder reranking stays opt-in.** Through the
   shipped pipeline, LongMemEval-S hit@5 is 0.815 with local embeddings and
   0.666 zero-LLM (2.6); the 3.0 observation stream raised them to 0.945 and
   0.951, and the 3.5.0 release run measures **0.940** local and **0.953**
@@ -537,10 +539,14 @@ ships something ai-memory does not, it is named.
   same raw sessions whole scores 0.972 zero-LLM
   ([decomposition](benchmarks/longmemeval-s-decomposition-2026-10-12.md)). 3.6.0
   added checksum-pinned `intfloat/multilingual-e5-small` for non-English wikis
-  and the native OpenAI `decisions-choice` reranker, while the zero-LLM default
-  path still has no local cross-encoder reranker (Hindsight turns MIT
-  `hs-rerank-1` on by default, and agentmemory and basic-memory ship local
-  ones; evaluating `hs-rerank-1` in Candle is unscheduled).
+  and the native OpenAI `decisions-choice` reranker, and 3.7 adds opt-in
+  in-process `reranker = "local"` backed by SHA-256-pinned MIT
+  `hindsight-ai/hs-rerank-1` in safe Candle (matching Python `CrossEncoder` to
+  four decimal places, `0.9647` vs `0.0003`, at `123 ms` / `208 ms` median CPU
+  latency for 10 / 20 candidates on Ryzen 9 7950X3D) plus paired `recall-all@k`
+  comparison in `retrieval-compare`. The default path keeps `reranker` off so
+  first boot downloads no 250 MB model, and a full 470-question LongMemEval-S
+  A/B run with `reranker = "local"` has not been published yet.
 - **Belief-strength and the dream pass ship, but off, with no proven win yet.**
   The 2.4 memory-aging set includes the two pieces that could move retrieval
   *quality*, folding belief-strength `confidence` into ranking authority and

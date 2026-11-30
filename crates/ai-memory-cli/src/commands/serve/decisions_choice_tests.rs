@@ -303,3 +303,35 @@ fn decisions_choice_selector_is_explicit_and_case_insensitive() {
     };
     assert!(config.reranker_choice().is_err());
 }
+
+#[tokio::test]
+async fn local_reranker_selector_refuses_missing_or_tampered_weights_at_startup() {
+    let f = fixture().await;
+    let missing_cfg = Config {
+        data_dir: f._tmp.path().to_path_buf(),
+        reranker: Some("local".into()),
+        ..Config::default()
+    };
+    let missing_err = match configure(&missing_cfg, f, &ProviderHealth::default()) {
+        Ok(_) => panic!("missing hs-rerank-1 files must fail serve startup"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(missing_err.contains("hs-rerank-1"), "{missing_err}");
+
+    let f2 = fixture().await;
+    let model_dir = f2._tmp.path().join("models/hs-rerank-1");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    for (name, _) in ai_memory_llm::HS_RERANK_1_FILES {
+        std::fs::write(model_dir.join(name), b"tampered").unwrap();
+    }
+    let tampered_cfg = Config {
+        data_dir: f2._tmp.path().to_path_buf(),
+        reranker: Some("hs-rerank-1".into()),
+        ..Config::default()
+    };
+    let tampered_err = match configure(&tampered_cfg, f2, &ProviderHealth::default()) {
+        Ok(_) => panic!("tampered hs-rerank-1 files must fail serve startup"),
+        Err(err) => format!("{err:#}"),
+    };
+    assert!(tampered_err.contains("does not match"), "{tampered_err}");
+}

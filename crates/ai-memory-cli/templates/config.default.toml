@@ -105,15 +105,20 @@ log_level = "info"
 # gemini_safe_schemas = false
 
 # Optional final relevance pass for project/scopes memory_query calls.
-# The "llm" value requires a generative provider. Both backends add at most one
-# provider call per eligible query and send the bounded query, page titles,
-# and snippets as JSON-encoded untrusted data. Failed or invalid responses
-# keep the normal ranking. Concurrent calls are capped at four; saturated
-# queries keep local order. Env equivalent: `AI_MEMORY_RERANKER`.
+# Off by default. Failed, timed-out, or invalid responses keep the fused local
+# order; concurrent rerank calls are capped at four, and saturated queries keep
+# local order without waiting. Env equivalent: `AI_MEMORY_RERANKER`.
+#   - "local" (alias "hs-rerank-1"): runs the SHA-256-pinned MIT
+#     hindsight-ai/hs-rerank-1 114M multilingual ModernBERT cross-encoder in
+#     process on CPU (~250 MB fetched once into <data_dir>/models/hs-rerank-1/),
+#     with no API key or data egress and calibrated [0, 1] relevance scores.
+#   - "llm": scores bounded JSON-encoded candidates with the configured
+#     generative provider (one call per eligible query).
+#   - "decisions-choice": calls OpenAI Decisions directly (needs OPENAI_API_KEY
+#     and an explicit llm_model, without a generative provider; choice
+#     probabilities are relative to the pool, so leave min_relevance unset).
 # reranker = "llm"
-# The other value, "decisions-choice", uses OpenAI Decisions directly and needs
-# OPENAI_API_KEY plus an explicit llm_model, but no generative provider.
-# Choice probabilities are relative to the pool; leave min_relevance unset.
+#   reranker = "local"
 #   reranker = "decisions-choice"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank

@@ -553,6 +553,8 @@ quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para r
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas ao provedor são limitadas
 a quatro; consultas saturadas mantêm sua classificação local sem aguardar.
 
+`reranker = "local"` (apelido `"hs-rerank-1"` ou `AI_MEMORY_RERANKER=local`) executa no processo em CPU, via Candle seguro, o cross-encoder multilíngue `hindsight-ai/hs-rerank-1` (MIT, 114M parâmetros, ModernBERT em oito idiomas, fixado por SHA-256 em `<data_dir>/models/hs-rerank-1/`, cerca de 250 MB baixados uma única vez), produzindo pontuações sigmoide calibradas em `[0, 1]` compatíveis com `min_relevance` sem chave de API nem saída de dados. Para OpenAI Decisions direto sem provedor generativo, use `reranker = "decisions-choice"` com `OPENAI_API_KEY` e `llm_model` explícito (deixando `min_relevance` indefinido).
+
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)

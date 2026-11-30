@@ -1518,6 +1518,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     };
     let provider_health = ProviderHealth::default();
     let (wiki, embedder) = configure_embedder(config, &store, wiki, &provider_health).await?;
+    ensure_local_reranker_fetched(config).await?;
 
     // Make the wiki tree self-describing: write each scope's `_meta.md`
     // (workspace/project name + repo_path) if missing, so the markdown alone
@@ -3537,6 +3538,30 @@ fn start_watcher(args: &ServeArgs, wiki: &Wiki) -> Result<Option<WatcherHandle>>
     Ok(Some(WatcherHandle::start(wiki.clone())?))
 }
 
+async fn ensure_local_reranker_fetched(config: &Config) -> Result<()> {
+    if config.reranker_choice()? != Some(RerankerBackend::Local) {
+        return Ok(());
+    }
+    let models_dir = config.data_dir.join("models");
+    if !ai_memory_llm::local_rerank_model_present(&models_dir) {
+        info!(
+            dir = %models_dir.display(),
+            model = ai_memory_llm::LOCAL_RERANK_MODEL,
+            approx_mb = ai_memory_llm::LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+            "local reranker model not present; fetching (~{} MB, one time)",
+            ai_memory_llm::LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+        );
+        ai_memory_llm::fetch_local_rerank_model(&models_dir)
+            .await
+            .context(
+                "fetching the local reranker model (hindsight-ai/hs-rerank-1); \
+                 download its pinned files into <data_dir>/models/hs-rerank-1/ \
+                 manually on an offline host",
+            )?;
+    }
+    Ok(())
+}
+
 fn configure_consolidator(
     config: &Config,
     mut server: AiMemoryServer,
@@ -3632,6 +3657,13 @@ fn configure_consolidator(
                     adapter = adapter.with_base_url(base_url);
                 }
                 Arc::new(adapter)
+            }
+            RerankerBackend::Local => {
+                let models_dir = config.data_dir.join("models");
+                let reranker = ai_memory_llm::LocalReranker::load(&models_dir)
+                    .context("loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)")?
+                    .with_health(provider_health.clone());
+                Arc::new(reranker)
             }
         };
         info!(

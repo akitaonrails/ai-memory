@@ -92,6 +92,8 @@ pub mod google_auth;
 pub mod health;
 #[cfg(feature = "local-embeddings")]
 pub mod local;
+#[cfg(feature = "local-embeddings")]
+pub mod local_rerank;
 pub mod oidc;
 pub mod openai;
 pub mod openai_compat;
@@ -151,6 +153,14 @@ pub use local::{
     DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS, LocalEmbedder, LocalModelSpec,
     MULTILINGUAL_E5_SMALL_MODEL, fetch_model, fetch_model_for, model_dir, model_dir_for,
     model_present, model_present_for, resolve_local_model,
+};
+#[cfg(feature = "local-embeddings")]
+pub use local_rerank::{
+    DEFAULT_LOCAL_RERANK_MODEL, HS_RERANK_1_FILES, LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+    LOCAL_RERANK_BASE_URL, LOCAL_RERANK_DIR, LOCAL_RERANK_MODEL, LOCAL_RERANK_REVISION,
+    LocalRerankSpec, LocalReranker, fetch_local_rerank_model, fetch_local_rerank_model_for,
+    local_rerank_model_dir, local_rerank_model_dir_for, local_rerank_model_present,
+    local_rerank_model_present_for,
 };
 pub use oidc::{
     DeviceAuthorizationResponse, OIDC_DEFAULT_SCOPE, OidcDiscovery, OidcExtras, OidcToken,

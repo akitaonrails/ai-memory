@@ -700,7 +700,9 @@ pub struct Config {
     pub gemini_safe_schemas: bool,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
-    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model.
+    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model; `local`
+    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
+    /// cross-encoder in process with no API key or data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
@@ -2813,6 +2815,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
+    Local,
 }
 
 impl Config {
@@ -3784,7 +3788,7 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice` (case-insensitive), or empty.
+    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
@@ -3792,10 +3796,16 @@ impl Config {
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
             }
+            Some(value)
+                if value.eq_ignore_ascii_case("local")
+                    || value.eq_ignore_ascii_case("hs-rerank-1") =>
+            {
+                Ok(Some(RerankerBackend::Local))
+            }
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm` or `decisions-choice`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, or `local`)"
                 )))
             }
         }
@@ -7879,12 +7889,24 @@ input_token_safety_margin = {margin}
             };
             assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Llm));
         }
+        for value in ["local", "LOCAL", " Local ", "hs-rerank-1", "HS-RERANK-1"] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Local));
+        }
         let cfg = Config {
             reranker: Some("cross-encoder".into()),
             ..Config::default()
         };
         let err = cfg.reranker_choice().unwrap_err();
         assert!(err.to_string().contains("AI_MEMORY_RERANKER=cross-encoder"));
+        assert!(
+            err.to_string()
+                .contains("only `llm`, `decisions-choice`, or `local`"),
+            "{err}"
+        );
     }
 
     #[test]

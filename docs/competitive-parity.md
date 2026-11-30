@@ -73,10 +73,10 @@ coding-agent plugins, and three late-2026 entrants (`ClickHouse/loom` OSS,
 | **claude-mem** (`v17.1.1`; hook capture, LLM observer) | **Yes** for zero-LLM, privacy, multi-harness, or team use; **not obviously** for a solo user invested in its My Work workstation | Zero-LLM capture (it runs an LLM observer over every observation), git-markdown truth instead of SQLite FTS5 + Chroma, text-only privacy caps (v15.12+ defaults to WebP screenshot capture; v15.15 retracted its unmeasured token-savings header), claim-once handoffs, cross-project messaging, multi-user auth without $12/mo Cloud Sync or paid TeamBrain, and a `3.4.0` `ai-memory-importer claude-mem` migration route | Its 3-step `Smart` `mem-search`, native memory-folder and file-read bridges, and v17's My Work Review Stack, Deliverables blob snapshots, and browser session resume (`/web/workstreams` stays read-only by design) |
 | **MemPalace** (`v3.12.0`; hook capture, team server) | **Partly**: overlapping goals, different substrate | Git-markdown truth (vs ChromaDB + `hallways.sqlite3` + `drawer_revisions.jsonl`), compiled native hooks without Python `cwd` hazards, claim-once handoffs, typed cross-project messaging, the auth ladder | Its temporal graph and Antigravity Aux Pane explorer (`develop` adds a 3-tool `/mcp/light` endpoint; `ai-memory` 3.7 ships opt-in 8-tool `/mcp?profile=core` with runtime `call_tool` refusal). Its 96.6% / 98.4% R@5 and our hit@5 come from different harnesses, so neither ranks the tools |
 | **mcp-memory-service** (`v13.1.0`; fact rows + hook capture) | **Yes** if you liked hook capture + typed edges + published numbers | Files-as-truth wiki pages (vs fact rows and a `v12.8` one-way entity-vault export), claim-once handoffs, typed cross-project messaging (vs its tag-polled hook inbox), construction-level `(workspace_id, project_id, path)` scoping (vs 6 cross-store GHSAs closed across `v12.3`–`v13.0`), reproducible numbers, and its aging set done zero-LLM/reversible/off-by-default | Cloudflare/Milvus replication, runtime custom-ontology DDL, and ONNX DeBERTa NLI. (Both now ship `as_of` temporal queries and `ungrounded` pruned-source flagging.) |
-| **basic-memory** (`v1.0.0` GA; file-first markdown) | **Yes** for multi-harness coding continuity; **no** for a personal Obsidian KB with live Cloud co-edit | Ambient 20+-harness lifecycle-hook capture + managed workstreams (no `bm_write` ceremony), one zero-Python binary, git-committed supersession history, claim-once handoffs, cross-project messaging, self-hosted multi-user auth without a Cloud tier, and published retrieval numbers | Local zero-cost reranking, `bm_man` manual pages, live Cloud collaborative editing, Postgres backend, and `main`'s MCP-served skills. (Both now ship conditional writes, creation-time same-project overlap hints via `similar_existing_pages` / `bm_write`, `as_of`, OKF bundles, and 1:1 CLI tool calls.) |
-| **agentmemory** (`v0.9.34`; hook capture, KV store) | **Yes** for operability + data ownership | Self-contained binary (no `iii-engine` ELv2 sidecar, no 64-scope KV sharding workaround for a 1 GiB state ceiling), files-as-truth, SQL indexes committed in-txn, zero-LLM summaries and handoffs, typed claim-once handoffs, OIDC/DB auth ladder, and a 3.0 importer for its vault and `ExportData`. Both ship Streamable HTTP MCP (`2026-07-28`), Windows installers, auth-on-by-default, and opt-in `core` MCP tool profiles | Browser edit/forget (our `/web` UI stays read-only by design), iii console OTEL traces (we ship `explain` timings + Prometheus `/admin/metrics`), P2P mesh sync (`ai-memory-wikisync` is our git answer), opt-in local cross-encoder reranker, npm/`npx` install, image memory, and coordination tools across 54 default tools (`9` in `core`; `ai-memory` defaults to 27 tools and `8` in `core`). Its 2026-10-28 BM25 component eval (84.7% strict recall-all@5, 96.2% any-hit@5) is not like-for-like with our pipeline runs |
+| **basic-memory** (`v1.0.0` GA; file-first markdown) | **Yes** for multi-harness coding continuity; **no** for a personal Obsidian KB with live Cloud co-edit | Ambient 20+-harness lifecycle-hook capture + managed workstreams (no `bm_write` ceremony), one zero-Python binary, git-committed supersession history, claim-once handoffs, cross-project messaging, self-hosted multi-user auth without a Cloud tier, and published retrieval numbers | `bm_man` manual pages, live Cloud collaborative editing, Postgres backend, and `main`'s MCP-served skills. (Both now ship conditional writes, creation-time same-project overlap hints via `similar_existing_pages` / `bm_write`, opt-in local zero-cost reranking, `as_of`, OKF bundles, and 1:1 CLI tool calls.) |
+| **agentmemory** (`v0.9.34`; hook capture, KV store) | **Yes** for operability + data ownership | Self-contained binary (no `iii-engine` ELv2 sidecar, no 64-scope KV sharding workaround for a 1 GiB state ceiling), files-as-truth, SQL indexes committed in-txn, zero-LLM summaries and handoffs, typed claim-once handoffs, OIDC/DB auth ladder, and a 3.0 importer for its vault and `ExportData`. Both ship Streamable HTTP MCP (`2026-07-28`), Windows installers, auth-on-by-default, opt-in `core` MCP tool profiles, and opt-in local cross-encoder rerankers | Browser edit/forget (our `/web` UI stays read-only by design), iii console OTEL traces (we ship `explain` timings + Prometheus `/admin/metrics`), P2P mesh sync (`ai-memory-wikisync` is our git answer), npm/`npx` install, image memory, and coordination tools across 54 default tools (`9` in `core`; `ai-memory` defaults to 27 tools and `8` in `core`). Its 2026-10-28 BM25 component eval (84.7% strict recall-all@5, 96.2% any-hit@5) is not like-for-like with our pipeline runs |
 | **Claude Code / Codex / Gemini CLI built-in memory** | **Yes** for teams / multi-machine / multi-harness; **not obviously** for a solo dev on one machine in one harness | Cross-machine, cross-harness, team sharing, tool-lifecycle capture, ranked search | Zero setup: built into the CLI with no server to run (our structural trade-off for solo single-harness use; `install.sh`/`install.ps1` + `ai-memory setup` reduce ours to two commands) |
-| **Hindsight** (`v1.3.0`; pages-over-facts, 22-agent package) | **Yes** for zero-LLM, files-as-truth, or claim-once handoffs; **no** if you want its default local reranker, multimodal Knowledge Banks, or QA numbers | Zero-LLM default (Hindsight needs an LLM, local, subscription, or Hindsight Inference), git-markdown as source truth (its `Pages` and `v1.2.2` OKF `Observation Tree` project Postgres/Oracle 23ai, or proprietary Rust Memlake in Cloud), one binary, claim-once handoffs, cross-project messaging, and non-destructive `confidence` + opt-in "dream" rewrite | Published QA + AMB `sdebench` numbers, git-history ingestion, 22-agent hook package (`v0.9.0`), default-on MIT `hs-rerank-1` local cross-encoder and `hs-decide-1-flash`, default-on multimodal Knowledge Banks, and belief-strength active in ranking by default |
+| **Hindsight** (`v1.3.0`; pages-over-facts, 22-agent package) | **Yes** for zero-LLM, files-as-truth, or claim-once handoffs; **no** if you want default-on reranking, multimodal Knowledge Banks, or QA numbers | Zero-LLM default (Hindsight needs an LLM, local, subscription, or Hindsight Inference), git-markdown as source truth (its `Pages` and `v1.2.2` OKF `Observation Tree` project Postgres/Oracle 23ai, or proprietary Rust Memlake in Cloud), one binary, claim-once handoffs, cross-project messaging, opt-in `reranker = "local"` (`hs-rerank-1` in safe Candle), and non-destructive `confidence` + opt-in "dream" rewrite | Published QA + AMB `sdebench` numbers, git-history ingestion, 22-agent hook package (`v0.9.0`), default-on `hs-rerank-1` (ours stays opt-in) and `hs-decide-1-flash`, default-on multimodal Knowledge Banks, and belief-strength active in ranking by default |
 | **Mem0** (`v2.2.1` / `ts-v3.3.1`; fact extractor, 10 coding plugins) | **Yes** for coding memory without a cloud key or 30-day cutoff; **no** for app end-user personalization | Zero-LLM, no cloud API key, no 30-day free-tier `add` cutoff (since Oct 26, 2026, Mem0 Free stops accepting `add`s after day 30 without BYOK in Mem0 Cloud), no PostHog, editable git pages, claim-once handoffs, cross-project messaging | `problems_and_fixes` LLM category distillation, cloud user profiles, 10 coding-plugin directories on one runtime, and its broad app-SDK ecosystem (`ai-memory` 3.2/3.3.1 now covers `path_prefix` filtering and failed-tool capture) |
 | **Supermemory** (API v5, `server-v0.0.9`; hosted memory API) | **Yes** for data ownership and an open-source self-host; **no** for a managed multimodal second brain | Git-markdown truth, open-source self-hosted server (`server-v0.0.9` is built from non-public code with default-on telemetry), claim-once handoffs, workspace/project scoping (API v5 uses single `/ns/{namespace}` URL paths), zero-LLM default | Per-prompt recall injection, SaaS connectors and multimodal ingestion, managed hosting + SOC 2, coding plugins across 7 harnesses |
 | **OpenViking** (`v0.5.6`; context database, 10+ plugins) | **Partly**: different weight class | Zero-LLM single binary (it needs a VLM and added Postgres/`pgvector`, MySQL, and Redis stores), MIT license (vs AGPLv3 + a non-OSI anti-rewrite README clause), claim-once handoffs (`ov-kanban` has no claim guard), per-project multi-user auth | Gateway proxy, Live Context `.md` MCP mounts, `Rules (Beta)`, ACLs and user groups, VLM extraction (`v0.5.2` turned `working_memory` off by default, converging on host-owned compaction) |
@@ -167,6 +167,7 @@ next evidence gap is reproducible end-to-end QA.
 | Per-task LLM profiles & quota-aware fallbacks | Graphiti v0.31 / EverOS v1.7 | **SHIPPED (3.4 / 3.5 / 3.6.4)** | `[llm.<task>]` routes each internal workload to its own provider and fallback chain without needing a global provider; `llm_quota_cooldown_secs` (3.5) and queued-consolidation pause on quota exhaustion (3.6.4) prevent retry burn |
 | Origin provenance & poisoning gate (`page_sources` + `trust_class`) | Caura / ClickHouse Loom / MemoryDojo | **SHIPPED (3.5 / 3.6), scoped** | Compiled pages record exact source observations (`page_sources`), hook ingress stamps immutable `trust_class`, `tool_result`-only sources cannot emit `_rules/`, and `memory_patch_page` preserves origin; full-page overwrite non-escalation remains an unscheduled candidate |
 | OpenAI Decisions Choice reranker | Graphiti v0.31 / TencentDB v2.0.3 | **SHIPPED (3.6), opt-in** | `reranker = "decisions-choice"` runs one bounded Choice request per eligible query and retains local RRF order on failure |
+| Local zero-LLM cross-encoder reranker (`hs-rerank-1`) | Hindsight v1.2 / basic-memory / agentmemory | **SHIPPED (3.7), opt-in** | `reranker = "local"` runs SHA-256-pinned MIT `hindsight-ai/hs-rerank-1` (114M multilingual ModernBERT) in safe Candle (`0.9647` / `0.0003` parity with Python `CrossEncoder`; `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates on Ryzen 9 7950X3D) |
 | Cold-cluster dedup (DBSCAN, adaptive-eps) | mcp-memory-service | **SHIPPED (parity), better safety** | 2.4 (#812) over the bounded cold set (no O(N²)); collapses by **supersede-not-delete** (invariant #16), conservative eps ceiling, zero-LLM, off by default |
 | Access-weighted retention (access boost) | mcp-memory-service | **SHIPPED (parity+), closed a real gap** | 2.4 (#798) wired reinforcement into `read_page`, the related-walk, and `explore`: every read path, throttled/async/FTS-exempt |
 | Contradiction detection (0.4–0.75 band) | mcp-memory-service | **SHIPPED (parity), advisory-only** | 2.4 (#814) surfaces likely conflicts in `memory_lint` from existing embeddings; zero-LLM, never edits/deletes/persists an edge |
@@ -203,17 +204,16 @@ separate decision schedules them.
    LLM-consolidated corpus (it measures 0.000 on zero-LLM runs because only
    consolidation writes `page_evidence`), a full 470-question paid QA run, and
    typed-edge rank weighting (not built).
-2. **A zero-LLM / local reranker (candle cross-encoder).** 3.6.0 added the
-   native OpenAI `decisions-choice` reranker alongside LLM-as-judge, while the
-   zero-LLM default path still has *no* local reranker. basic-memory ships a
-   local one, agentmemory ships one opt-in (off by default and disabled in its
-   published 2026-10-28 BM25 run), Hindsight `v1.2.0` switched its default local
-   cross-encoder to open-weight **`hindsight-ai/hs-rerank-1`** (114M, MIT,
-   8-language), and OpenViking and Zep rerank in their pipelines. Because FTS
-   already ranks whole raw sessions at 0.972 hit@5 and pipeline runs at 0.953,
-   any reranker evaluation should target `hit@1` and `strict recall-all@5` on
-   multi-evidence questions with the observation stream on; evaluating
-   `hs-rerank-1` in Candle is an unscheduled candidate.
+2. **A zero-LLM / local reranker (candle cross-encoder): shipped opt-in in 3.7.**
+   3.6.0 added the native OpenAI `decisions-choice` reranker alongside
+   LLM-as-judge, and 3.7 adds `reranker = "local"` (`AI_MEMORY_RERANKER=local`)
+   backed by SHA-256-pinned **`hindsight-ai/hs-rerank-1`** (114M, MIT, 8-language
+   ModernBERT) in safe Candle, off by default so standard installs incur no
+   250 MB download. Live verification matched Python `CrossEncoder` to four
+   decimal places (`0.9647` vs `0.0003`) at `123 ms` / `208 ms` median CPU
+   latency for 10 / 20 candidates on Ryzen 9 7950X3D. Publishing a full-470
+   LongMemEval-S A/B run on `hit@1` and `strict recall-all@5` (`--candidate-local-reranker`)
+   remains open.
 3. **Activate the dormant substrate: belief-strength now wired, off by
    default (2.4, #815).** `page_evidence` confidence is computed at read
    time (zero-LLM) and can be folded into `PageAuthority` behind a clamped,
@@ -308,7 +308,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Document extraction (basic-memory v0.24/v1.0.0; TencentDB v2.0.3; hosted APIs) | SHIPPED (3.2) as an optional companion | Bounded local text/Markdown, text-layer PDF, DOCX, PPTX, XLSX, VTT, or SRT extraction in `ai-memory-importer` (with OOXML fixes in 3.4.7–3.6.1). OCR, images, raw media, and connectors remain out of scope |
 | Retrieval recall through capture (several tools rank whole raw sessions) | SHIPPED (3.0) | Observation stream recovered zero-LLM FTS hit@5 from 0.662 to 0.951 (3.5.0: **0.953** FTS / **0.940** local across all 470 questions) |
 | OKF v0.3 conformance (`open-knowledge-format` v0.3, 2026-11-18) | SHIPPED (3.7) | Native wiki projections and `export-okf` emit `okf_version: "0.3"` (backward-compatible with `"0.2"` bundles), preserve root `index.md` `title`/`description`/`license`/`x-*` metadata, validate `superseded_by` and §6.2 directory-relative paths with §12.1 v0.2 fallback, accept bare `YYYY-MM-DD` dates and `team:<id>` actors, and enforce dynamic `verified.at >= generated.at` trust-tier currency |
-| Local zero-LLM cross-encoder reranker (`hindsight-ai/hs-rerank-1` MIT 114M; basic-memory; agentmemory) | MEASURE-FIRST (unscheduled) | Fits zero-LLM + pure-Rust Candle invariants. `hs-rerank-1` (MIT, 114M, 8-language, trained for agent memory) is the strongest candidate to benchmark on `hit@1` and `strict recall-all@5`, subject to p95 <= +100 ms on reference and low-end ARM hosts |
+| Local zero-LLM cross-encoder reranker (`hindsight-ai/hs-rerank-1` MIT 114M; basic-memory; agentmemory) | SHIPPED (3.7), opt-in | `reranker = "local"` (alias `hs-rerank-1`) loads SHA-256-pinned `hindsight-ai/hs-rerank-1` (`6bc7caf4`) in safe Candle with calibrated `[0, 1]` sigmoid scores (`0.9647` / `0.0003` reference parity, `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates on Ryzen 9 7950X3D); off by default |
 | Zero-LLM code-link & `ungrounded` staleness in `memory_lint` + pre-PR diff check (ClickHouse Loom v1.3; mcp-memory-service v12.7; Trail-Code) | SHIPPED (3.7) | `memory_lint` flags `ungrounded` compiled pages whose `page_sources` observations were pruned and `code_stale` `source_files` drift (locally or via cross-checked `POST /admin/lint`); `GET /api/v1/source-files` and `ai-memory check-diff` match changed git files against linked `_rules/`, `decisions/`, and `gotchas/` pages without an AST indexer or LLM |
 | Monotonic `trust_class` non-escalation on full-page overwrite (ClickHouse Loom v1.3 `source_class`) | SHIPPED (3.7) | `memory_write_page` (including `memory_restore_page`) and `memory_write_pages_batch` cap `trust_class` against superseded live versions, decay/reconcile tombstones, and deleted-page audit lineage so MCP overwrites cannot promote `tool_result` or `model_generated` pages |
 | Opt-in compact MCP tool profile (MemPalace `/mcp/light`; agentmemory `core`) | SHIPPED (3.7) | Opt-in `/mcp?profile=core`, `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and `serve --mcp-tool-profile core` expose 8 daily tools (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`), fail closed on unknown `?profile=` values, and refuse non-core `tools/call` invocations at runtime |
@@ -338,7 +338,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Commit ↔ session linking | PARTLY SHIPPED (3.4 `source_files` on pages + managed-run git checkpoints); deeper linking MEASURE-FIRST (unscheduled) | Client-checked `{path, commit}` references keep the server zero-AST |
 | Project profile resource | ALREADY | `memory_briefing` plus the cross-project profile (`harvest_prompts = "interactive"` in 3.5; `do_not_record` and `min_sessions` in 3.7) |
 | Migration importers from other tools | SHIPPED for agentmemory vault/export (3.0) and claude-mem SQLite families (3.4); Mem0/Supermemory demand-gated (unscheduled) | Importers live in `companions/ai-memory-importer`, never in core |
-| Benchmark rigor | PARTLY SHIPPED; `strict recall-all@5` + full 470-q QA run EVALUATE (unscheduled) | Pipeline and component numbers, exact SHA-256 dataset pins, `coding-v1`, `abstention`, and `retrieval-compare` ship today; adding `strict recall-all@5` / `fractional recall@5` beside `hit@5` (matching agentmemory's 2026-10-28 report) and running the full 470-question paid QA set remain unscheduled |
+| Benchmark rigor | SHIPPED (`strict recall-all@k` + `retrieval-compare`); full 470-q QA run EVALUATE (unscheduled) | Pipeline and component numbers, exact SHA-256 dataset pins, `coding-v1`, `abstention`, CI multi-evidence `fractional_recall@5` / `strict_recall_all@5`, and paired `recall-all@k` deltas plus multi-session completion flips in `retrieval-compare` ship (3.7); running the full 470-question paid QA set remains unscheduled |
 
 ### Step up, borrow, ignore
 
@@ -371,7 +371,10 @@ borrowing candidates**, not committed plans.
   creations, `[profile] do_not_record` + per-scope `profile/_do_not_record.md`
   exclusions plus `[profile] min_sessions` multi-session corroboration, fair
   per-project session consolidation + `LlmSlotScheduler` foreground priority and
-  50-entry content-free `recent_runs` telemetry, and the
+  50-entry content-free `recent_runs` telemetry, opt-in in-process
+  `reranker = "local"` (`hindsight-ai/hs-rerank-1` MIT 114M ModernBERT in safe
+  Candle) plus paired `recall-all@k` comparison in `retrieval-compare` and CI
+  multi-evidence recall checks, and the
   opt-in 8-tool `core` MCP profile (`/mcp?profile=core`,
   `mcp-bridge --profile core`, `install-mcp --tool-profile core`,
   `serve --mcp-tool-profile core`) with runtime `call_tool` refusal of non-core
@@ -381,13 +384,11 @@ borrowing candidates**, not committed plans.
 **Unscheduled evaluation candidates** (gaps or small borrowings worth weighing
 if prioritized):
 
-1. **Local Candle cross-encoder evaluation (`hindsight-ai/hs-rerank-1`)**
-   (Hindsight v1.2, basic-memory, agentmemory): test MIT 114M `hs-rerank-1`
-   against the R2 `hit@1` / `strict recall-all@5` and ARM/desktop latency bar.
-2. **One reproducible full-set end-to-end QA receipt** plus **`strict
-   recall-all@5` / `fractional recall@5`** in `ai-memory-eval` (agentmemory
-   2026-10-28, Hindsight AMB `sdebench`).
-3. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
+1. **Full-470 LongMemEval-S A/B and end-to-end QA receipts**: benchmark opt-in
+   `reranker = "local"` (`--candidate-local-reranker`) across all 470 questions
+   on `hit@1` and `strict recall-all@5`, and run one reproducible full-set QA
+   receipt (Hindsight AMB `sdebench`).
+2. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
     git-history bootstrap on first run (Hindsight), terminal-visible brief
     receipt / token-cost audit (Cognee `1.8`, Letta Code), one-way import from
     `~/.claude/.../memory/`, read-only MCP connection mode (OpenViking, Zep),
@@ -429,8 +430,10 @@ cross-fleet trust tiers (Caura) remain deliberate scope boundaries.
 - **Retrieval through capture holds steady at 0.953 FTS / 0.940 local (`3.5.0`).**
   The 3.0 observation stream closed the self-inflicted 2.6 capture gap (0.662 →
   0.951 FTS; `3.5.0`: **0.953** zero-LLM FTS and **0.940** local across all 470
-  LongMemEval-S questions, vs 0.972 whole-session FTS). Still open: no local
-  zero-LLM cross-encoder reranker, local embeddings sitting slightly below FTS
+  LongMemEval-S questions, vs 0.972 whole-session FTS). 3.7 ships opt-in
+  `reranker = "local"` (`hs-rerank-1`) and paired `recall-all@k` comparison;
+  still open are a published full-470 `reranker = "local"` A/B run, local
+  embeddings sitting slightly below FTS
   with the stream on, belief-strength (`page_evidence`) wired and default-off
   pending an LLM-consolidated eval corpus, and typed-edge **RANK** weighting
   not built.

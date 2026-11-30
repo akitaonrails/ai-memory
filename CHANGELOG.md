@@ -25,6 +25,24 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added an opt-in in-process local cross-encoder reranker (`reranker = "local"` /
+  `AI_MEMORY_RERANKER=local`, alias `"hs-rerank-1"`, plus `--local-reranker` and
+  `--candidate-local-reranker` in `ai-memory-eval`) and paired `recall-all@k`
+  comparison in `ai-memory-eval retrieval-compare`. `LocalReranker` runs the
+  MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT
+  cross-encoder (`en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, `zh`, pinned to
+  revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) on CPU via safe Candle
+  with no API key or data egress, fetching its ~250 MB bundle once into
+  `<data_dir>/models/hs-rerank-1/` and verifying all three SHA-256 digests in
+  memory before loading (`0.9647` / `0.0003` four-decimal parity with Python
+  `CrossEncoder`; `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates
+  on Ryzen 9 7950X3D; off by default). `retrieval-compare` now validates and
+  renders paired `recall-all@k` columns (`base recall-all`, `cand recall-all`,
+  `Δ recall-all`, `all +/−`) and multi-session completion flips (`0.0 <-> 1.0`,
+  even when `first_hit` stayed unchanged) while keeping legacy table output for
+  older reports without `recall_all_at`, paired with multi-evidence
+  `fractional_recall@5` and `strict_recall_all@5` CI checks in `recall_eval`.
+
 - Added fair per-project round-robin session consolidation claiming (V117
   `idx_session_consolidation_jobs_project_started`), a server-wide priority-aware
   LLM slot scheduler (`llm_max_concurrent`, default `4`, `0` = unlimited;
