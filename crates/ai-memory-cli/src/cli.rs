@@ -267,7 +267,7 @@ pub enum Command {
     /// Snapshot AI agent configurations, skills, and plugins into a portable archive.
     #[command(name = "backup-agents")]
     BackupAgents(BackupAgentsArgs),
-    /// Export one project's wiki as an OKF v0.2 bundle tarball.
+    /// Export one project's wiki as an OKF v0.3 bundle tarball.
     ExportOkf(ExportOkfArgs),
     /// Restore a backup tarball into the data directory.
     Restore(RestoreArgs),

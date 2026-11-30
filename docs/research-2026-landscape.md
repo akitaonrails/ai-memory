@@ -31,23 +31,23 @@ memory servers advertise themselves as "OKF-backed", and the format is
 positioned as the interop layer that makes agent memory portable across
 tools.
 
-Our `wiki/` is a native **OKF v0.2 bundle** today: markdown, YAML frontmatter,
-one page per concept, with generated `index.md` and `log.md` projections and
-an `ai-memory okf check` conformance command. On **2026-11-18**, OKF moved
-from `GoogleCloudPlatform/knowledge-catalog` into its own Apache-2.0 GitHub
-organization (`open-knowledge-format/open-knowledge-format`, commit `527e81a`)
-and published **OKF v0.3** alongside official `okf-generate` and `okf-consume`
-agent skills. Version 0.3 resolves unprefixed relative paths from the concept
-file's own directory (with a v0.2 bundle-root fallback), requires current
-verification (`verified.at >= generated.at`) for `machine-confirmed` and
-`human-reviewed` trust tiers, lets root `index.md` carry preserved `title`,
+Our `wiki/` is a native **OKF v0.3 bundle** (backward-compatible with OKF v0.2
+bundles): markdown, YAML frontmatter, one page per concept, with generated
+`index.md` projections and `export-okf` bundle export. On **2026-11-18**, OKF
+moved from `GoogleCloudPlatform/knowledge-catalog` into its own Apache-2.0
+GitHub organization (`open-knowledge-format/open-knowledge-format`, commit
+`527e81a`) and published **OKF v0.3** alongside official `okf-generate` and
+`okf-consume` agent skills. Version 0.3 resolves unprefixed relative paths from
+the concept file's own directory (with a v0.2 bundle-root fallback), requires
+current verification (`verified.at >= generated.at`) for `machine-confirmed`
+and `human-reviewed` trust tiers, lets root `index.md` carry preserved `title`,
 `description`, and `license` fields alongside `okf_version: "0.3"`,
 standardizes `superseded_by` on deprecated concepts, adds `team:<id>` actors,
-reserves `x-*` extension keys, and restores bare `YYYY-MM-DD` dates. Over the
-same October–November window, `basic-memory` (`v0.24.0`/`v1.0.0`), Hindsight
-(`v1.2.2`), and `ClickHouse/loom` (`v1.0.1`–`v1.3.0`) all shipped OKF v0.2
-export or validation. Updating `ai-memory` from OKF v0.2 to v0.3 is tracked in
-§5 as an unscheduled evaluation candidate.
+reserves `x-*` extension keys, and restores bare `YYYY-MM-DD` dates — all now
+supported natively in `ai-memory` (see §5). Over the same October–November
+window, `basic-memory` (`v0.24.0`/`v1.0.0`), Hindsight (`v1.2.2`), and
+`ClickHouse/loom` (`v1.0.1`–`v1.3.0`) all shipped OKF v0.2 export or
+validation.
 
 The second validation came from an unexpected direction: **Letta**
 (formerly MemGPT) published "Is a Filesystem All You Need?" arguing that
@@ -951,11 +951,12 @@ paper. Nothing in this pass argues for re-architecture. The
 original recommendations below are retained as an implementation audit;
 their headings state what has shipped.
 
-**R1: OKF conformance - shipped (v0.2); v0.3 upstream (unscheduled).** The wiki
-is a native OKF v0.2 bundle, with generated index/log projections and
-`ai-memory okf check`. Upstream OKF v0.3 shipped on 2026-11-18 in
-`open-knowledge-format/open-knowledge-format`; updating `okf check` and
-`export-okf` for v0.3 is an unscheduled evaluation candidate below.
+**R1: OKF conformance - shipped (v0.3, backward-compatible with v0.2).** The
+wiki is a native OKF v0.3 bundle (accepting existing v0.2 bundles), with
+preserved root `index.md` metadata (`title`, `description`, `license`, `x-*`),
+`team:<id>` actor validation, bare `YYYY-MM-DD` dates, `superseded_by` and
+directory-relative path resolution with v0.2 bundle-root fallback, dynamic
+`verified.at >= generated.at` trust-tier derivation, and `export-okf`.
 
 **R2: Reproducible eval harness - shipped; full-set QA run still open.** The
 in-repo harness publishes retrieval-through-capture and component results with
@@ -1082,16 +1083,13 @@ above:
   (`3.6.0`), `intfloat/multilingual-e5-small` local embeddings plus Arabic/CJK
   FTS normalization (`3.6.0`), first-party Qoder (`3.3.0`) and Tencent WorkBuddy
   (`3.5.0`) support, managed Gemini CLI workstreams (`3.6.0`), and the `3.5.0`
-  LongMemEval-S release benchmark (`0.953` FTS / `0.940` local hit@5).
+  LongMemEval-S release benchmark (`0.953` FTS / `0.940` local hit@5), plus
+  native OKF v0.3 conformance and `export-okf` metadata preservation (`3.7`,
+  backward-compatible with OKF v0.2).
 
 **Unscheduled evaluation and borrowing candidates** from the `2026-11-30` pass
 (recorded for future evaluation only; none is a committed or scheduled plan):
 
-- **OKF v0.3 conformance** (`open-knowledge-format` v0.3): `okf_version: "0.3"`,
-  mapping supersession chains to `superseded_by`, preserving `title`,
-  `description`, and `license` in root `index.md`, directory-relative path
-  resolution with v0.2 fallback, and dynamic `verified.at >= generated.at`
-  trust-tier checks in `ai-memory okf check`.
 - **Local cross-encoder evaluation (`hindsight-ai/hs-rerank-1`):** measure the
   114M MIT-licensed 8-language agent-memory reranker in pure-Rust Candle against
   the existing R2 recall (`hit@1`, `strict recall-all@5`) and latency bar.

@@ -5301,9 +5301,11 @@ mod tests {
         assert_eq!(paths, vec!["notes/real.md"]);
     }
 
-    /// OKF requires every timestamp to carry an explicit UTC offset, while
-    /// the TTL key also accepts a bare date. The file on disk must name the
-    /// instant the TTL machinery hides the page, not the date as typed.
+    /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that
+    /// day in UTC (`00:00:00Z`), whereas ai-memory's `expires_at` TTL reads a
+    /// bare date as the END of that day (`23:59:59.999999Z`). The derived
+    /// `stale_after` on disk must name the instant the TTL machinery hides the
+    /// page, while standalone/imported bare dates stay untouched.
     #[tokio::test]
     async fn a_date_only_ttl_lands_on_disk_as_an_okf_stale_after_instant() {
         let tmp = TempDir::new().unwrap();

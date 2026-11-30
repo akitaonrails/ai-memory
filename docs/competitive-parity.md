@@ -35,7 +35,7 @@ None of the competitors below has more than one or two of these; none has all.
   embeddings (`all-MiniLM-L6-v2` default, `intfloat/multilingual-e5-small` in
   3.6), and rule-based summaries all work with no API key (invariant #13).
 - **Files are the source of truth.** A git-backed markdown wiki (native OKF
-  v0.2 today; OKF v0.3 shipped upstream on 2026-11-18), committed every
+  v0.3, backward-compatible with OKF v0.2), committed every
   consolidation pass, so you can `grep`/diff/Obsidian/rsync it. The DB is a
   rebuildable index. Git-backed markdown is now common (Letta's context
   repositories, Supermemory's memoryrepo, EverOS, `tigerless-labs/agent-memory`),
@@ -307,7 +307,7 @@ build only if scheduled and proven against a number or real demand), **DECLINE**
 | Origin provenance & poisoning gate (Caura; ClickHouse Loom; MemoryDojo) | SHIPPED (3.5 `page_sources`, 3.6 `trust_class`) | Observations carry immutable `trust_class`; `tool_result`-only sources cannot emit `_rules/`; `memory_patch_page` preserves origin |
 | Document extraction (basic-memory v0.24/v1.0.0; TencentDB v2.0.3; hosted APIs) | SHIPPED (3.2) as an optional companion | Bounded local text/Markdown, text-layer PDF, DOCX, PPTX, XLSX, VTT, or SRT extraction in `ai-memory-importer` (with OOXML fixes in 3.4.7–3.6.1). OCR, images, raw media, and connectors remain out of scope |
 | Retrieval recall through capture (several tools rank whole raw sessions) | SHIPPED (3.0) | Observation stream recovered zero-LLM FTS hit@5 from 0.662 to 0.951 (3.5.0: **0.953** FTS / **0.940** local across all 470 questions) |
-| OKF v0.3 conformance (`open-knowledge-format` v0.3, 2026-11-18) | EVALUATE (unscheduled) | Native wiki targets OKF v0.2 today. Candidate scope if scheduled: `okf_version: "0.3"`, `superseded_by` mapping, preserved root `index.md` `title`/`description`/`license`, directory-relative path resolution with v0.2 fallback, and `verified.at >= generated.at` currency checks |
+| OKF v0.3 conformance (`open-knowledge-format` v0.3, 2026-11-18) | SHIPPED (3.7) | Native wiki projections and `export-okf` emit `okf_version: "0.3"` (backward-compatible with `"0.2"` bundles), preserve root `index.md` `title`/`description`/`license`/`x-*` metadata, validate `superseded_by` and §6.2 directory-relative paths with §12.1 v0.2 fallback, accept bare `YYYY-MM-DD` dates and `team:<id>` actors, and enforce dynamic `verified.at >= generated.at` trust-tier currency |
 | Local zero-LLM cross-encoder reranker (`hindsight-ai/hs-rerank-1` MIT 114M; basic-memory; agentmemory) | MEASURE-FIRST (unscheduled) | Fits zero-LLM + pure-Rust Candle invariants. `hs-rerank-1` (MIT, 114M, 8-language, trained for agent memory) is the strongest candidate to benchmark on `hit@1` and `strict recall-all@5`, subject to p95 <= +100 ms on reference and low-end ARM hosts |
 | Zero-LLM code-link & `ungrounded` staleness in `memory_lint` + pre-PR diff check (ClickHouse Loom v1.3; mcp-memory-service v12.7; Trail-Code) | EVALUATE (unscheduled) | `source_files` (3.4) and `page_sources` (3.5) already record repo paths and source observations; flagging deleted/moved repo paths or purged-source pages in `memory_lint` and checking `git diff` paths against linked `decisions/`/`gotchas/` need no AST indexer or LLM |
 | Monotonic `trust_class` non-escalation on full-page overwrite (ClickHouse Loom v1.3 `source_class`) | EVALUATE (unscheduled) | Extend 3.6.0's `memory_patch_page` origin-inheritance rule so `memory_write_page` overwrites cannot elevate a `tool_result` page without explicit human attestation |
@@ -360,36 +360,36 @@ borrowing candidates**, not committed plans.
   and `page_sources` + `trust_class` origin provenance (3.5.0/3.6.0).
 - Opt-in per-session retrieval history in `/web` (`/retrievals`, 3.5.0) and
   `ai-memory-importer claude-mem` (3.4.0).
+- Native OKF v0.3 bundle conformance, preserved root `index.md` metadata,
+  `superseded_by` / §6.2 directory-relative path resolution with v0.2 fallback,
+  `team:<id>` actors, bare `YYYY-MM-DD` dates, and dynamic `verified.at >=
+  generated.at` trust-tier currency (`open-knowledge-format` v0.3; 3.7).
 
 **Unscheduled evaluation candidates** (gaps or small borrowings worth weighing
 if prioritized):
 
-1. **OKF v0.3 conformance** (`open-knowledge-format` v0.3, 2026-11-18):
-   `okf_version: "0.3"`, `superseded_by`, preserved root `index.md` metadata,
-   directory-relative paths with v0.2 fallback, and `verified.at >=
-   generated.at` currency checks.
-2. **Local Candle cross-encoder evaluation (`hindsight-ai/hs-rerank-1`)**
+1. **Local Candle cross-encoder evaluation (`hindsight-ai/hs-rerank-1`)**
    (Hindsight v1.2, basic-memory, agentmemory): test MIT 114M `hs-rerank-1`
    against the R2 `hit@1` / `strict recall-all@5` and ARM/desktop latency bar.
-3. **One reproducible full-set end-to-end QA receipt** plus **`strict
+2. **One reproducible full-set end-to-end QA receipt** plus **`strict
    recall-all@5` / `fractional recall@5`** in `ai-memory-eval` (agentmemory
    2026-10-28, Hindsight AMB `sdebench`).
-4. **Zero-LLM `memory_lint` staleness & pre-PR diff checks** (ClickHouse Loom
+3. **Zero-LLM `memory_lint` staleness & pre-PR diff checks** (ClickHouse Loom
    v1.3, mcp-memory-service v12.7, Trail-Code): flag deleted/moved `source_files`
    paths or purged-source (`ungrounded`) compiled pages, and optionally check
    `git diff` touched files against linked `decisions/`/`gotchas/` pages.
-5. **Monotonic `trust_class` non-escalation on full-page overwrites**
+4. **Monotonic `trust_class` non-escalation on full-page overwrites**
    (ClickHouse Loom v1.3): match `memory_patch_page`'s origin preservation on
    `memory_write_page`.
-6. **Opt-in compact MCP tool profile** (MemPalace `/mcp/light`, agentmemory
+5. **Opt-in compact MCP tool profile** (MemPalace `/mcp/light`, agentmemory
    `core`): ~7 core tools for token-sensitive HTTP/stdio MCP clients.
-7. **Same-project `similar_pages` advisory on `memory_write_page`**
+6. **Same-project `similar_pages` advisory on `memory_write_page`**
    (basic-memory v0.24/v1.0.0).
-8. **`_profile` `do_not_record` + 2-session `pending` corroboration gate**
+7. **`_profile` `do_not_record` + 2-session `pending` corroboration gate**
    (EverOS v1.7.0).
-9. **Fair per-project LLM slot scheduling with foreground priority** (Hindsight
+8. **Fair per-project LLM slot scheduling with foreground priority** (Hindsight
    v1.1/v1.3).
-10. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
+9. **Smaller UX/eval candidates** carried forward unscheduled: zero-LLM
     git-history bootstrap on first run (Hindsight), terminal-visible brief
     receipt / token-cost audit (Cognee `1.8`, Letta Code), one-way import from
     `~/.claude/.../memory/`, read-only MCP connection mode (OpenViking, Zep),
@@ -408,8 +408,8 @@ cross-fleet trust tiers (Caura) remain deliberate scope boundaries.
 
 ## Bottom line
 
-- **The moat is real and verified:** zero-LLM default, files-as-truth (OKF v0.2
-  today), one binary, 20+-harness capture with origin `trust_class` tracking,
+- **The moat is real and verified:** zero-LLM default, files-as-truth (OKF v0.3,
+  backward-compatible with v0.2), one binary, 20+-harness capture with origin `trust_class` tracking,
   claim-once handoffs + messaging, and multi-user shared-within-project. On
   operability, data ownership, and cross-agent/team continuity, ai-memory stays
   ahead of the overlapping tools reviewed here. Competitors lead on official

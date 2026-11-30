@@ -31,8 +31,8 @@ What still sets ai-memory apart:
   opt-in for richer consolidation; nothing requires one.
 - **Git-versioned markdown is the source of truth, not a mirror.** The wiki
   is plain markdown + YAML frontmatter, a native
-  [Open Knowledge Format](okf.md) (OKF v0.2) bundle today (OKF v0.3 shipped
-  upstream on 2026-11-18). You can `grep` it, open it in Obsidian, edit it by
+  [Open Knowledge Format](okf.md) (OKF v0.3, backward-compatible with OKF v0.2)
+  bundle. You can `grep` it, open it in Obsidian, edit it by
   hand, or `rsync` it. The SQLite index is derived and rebuildable.
 - **Claim-once handoffs and typed cross-project messaging.** Quit one agent,
   open another in the same repo, and you get a handoff that is owned and
@@ -91,7 +91,7 @@ setup.
 | Paper-backed pages | **Hindsight** (Vectorize) | "Mental models" (`Pages`) an agent boots from; belief-strength consolidation; open-weight `hs-rerank-1` (MIT, 114M default reranker) and `hs-decide-1-flash`; hooks for 22 coding agents (`v0.9.0`), OKF `Observation Tree` projection, and default-on multimodal Knowledge Banks | Postgres/Oracle 23ai primary in OSS (proprietary Rust Memlake in Cloud); needs an LLM (local via Ollama/llama.cpp, subscription, or Hindsight Inference); `Pages` and the OKF tree are generated projections of the database rather than git-versioned truth. ai-memory ships belief-strength `confidence` + an opt-in LLM "dream" rewrite over a zero-LLM file-first core |
 | Fact-row store with hook capture | doobidoo/mcp-memory-service | SQLite(+vec), local ONNX embeddings/rerank/NLI, hook capture + tag-polled inbox, `as_of` temporal queries, `ungrounded` source-deletion flags, one-way vault export, published numbers | Stores fact rows where ai-memory stores git-versioned wiki **pages**, and retrofitted per-store scoping over shared tables (6 GHSAs closed in v12.3–v13.0) where ai-memory keys every row by `(workspace_id, project_id, path)` |
 | Platform-native | Claude Code auto-memory, Codex CLI & Gemini CLI local memory | Zero setup, built into the host CLI | Machine-local, **no sync**, single-agent silos (Cursor removed its automated Memories beta in v2.1.x in favor of explicit rules and `AGENTS.md`), no cross-harness tool-lifecycle store, no team sharing |
-| **File-first wiki (ai-memory)** | ai-memory, basic-memory, OKF | Human-editable markdown truth + derived index; cross-agent; zero-LLM default; `basic-memory` v1.0.0 GA unifies 12 `bm_*` tools with mandatory `project`, conditional writes, `as_of`, and OKF v0.2 | No local zero-LLM cross-encoder reranker yet (`decisions-choice` requires an OpenAI key); OKF v0.2 today while OKF v0.3 shipped upstream on 2026-11-18; LLM-optional means no VLM fact-extraction sophistication |
+| **File-first wiki (ai-memory)** | ai-memory, basic-memory, OKF | Human-editable markdown truth + derived index; cross-agent; zero-LLM default; ai-memory emits OKF v0.3 (backward-compatible with v0.2); `basic-memory` v1.0.0 GA unifies 12 `bm_*` tools with mandatory `project`, conditional writes, `as_of`, and OKF v0.2 | No local zero-LLM cross-encoder reranker yet (`decisions-choice` requires an OpenAI key); LLM-optional means no VLM fact-extraction sophistication |
 | File-first wiki (LLM-leaning) | **memU**, **EverOS**, **tigerless-labs/agent-memory** | Markdown source of truth + derived SQLite(+LanceDB/FastEmbed) indexes; offline consolidation and skill distillation; EverOS v1.8.0 ships 1-bit `IVF_RQ` vectors, `everos-mcp` v0.2.0, and throughput/QA benchmarks | LLM-required for capture/distillation (`tigerless-labs/agent-memory` spawns host `claude -p`/`codex`/`muse`/`hermes` CLIs instead of an API key); Python stacks vs one zero-LLM binary; memU has no MCP server and deleted `memu-agent` on `main` |
 | Self-hosted coding-agent store | **Engram** | Single Go binary, SQLite+FTS5, lifecycle hooks across Claude Code/Codex/OpenCode/Pi (session binding, prompt capture, subagent handbacks, compaction), `org` scope, `mem_session_summary` handoffs, prompt-excluded git chunk sync, optional self-hosted Postgres `engram cloud serve` | Durable `mem_*` observations remain agent-curated (no raw built-in tool-call capture), and SQLite + compressed sync chunks are the truth rather than a hand-editable git-markdown wiki with typed claim-once handoff batons and cross-project messaging |
 | Code-linked shared memory | **ClickHouse Loom**, **Trail-Code** | `ClickHouse/loom` v1.3.0 (Apache-2.0 OSS) links memories to symbol token hashes (`fresh`/`moved`/`changed`/`missing`), enforces monotonic `source_class` provenance, and exports OKF v0.2 bundles; `Trail-Code` (`0.30.5`, MIT) pairs a 28-language tree-sitter code map with git-committed `.trail/learnings/*.md` notes | Loom requires Docker + ClickHouse Keeper leases (or synchronous HA Postgres in front of ClickHouse) and an LLM key for session extraction; Trail-Code never captures sessions automatically at runtime and has no FTS/vector search over learnings or handoff batons; ai-memory stays a single SQLite + git-markdown binary with client-checked `source_files` references |
@@ -163,7 +163,8 @@ design choices independently:
   v0.3 on 2026-11-18), markdown + YAML frontmatter with one concept per file
   and no runtime, has become the interop layer for agent memory: `basic-memory`,
   Hindsight, and `ClickHouse/loom` all shipped OKF v0.2 export or validation in
-  late 2026. ai-memory's wiki is a native OKF v0.2 bundle today.
+  late 2026. ai-memory's wiki is a native OKF v0.3 bundle (backward-compatible
+  with OKF v0.2).
 - **Letta moved its memory into git-backed markdown.** Since February 2026
   ("context repositories") every Letta agent's memory is a git repository of
   markdown files with YAML frontmatter and a `MEMORY.md` index, with no vector
@@ -339,7 +340,9 @@ ships something ai-memory does not, it is named.
   the same "remember my project" convenience, synced across machines and agents,
   searchable, usable by a team, and capturing tool lifecycle, where native
   harness memories remain machine-local single-agent silos.
-- **From basic-memory (`v1.0.0` GA):** both use file-first Markdown + OKF v0.2,
+- **From basic-memory (`v1.0.0` GA):** both use file-first Markdown + OKF
+  (ai-memory targets OKF v0.3 with v0.2 compatibility; basic-memory ships OKF
+  v0.2),
   conditional writes, `as_of` temporal reads, structured filters, and 1:1 CLI
   tool invocation (`bm tool` / `ai-memory call`). You gain automatic 20+-harness
   lifecycle-hook capture and managed workstreams (no manual `bm_write`

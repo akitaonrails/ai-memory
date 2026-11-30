@@ -25,6 +25,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Upgraded native Open Knowledge Format (OKF) bundle conformance, validation,
+  and `export-okf` projections to OKF v0.3
+  (`open-knowledge-format/open-knowledge-format`) while keeping existing OKF
+  v0.2 bundles valid without a forced rewrite. Root `index.md` generation and
+  export now stamp `okf_version: "0.3"` and preserve existing `title`,
+  `description`, `license`, and `x-*` metadata (§8.1); concept validation and
+  helpers add `team:<id>` actor support (§7), dynamic `OkfTrustTier` currency
+  requiring `verified.at >= generated.at` with `human:<id>` as the sole
+  `human-reviewed` actor (§5.3), bare `YYYY-MM-DD` date validity (`00:00:00Z`
+  UTC start of day, §5), `superseded_by` lifecycle validation (§5.4), and §6.2
+  directory-relative path resolution with §12.1 v0.2 bundle-root fallback.
+
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
   preview and repair ended sessions missing a summary, so observation
   retention can prune their old capture after the rule-based page is saved.
