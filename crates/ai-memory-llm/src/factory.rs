@@ -182,8 +182,9 @@ pub enum EmbedderChoice {
     /// OpenAI-compatible embeddings endpoint (Ollama / LM Studio /
     /// vLLM). Keyless-capable; base URL, model, and dim are required.
     OpenAiCompat,
-    /// In-process pure-Rust embeddings (`all-MiniLM-L6-v2` by default, or
-    /// `intfloat/multilingual-e5-small`; both 384-dim) — no API key, no
+    /// In-process pure-Rust embeddings (`all-MiniLM-L6-v2` by default,
+    /// `intfloat/multilingual-e5-small`, or `BAAI/bge-small-en-v1.5`; all
+    /// 384-dim) — no API key, no
     /// server. Requires the model files under `<data_dir>/models/` (fetched
     /// at serve startup or dropped in manually; docs/local-embeddings.md).
     #[cfg(feature = "local-embeddings")]
@@ -973,6 +974,10 @@ mod tests {
         );
         assert_eq!(
             try_default_embedding_dim(EmbedderChoice::Local, "multilingual-e5-small"),
+            Some(384)
+        );
+        assert_eq!(
+            try_default_embedding_dim(EmbedderChoice::Local, "bge-small-en-v1.5"),
             Some(384)
         );
         assert_eq!(

@@ -147,9 +147,10 @@ pub use health::{
 };
 #[cfg(feature = "local-embeddings")]
 pub use local::{
-    DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS, LocalEmbedder, LocalModelSpec,
-    MULTILINGUAL_E5_SMALL_MODEL, fetch_model, fetch_model_for, model_dir, model_dir_for,
-    model_present, model_present_for, resolve_local_model,
+    BGE_SMALL_EN_V15_MODEL, DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS,
+    LocalEmbedder, LocalModelSpec, MULTILINGUAL_E5_SMALL_MODEL, Pooling, fetch_model,
+    fetch_model_for, model_dir, model_dir_for, model_present, model_present_for,
+    resolve_local_model,
 };
 pub use oidc::{
     DeviceAuthorizationResponse, OIDC_DEFAULT_SCOPE, OidcDiscovery, OidcExtras, OidcToken,
