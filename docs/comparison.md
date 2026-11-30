@@ -267,8 +267,11 @@ ships something ai-memory does not, it is named.
   markdown pages as the source of truth (vs ChromaDB + `hallways.sqlite3` +
   `drawer_revisions.jsonl`), compiled native hooks without Python `cwd` hazards,
   claim-once handoffs, typed cross-project messaging, and the auth ladder. You
-  give up its temporal graph and Antigravity Aux Pane explorer (`develop` also
-  adds a 3-tool `/mcp/light` endpoint). Its 96.6% / 98.4% R@5 and our hit@5 are
+  give up its temporal graph and Antigravity Aux Pane explorer (`develop` adds a
+  3-tool `/mcp/light` endpoint; `ai-memory` offers an opt-in 8-tool
+  `/mcp?profile=core`, `mcp-bridge --profile core`, and
+  `install-mcp --tool-profile core` profile with runtime `tools/call` refusal of
+  non-core tools). Its 96.6% / 98.4% R@5 and our hit@5 are
   both retrieval-only, from different harnesses, so neither number ranks the
   tools.
 - **From agentmemory:** you keep automatic hook capture for coding agents,

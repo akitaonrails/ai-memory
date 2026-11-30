@@ -1619,7 +1619,11 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             config.retrieval.history_retention_per_session,
         )
         .with_strip_root_combinators(config.strip_root_combinators)
-        .with_gemini_safe_schemas(config.gemini_safe_schemas);
+        .with_gemini_safe_schemas(config.gemini_safe_schemas)
+        .with_tool_profile(
+            args.mcp_tool_profile
+                .map_or(ai_memory_mcp::McpToolProfile::Full, Into::into),
+        );
     if let Some(e) = embedder.clone() {
         server = server.with_embedder(e);
     }

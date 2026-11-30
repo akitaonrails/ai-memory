@@ -55,6 +55,7 @@ mod session_management;
 mod similar_existing_pages;
 mod slot_identity;
 mod stress_autoscope;
+mod tool_profile;
 mod trust_class;
 
 #[cfg(feature = "management-ui")]

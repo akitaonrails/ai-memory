@@ -774,6 +774,11 @@ pub struct AiMemoryServer {
     /// raise it further, never lower it. Runtime validation is unchanged in
     /// every dialect.
     schema_dialect: SchemaDialect,
+    /// Operator-configured floor for the exposed MCP tool surface (`full` by
+    /// default, `core` for the compact 8-tool daily coding surface). Per-request
+    /// `?profile=` markers combine with [`Ord::max`], so a request can narrow
+    /// `full` to `core`, never widen a `core` server floor back to `full`.
+    tool_profile: McpToolProfile,
     /// Cooldown clock for the M8 access-bump reinforcement: the last
     /// instant each page's access counter was bumped. A page returned by
     /// many searches in quick succession is bumped at most once per
@@ -2533,6 +2538,7 @@ impl AiMemoryServer {
             auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: default_auto_improve_review_config(),
             schema_dialect: SchemaDialect::default(),
+            tool_profile: McpToolProfile::default(),
             access_bump_seen: Arc::new(Mutex::new(HashMap::new())),
             pending_query_signals: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxy_identity: false,
@@ -2694,6 +2700,17 @@ impl AiMemoryServer {
     #[must_use]
     pub fn with_gemini_safe_schemas(mut self, enabled: bool) -> Self {
         self.raise_schema_dialect(enabled, SchemaDialect::GeminiSafe);
+        self
+    }
+
+    /// Set the operator-configured floor for the exposed MCP tool surface.
+    ///
+    /// Per-request `?profile=` markers combine via [`Ord::max`], so a request
+    /// may narrow `Full` to `Core`, while `?profile=full` cannot widen a server
+    /// configured with [`McpToolProfile::Core`].
+    #[must_use]
+    pub fn with_tool_profile(mut self, profile: McpToolProfile) -> Self {
+        self.tool_profile = profile;
         self
     }
 
@@ -9120,6 +9137,17 @@ impl ServerHandler for AiMemoryServer {
         request: rmcp::model::CallToolRequestParams,
         mut context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let profile = self.effective_tool_profile(&context)?;
+        if !profile.allows_tool(request.name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "tool '{}' is not enabled in MCP tool profile '{}'",
+                    request.name,
+                    profile.as_str()
+                ),
+                None,
+            ));
+        }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
         let request = self.fill_launch_scope_on_pointer_miss(request, &context);
@@ -9135,7 +9163,11 @@ impl ServerHandler for AiMemoryServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self.tool_router.list_all();
+        let profile = self.effective_tool_profile(&context)?;
+        let mut tools = self.tool_router.list_all();
+        if profile != McpToolProfile::Full {
+            tools.retain(|tool| profile.allows_tool(tool.name.as_ref()));
+        }
         // rmcp injects `http::request::Parts` into request extensions in
         // both stateless and stateful modes, so the flavor marker is
         // available even without peer clientInfo.
@@ -9162,7 +9194,112 @@ impl ServerHandler for AiMemoryServer {
     }
 }
 
+/// Compact 8-tool daily agent surface enabled by [`McpToolProfile::Core`].
+pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
+    "memory_query",
+    "memory_read_page",
+    "memory_recent",
+    "memory_write_page",
+    "memory_patch_page",
+    "memory_handoff_list",
+    "memory_handoff_accept",
+    "memory_feedback",
+];
+
+/// Exposed MCP tool surface profile.
+///
+/// Ordered by restrictiveness (`Full < Core`) so [`Ord::max`] combines an
+/// operator-configured floor with a per-request `?profile=` marker without ever
+/// widening the floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum McpToolProfile {
+    /// Default 27-tool surface.
+    #[default]
+    Full,
+    /// Compact 8-tool daily agent surface (~70%+ lower tool-schema context).
+    Core,
+}
+
+impl McpToolProfile {
+    /// Canonical query/CLI marker string (`"full"` or `"core"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Core => "core",
+        }
+    }
+
+    /// Parse a canonical MCP tool profile marker (`"full"` or `"core"`).
+    #[must_use]
+    pub fn parse_marker(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "core" => Some(Self::Core),
+            _ => None,
+        }
+    }
+
+    /// Return whether `tool_name` may be listed or invoked under this profile.
+    #[must_use]
+    pub fn allows_tool(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => CORE_MCP_TOOL_NAMES.contains(&tool_name),
+        }
+    }
+}
+
+/// Parse an optional MCP HTTP query string's `profile=` parameters.
+///
+/// Unrelated query pairs (`?flavor=moonshot`, `?client=kiro`) are ignored and
+/// return `Ok(None)`. Multiple `profile=` pairs combine via [`Ord::max`] so
+/// [`McpToolProfile::Core`] wins over [`McpToolProfile::Full`].
+///
+/// # Errors
+/// Fails closed with `invalid_params` (`-32602`) on any unknown, blank, or
+/// bare `profile` query parameter so a typo never falls back to [`McpToolProfile::Full`].
+pub fn parse_request_tool_profile(query: Option<&str>) -> Result<Option<McpToolProfile>, McpError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut resolved: Option<McpToolProfile> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if pair == "profile" {
+            return Err(McpError::invalid_params(
+                "unknown MCP tool profile '': expected 'full' or 'core'",
+                None,
+            ));
+        }
+        if let Some(("profile", val)) = pair.split_once('=') {
+            let Some(profile) = McpToolProfile::parse_marker(val) else {
+                return Err(McpError::invalid_params(
+                    format!("unknown MCP tool profile '{val}': expected 'full' or 'core'"),
+                    None,
+                ));
+            };
+            resolved = Some(resolved.map_or(profile, |prev| prev.max(profile)));
+        }
+    }
+    Ok(resolved)
+}
+
 impl AiMemoryServer {
+    fn effective_tool_profile(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<McpToolProfile, McpError> {
+        let query = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.uri.query());
+        Ok(self
+            .tool_profile
+            .max(parse_request_tool_profile(query)?.unwrap_or_default()))
+    }
     /// Fill a session-aware bridge's launch-directory scope into an unscoped
     /// call when the caller's own keyed active-project pointer does not
     /// resolve (#2005; see [`crate::launch_scope`]). A pointer the hooks
@@ -18442,6 +18579,102 @@ mod tests {
                 schema.shift_remove("$defs");
             }
             assert_safe(&tool.name, "", &schema);
+        }
+    }
+
+    #[tokio::test]
+    async fn core_mcp_tool_names_all_exist_in_registered_27_tools() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let registered: HashSet<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        assert_eq!(
+            registered.len(),
+            27,
+            "default tool router must keep all 27 tools"
+        );
+        let mut unique_core = HashSet::new();
+        for name in CORE_MCP_TOOL_NAMES {
+            assert!(
+                unique_core.insert(name),
+                "duplicate entry in CORE_MCP_TOOL_NAMES: {name}"
+            );
+            assert!(
+                registered.contains(name),
+                "CORE_MCP_TOOL_NAMES entry '{name}' is missing from registered tools: {registered:?}"
+            );
+            assert!(McpToolProfile::Core.allows_tool(name));
+            assert!(McpToolProfile::Full.allows_tool(name));
+        }
+        assert_eq!(unique_core.len(), 8);
+        assert!(!McpToolProfile::Core.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full < McpToolProfile::Core);
+        assert_eq!(
+            McpToolProfile::Full.max(McpToolProfile::Core),
+            McpToolProfile::Core
+        );
+        assert_eq!(
+            McpToolProfile::Core.max(McpToolProfile::Full),
+            McpToolProfile::Core
+        );
+    }
+
+    #[test]
+    fn parse_request_tool_profile_parses_known_markers_and_fails_closed_on_unknown() {
+        assert_eq!(parse_request_tool_profile(None).unwrap(), None);
+        assert_eq!(parse_request_tool_profile(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=gemini")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("note=profile=unknown&client=kiro")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full")).unwrap(),
+            Some(McpToolProfile::Full)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=moonshot&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core&profile=full")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+
+        for invalid in [
+            "profile=unknown",
+            "profile=light",
+            "profile=",
+            "profile",
+            "flavor=gemini&profile=bogus",
+            "profile=core&profile=unknown",
+        ] {
+            let err = parse_request_tool_profile(Some(invalid)).unwrap_err();
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "invalid query `{invalid}` must fail closed with INVALID_PARAMS: {err:?}"
+            );
+            assert!(
+                err.message.contains("unknown MCP tool profile"),
+                "unexpected error message for `{invalid}`: {}",
+                err.message
+            );
         }
     }
 

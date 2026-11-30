@@ -25,6 +25,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added an opt-in compact `core` MCP tool profile (`/mcp?profile=core`,
+  `ai-memory mcp-bridge --profile core`, `ai-memory install-mcp --tool-profile core`,
+  and `ai-memory serve --mcp-tool-profile core`) while keeping default `/mcp`
+  at all 27 tools. `McpToolProfile::Core` advertises only the 8 daily coding
+  tools (`memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+  `memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
+  `memory_feedback`), composes with `?flavor=` schema dialects, refuses
+  `tools/call` requests for non-core tools at both `AiMemoryServer` and
+  `SessionAwareBridge` with JSON-RPC `-32602`, fails closed on unknown or blank
+  `?profile=` values, prevents `?profile=full` from widening a server-configured
+  `core` floor, and cleans up every `?profile=` and `?flavor=` URL permutation
+  in `ai-memory uninstall`.
+
 - Added optional `similar_existing_pages` overlap hints on `memory_write_page`
   creation (and `WritePageResult.similarExistingPages` in `ai-memory-ts`). When
   a call creates a brand-new durable project page and live, unexpired pages in

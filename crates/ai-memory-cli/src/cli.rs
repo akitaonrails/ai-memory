@@ -3016,6 +3016,41 @@ impl SchemaFlavor {
     }
 }
 
+/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 8 daily tools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ToolProfileArg {
+    /// Default 27-tool MCP surface.
+    Full,
+    /// Compact 8-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`).
+    Core,
+}
+
+impl ToolProfileArg {
+    /// Query-parameter marker written into installed MCP URLs, or `None` for the default `full` surface.
+    #[must_use]
+    pub const fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            Self::Core => Some("core"),
+        }
+    }
+
+    /// Convert to the runtime [`ai_memory_mcp::McpToolProfile`].
+    #[must_use]
+    pub const fn into_mcp(self) -> ai_memory_mcp::McpToolProfile {
+        match self {
+            Self::Full => ai_memory_mcp::McpToolProfile::Full,
+            Self::Core => ai_memory_mcp::McpToolProfile::Core,
+        }
+    }
+}
+
+impl From<ToolProfileArg> for ai_memory_mcp::McpToolProfile {
+    fn from(value: ToolProfileArg) -> Self {
+        value.into_mcp()
+    }
+}
+
 /// MCP client to render configuration for. Includes both the
 /// hook-capable agents (Claude Code / Codex / OpenCode — same MCP
 /// surface, also covered by `install-hooks`) and the MCP-only
@@ -3772,6 +3807,9 @@ pub struct InstallMcpArgs {
     /// wants `gemini`. Kimi Code and Kiro already get theirs; this overrides.
     #[arg(long, value_enum)]
     pub flavor: Option<SchemaFlavor>,
+    /// Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
+    #[arg(long = "tool-profile", value_enum)]
+    pub tool_profile: Option<ToolProfileArg>,
     /// Reference the token by the `AI_MEMORY_AUTH_TOKEN` variable name
     /// instead of embedding it (Codex `bearer_token_env_var`, Prime Agent
     /// `bearerTokenEnvVar`). Set by the installer, never a flag: it is how an
@@ -3822,6 +3860,9 @@ pub struct McpBridgeArgs {
     /// is explicit.
     #[arg(long, value_enum)]
     pub channel: Option<BridgeChannel>,
+    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools).
+    #[arg(long = "profile", alias = "tool-profile", value_enum)]
+    pub profile: Option<ToolProfileArg>,
 }
 
 /// A push channel the bridge may declare and emit (#1942).
@@ -3971,6 +4012,9 @@ pub struct ServeArgs {
     /// credentials + wildcard). Empty = same-origin only.
     #[arg(long = "cors-allow-origin")]
     pub cors_allow_origin: Vec<String>,
+    /// Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
+    #[arg(long = "mcp-tool-profile", value_enum)]
+    pub mcp_tool_profile: Option<ToolProfileArg>,
 }
 
 /// Arguments for `write-page`.
@@ -6338,5 +6382,55 @@ mod tests {
             .is_err(),
             "--from and --page-id must not both be accepted"
         );
+    }
+
+    #[test]
+    fn mcp_tool_profile_flags_parse_and_reject_unknown_values() {
+        let cli = Cli::try_parse_from(["ai-memory", "install-mcp", "--tool-profile", "core"])
+            .expect("install-mcp --tool-profile core");
+        let Command::InstallMcp(install_args) = cli.command else {
+            panic!("expected install-mcp");
+        };
+        assert_eq!(install_args.tool_profile, Some(ToolProfileArg::Core));
+        assert_eq!(install_args.tool_profile.unwrap().marker(), Some("core"));
+        assert_eq!(
+            ai_memory_mcp::McpToolProfile::from(install_args.tool_profile.unwrap()),
+            ai_memory_mcp::McpToolProfile::Core
+        );
+
+        let cli_full = Cli::try_parse_from(["ai-memory", "install-mcp", "--tool-profile", "full"])
+            .expect("install-mcp --tool-profile full");
+        let Command::InstallMcp(full_args) = cli_full.command else {
+            panic!("expected install-mcp");
+        };
+        assert_eq!(full_args.tool_profile, Some(ToolProfileArg::Full));
+        assert_eq!(full_args.tool_profile.unwrap().marker(), None);
+
+        for flag in ["--profile", "--tool-profile"] {
+            let cli_bridge = Cli::try_parse_from(["ai-memory", "mcp-bridge", flag, "core"])
+                .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let Command::McpBridge(bridge_args) = cli_bridge.command else {
+                panic!("expected mcp-bridge");
+            };
+            assert_eq!(bridge_args.profile, Some(ToolProfileArg::Core));
+        }
+
+        let cli_serve = Cli::try_parse_from(["ai-memory", "serve", "--mcp-tool-profile", "core"])
+            .expect("serve --mcp-tool-profile core");
+        let Command::Serve(serve_args) = cli_serve.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve_args.mcp_tool_profile, Some(ToolProfileArg::Core));
+
+        for invalid in [
+            vec!["ai-memory", "install-mcp", "--tool-profile", "light"],
+            vec!["ai-memory", "mcp-bridge", "--profile", "unknown"],
+            vec!["ai-memory", "serve", "--mcp-tool-profile", "bogus"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&invalid).is_err(),
+                "{invalid:?} must be rejected by clap"
+            );
+        }
     }
 }

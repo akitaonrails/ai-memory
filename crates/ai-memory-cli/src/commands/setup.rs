@@ -1171,6 +1171,7 @@ fn wire_mcp_and_hooks(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,

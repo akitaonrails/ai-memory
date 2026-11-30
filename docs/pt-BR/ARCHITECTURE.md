@@ -837,7 +837,15 @@ somente MCP; variantes de `response_format` ampliariam cada esquema de leitura e
 removeriam identificadores necessários por chamadas de acompanhamento; e uniões de escopo no período
 de compatibilidade anunciariam formatos antigos e novos ao mesmo tempo. Dividir o código-fonte
 do servidor é uma decisão interna de manutenibilidade, não um recurso de custo de tokens, e
-não precisa pegar carona na alteração do protocolo público.
+não precisa pegar carona na alteração do protocolo público. Clientes que carregam todos os
+esquemas de ferramentas antecipadamente podem optar pelo perfil MCP `core` de 8 ferramentas via
+`/mcp?profile=core`, `ai-memory mcp-bridge --profile core`,
+`ai-memory install-mcp --tool-profile core` ou pelo piso global do servidor
+`ai-memory serve --mcp-tool-profile core`, que filtra `tools/list` para
+`CORE_MCP_TOOL_NAMES` (`memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`) e recusa chamadas `tools/call` fora
+do perfil e valores desconhecidos em `?profile=` com `-32602`.
 
 | Ferramenta | Dica | Propósito |
 |---|---|---|

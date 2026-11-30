@@ -864,7 +864,15 @@ clients; `response_format` variants would enlarge each read schema while
 removing identifiers needed by follow-up calls; and compatibility-period scope
 unions would advertise both old and new shapes at once. Splitting the server
 source is an internal maintainability decision, not a token-cost feature, and
-does not need to ride on the public protocol change.
+does not need to ride on the public protocol change. Clients that load every
+tool schema eagerly can instead opt into the 8-tool `core` MCP profile via
+`/mcp?profile=core`, `ai-memory mcp-bridge --profile core`,
+`ai-memory install-mcp --tool-profile core`, or the server-wide floor
+`ai-memory serve --mcp-tool-profile core`, which filters `tools/list` to
+`CORE_MCP_TOOL_NAMES` (`memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`) and refuses non-core `tools/call`
+requests and unknown `?profile=` values with `-32602`.
 
 | Tool | Hint | Purpose |
 |---|---|---|

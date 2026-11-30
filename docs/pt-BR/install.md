@@ -2460,6 +2460,17 @@ uniões para `"type": "integer"` mais `nullable: true` para todos os clientes, o
 de qualquer forma. O Gemini CLI e o Antigravity CLI normalizam esquemas no lado do cliente e
 não necessitam de nenhum dos dois.
 
+**Em limites rígidos de contexto, selecione o perfil compacto `core` de 8 ferramentas MCP.**
+O `/mcp` padrão expõe todas as 27 ferramentas. Passe `--tool-profile core` em
+`ai-memory install-mcp` (que anexa `?profile=core` às URLs HTTP, combina com
+`?flavor=` e passa `--profile core` nas entradas `mcp-bridge`), execute
+`ai-memory mcp-bridge --profile core` ou fixe o piso global do servidor com
+`ai-memory serve --mcp-tool-profile core`. O perfil `core` lista e permite
+somente `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept` e
+`memory_feedback`; chamar qualquer outra ferramenta ou passar um valor
+desconhecido em `?profile=` falha de forma fechada com JSON-RPC `-32602`.
+
 ### Oh My Pi / OMP
 
 ```bash
