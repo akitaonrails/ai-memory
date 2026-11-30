@@ -25,6 +25,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added optional `similar_existing_pages` overlap hints on `memory_write_page`
+  creation (and `WritePageResult.similarExistingPages` in `ai-memory-ts`). When
+  a call creates a brand-new durable project page and live, unexpired pages in
+  the same `(workspace_id, project_id)` lexically overlap its title, entities,
+  file stem, or opening prose, the response includes up to three
+  `{page_id, path, title, rank}` hints weighted by title and path BM25 so agents
+  can merge or call `memory_patch_page` instead of proliferating duplicates.
+  Overwrites, `expected_page_id` updates, `sessions/*`, `profile/*`, internal
+  namespaces (`_lint/*`, `_pending/*`, `_slots/*`, `_prompts/*`), and
+  `memory_restore_page` omit the field.
+
 - Added zero-LLM `ungrounded` and `code_stale` findings to `memory_lint` /
   `ai-memory lint`, `GET /api/v1/source-files`, and `ai-memory check-diff`.
   `memory_lint` flags compiled knowledge pages whose `page_sources` observations

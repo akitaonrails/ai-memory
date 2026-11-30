@@ -74,7 +74,10 @@ JSON
 
 Verifique `error` e `result.isError` do JSON-RPC mesmo no HTTP 200. Os payloads das ferramentas são
 codificados em JSON dentro de `result.content[].text`. Uma escrita de página retorna `page_id` e
-`path`; uma consulta retorna `hits`.
+`path` (além de um array opcional `similar_existing_pages` com até três correspondências
+`{page_id, path, title, rank}` no mesmo projeto ao criar uma nova página durável que se sobrepõe
+a páginas existentes, para que os chamadores possam mesclar ou usar `memory_patch_page` em vez de
+proliferar quase-duplicatas); uma consulta retorna `hits`.
 
 As ferramentas do próprio ai-memory relatam falhas como um `error` JSON-RPC com código e
 mensagem, por exemplo `-32602` para parâmetros inválidos ou `-32603` quando um

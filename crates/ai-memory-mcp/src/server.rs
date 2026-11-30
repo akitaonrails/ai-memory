@@ -5899,6 +5899,7 @@ impl AiMemoryServer {
                 None,
             ));
         }
+        let is_direct_write = resolved.is_none();
         let resolved_scope = match resolved {
             Some(resolved) => resolved,
             None => match args.scope.as_deref().map(str::trim) {
@@ -6112,6 +6113,24 @@ impl AiMemoryServer {
             None
         };
 
+        let viewer = Self::viewer_from_parts(Some(&parts));
+        let eligible_for_similar_hint = is_direct_write
+            && !profile_scope
+            && !session_page
+            && !is_ephemeral_or_internal_hint_path(&path)
+            && match precondition {
+                Some(ai_memory_store::PagePrecondition::Absent) => true,
+                Some(ai_memory_store::PagePrecondition::Latest(_)) => false,
+                None => matches!(
+                    self.reader
+                        .latest_page_id_by_ids(ws, proj, path.to_string())
+                        .await,
+                    Ok(None)
+                ),
+            };
+        let similarity_seed = eligible_for_similar_hint
+            .then(|| similarity_seed_for_new_page(title.as_deref(), &frontmatter, &body, &path));
+
         let request = WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -6188,6 +6207,36 @@ impl AiMemoryServer {
         }
         if let Some(warning) = digest_warning {
             result["digest_warning"] = serde_json::Value::String(warning);
+        }
+        if let Some(seed) = similarity_seed {
+            let similar = self
+                .reader
+                .similar_existing_pages(
+                    ws,
+                    proj,
+                    page_id,
+                    path.as_str(),
+                    &seed,
+                    viewer,
+                    SIMILAR_EXISTING_PAGES_LIMIT,
+                )
+                .await
+                .unwrap_or_default();
+            if !similar.is_empty() {
+                result["similar_existing_pages"] = serde_json::Value::Array(
+                    similar
+                        .into_iter()
+                        .map(|h| {
+                            serde_json::json!({
+                                "page_id": h.page_id.to_string(),
+                                "path": h.path,
+                                "title": h.title,
+                                "rank": h.rank,
+                            })
+                        })
+                        .collect(),
+                );
+            }
         }
         ok_json(&result)
     }
@@ -9923,6 +9972,146 @@ fn profile_page_path(path: PagePath) -> Result<PagePath, McpError> {
         path.as_str()
     ))
     .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))
+}
+
+const SIMILAR_EXISTING_PAGES_LIMIT: usize = 3;
+
+fn is_ephemeral_or_internal_hint_path(path: &PagePath) -> bool {
+    let s = path.as_str();
+    s.starts_with("sessions/")
+        || s.starts_with("_lint/")
+        || s.starts_with("_pending/")
+        || s.starts_with("_slots/")
+        || s.starts_with("_prompts/")
+        || s.starts_with("profile/")
+}
+
+fn step_markdown_fence(
+    current: Option<(char, usize)>,
+    line: &str,
+) -> (Option<(char, usize)>, bool) {
+    let in_fence = current.is_some();
+    let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return (current, in_fence);
+    }
+    let trimmed = &line[leading_spaces..];
+    let Some(glyph @ ('`' | '~')) = trimmed.chars().next() else {
+        return (current, in_fence);
+    };
+    let count = trimmed.chars().take_while(|&c| c == glyph).count();
+    if count < 3 {
+        return (current, in_fence);
+    }
+    let info = &trimmed[count..];
+    match current {
+        None if glyph == '`' && info.contains('`') => (None, false),
+        None => (Some((glyph, count)), true),
+        Some((open_glyph, open_len))
+            if open_glyph == glyph && count >= open_len && info.trim().is_empty() =>
+        {
+            (None, true)
+        }
+        Some(open) => (Some(open), true),
+    }
+}
+
+/// Build a lexical similarity seed for a newly created page without falling
+/// back to directory prefixes (so `notes/webhook-retry.md` seeds
+/// `"webhook retry"`, never `"notes"`).
+fn similarity_seed_for_new_page(
+    explicit_title: Option<&str>,
+    frontmatter: &serde_json::Value,
+    body: &str,
+    path: &PagePath,
+) -> String {
+    let mut fence = None;
+    let mut first_h1: Option<&str> = None;
+    let mut first_prose: Option<&str> = None;
+    for line in body.lines() {
+        let (next, in_code) = step_markdown_fence(fence, line);
+        fence = next;
+        if in_code {
+            continue;
+        }
+        if first_h1.is_none()
+            && let Some(rest) = line.strip_prefix("# ")
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                first_h1 = Some(trimmed);
+                continue;
+            }
+        }
+        if first_prose.is_none() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with("---")
+                && !trimmed.starts_with("***")
+                && !trimmed.starts_with("___")
+            {
+                first_prose = Some(trimmed);
+            }
+        }
+        if first_h1.is_some() && first_prose.is_some() {
+            break;
+        }
+    }
+
+    let primary = explicit_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            frontmatter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| first_h1.map(str::to_owned))
+        .unwrap_or_else(|| {
+            let stem = path
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or(path.as_str())
+                .trim_end_matches(".md");
+            stem.chars()
+                .map(|c| if matches!(c, '-' | '_') { ' ' } else { c })
+                .collect::<String>()
+        });
+
+    let primary_word_count = primary.split_whitespace().count();
+    let mut parts: Vec<String> = Vec::new();
+    if !primary.trim().is_empty() {
+        parts.push(primary);
+    }
+    if let Some(entities) = frontmatter
+        .get("entities")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entity in entities
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(10)
+        {
+            parts.push(entity.to_owned());
+        }
+    }
+    if primary_word_count < 3
+        && let Some(prose) = first_prose
+    {
+        let words: Vec<&str> = prose.split_whitespace().take(12).collect();
+        if !words.is_empty() {
+            parts.push(words.join(" "));
+        }
+    }
+    parts.join(" ")
 }
 
 /// The precondition a conditional page write or delete asked for, `None` for

@@ -124,10 +124,10 @@ pub use reader::{
     SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
     SessionEndDisposition, SessionKindSummary, SessionLine, SessionObservationSnapshot,
     SessionPromptTitles, SessionSummary, SessionSummaryBackfillCandidate, SessionToolTitles,
-    SessionUsageView, SettledPage, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody,
-    StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport, UngroundedPage,
-    VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary, f32_vec_to_bytes,
-    highlighted_snippet_html, plain_snippet, project_name_fold_key,
+    SessionUsageView, SettledPage, SimilarPageHint, StatusCounts, StorageStatus, StoredEmbedding,
+    StoredPageBody, StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport,
+    UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
+    f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
 pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
 pub use retrieval_history::{

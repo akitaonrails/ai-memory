@@ -52,6 +52,7 @@ mod restore_page_authz;
 mod retrieval_via_tools;
 mod self_service_keys;
 mod session_management;
+mod similar_existing_pages;
 mod slot_identity;
 mod stress_autoscope;
 mod trust_class;

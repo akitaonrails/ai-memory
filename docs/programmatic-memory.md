@@ -74,7 +74,10 @@ JSON
 
 Check JSON-RPC `error` and `result.isError` even on HTTP 200. Tool payloads are
 JSON encoded inside `result.content[].text`. A page write returns `page_id` and
-`path`; a query returns `hits`.
+`path` (plus an optional `similar_existing_pages` array of up to three
+`{page_id, path, title, rank}` matches in the same project when creating a new
+durable page that overlaps existing ones, so callers can merge or call
+`memory_patch_page` instead of keeping near-duplicates); a query returns `hits`.
 
 ai-memory's own tools report a failure as a JSON-RPC `error` with a code and
 message, for example `-32602` for invalid parameters or `-32603` when an

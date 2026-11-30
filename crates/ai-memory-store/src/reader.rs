@@ -1436,6 +1436,20 @@ pub struct PageHit {
     pub trust_class: TrustClass,
 }
 
+/// An existing live page in the same project that lexically overlaps a newly
+/// created page (`memory_write_page` `similar_existing_pages` hint).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPageHint {
+    /// Current latest version identifier of the existing page.
+    pub page_id: PageId,
+    /// Canonical wiki path of the existing page within the project.
+    pub path: String,
+    /// Stored title of the existing page.
+    pub title: String,
+    /// Weighted BM25 lexical similarity rank (lower is better, matching [`PageHit::rank`]).
+    pub rank: f64,
+}
+
 /// Completed session selected for scheduled auto-improvement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoImproveCandidateSession {
@@ -3981,6 +3995,191 @@ impl ReaderPool {
             )
             .await?;
         Ok(rerank_page_hits(candidates, limit))
+    }
+
+    /// Find up to `limit` live, unexpired, durable concept pages in the same
+    /// `(workspace_id, project_id)` that lexically overlap `seed_query`.
+    ///
+    /// Used by `memory_write_page` on brand-new page creation to surface
+    /// same-project overlap hints (`similar_existing_pages`) so agents can
+    /// merge or patch an existing page instead of proliferating duplicates.
+    ///
+    /// Excludes `exclude_page_id` and `exclude_path` (the page just created),
+    /// superseded versions (`is_latest = 1`), expired pages, and internal or
+    /// ephemeral namespaces (`sessions/*`, `_lint/*`, `_pending/*`, `_slots/*`,
+    /// `_prompts/*`, `profile/*`), and applies `viewer`'s repository-read
+    /// authorization predicate before `LIMIT`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn similar_existing_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        exclude_page_id: PageId,
+        exclude_path: &str,
+        seed_query: &str,
+        viewer: Option<UserId>,
+        limit: usize,
+    ) -> StoreResult<Vec<SimilarPageHint>> {
+        let limit = limit.min(crate::MAX_RESULT_LIMIT as usize);
+        if limit == 0 || seed_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleaned = sanitize_similarity_seed(seed_query);
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = normalize_fts_query(&cleaned, &self.fts_stopwords);
+        let cjk_query = prepare_cjk_fts5_query(&cleaned);
+        if fts_query.is_empty() && cjk_query.is_none() {
+            return Ok(Vec::new());
+        }
+        let cutoff = now_us();
+        let exclude_path = exclude_path.to_owned();
+        let (readable, readable_params) = readable_repository_filter("pages.project_id", viewer, 8);
+        self.with_conn(move |conn| {
+            let not_expired = not_expired("pages", "?5");
+            let mut primary = Vec::new();
+            if !fts_query.is_empty() {
+                // `pages_fts` (V100) has 5 columns:
+                // `(title, body, path_search, title_parts, body_parts)`.
+                // Weight title (5.0) and path (2.0) ahead of body prose (1.0).
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_fts, 5.0, 1.0, 2.0, 5.0, 1.0) AS score \
+                     FROM pages_fts \
+                     JOIN pages ON pages.rowid = pages_fts.rowid \
+                     WHERE pages_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(fts_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path.clone()),
+                ];
+                bound.extend(readable_params.iter().cloned());
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    primary.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            let mut cjk_hits = Vec::new();
+            if let Some(cjk_query) = cjk_query {
+                // `pages_cjk_fts` (V87) has 3 columns: `(title, body, path_search)`.
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_cjk_fts, 5.0, 1.0, 2.0) AS score \
+                     FROM pages_cjk_fts \
+                     JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
+                     WHERE pages_cjk_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(cjk_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path),
+                ];
+                bound.extend(readable_params);
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    cjk_hits.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            if cjk_hits.is_empty() {
+                return Ok(primary);
+            }
+            if primary.is_empty() {
+                return Ok(cjk_hits);
+            }
+            let mut merged: std::collections::HashMap<PageId, SimilarPageHint> =
+                std::collections::HashMap::with_capacity(primary.len() + cjk_hits.len());
+            for hit in primary.into_iter().chain(cjk_hits) {
+                merged
+                    .entry(hit.page_id)
+                    .and_modify(|existing| {
+                        if hit.rank < existing.rank {
+                            existing.rank = hit.rank;
+                        }
+                    })
+                    .or_insert(hit);
+            }
+            let mut out: Vec<SimilarPageHint> = merged.into_values().collect();
+            out.sort_by(|a, b| {
+                a.rank
+                    .partial_cmp(&b.rank)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            out.truncate(limit);
+            Ok(out)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -17862,6 +18061,50 @@ fn count_workspace(conn: &Connection, sql: &str, workspace_id: WorkspaceId) -> S
         .query_row(sql, params![workspace_id.as_bytes()], |row| row.get(0))
         .optional()?;
     Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
+}
+
+const SIMILARITY_SEED_MAX_TOKENS: usize = 16;
+const SIMILARITY_SEED_MAX_BYTES: usize = 512;
+
+/// Sanitize a similarity seed into bounded bare words so [`prepare_fts5_query`]
+/// always takes the safe stopword-filtered `OR` + BM25 path rather than
+/// interpreting prose punctuation (`"`, `(`, `)`, `:`, `*`) or uppercase `OR` /
+/// `AND` / `NOT` / `NEAR` as explicit FTS5 query syntax.
+fn sanitize_similarity_seed(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '"' | '(' | ')' | ':' | '*' | '\0' => ' ',
+            other => other,
+        })
+        .collect();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for token in cleaned.split_whitespace() {
+        if matches!(token, "OR" | "AND" | "NOT" | "NEAR") {
+            continue;
+        }
+        if !token.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if count >= SIMILARITY_SEED_MAX_TOKENS {
+            break;
+        }
+        if out.is_empty() && token.len() > SIMILARITY_SEED_MAX_BYTES {
+            out.push_str(&token[..token.floor_char_boundary(SIMILARITY_SEED_MAX_BYTES)]);
+            break;
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + token.len() > SIMILARITY_SEED_MAX_BYTES {
+            break;
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(token);
+        count += 1;
+    }
+    out
 }
 
 fn normalize_fts_query(query: &str, stopwords: &FtsStopwords) -> String {

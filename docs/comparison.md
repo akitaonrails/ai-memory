@@ -343,15 +343,16 @@ ships something ai-memory does not, it is named.
 - **From basic-memory (`v1.0.0` GA):** both use file-first Markdown + OKF
   (ai-memory targets OKF v0.3 with v0.2 compatibility; basic-memory ships OKF
   v0.2),
-  conditional writes, `as_of` temporal reads, structured filters, and 1:1 CLI
-  tool invocation (`bm tool` / `ai-memory call`). You gain automatic 20+-harness
+  conditional writes, creation-time same-project overlap hints
+  (`similar_existing_pages` on `memory_write_page` / `bm_write`), `as_of`
+  temporal reads, structured filters, and 1:1 CLI tool invocation (`bm tool` /
+  `ai-memory call`). You gain automatic 20+-harness
   lifecycle-hook capture and managed workstreams (no manual `bm_write`
   ceremony), one self-contained Rust binary without a Python runtime,
   git-committed supersession history, claim-once handoffs, cross-project
   messaging, self-hosted multi-user auth without a Cloud tier, and published
-  retrieval benchmarks. You give up its local zero-cost reranker, `bm_write`'s
-  similar-notes advisory, `bm_man` tool manual pages, live Cloud team
-  co-editing, and `main`'s MCP-served skills.
+  retrieval benchmarks. You give up its local zero-cost reranker, `bm_man` tool
+  manual pages, live Cloud team co-editing, and `main`'s MCP-served skills.
 - **From mcp-memory-service (`v13.1.0`):** the switch is fact-rows to
   git-versioned wiki pages (human-editable markdown truth, vs its `v12.8`
   one-way Obsidian entity-vault export), typed claim-once handoffs, and typed
