@@ -138,7 +138,7 @@ version in [`docs/changelog/`](docs/changelog/):
   recall-all@3 from 0.662 to 0.717 against the default `all-MiniLM-L6-v2`,
   for about 20 ms more query latency. The default model is unchanged;
   switching re-embeds through the existing model-mismatch guard
-  (`ai-memory embed --force`).
+  (`ai-memory embed --force`) (#2571).
 
 ### Fixed
 
