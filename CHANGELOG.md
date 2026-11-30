@@ -238,6 +238,14 @@ version in [`docs/changelog/`](docs/changelog/):
   outlasts a proxy timeout is followed instead of cut off with `524`. Both forms
   share one single-flight slot and answer `409` while a compaction runs (#2547).
 
+- Added `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`) as an opt-in,
+  checksum-pinned local embedding model, selected with `embedding_model`. On
+  the full LongMemEval-S set it raised hit@5 from 0.945 to 0.957 and
+  recall-all@3 from 0.662 to 0.717 against the default `all-MiniLM-L6-v2`,
+  for about 20 ms more query latency. The default model is unchanged;
+  switching re-embeds through the existing model-mismatch guard
+  (`ai-memory embed --force`).
+
 ### Fixed
 
 - Completed the English and Brazilian Portuguese help and installer
