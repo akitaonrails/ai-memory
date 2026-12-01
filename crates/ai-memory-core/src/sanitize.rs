@@ -539,11 +539,15 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // (`gldt-`), runner (`glrt-`, `glrtr-`), CI/CD job (`glcbt-`), trigger
     // (`glptt-`), feed (`glft-`), agent for Kubernetes (`glagent-`), workspace
     // (`glwt-`), OAuth application secret (`gloas-`), SCIM (`glsoat-`) and
-    // feature flag client (`glffct-`) tokens. The incoming mail prefix
-    // `glimt-` is left out: `glimt` is also a Danish and Norwegian word, and a
-    // slug such as `bodo-glimt-…` would lose its text for good.
+    // feature flag client (`glffct-`) tokens. GitLab 17.4+ routable tokens
+    // append dot-delimited routing/version/CRC segments (`…-<body>.01.<tail>`);
+    // requiring at least one token character after each `.` redacts the full
+    // routable token while leaving a sentence-ending period intact. The
+    // incoming mail prefix `glimt-` is left out: `glimt` is also a Danish and
+    // Norwegian word, and a slug such as `bodo-glimt-…` would lose its text
+    // for good.
     (
-        r"gl(?:pat|dt|rtr?|cbt|ptt|ft|agent|wt|oas|soat|ffct)-[0-9A-Za-z_\-]{20,}",
+        r"gl(?:pat|dt|rtr?|cbt|ptt|ft|agent|wt|oas|soat|ffct)-[0-9A-Za-z_\-]{20,}(?:\.[0-9A-Za-z_\-]+)*",
         "gitlab_token",
     ),
     // Package registry tokens, which can publish a release. npm adopted
@@ -666,16 +670,18 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // Unambiguous words (`password`, `secret`, `authorization`) stand alone.
     //
     // The value floor keeps short literals such as CORS
-    // `Access-Control-Allow-Credentials: true` intact. It is not what
-    // protects an already-redacted value: `[REDACTED]` starts with `[`,
-    // which the value character class excludes outright.
+    // `Access-Control-Allow-Credentials: true` intact. A single clean Tier-2
+    // marker (`[REDACTED:<kind>]` with no unredacted prefix or suffix) is left
+    // alone so the header keeps its name and specific label, whereas a marker
+    // accompanied by any unredacted token character (`…[REDACTED:<kind>].tail`)
+    // is redacted whole so composite suffixes cannot leak in clear.
     //
     // The view decodes one level of JSON escaping. JSON printed inside a JSON
     // string (`\\\"`) still reaches the rule with backslashes before its
     // quotes, so the quote around a key or value accepts them; a `.env`
     // nested that deep is not covered (#1963).
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?[A-Za-z0-9._~+/=-]{8,}"#,
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
@@ -683,12 +689,14 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // characters from `generate-auth-token`) as `"token":"…"` (#1982), and
     // Vault and many CLI config files use the same key. The key also names
     // tokenizer output and short literals, so the value floor is 32: longer
-    // than a word, shorter than a generated credential. A `-` before the key
+    // than a word, shorter than a generated credential. Like `auth_header`, a
+    // Tier-2 marker accompanied by unredacted token bytes is redacted whole,
+    // while a lone clean marker keeps its specific label. A `-` before the key
     // makes it a header name such as `Continuation-Token`, which stays the
     // rule above's call; the character before the key is context, not part
     // of the redaction.
     (
-        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?[A-Za-z0-9._~+/=-]{32,})"#,
+        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{32,}))"#,
         "auth_header",
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
@@ -1440,40 +1448,77 @@ mod tests {
     fn scrubs_gitlab_npm_and_pypi_tokens() {
         let s = s();
         // Every GitLab prefix the rule names, behind a flag that no other
-        // rule reads as a credential. Each token is put together at run time:
-        // GitHub's push protection blocks several of these shapes as literals.
+        // rule reads as a credential. Each token is put together at run time so
+        // native secret scanners never see credential-shaped literals in HEAD.
+        let gl_tail = "FAKEfake0123456789ab";
         for prefix in [
             "glpat", "gldt", "glrt", "glrtr", "glcbt", "glptt", "glft", "glwt", "gloas", "glsoat",
             "glagent", "glffct",
         ] {
-            let raw = format!("--token {prefix}-FAKEfake0123456789ab");
+            let raw = format!("--token {prefix}-{gl_tail}");
             assert_eq!(s.scrub(&raw), "--token [REDACTED:gitlab_token]", "{raw}");
+            let routable = format!("--token {prefix}-{gl_tail}.01.1a2b3c4d5");
+            assert_eq!(
+                s.scrub(&routable),
+                "--token [REDACTED:gitlab_token]",
+                "{routable}"
+            );
         }
+        let glpat = format!("{}-{gl_tail}", "glpat");
+        let glpat_routable = format!("{glpat}.01.1a2b3c4d5");
+        let npm_tok = format!("{}_{}", "npm", "FAKEfake0123456789abcdefghijklmnopqr");
+        let pypi_tok = format!(
+            "{}-{}{}",
+            "pypi", "AgEIcHlwaS5vcmc", "FAKEfake0123456789FAKEfake0123456789abcdefghij"
+        );
+        let testpypi_tok = format!(
+            "{}-{}{}",
+            "pypi", "AgENdGVzdC5weXBpLm9yZw", "FAKEfake0123456789FAKEfake0123456789"
+        );
         for (raw, redacted) in [
             (
-                "glab auth login --hostname gitlab.example.org --token glpat-FAKEfake0123456789ab",
+                format!("glab auth login --hostname gitlab.example.org --token {glpat}"),
                 "glab auth login --hostname gitlab.example.org --token [REDACTED:gitlab_token]",
             ),
-            // 26 characters, under the bare `token` rule's 32-character floor.
             (
-                "token: glpat-FAKEfake0123456789ab",
-                "token: [REDACTED:gitlab_token]",
+                format!("glab auth login --hostname gitlab.example.org --token {glpat_routable}"),
+                "glab auth login --hostname gitlab.example.org --token [REDACTED:gitlab_token]",
             ),
+            // GitLab 17.4+ routable token in `Private-Token:`: Tier 2 redacts
+            // the entire dot-segmented token and Tier 3 preserves the clean
+            // `gitlab_token` marker without leaking `.01.<tail>`.
             (
-                "npm token revoke npm_FAKEfake0123456789abcdefghijklmnopqr",
+                format!("Private-Token: {glpat_routable}"),
+                "Private-Token: [REDACTED:gitlab_token]",
+            ),
+            // Sentence-ending periods stay intact after both classic and
+            // routable GitLab tokens.
+            (
+                format!("Used {glpat} in CI."),
+                "Used [REDACTED:gitlab_token] in CI.",
+            ),
+            (format!("Used {glpat}."), "Used [REDACTED:gitlab_token]."),
+            (
+                format!("Used {glpat_routable}."),
+                "Used [REDACTED:gitlab_token].",
+            ),
+            // 26 characters, under the bare `token` rule's 32-character floor.
+            (format!("token: {glpat}"), "token: [REDACTED:gitlab_token]"),
+            (
+                format!("npm token revoke {npm_tok}"),
                 "npm token revoke [REDACTED:npm_token]",
             ),
             (
-                "uv publish --token pypi-AgEIcHlwaS5vcmcFAKEfake0123456789FAKEfake0123456789abcdefghij",
+                format!("uv publish --token {pypi_tok}"),
                 "uv publish --token [REDACTED:pypi_token]",
             ),
             // TestPyPI: the macaroon's location field holds test.pypi.org.
             (
-                "poetry config pypi-token.testpypi pypi-AgENdGVzdC5weXBpLm9yZwFAKEfake0123456789FAKEfake0123456789",
+                format!("poetry config pypi-token.testpypi {testpypi_tok}"),
                 "poetry config pypi-token.testpypi [REDACTED:pypi_token]",
             ),
         ] {
-            assert_eq!(s.scrub(raw), redacted, "{raw}");
+            assert_eq!(s.scrub(&raw), redacted, "{raw}");
         }
     }
 
@@ -1482,11 +1527,16 @@ mod tests {
     #[test]
     fn leaves_gitlab_npm_and_pypi_lookalikes_alone() {
         let s = s();
+        let short_glpat = format!("replace {}-xxxx with your token", "glpat");
+        let glimt_slug = format!(
+            "https://example.com/sport/bodo-{}-{}",
+            "glimt", "wins-the-champions-league-final"
+        );
         for text in [
             // A placeholder too short to be a token.
-            "replace glpat-xxxx with your token",
+            short_glpat.as_str(),
             // `glimt` is a word, not one of the prefixes.
-            "https://example.com/sport/bodo-glimt-wins-the-champions-league-final",
+            glimt_slug.as_str(),
             // npm's own environment variables.
             "npm_config_cache=/home/user/.npm npm_lifecycle_event=build",
             // Hyphenated PyPI names, with no macaroon behind the prefix.
@@ -2920,11 +2970,56 @@ mod tests {
             assert_eq!(s.scrub(&out), out);
         }
 
-        // 5. Controls: `auth_header` stays in Tier 3 so `X-Api-Key: Bearer …`
-        // keeps its header name, and benign `wordaim_short` stays unchanged.
+        // 5. Tier-2 × Tier-3 composite suffix/prefix on `auth_header` and bare
+        // `token`: when Tier 2 redacts an inner credential (`aim_…`) inside a
+        // header or `token:` value that carries an unredacted prefix or suffix
+        // (`.YYYYYYY`), Tier 3 redacts the entire outer value so no tail fragment
+        // survives in clear.
+        for composite in [
+            format!("X-Api-Key: aim_{z42}A.YYYYYYY"),
+            format!("X-Api-Key: prefix1234_aim_{z42}A.YYYYYYY"),
+            format!("token: aim_{z42}A.YYYYYYY"),
+            format!("token = \"prefix_aim_{z42}A.YYYYYYY\""),
+        ] {
+            let out = s.scrub(&composite);
+            assert!(
+                out.contains("[REDACTED:auth_header]")
+                    && !out.contains(&z42)
+                    && !out.contains("YYYYYYY")
+                    && !out.contains("prefix"),
+                "{composite} -> {out}"
+            );
+            assert_eq!(s.scrub(&out), out);
+        }
+        let escaped_composite = format!(
+            r#"{{"stdout":"{{\"token\":\"aim_{z42}A.YYYYYYY\",\"attempts\":0}}\n","interrupted":false}}"#
+        );
+        let out = s.scrub(&escaped_composite);
+        assert!(
+            out.contains("[REDACTED:auth_header]")
+                && !out.contains(&z42)
+                && !out.contains("YYYYYYY")
+                && out.contains(r#"\"attempts\":0"#),
+            "{escaped_composite} -> {out}"
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
+        assert_eq!(s.scrub(&out), out);
+
+        // 6. Controls: `auth_header` and bare `token` stay in Tier 3 so a single
+        // cleanly redacted Tier-2 marker keeps its header/key name and specific
+        // label, and benign `wordaim_short` stays unchanged.
         assert_eq!(
             s.scrub("X-Api-Key: Bearer FAKEfakeFAKEfake0123456789"),
             "X-Api-Key: [REDACTED:bearer_token]"
+        );
+        let glpat = format!("{}-{}", "glpat", "FAKEfake0123456789ab");
+        assert_eq!(
+            s.scrub(&format!("Private-Token: {glpat}")),
+            "Private-Token: [REDACTED:gitlab_token]"
+        );
+        assert_eq!(
+            s.scrub(&format!("token: {glpat}")),
+            "token: [REDACTED:gitlab_token]"
         );
         assert_eq!(s.scrub("wordaim_short"), "wordaim_short");
     }

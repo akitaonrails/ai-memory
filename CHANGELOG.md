@@ -13,18 +13,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Fixed the secret scrubber letting GitLab, npm and PyPI tokens reach storage
-  verbatim. Such a token was redacted only beside a name another rule
-  recognizes (`GITLAB_TOKEN=`, a `Private-Token:` header, `_authToken=`,
-  `password =`), so one passed on a command line (`glab auth login --token`,
-  `uv publish --token`, `poetry config pypi-token.pypi`, `npm token revoke`),
-  pasted into a prompt or written after a short `token:` key was stored
-  intact. GitLab's documented token prefixes (`glpat-`, `gldt-`, `glrt-`,
+- Fixed the secret scrubber in both `ai-memory-core` and `ai-memory-client`
+  letting GitLab (including GitLab 17.4+ dot-segmented routable tokens), npm
+  and PyPI tokens reach storage verbatim when passed on a command line (`glab
+  auth login --token`, `uv publish --token`, `poetry config pypi-token.pypi`,
+  `npm token revoke`), pasted into a prompt or written after a short `token:`
+  key. GitLab's documented token prefixes (`glpat-`, `gldt-`, `glrt-`,
   `glcbt-` and the rest, except `glimt-`), npm `npm_` tokens and PyPI
   `pypi-AgE…` tokens are now redacted as `gitlab_token`, `npm_token` and
-  `pypi_token`. A `Private-Token:` header, an `_authToken=` line or a
-  `password =` line holding one now keeps its key, and only the value is
-  redacted. (#2556)
+  `pypi_token` (and `[REDACTED CREDENTIAL]` in the client scrub). A
+  `Private-Token:` header, an `_authToken=` line or a `password =` line holding
+  a single cleanly redacted token keeps its key and specific marker, while
+  Tier-3 `auth_header` and bare `token` rules now redact composite values that
+  leave unredacted prefix or suffix bytes around a Tier-2 marker. (#2556, #2557)
 
 ## [3.6.5] - 2026-11-28
 
