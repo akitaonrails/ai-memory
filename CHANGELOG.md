@@ -234,54 +234,19 @@ version in [`docs/changelog/`](docs/changelog/):
   observer by using the same path rendering as its lifecycle hooks. (#2486)
 - Fixed OpenCode 2 token capture for native step completion events that
   identify the response with `assistantMessageID`. (#2486)
-- A map-reduce stage whose model reply left input observation ids unaccounted
-  no longer failed the session: an incomplete map block was re-mapped as its
-  two halves, recursively, and at the limit — a one-part block or any reduce
-  group — the unaccounted ids were counted as without a durable fact, so the
-  session kept its page instead of losing it. Finished sub-blocks checkpointed
-  under their own fingerprints, so a resume reused them without another LLM
-  call. Grounding stayed strict: an id cited outside the stage input still
-  failed terminally. (#2558)
-- A map-reduce stage whose fresh map call was cut off at the provider's output
-  budget no longer failed the session: the block was re-mapped as its two
-  halves, in order, recursively, with the same split state and the same
-  sub-block fingerprints (the truncated block records no checkpoint; each
-  finished half records its own). A one-part block had nothing smaller to
-  retry, so its truncation still propagated. A reduce group whose fresh call
-  was cut off at the provider's output budget was re-run the same way: a
-  group with more than one extraction was re-run as its two halves, in order,
-  recursively, each finished half checkpointing under its own sub-group
-  fingerprint (the truncated group records no checkpoint); a group with a
-  single extraction had nothing smaller to retry, so the extraction passed
-  through unchanged — no re-call, no checkpoint — and the session kept its
-  page. A session too large for the map plan — more than 64 blocks, or a
-  single part that did not fit the ceiling — fell back to the single-call
-  prompt instead of failing with `ChunkDoesNotFit`: the switch happened
-  before any LLM call, a warn was logged with the session, the cause and
-  counts only (the planned block count and the cap, or the part's character
-  count and the ceiling), and the projection that omitted the observations
-  was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round
-  that did not shrink, a single-input reduce group that did not fit) still
-  failed terminally. A fresh map reply that was not grounded in its block's
-  input — an id cited outside the stage input, an extraction with no id, an
-  empty title or body, out-of-range confidence, or more extractions than the
-  stage ceiling — no longer failed the session: the reply was discarded whole
-  and the block was re-mapped as its two halves, in order, recursively, with
-  the same split state and sub-block fingerprints (the discarded block
-  recorded no checkpoint; each finished half recorded its own, so a resume
-  reused them without another LLM call). A one-part block had nothing smaller
-  to retry, so its reply was discarded and the part was dropped from that run
-  without a checkpoint, and the session kept its page; when such drops were
-  more than half the session's map parts, the job failed terminally instead of
-  publishing a page with little or no evidence. Grounding stayed strict for
-  a reused checkpoint; a fresh reduce reply that was not grounded in its
-  group's input was discarded whole and the group was re-run as its two
-  halves, in order, recursively, with the same split state and sub-group
-  fingerprints (the discarded group recorded no checkpoint; each finished
-  half recorded its own, so a resume reused them without another LLM call).
-  A one-extraction group had nothing smaller to retry, so the extraction
-  passed through unchanged — no re-call, no checkpoint — and the session
-  kept its page. (#2565)
+- Recovered map-reduce session consolidation from incomplete observation-id
+  coverage, output-budget truncation, fresh stage grounding breaks, and
+  plan-time oversize sessions without relaxing reused-checkpoint validation:
+  fresh map blocks and reduce groups split recursively in halves up to depth 3
+  within a 64-call per-session split budget, checkpointing finished sub-blocks
+  and sub-groups under distinct fingerprints and probing completed child
+  checkpoints on resume before calling a parent. At the split limit, coverage
+  holes normalize unaccounted ids into `no_durable_fact_ids`, truncated map
+  blocks fail closed while reduce groups pass grounded inputs through unchanged,
+  and ungrounded map leaves drop without a checkpoint only within a `<= 5%` /
+  `<= 3`-part ceiling checked immediately inside the map loop. Sessions that
+  exceed 64 planned map blocks or contain a single part above the input ceiling
+  fall back before any LLM call to the single-call projection. (#2558, #2565)
 
 ### Security
 

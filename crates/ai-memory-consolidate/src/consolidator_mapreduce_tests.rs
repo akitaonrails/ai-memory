@@ -1511,28 +1511,33 @@ async fn chunked_grounding_break_on_a_splittable_block_splits_and_publishes() {
 
 #[tokio::test]
 async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
-    // obs0 is a single small part in its own block; obs1 is a normal
-    // observation in another one-part block. The discarded block is dropped
-    // without a checkpoint: the page is still written (one drop out of two
-    // parts is not more than half) and the id never reaches page_sources.
+    // Isolated poison-pill drop within `<= 5%` (`1` of `20` one-part blocks):
+    // obs0 is a single small part in its own block; obs1..obs19 are 19
+    // single-part blocks. The discarded block is dropped without a checkpoint,
+    // the page is written with the remaining 19 observations, and the
+    // discarded id never reaches page_sources.
     let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 19));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
     let observations = store
         .reader
         .observations_for_session_in_scope(ws, proj, session)
         .await
         .unwrap();
     let parts = plan_map_parts(&observations);
+    assert_eq!(parts.len(), 20);
     assert_eq!(
         parts[0].part_total, 1,
         "control: the discarded block is one part"
     );
     let discarded = parts[0].observation_id.clone();
-    let kept: Vec<String> = observations
+    let mut kept: Vec<String> = observations
         .iter()
         .map(|o| o.id.to_string())
         .filter(|id| id != &discarded)
         .collect();
+    kept.sort();
     let llm = Arc::new(StagedLlm::new());
     // Call 1 is the one-part block: its ungrounded reply must be discarded
     // whole, never laundered into extractions or coverage.
@@ -1546,11 +1551,11 @@ async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
             None,
         )
         .await
-        .expect("a one-part grounding break must publish the page, not fail");
+        .expect("an isolated <=5% one-part grounding break must publish the page");
     assert_eq!(
         llm.calls(),
-        (2, 0, 1),
-        "the discarded block, then the other block, then the final"
+        (20, 0, 1),
+        "the discarded block, then the 19 grounded blocks, then the final"
     );
     let page = wiki
         .read_page(ws, proj, &outcome.path)
@@ -1559,18 +1564,20 @@ async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
     let sources = page_source_ids(&store, outcome.page_id.unwrap());
     assert_eq!(
         sources, kept,
-        "the discarded block's id must not reach page_sources; the other block's id stays"
+        "the discarded block's id must not reach page_sources; the other 19 ids stay"
     );
 }
 
 #[tokio::test]
 async fn chunked_one_part_grounding_break_records_no_checkpoint() {
-    // Same layout as the publish test, but the final call fails so the run
-    // leaves its checkpoints behind (a published page clears them). The
-    // dropped one-part block must have none, so a resume asks for it again;
-    // the other block keeps its own as a control.
+    // Same 20-part layout as the publish test, but the final call fails so the
+    // run leaves its checkpoints behind (a published page clears them). The
+    // dropped one-part block must have none, so a mid-run crash resume asks
+    // for it again; the other blocks keep their own as a control.
     let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 19));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
     let observations = store
         .reader
         .observations_for_session_in_scope(ws, proj, session)
@@ -1590,7 +1597,7 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
         )
         .await
         .expect_err("the interrupted run must fail");
-    assert_eq!(llm.calls(), (2, 0, 1));
+    assert_eq!(llm.calls(), (20, 0, 1));
     let cfg = ChunkingConfig {
         target_chars: 1_200 * 3 * 8 / 10,
         model: "staged".into(),
@@ -1605,7 +1612,7 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
         .collect();
     assert!(
         !keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
-        "the dropped one-part block must not checkpoint, so a resume asks again"
+        "the dropped one-part block must not checkpoint, so an interrupted-run resume asks again"
     );
     assert!(
         keys.contains(&map_block_fingerprint(&cfg, &[parts[1].clone()])),
@@ -1615,12 +1622,10 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
 
 #[tokio::test]
 async fn chunked_systemic_grounding_breaks_fail_closed_without_a_page() {
-    // Every map reply is ungrounded: the blocks are one, two and one part
-    // long; the two-part block splits and each of the four parts is dropped
-    // at the one-part limit. More than half the
-    // session's parts dropped means the provider is failing systematically,
-    // so the job fails closed before reduce or final — no empty page, no
-    // checkpoint for any dropped part.
+    // Every map reply is ungrounded on a 4-part session (`max_drops = 0`):
+    // as soon as block 1 (one part) comes back ungrounded, the systemic drop
+    // ceiling trips immediately inside the map loop without wasting calls on
+    // blocks 2 and 3 — no empty page, no checkpoint for any dropped part.
     let tmp = tempfile::tempdir().unwrap();
     let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
     let llm = Arc::new(StagedLlm::new());
@@ -1642,13 +1647,13 @@ async fn chunked_systemic_grounding_breaks_fail_closed_without_a_page() {
     );
     assert_eq!(
         llm.calls(),
-        (5, 0, 0),
-        "one-part block, two-part parent, its two halves, last block; no reduce, no final"
+        (1, 0, 0),
+        "block 1 exceeds max_drops=0 immediately; blocks 2..3, reduce, and final never run"
     );
     let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
     assert!(
         wiki.read_page(ws, proj, &path).is_err(),
-        "no page may be published when most parts came back ungrounded"
+        "no page may be published when ungrounded drops exceed the cap"
     );
     let rows = store
         .writer
@@ -2183,6 +2188,7 @@ async fn chunked_reduce_fails_closed_when_round_makes_no_progress() {
         session,
         observations: Vec::new(),
         operation_id: LlmOperationId::new(),
+        extra_split_calls: AtomicUsize::new(0),
     };
     let err = consolidator
         .chunked_reduce_extractions(&run, extractions, "", None, &[])
@@ -3116,4 +3122,224 @@ async fn chunked_reduce_systemic_grounding_breaks_fail_closed_without_a_page() {
         46,
         "only the 46 map blocks may checkpoint; no reduce row may be recorded"
     );
+}
+
+#[tokio::test]
+async fn chunked_small_session_one_part_grounding_break_fails_closed() {
+    // A 2-part session (`max_drops = 0`) must never silently lose 50% of its
+    // evidence on a one-part grounding break.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("dropping 1 of 2 parts (50%) must fail closed");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        llm.calls(),
+        (1, 0, 0),
+        "aborts immediately on block 1 without calling block 2 or final"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(wiki.read_page(ws, proj, &path).is_err());
+}
+
+#[tokio::test]
+async fn chunked_ungrounded_drops_exceeding_cap_abort_immediately_inside_block_loop() {
+    // 40 one-part blocks (`max_drops = 2`): when every map call breaks
+    // grounding, blocks 1 and 2 drop within the 5% cap, and block 3 trips the
+    // ceiling immediately inside the loop — blocks 4..40 never run.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 39));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_always.store(true, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("exceeding the 5% / 3-part drop cap must abort immediately");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        llm.calls(),
+        (3, 0, 0),
+        "must abort on block 3 instead of running all 40 blocks"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(wiki.read_page(ws, proj, &path).is_err());
+}
+
+#[tokio::test]
+async fn chunked_map_split_depth_cap_bounds_recursive_calls_and_normalizes_coverage() {
+    // 32 short observations packed into a single map block (plus one 900-word
+    // observation so map-reduce triggers): without `MAX_SPLIT_DEPTH = 3`,
+    // `incomplete_when_ids_at_least = 1` would execute `2 * 32 - 1 = 63` calls
+    // on that block alone. With `MAX_SPLIT_DEPTH = 3`, recursion stops at
+    // eighths (4 parts each, `1 + 2 + 4 + 8 = 15` calls on block 1 + 1 call on
+    // block 2 = 16 map calls total) and normalizes coverage at the depth limit.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![5; 32];
+    sizes.push(900);
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.incomplete_when_ids_at_least.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("depth-capped map coverage holes must normalize and publish");
+    let (maps, _reduces, finals) = llm.calls();
+    assert_eq!(finals, 1);
+    assert_eq!(
+        maps, 16,
+        "15 calls on the 32-part block (capped at MAX_SPLIT_DEPTH=3) + 1 call on block 2"
+    );
+    assert!(wiki.read_page(ws, proj, &outcome.path).is_ok());
+}
+
+#[tokio::test]
+async fn chunked_session_split_budget_caps_total_extra_split_calls() {
+    // Many multi-part blocks where every call omits coverage: the per-session
+    // `MAX_EXTRA_SPLIT_CALLS = 64` budget bounds total map calls to
+    // `planned_blocks + MAX_EXTRA_SPLIT_CALLS` instead of `blocks * 15`.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![30; 80];
+    sizes.push(900);
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let cfg = ChunkingConfig {
+        target_chars: 1_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let planned_blocks = plan_map_blocks(session, &observations, &cfg, 9_000 * 3 * 8 / 10)
+        .unwrap()
+        .len();
+    assert!(planned_blocks >= 8, "planned {planned_blocks} blocks");
+    let llm = Arc::new(StagedLlm::new());
+    llm.incomplete_when_ids_at_least.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("session split-call budget must normalize remaining blocks and publish");
+    let (maps, _reduces, finals) = llm.calls();
+    assert_eq!(finals, 1);
+    assert_eq!(
+        maps,
+        planned_blocks + MAX_EXTRA_SPLIT_CALLS,
+        "map calls must stop splitting once MAX_EXTRA_SPLIT_CALLS={MAX_EXTRA_SPLIT_CALLS} is spent"
+    );
+    assert!(wiki.read_page(ws, proj, &outcome.path).is_ok());
+}
+
+#[tokio::test]
+async fn chunked_completed_split_map_block_resumes_without_recalling_parent() {
+    // Run 1 splits the middle 2-part block, checkpoints both halves, finishes
+    // block 3, and crashes on the final stage. Run 2 must probe the completed
+    // sub-block checkpoints before calling the parent, completing with 0 map
+    // calls while still keeping no parent row in SQLite.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let first = Arc::new(StagedLlm::new());
+    first.truncate_map_call.store(2, Ordering::SeqCst);
+    first.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("run 1 fails on final after completing both split halves");
+    assert_eq!(first.calls(), (5, 0, 1));
+
+    let second = Arc::new(StagedLlm::new());
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("run 2 finishes from checkpoints");
+    assert_eq!(
+        second.calls(),
+        (0, 0, 1),
+        "completed split map block must be reconstructed from sub-block checkpoints with 0 map calls"
+    );
+    assert_eq!(page_source_count(&store, outcome.page_id.unwrap()), 3);
+}
+
+#[tokio::test]
+async fn chunked_completed_split_reduce_group_resumes_without_recalling_parent() {
+    // Run 1 splits reduce group 1, checkpoints both halves and the remaining
+    // reduce groups, and crashes on the final stage. Run 2 must reconstruct
+    // group 1 from its sub-group checkpoints with 0 map calls and 0 reduce
+    // calls.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let first = Arc::new(StagedLlm::new());
+    first.truncate_reduce_call.store(1, Ordering::SeqCst);
+    first.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("run 1 fails on final after completing all split reduce halves");
+
+    let second = Arc::new(StagedLlm::new());
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("run 2 finishes from checkpoints");
+    assert_eq!(
+        second.calls(),
+        (0, 0, 1),
+        "completed split reduce group must be reconstructed from sub-group checkpoints with 0 reduce calls"
+    );
+    assert_eq!(page_source_count(&store, outcome.page_id.unwrap()), 200);
 }
