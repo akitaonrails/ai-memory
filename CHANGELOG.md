@@ -49,8 +49,6 @@ version in [`docs/changelog/`](docs/changelog/):
   unindexed checkpoint cannot launder provenance to `operator_authored` and
   restoring an `operator_authored` version rolls back cleanly. (#2600)
 
-### Fixed
-
 - Mounted external host archive parent directories at `/host-archive` (`:ro`
   for `restore` and `restore-agents`) across `backup`, `backup-agents`,
   `export-okf`, `restore` and `restore-agents` in `bin/ai-memory` and
@@ -71,8 +69,6 @@ version in [`docs/changelog/`](docs/changelog/):
   `/host-home`, and `uninstall` searched the default paths instead of the
   relocated ones. (#2592, #2593)
 
-### Fixed
-
 - Resolved Homebrew keg paths (`<prefix>/Cellar/ai-memory/<version>/libexec/ai-memory`)
   through `<prefix>/opt/ai-memory/libexec/ai-memory` when rendering native
   agent hooks and `mcp-bridge` entries (`install-hooks`, `install-mcp`, `setup`,
@@ -81,6 +77,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `/home/linuxbrew/.linuxbrew/bin/ai-memory` to the plugin hook launcher's GUI
   `PATH` fallback so `brew upgrade ai-memory` and `brew cleanup` no longer
   leave hooks pointing at deleted Cellar paths. (#2591)
+
+- Listed Pi among the agents that support `install-hooks --capture-assistant`
+  in CLI help, installer errors, configuration templates, and the installation
+  and architecture guides. (#2240, #2584)
+
+- Updated the Debian `bookworm-slim` container runtime digest, pinned CI GitHub Actions (`cargo-deny-action`, `codeql-action`, `install-nix-action`, `rust-cache`), and `ai-memory-ts`'s TypeDoc dev `minimatch` override to `11.0.10` (`GHSA-cf2h-pxjq-68xw`). (#2575, #2576, #2577, #2578, #2579, #2580)
 
 ## [3.6.6] - 2026-12-01
 
