@@ -1932,6 +1932,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     build_antigravity_payload_for_platform(
@@ -1942,6 +1943,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
         "antigravity-cli",
         data_dir,
         project_strategy,
+        capture_assistant,
         absolute_paths,
     )
 }
@@ -1955,6 +1957,7 @@ fn build_antigravity_payload_for_platform(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     let mut group = serde_json::Map::new();
@@ -1989,6 +1992,7 @@ fn build_antigravity_payload_for_platform(
             server_url,
             auth_token,
             HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_capture_assistant(capture_assistant && *event == "Stop")
                 .with_absolute_paths(absolute_paths),
             HookShape::Flat,
         ));
@@ -5767,6 +5771,7 @@ if (inheritOnly) {
             None,
             None,
             false,
+            false,
         );
         assert!(
             antigravity
@@ -5791,6 +5796,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
             false,
         );
         let cmd = ag
@@ -5823,6 +5829,7 @@ if (inheritOnly) {
             "grok",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
             false,
         );
         let other_cmd = other
@@ -6009,6 +6016,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
             Some("repo root"),
             false,
+            false,
         );
         let cmd = ag
             .pointer("/ai-memory/PreToolUse/0/hooks/0/command")
@@ -6036,6 +6044,7 @@ if (inheritOnly) {
                 agent,
                 Some(Path::new(r"C:\Users\Felipe Leite\AppData")),
                 None,
+                false,
                 false,
             );
             let other_cmd = other
@@ -6267,6 +6276,7 @@ if (inheritOnly) {
             None,
             Some("repo-root"),
             false,
+            false,
         );
 
         for pointer in [
@@ -6379,6 +6389,7 @@ $payload = [Console]::In.ReadToEnd()
             None,
             None,
             false,
+            false,
         );
 
         // Top-level key is the named group "ai-memory", not "hooks"
@@ -6480,6 +6491,7 @@ $payload = [Console]::In.ReadToEnd()
             "antigravity-cli",
             None,
             None,
+            false,
             false,
         );
         for (event, token) in [
@@ -7107,6 +7119,7 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                    false,
                     false,
                 ))
             }),

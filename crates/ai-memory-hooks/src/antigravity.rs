@@ -29,8 +29,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
+use ai_memory_core::{OBSERVATION_BODY_MAX_BYTES, Sanitizer, truncate_utf8_bytes_head_tail};
 use serde::{Deserialize, Serialize};
 
+use crate::assistant_capture::ASSISTANT_MESSAGE_MAX_INPUT_BYTES;
 use crate::payload::HookEvent;
 
 /// Maximum number of bytes read from Antigravity's `output.txt`.
@@ -318,6 +320,17 @@ pub struct TranscriptCursor {
     /// content-derived ingest keys.
     #[serde(default)]
     pub last_step: Option<u64>,
+    /// Highest `step_index` of an assistant reply (`PLANNER_RESPONSE`) already
+    /// captured in the current file. Cleared alongside `last_step` when the
+    /// transcript is rewritten or truncated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_step: Option<u64>,
+    /// Byte offset where the next `include_reply` scan starts (just after the
+    /// latest `USER_INPUT` or completed reply scan), so prompt-only hooks
+    /// (`PreInvocation`, non-checkpoint `Stop`) advancing `offset` never skip
+    /// past an uncaptured `PLANNER_RESPONSE` from the active turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_offset: Option<u64>,
     /// The previous read stopped inside a line longer than the scan budget;
     /// the next one discards the rest of it first.
     #[serde(default)]
@@ -340,12 +353,37 @@ pub struct TranscriptPrompt {
     pub created_at: Option<String>,
 }
 
+/// One visible assistant reply (`PLANNER_RESPONSE`) recovered from a
+/// transcript turn (#2581).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptReply {
+    /// The step's `step_index`, when it has one.
+    pub step_index: Option<u64>,
+    /// Byte offset of the step's line in the scanned transcript file.
+    pub line_offset: u64,
+    /// Visible reply text read from `content` (never `thinking`).
+    pub text: String,
+}
+
 /// The prompts one read found and the cursor to persist after delivering them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptRead {
     /// New prompts, in transcript order.
     pub prompts: Vec<TranscriptPrompt>,
     /// The cursor to store once `prompts` are delivered.
+    pub cursor: TranscriptCursor,
+}
+
+/// The prompts, optional turn-final assistant reply, and cursor produced by
+/// [`read_transcript_turn`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptTurnRead {
+    /// New prompts, in transcript order.
+    pub prompts: Vec<TranscriptPrompt>,
+    /// Final eligible `PLANNER_RESPONSE` in the scanned turn when
+    /// `include_reply` was true.
+    pub reply: Option<TranscriptReply>,
+    /// The cursor to store once `prompts` (and `reply`, if spooled) are delivered.
     pub cursor: TranscriptCursor,
 }
 
@@ -552,6 +590,28 @@ fn open_no_follow(path: &Path) -> Option<File> {
 /// when the file is not a readable regular file.
 #[must_use]
 pub fn read_transcript_prompts(path: &Path, cursor: &TranscriptCursor) -> Option<TranscriptRead> {
+    let turn = read_transcript_turn(path, cursor, false)?;
+    Some(TranscriptRead {
+        prompts: turn.prompts,
+        cursor: turn.cursor,
+    })
+}
+
+/// Read the user prompts and, when `include_reply` is true, the turn's final
+/// completed `PLANNER_RESPONSE` reply written to `path` since `cursor` (#2581).
+///
+/// Only `source == "MODEL"`, `type == "PLANNER_RESPONSE"` steps whose `status`
+/// is absent or `"DONE"` (case-insensitive) and whose `content` has non-empty
+/// visible text are considered; `thinking` is never read. Any `USER_INPUT`
+/// step clears an earlier candidate reply so an uncaptured reply from a prior
+/// turn never bleeds into a later turn, and `step_index <= cursor.last_reply_step`
+/// is skipped so a turn without a new reply never re-emits an earlier one.
+#[must_use]
+pub fn read_transcript_turn(
+    path: &Path,
+    cursor: &TranscriptCursor,
+    include_reply: bool,
+) -> Option<TranscriptTurnRead> {
     let name = path.file_name()?.to_str()?.to_owned();
     let mut file = open_regular_file(path)?;
     let len = file.metadata().ok()?.len();
@@ -559,35 +619,47 @@ pub fn read_transcript_prompts(path: &Path, cursor: &TranscriptCursor) -> Option
     let mut next = cursor.clone();
     let rewritten = matches!((&next.head, &head), (Some(old), Some(new)) if old != new);
     if next.file.as_deref() != Some(name.as_str()) || len < next.offset || rewritten {
-        next.file = Some(name);
+        next.file = Some(name.clone());
         next.offset = 0;
         next.resync = false;
         next.last_step = None;
+        next.last_reply_step = None;
+        next.reply_offset = None;
     }
     if head.is_some() {
         next.head = head;
     }
+    let prompt_floor = next.offset;
+    let scan_start = if include_reply {
+        next.reply_offset.unwrap_or(0).min(prompt_floor)
+    } else {
+        prompt_floor
+    };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
-    reader.seek(SeekFrom::Start(next.offset)).ok()?;
-    let start = next.offset;
+    reader.seek(SeekFrom::Start(scan_start)).ok()?;
+    let mut pos = scan_start;
     let mut scanned = 0_u64;
     let mut prompts = Vec::new();
-    if next.resync {
+    if next.resync && scan_start == prompt_floor {
         let (consumed, found) =
             skip_through_newline(&mut reader, MAX_TRANSCRIPT_SCAN_BYTES).ok()?;
         scanned += consumed;
-        next.offset += consumed;
+        pos += consumed;
+        next.offset = next.offset.max(pos);
         if !found {
-            return Some(TranscriptRead {
+            return Some(TranscriptTurnRead {
                 prompts,
+                reply: None,
                 cursor: next,
             });
         }
         next.resync = false;
     }
     let mut line = Vec::new();
+    let mut candidate_reply: Option<ParsedTranscriptReply> = None;
+    let mut saw_oversized_line = false;
     while prompts.len() < MAX_TRANSCRIPT_PROMPTS {
-        let line_offset = next.offset;
+        let line_offset = pos;
         let budget = MAX_TRANSCRIPT_SCAN_BYTES.saturating_sub(scanned);
         let consumed = match read_bounded_line(&mut reader, &mut line, budget).ok()? {
             LineRead::Eof => break,
@@ -605,31 +677,72 @@ pub fn read_transcript_prompts(path: &Path, cursor: &TranscriptCursor) -> Option
             LineRead::OutOfBudget(consumed) => {
                 // A line longer than a whole read is skipped in pieces;
                 // otherwise the next read starts on it with a full budget.
-                if line_offset == start {
-                    next.offset += consumed;
+                if line_offset == scan_start && scan_start == prompt_floor {
+                    pos += consumed;
+                    next.offset = next.offset.max(pos);
                     next.resync = true;
                 }
                 break;
             }
         };
         scanned += consumed;
-        next.offset += consumed;
-        let Some(prompt) = parse_transcript_prompt(&line, line_offset) else {
+        pos += consumed;
+        if pos > next.offset {
+            next.offset = pos;
+            next.resync = false;
+        }
+        if line.is_empty() && consumed > MAX_TRANSCRIPT_LINE_BYTES as u64 {
+            saw_oversized_line = true;
             continue;
-        };
-        if let (Some(step), Some(last)) = (prompt.step_index, next.last_step)
-            && step <= last
+        }
+        if line_is_user_input_step(&line) {
+            candidate_reply = None;
+            saw_oversized_line = false;
+            next.reply_offset = Some(pos);
+        }
+        if line_offset >= prompt_floor
+            && let Some(prompt) = parse_transcript_prompt(&line, line_offset)
         {
+            if let (Some(step), Some(last)) = (prompt.step_index, next.last_step)
+                && step <= last
+            {
+                continue;
+            }
+            if let Some(step) = prompt.step_index {
+                next.last_step = Some(next.last_step.map_or(step, |last| last.max(step)));
+            }
+            next.prompts += 1;
+            prompts.push(prompt);
             continue;
         }
-        if let Some(step) = prompt.step_index {
-            next.last_step = Some(next.last_step.map_or(step, |last| last.max(step)));
+        if include_reply && let Some(parsed) = parse_transcript_reply(&line, line_offset) {
+            if let (Some(step), Some(last)) = (parsed.step_index, next.last_reply_step)
+                && step <= last
+            {
+                continue;
+            }
+            candidate_reply = Some(parsed);
         }
-        next.prompts += 1;
-        prompts.push(prompt);
     }
-    Some(TranscriptRead {
+
+    let reply = if include_reply {
+        next.reply_offset = Some(pos);
+        let remaining_budget = MAX_TRANSCRIPT_SCAN_BYTES.saturating_sub(scanned);
+        finalize_transcript_reply(
+            path,
+            &name,
+            candidate_reply,
+            saw_oversized_line,
+            remaining_budget,
+            &mut next,
+        )
+    } else {
+        None
+    };
+
+    Some(TranscriptTurnRead {
         prompts,
+        reply,
         cursor: next,
     })
 }
@@ -794,6 +907,315 @@ fn user_request_text(content: &str) -> &str {
     };
     let inner = &content[start + OPEN.len()..];
     inner.find(CLOSE).map_or(inner, |end| &inner[..end])
+}
+
+#[derive(Debug, Clone)]
+struct ParsedTranscriptReply {
+    step_index: Option<u64>,
+    line_offset: u64,
+    text: String,
+    content_truncated: bool,
+}
+
+/// Whether `line` is a `USER_INPUT` step (explicit user input that starts a
+/// new turn), used to clear any candidate reply from an earlier turn.
+fn line_is_user_input_step(line: &[u8]) -> bool {
+    if !line
+        .windows(b"USER_INPUT".len())
+        .any(|window| window.eq_ignore_ascii_case(b"USER_INPUT"))
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return false;
+    };
+    let Some(step) = value.as_object() else {
+        return false;
+    };
+    let Some(kind) = step
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if !(kind.eq_ignore_ascii_case("USER_INPUT")
+        || kind.to_ascii_uppercase().ends_with("_USER_INPUT"))
+    {
+        return false;
+    }
+    match step.get("source") {
+        None => true,
+        Some(source) => source.as_str().is_some_and(|raw| {
+            let upper = raw.trim().to_ascii_uppercase();
+            upper == "USER_EXPLICIT" || upper.ends_with("_USER_EXPLICIT")
+        }),
+    }
+}
+
+/// Parse an eligible `PLANNER_RESPONSE` step: `source == "MODEL"`,
+/// `type == "PLANNER_RESPONSE"`, `status` absent or `"DONE"` (case-insensitive),
+/// and non-empty visible `content` text. `thinking` is never read.
+fn parse_transcript_reply(line: &[u8], line_offset: u64) -> Option<ParsedTranscriptReply> {
+    if !line
+        .windows(b"PLANNER_RESPONSE".len())
+        .any(|window| window.eq_ignore_ascii_case(b"PLANNER_RESPONSE"))
+    {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let step = value.as_object()?;
+    if step
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        != Some("MODEL")
+    {
+        return None;
+    }
+    if step
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        != Some("PLANNER_RESPONSE")
+    {
+        return None;
+    }
+    if let Some(status) = step.get("status") {
+        let ok = status
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("DONE"));
+        if !ok {
+            return None;
+        }
+    }
+    let content = visible_content_text(step.get("content")?)?;
+    if content.trim().is_empty() {
+        return None;
+    }
+    let step_index = step.get("step_index").and_then(|index| {
+        index
+            .as_u64()
+            .or_else(|| index.as_str().and_then(|s| s.trim().parse().ok()))
+    });
+    let content_truncated = step
+        .get("truncated_fields")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|fields| {
+            fields.iter().any(|field| {
+                field
+                    .as_str()
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("content"))
+            })
+        });
+    Some(ParsedTranscriptReply {
+        step_index,
+        line_offset,
+        text: content,
+        content_truncated,
+    })
+}
+
+/// Extract visible text from `content` while ignoring reasoning/thinking or
+/// unrecognized structured parts (matching `#2570`'s workstream convention).
+fn visible_content_text(content: &serde_json::Value) -> Option<String> {
+    let text_part = |part: &serde_json::Value| -> Option<String> {
+        match part {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Object(object) => {
+                if object
+                    .get("type")
+                    .is_some_and(|kind| !matches!(kind.as_str(), Some("text" | "output_text")))
+                {
+                    return None;
+                }
+                object
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            }
+            _ => None,
+        }
+    };
+    match content {
+        serde_json::Value::Array(parts) => {
+            let texts: Vec<String> = parts.iter().filter_map(text_part).collect();
+            (!texts.is_empty()).then(|| texts.join("\n"))
+        }
+        _ => text_part(content),
+    }
+}
+
+/// Scrub before head+tail capping when a reply exceeds the 64 KiB raw client
+/// input ceiling, so a long reply still produces a sanitized excerpt without
+/// cutting a secret in half.
+fn scrub_and_cap_oversized_reply(text: &str) -> String {
+    if text.len() <= ASSISTANT_MESSAGE_MAX_INPUT_BYTES {
+        return text.to_owned();
+    }
+    let scrubbed = Sanitizer::builtin().scrub(text);
+    truncate_utf8_bytes_head_tail(&scrubbed, OBSERVATION_BODY_MAX_BYTES)
+}
+
+fn finalize_transcript_reply(
+    path: &Path,
+    name: &str,
+    candidate: Option<ParsedTranscriptReply>,
+    saw_oversized_line: bool,
+    remaining_budget: u64,
+    next: &mut TranscriptCursor,
+) -> Option<TranscriptReply> {
+    if let Some(mut candidate) = candidate {
+        if name == "transcript.jsonl"
+            && candidate.content_truncated
+            && remaining_budget > 0
+            && let Some(target_step) = candidate.step_index
+        {
+            let full_path = path.with_file_name("transcript_full.jsonl");
+            if let Some(full_text) =
+                lookup_full_transcript_step(&full_path, target_step, remaining_budget)
+            {
+                let normalized = scrub_and_cap_oversized_reply(&full_text);
+                if !normalized.trim().is_empty() {
+                    candidate.text = normalized;
+                }
+            }
+        }
+        if candidate.text.len() > ASSISTANT_MESSAGE_MAX_INPUT_BYTES {
+            candidate.text = scrub_and_cap_oversized_reply(&candidate.text);
+        }
+        if candidate.text.trim().is_empty() {
+            return None;
+        }
+        if let Some(step) = candidate.step_index {
+            next.last_reply_step = Some(next.last_reply_step.map_or(step, |last| last.max(step)));
+        }
+        return Some(TranscriptReply {
+            step_index: candidate.step_index,
+            line_offset: candidate.line_offset,
+            text: candidate.text,
+        });
+    }
+
+    // If `transcript_full.jsonl` had a `> MAX_TRANSCRIPT_LINE_BYTES` line in
+    // the current turn, fall back to sibling `transcript.jsonl` (~4 KB per
+    // truncated field) so an extra-long reply still yields a sanitized excerpt.
+    if name == "transcript_full.jsonl" && saw_oversized_line && remaining_budget > 0 {
+        let compact_path = path.with_file_name("transcript.jsonl");
+        if let Some(mut fallback) =
+            lookup_compact_transcript_reply(&compact_path, next.last_reply_step, remaining_budget)
+        {
+            fallback.text = scrub_and_cap_oversized_reply(&fallback.text);
+            if !fallback.text.trim().is_empty() {
+                if let Some(step) = fallback.step_index {
+                    next.last_reply_step =
+                        Some(next.last_reply_step.map_or(step, |last| last.max(step)));
+                }
+                return Some(TranscriptReply {
+                    step_index: fallback.step_index,
+                    line_offset: fallback.line_offset,
+                    text: fallback.text,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Look up a specific `PLANNER_RESPONSE` `step_index` in sibling
+/// `transcript_full.jsonl` within `budget` bytes, opening through
+/// [`open_regular_file`]. Scans the tail window when the file exceeds `budget`.
+fn lookup_full_transcript_step(path: &Path, target_step: u64, budget: u64) -> Option<String> {
+    let file = open_regular_file(path)?;
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut scanned = 0_u64;
+    if len > budget {
+        reader.seek(SeekFrom::Start(len - budget)).ok()?;
+        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
+        scanned += consumed;
+        if !found {
+            return None;
+        }
+    }
+    let mut line = Vec::new();
+    let mut matched = None;
+    loop {
+        let remaining = budget.saturating_sub(scanned);
+        let consumed = match read_bounded_line(&mut reader, &mut line, remaining).ok()? {
+            LineRead::Eof | LineRead::OutOfBudget(_) => break,
+            LineRead::Complete(consumed) => consumed,
+            LineRead::Unterminated(consumed) => {
+                if !serde_json::from_slice::<serde_json::Value>(&line)
+                    .is_ok_and(|value| value.is_object())
+                {
+                    break;
+                }
+                consumed
+            }
+        };
+        scanned += consumed;
+        if let Some(parsed) = parse_transcript_reply(&line, 0)
+            && parsed.step_index == Some(target_step)
+        {
+            matched = Some(parsed.text);
+        }
+    }
+    matched
+}
+
+/// Read the latest turn's final `PLANNER_RESPONSE` from sibling
+/// `transcript.jsonl` within `budget` bytes when `transcript_full.jsonl`
+/// skipped an oversized (>1 MiB) reply line.
+fn lookup_compact_transcript_reply(
+    path: &Path,
+    last_reply_step: Option<u64>,
+    budget: u64,
+) -> Option<ParsedTranscriptReply> {
+    let file = open_regular_file(path)?;
+    let len = file.metadata().ok()?.len();
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut scanned = 0_u64;
+    if len > budget {
+        reader.seek(SeekFrom::Start(len - budget)).ok()?;
+        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
+        scanned += consumed;
+        if !found {
+            return None;
+        }
+    }
+    let mut line = Vec::new();
+    let mut candidate = None;
+    loop {
+        let remaining = budget.saturating_sub(scanned);
+        let consumed = match read_bounded_line(&mut reader, &mut line, remaining).ok()? {
+            LineRead::Eof | LineRead::OutOfBudget(_) => break,
+            LineRead::Complete(consumed) => consumed,
+            LineRead::Unterminated(consumed) => {
+                if !serde_json::from_slice::<serde_json::Value>(&line)
+                    .is_ok_and(|value| value.is_object())
+                {
+                    break;
+                }
+                consumed
+            }
+        };
+        scanned += consumed;
+        if line_is_user_input_step(&line) {
+            candidate = None;
+            continue;
+        }
+        if let Some(parsed) = parse_transcript_reply(&line, 0) {
+            if let (Some(step), Some(last)) = (parsed.step_index, last_reply_step)
+                && step <= last
+            {
+                continue;
+            }
+            candidate = Some(parsed);
+        }
+    }
+    candidate
 }
 
 #[cfg(test)]
@@ -2059,5 +2481,268 @@ mod tests {
             ),
             ["acp prompt"]
         );
+    }
+
+    #[test]
+    fn read_transcript_turn_selects_final_done_planner_response_and_never_reads_thinking() {
+        let home = tempdir().unwrap();
+        let transcript = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-reply-1",
+            "transcript.jsonl",
+            &[
+                &user_input(0, "Summarize the architecture"),
+                r#"{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"internal system context"}"#,
+                r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"SECRET_THINKING_STEP_2","tool_calls":[{"name":"read_file","args":{"Path":"README.md"}}]}"#,
+                r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","content":"README contents"}"#,
+                r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"INTERMEDIATE_THINKING","content":"Let me check one more file."}"#,
+                r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"RUNNING","content":"Streaming draft that is not DONE"}"#,
+                r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"FINAL_CHAIN_OF_THOUGHT_NEVER_CAPTURE","content":[{"type":"thinking","text":"STRUCTURED_THINKING_NEVER_CAPTURE"},{"type":"text","text":"The CLI syncs markdown notes to SQLite."}]}"#,
+                r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","thinking":"TRAILING_TOOL_ONLY_THINKING"}"#,
+            ],
+        );
+
+        // Prompt-only reads leave `last_reply_step` untouched.
+        let prompt_only =
+            read_transcript_prompts(&transcript, &TranscriptCursor::default()).unwrap();
+        assert_eq!(texts(&prompt_only), ["Summarize the architecture"]);
+        assert_eq!(prompt_only.cursor.last_reply_step, None);
+
+        // Reply-enabled read selects step 6 (the final DONE PLANNER_RESPONSE with visible content)
+        // and excludes every `thinking` string and structured thinking part.
+        let turn = read_transcript_turn(&transcript, &TranscriptCursor::default(), true).unwrap();
+        assert_eq!(turn.prompts.len(), 1);
+        let reply = turn.reply.expect("expected final PLANNER_RESPONSE");
+        assert_eq!(reply.step_index, Some(6));
+        assert_eq!(reply.text, "The CLI syncs markdown notes to SQLite.");
+        assert!(!reply.text.contains("THINKING"));
+        assert_eq!(turn.cursor.last_reply_step, Some(6));
+    }
+
+    #[test]
+    fn read_transcript_turn_scopes_to_current_turn_dedups_by_last_reply_step_and_resets_on_rewind()
+    {
+        let home = tempdir().unwrap();
+        // 1. Cross-turn bleed guard: Turn 1 has a reply, Turn 2 (`USER_INPUT`) has only tool calls.
+        let bleed_transcript = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-bleed",
+            "transcript.jsonl",
+            &[
+                &user_input(0, "Turn one question"),
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Turn one answer"}"#,
+                &user_input(2, "Turn two interrupted after tool call"),
+                r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"list_dir"}]}"#,
+            ],
+        );
+        let turn_two =
+            read_transcript_turn(&bleed_transcript, &TranscriptCursor::default(), true).unwrap();
+        assert_eq!(turn_two.prompts.len(), 2);
+        assert_eq!(
+            turn_two.reply, None,
+            "Turn 1 reply must not bleed past Turn 2 USER_INPUT"
+        );
+
+        // 2. `last_reply_step` dedup: a subsequent SYSTEM_MESSAGE turn with no new reply
+        //    never re-emits Turn 1's reply even if scanned from offset 0.
+        let dedup_transcript = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-dedup",
+            "transcript.jsonl",
+            &[
+                &user_input(0, "First prompt"),
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"First reply"}"#,
+            ],
+        );
+        let first =
+            read_transcript_turn(&dedup_transcript, &TranscriptCursor::default(), true).unwrap();
+        assert_eq!(
+            first.reply.as_ref().map(|r| r.text.as_str()),
+            Some("First reply")
+        );
+        assert_eq!(first.cursor.last_reply_step, Some(1));
+
+        let mut appended = fs::read_to_string(&dedup_transcript).unwrap();
+        appended.push_str(
+            "{\"step_index\":2,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"content\":\"wakeup\"}\n",
+        );
+        appended.push_str(
+            "{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"ERROR\",\"content\":\"aborted\"}\n",
+        );
+        fs::write(&dedup_transcript, appended).unwrap();
+
+        let second = read_transcript_turn(&dedup_transcript, &first.cursor, true).unwrap();
+        assert_eq!(second.reply, None);
+        let mut zero_offset_cursor = first.cursor.clone();
+        zero_offset_cursor.offset = 0;
+        let rescanned = read_transcript_turn(&dedup_transcript, &zero_offset_cursor, true).unwrap();
+        assert_eq!(
+            rescanned.reply, None,
+            "last_reply_step must prevent re-emitting step 1"
+        );
+
+        // 3. Rewind/rewrite resets `last_reply_step` so a reused step number is captured.
+        fs::write(
+            &dedup_transcript,
+            format!(
+                "{}\n{}\n",
+                user_input(0, "Rewound prompt after rewrite"),
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Rewound reply"}"#
+            ),
+        )
+        .unwrap();
+        let rewound = read_transcript_turn(&dedup_transcript, &second.cursor, true).unwrap();
+        assert_eq!(
+            rewound.reply.as_ref().map(|r| r.text.as_str()),
+            Some("Rewound reply")
+        );
+        assert_eq!(rewound.cursor.last_reply_step, Some(1));
+    }
+
+    #[test]
+    fn read_transcript_turn_resolves_truncated_content_from_sibling_full_and_handles_over_64kib() {
+        let home = tempdir().unwrap();
+        let fake_secret = format!("sk-ant-api03-{}", "A9b8C7d6".repeat(6));
+
+        // 1. <= 64 KiB in `transcript_full.jsonl` when `transcript.jsonl` middle-truncated `content`.
+        let full_10k = format!(
+            "HEAD_START {} {fake_secret} {} TAIL_END",
+            "x".repeat(1_995),
+            "y".repeat(6_000)
+        );
+        let compact_cut = format!(
+            "HEAD_START {} <truncated 6000 bytes> TAIL_END",
+            "x".repeat(1_995)
+        );
+        let compact_path = write_transcript(
+            home.path(),
+            "antigravity-cli",
+            "conv-trunc-10k",
+            "transcript.jsonl",
+            &[
+                &user_input(0, "Explain"),
+                &serde_json::json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "truncated_fields": ["content"],
+                    "content": compact_cut,
+                })
+                .to_string(),
+            ],
+        );
+        let full_path = compact_path.with_file_name("transcript_full.jsonl");
+        fs::write(
+            &full_path,
+            format!(
+                "{}\n{}\n",
+                user_input(0, "Explain"),
+                serde_json::json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": full_10k,
+                })
+            ),
+        )
+        .unwrap();
+
+        let resolved_10k =
+            read_transcript_turn(&compact_path, &TranscriptCursor::default(), true).unwrap();
+        assert_eq!(
+            resolved_10k.reply.as_ref().map(|r| r.text.as_str()),
+            Some(full_10k.as_str()),
+            "should recover full <= 64 KiB reply from sibling transcript_full.jsonl"
+        );
+
+        // 2. Missing `transcript_full.jsonl`: falls back cleanly to `transcript.jsonl`.
+        fs::remove_file(&full_path).unwrap();
+        let fallback_compact =
+            read_transcript_turn(&compact_path, &TranscriptCursor::default(), true).unwrap();
+        assert_eq!(
+            fallback_compact.reply.as_ref().map(|r| r.text.as_str()),
+            Some(compact_cut.as_str())
+        );
+
+        // 3. > 64 KiB reply (80 KiB) with a secret straddling the ~8 KiB head cut:
+        //    scrubbed BEFORE head+tail capping so `[REDACTED:...]` survives intact and
+        //    no raw secret fragment leaks across both `transcript.jsonl` and `transcript_full.jsonl`.
+        let head_pad = "H".repeat(OBSERVATION_BODY_MAX_BYTES / 2 - 52);
+        let middle_pad = "M".repeat(70 * 1024);
+        let tail_pad = "T".repeat(4_096);
+        let oversized_80k =
+            format!("BEGIN_80K {head_pad} {fake_secret} {middle_pad} {tail_pad} END_80K");
+        assert!(oversized_80k.len() > ASSISTANT_MESSAGE_MAX_INPUT_BYTES);
+        fs::write(
+            &full_path,
+            format!(
+                "{}\n{}\n",
+                user_input(0, "Explain"),
+                serde_json::json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": oversized_80k,
+                })
+            ),
+        )
+        .unwrap();
+
+        for target in [&compact_path, &full_path] {
+            let turn = read_transcript_turn(target, &TranscriptCursor::default(), true).unwrap();
+            let reply = turn
+                .reply
+                .expect("80 KiB reply must still yield a capped excerpt");
+            assert!(reply.text.len() <= OBSERVATION_BODY_MAX_BYTES);
+            assert!(reply.text.starts_with("BEGIN_80K "));
+            assert!(reply.text.ends_with(" END_80K"));
+            assert!(
+                !reply.text.contains("sk-ant-api03-") && !reply.text.contains("A9b8C7d6"),
+                "secret straddling head cut must be scrubbed before truncation: {}",
+                reply.text
+            );
+            assert!(
+                reply.text.contains("[REDACTED:"),
+                "redaction marker expected: {}",
+                reply.text
+            );
+        }
+
+        // 4. Unix symlink check on sibling `transcript_full.jsonl`: refused via `open_regular_file`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempdir().unwrap();
+            let planted = outside.path().join("planted.jsonl");
+            fs::write(
+                &planted,
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "PLANTED_SYMLINK_CONTENT",
+                    })
+                ),
+            )
+            .unwrap();
+            fs::remove_file(&full_path).unwrap();
+            symlink(&planted, &full_path).unwrap();
+            let safe =
+                read_transcript_turn(&compact_path, &TranscriptCursor::default(), true).unwrap();
+            assert_eq!(
+                safe.reply.as_ref().map(|r| r.text.as_str()),
+                Some(compact_cut.as_str()),
+                "symlinked sibling transcript_full.jsonl must be refused"
+            );
+        }
     }
 }

@@ -74,7 +74,11 @@ Official: <https://antigravity.google/docs/hooks/>
 capture likely already extends to IDE sessions, with the IDE distinguishable
 by its `transcriptPath` prefix (`antigravity-ide/brain/...`). Differences to
 handle: no `SessionEnd` event (a finished `Stop` is a turn checkpoint
-instead), prompts read exclusively from `transcriptPath` (`USER_INPUT` steps
+instead, and when installed with `--capture-assistant` alongside server
+`capture_assistant = true`, `agy` 1.5+'s final `DONE` `PLANNER_RESPONSE.content`
+in the conversation transcript is sanitized and attached to that checkpoint
+`Stop` while `thinking` is never read; #2581), prompts read exclusively from
+`transcriptPath` (`USER_INPUT` steps
 keyed by `step_index`, preserving `operator_authored` `[profile]` provenance and
 per-step deduplication rather than reading `lastUserInput`), older builds
 without `SessionStart` (the first turn's `PreInvocation` stands in), and `cwd`
