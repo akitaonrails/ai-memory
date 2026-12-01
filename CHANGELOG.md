@@ -13,10 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Stopped `ai-memory uninstall` from deleting a hook group whose `hooks` list
-  was already empty when it removed ai-memory's own hooks from the same
-  settings file. Only a group that the removal emptied is dropped, as
-  `install-hooks` and the ZCode path already did. (#2561)
+- Stopped `ai-memory uninstall` from pruning pre-existing empty hook groups,
+  untouched empty event arrays, or untouched empty parent hook maps (`hooks`,
+  `ai-memory`) across JSON hook configs, ZCode, Kiro CLI v2, and Antigravity
+  when removing ai-memory's own hooks. Only groups, events, and maps emptied by
+  the withdrawal are removed. (#2561)
 
 ## [3.6.5] - 2026-11-28
 
