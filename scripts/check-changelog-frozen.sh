@@ -27,14 +27,36 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-ALLOW_MISSING_BASE=0
-if [ "${1:-}" = "--allow-missing-base" ]; then
-    ALLOW_MISSING_BASE=1
-    shift
-fi
+usage() {
+    echo "usage: check-changelog-frozen.sh [--allow-missing-base] [base-ref]" >&2
+    exit 2
+}
 
-BASE_REF="${1:-origin/main}"
-if ! git rev-parse --verify --quiet "$BASE_REF^{commit}" >/dev/null; then
+ALLOW_MISSING_BASE=0
+BASE_REF=""
+BASE_SET=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allow-missing-base)
+            ALLOW_MISSING_BASE=1
+            shift
+            ;;
+        -*)
+            usage
+            ;;
+        *)
+            if [ "$BASE_SET" -eq 1 ] || [ -z "$1" ]; then
+                usage
+            fi
+            BASE_REF="$1"
+            BASE_SET=1
+            shift
+            ;;
+    esac
+done
+BASE_REF="${BASE_REF:-origin/main}"
+
+if ! git rev-parse --verify --quiet --end-of-options "$BASE_REF^{commit}" >/dev/null; then
     if [ "$ALLOW_MISSING_BASE" -eq 1 ]; then
         echo "check-changelog-frozen: base ref '$BASE_REF' not found; skipping (--allow-missing-base)."
         exit 0
