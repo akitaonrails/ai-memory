@@ -98,6 +98,7 @@ impl McpClient {
         let mut url =
             Url::parse(server).map_err(|e| anyhow!("invalid --server {server:?}: {e}"))?;
         url.set_path("/mcp");
+        let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         // Never follow a redirect: a 307/308 would replay the bearer POST,
         // page body included, to the `Location` origin (#1932).
         let http = reqwest::Client::builder()
@@ -414,5 +415,15 @@ mod tests {
         let shown = preview(&hostile);
         assert!(!shown.contains('\u{1b}'));
         assert_eq!(shown.chars().count(), ERROR_PREVIEW);
+    }
+
+    #[test]
+    fn empty_or_whitespace_token_is_dropped_and_non_empty_token_is_trimmed() {
+        for blank in [None, Some(String::new()), Some("  \t\n ".into())] {
+            let client = McpClient::new("http://127.0.0.1:49374", blank).unwrap();
+            assert!(client.token.is_none());
+        }
+        let client = McpClient::new("http://127.0.0.1:49374", Some("  tok  ".into())).unwrap();
+        assert_eq!(client.token.as_deref(), Some("tok"));
     }
 }

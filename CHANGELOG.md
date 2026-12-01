@@ -23,8 +23,6 @@ version in [`docs/changelog/`](docs/changelog/):
   the active Hermes home and ai-memory hook spool across container recreation.
   (#2183, #2583)
 
-### Fixed
-
 - Fixed the secret scrubbers in `ai-memory-core` and `ai-memory-client` letting
   Rails' and Phoenix's `secret_key_base` reach storage or local spools
   verbatim. The name ends in `_BASE`, a suffix no environment-variable rule
@@ -35,13 +33,11 @@ version in [`docs/changelog/`](docs/changelog/):
   derive their cookie keys from it. Each form is now redacted, while Rails'
   `SECRET_KEY_BASE_DUMMY=1` build flag stays as written. (#2589, #2590)
 
-### Fixed
-
 - Refused a symlinked or otherwise non-regular file in every managed-transcript reader, not only the primary read: the cursor prefix hash, the Claude background and continuation probes, the Codex export reopen, the Kimi/Kiro/KiroV3/Grok metadata headers, the Command Code and Copilot headers, and the Antigravity history fallback now share the opener from #2351. A non-regular header reads as absent, so one planted link cannot abort adapter discovery. (#2594)
 
-### Fixed
-
 - Forwarded `AI_MEMORY_SESSION_ORIGIN=automation` from the PowerShell hook bundle, matching the native hook and the POSIX bundle, so a Windows orchestrator-launched session's generated prompts are not harvested into the cross-project profile (#2180, #2595).
+
+- Warned before `ai-memory-wikisync` and `ai-memory-importer` send a bearer token over plain http to a non-loopback host, matching the relay. Loopback and https stay silent. (#2596)
 
 ## [3.6.6] - 2026-12-01
 

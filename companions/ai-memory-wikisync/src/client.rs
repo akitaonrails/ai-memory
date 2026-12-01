@@ -16,6 +16,35 @@ use url::Url;
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:49374";
 
+/// Whether sending the bearer to `server_url` would put it on the wire in the
+/// clear.
+///
+/// `http` to loopback stays on this machine and is a normal single-host setup.
+/// Anything else carries the token in plaintext, which `SECURITY.md` tells
+/// operators to avoid behind a TLS reverse proxy. This companion warns rather
+/// than refuses, matching the relay (#2324): an operator may have a trusted
+/// network path, and the token may be one they minted for it.
+pub fn cleartext_bearer_risk(server_url: &str) -> bool {
+    let Ok(url) = Url::parse(server_url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            !(lower == "localhost"
+                || lower
+                    .strip_suffix(".localhost")
+                    .is_some_and(|label| !label.is_empty()))
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        None => false,
+    }
+}
+
 /// Listing anchor: everything strictly after the epoch. `updated_since` is
 /// exclusive, so no page is missed.
 const EPOCH: &str = "1970-01-01T00:00:00Z";
@@ -83,8 +112,22 @@ struct RecentIncremental {
 
 impl ApiClient {
     pub fn new(server_url: &str, token: Option<String>) -> Result<Self> {
+        let (client, warning) = Self::build_with_warning(server_url, token)?;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        Ok(client)
+    }
+
+    fn build_with_warning(
+        server_url: &str,
+        token: Option<String>,
+    ) -> Result<(Self, Option<String>)> {
         let mut base =
             Url::parse(server_url).map_err(|e| anyhow!("invalid --server {server_url:?}: {e}"))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            bail!("server URL must be http or https, got {:?}", base.scheme());
+        }
         if !base.username().is_empty() || base.password().is_some() {
             bail!(
                 "server URL must not embed credentials; pass the token via --token \
@@ -101,6 +144,7 @@ impl ApiClient {
             bail!("server URL must not carry a query or fragment");
         }
         base.set_path("");
+        let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
         // Never follow a redirect: a proxy or SSO portal answering 3xx would
         // otherwise receive the bearer token's request at another origin, or
         // hand back a login page as the listing (the server's thin-client
@@ -110,7 +154,15 @@ impl ApiClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context_build()?;
-        Ok(Self { http, base, token })
+        let target = base.as_str().trim_end_matches('/');
+        let warning = (token.is_some() && cleartext_bearer_risk(target)).then(|| {
+            // The token can be the root bearer. Plain http off loopback
+            // publishes it to anything on the path; say so once.
+            format!(
+                "ai-memory-wikisync: warning: sending the bearer token over plain http to {target}; use https or a loopback address"
+            )
+        });
+        Ok((Self { http, base, token }, warning))
     }
 
     fn api_url(
@@ -336,5 +388,66 @@ trait ContextBuild {
 impl ContextBuild for Result<reqwest::Client, reqwest::Error> {
     fn context_build(self) -> Result<reqwest::Client> {
         self.map_err(|e| anyhow!("cannot build HTTP client: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ApiClient, cleartext_bearer_risk};
+
+    #[test]
+    fn cleartext_bearer_risk_flags_only_off_loopback_http() {
+        for risky in [
+            "http://memory.internal:49374",
+            "http://localhost.evil.test:49374",
+            "http://10.0.0.5:49374",
+            "http://192.168.1.20/memory",
+            "http://[2001:db8::1]:49374",
+            "http://[::ffff:10.0.0.5]:49374",
+        ] {
+            assert!(
+                cleartext_bearer_risk(risky),
+                "{risky} sends the bearer in the clear"
+            );
+        }
+        for safe in [
+            "https://memory.example.com",
+            "https://10.0.0.5",
+            "http://127.0.0.1:49374",
+            "http://localhost:49374",
+            "http://sub.localhost:49374",
+            "http://a.b.LOCALHOST:49374",
+            "http://[::1]:49374",
+            "http://[::ffff:127.0.0.1]:49374",
+        ] {
+            assert!(
+                !cleartext_bearer_risk(safe),
+                "{safe} stays encrypted or on this machine"
+            );
+        }
+    }
+
+    #[test]
+    fn api_client_trims_empty_tokens_without_warning_and_warns_only_for_off_loopback_bearer() {
+        for blank in [None, Some(String::new()), Some("  \t\n ".into())] {
+            let (client, warning) =
+                ApiClient::build_with_warning("http://10.0.0.5:49374", blank).unwrap();
+            assert!(client.token.is_none());
+            assert_eq!(warning, None);
+        }
+
+        let (client, warning) =
+            ApiClient::build_with_warning("http://10.0.0.5:49374", Some("  tok  ".into())).unwrap();
+        assert_eq!(client.token.as_deref(), Some("tok"));
+        let warning = warning.expect("off-loopback plain http with token must warn");
+        assert!(warning.contains("http://10.0.0.5:49374;"), "{warning}");
+
+        for loopback in [
+            "http://sub.localhost:49374",
+            "http://[::ffff:127.0.0.1]:49374",
+        ] {
+            let (_, warning) = ApiClient::build_with_warning(loopback, Some("tok".into())).unwrap();
+            assert_eq!(warning, None, "{loopback}");
+        }
     }
 }
