@@ -1469,6 +1469,8 @@ struct HookRemoval {
 /// Remove ai-memory commands from one hook entry. Returns `(removed_any,
 /// remove_entry)`. Flat entries are removed whole; nested entries only lose the
 /// matching inner commands and survive when third-party inner hooks remain.
+/// A group that was already empty holds nothing of ours and stays, as
+/// `install-hooks` leaves it when it replaces its own entries.
 fn strip_hook_entry(entry: &mut serde_json::Value) -> (bool, bool) {
     if hook_entry_is_ours(entry) {
         return (true, true);
@@ -1477,7 +1479,7 @@ fn strip_hook_entry(entry: &mut serde_json::Value) -> (bool, bool) {
         let before = inner.len();
         inner.retain(|h| !hook_entry_is_ours(h));
         let removed = inner.len() != before;
-        return (removed, inner.is_empty());
+        return (removed, removed && inner.is_empty());
     }
     (false, false)
 }
@@ -1499,18 +1501,19 @@ fn strip_hook_events(
         });
         if removed_from_event {
             removed_events.push(event.clone());
-        }
-        if arr.is_empty() {
-            hooks.remove(&event);
+            if arr.is_empty() {
+                hooks.remove(&event);
+            }
         }
     }
 }
 
 /// Remove ai-memory hook entries from a settings/hooks JSON document.
 /// Preserves third-party entries (including siblings under the same
-/// event). Prunes an event key when emptied and the `hooks` object
-/// when emptied. Detection is by signature, so stale event keys
-/// outside the current vocabulary are caught too.
+/// event), pre-existing empty event arrays, and untouched empty `hooks`
+/// objects. Prunes an event key or the `hooks` object only when removing
+/// ai-memory entries is what emptied it. Detection is by signature, so
+/// stale event keys outside the current vocabulary are caught too.
 fn strip_ai_memory_hooks(content: &str) -> Result<HookRemoval> {
     let mut removed_events = Vec::new();
     let new_content = mutate_json(content, |root| {
@@ -1518,7 +1521,7 @@ fn strip_ai_memory_hooks(content: &str) -> Result<HookRemoval> {
             return Ok(());
         };
         strip_hook_events(hooks, &mut removed_events);
-        if hooks.is_empty() {
+        if !removed_events.is_empty() && hooks.is_empty() {
             root.remove("hooks");
         }
         Ok(())
@@ -1576,8 +1579,9 @@ fn strip_zero_hooks(content: &str) -> Result<HookRemoval> {
 /// events ai-memory never wrote. A matcher group our own withdrawal empties is
 /// dropped (an empty group runs nothing and is pure downside under ZCode's
 /// strict validation); a group that was already empty, or still holds someone
-/// else's hooks, is left alone. An event key left with no matcher groups is
-/// removed, but the `hooks` block and its settings are not.
+/// else's hooks, is left alone. An event key our withdrawal leaves with no
+/// matcher groups is removed, while a pre-existing empty event array and the
+/// `hooks` block and its settings stay.
 fn strip_zcode_hooks(content: &str) -> Result<HookRemoval> {
     let mut removed_events = Vec::new();
     let new_content = mutate_json(content, |root| {
@@ -1616,9 +1620,9 @@ fn strip_zcode_hooks(content: &str) -> Result<HookRemoval> {
             });
             if removed_from_event {
                 removed_events.push(name.clone());
-            }
-            if groups.is_empty() {
-                events.remove(&name);
+                if groups.is_empty() {
+                    events.remove(&name);
+                }
             }
         }
         Ok(())
@@ -1650,14 +1654,15 @@ fn strip_kiro_cli_v2_hooks(content: &str) -> Result<HookRemoval> {
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(install_hooks::is_ai_memory_kiro_hook_command)
             });
-            if entries.len() != original_len {
+            let removed_from_event = entries.len() != original_len;
+            if removed_from_event {
                 removed_events.push(event.clone());
-            }
-            if entries.is_empty() {
-                hooks.remove(&event);
+                if entries.is_empty() {
+                    hooks.remove(&event);
+                }
             }
         }
-        if hooks.is_empty() {
+        if !removed_events.is_empty() && hooks.is_empty() {
             root.remove("hooks");
         }
         Ok(())
@@ -1733,12 +1738,12 @@ fn strip_antigravity_hooks(content: &str) -> Result<HookRemoval> {
             });
             if removed_from_event {
                 removed_events.push(format!("ai-memory.{event}"));
-            }
-            if arr.is_empty() {
-                group.remove(&event);
+                if arr.is_empty() {
+                    group.remove(&event);
+                }
             }
         }
-        if group.is_empty() {
+        if !removed_events.is_empty() && group.is_empty() {
             root.remove("ai-memory");
         }
         Ok(())
@@ -3062,6 +3067,85 @@ mod tests {
     }
 
     #[test]
+    fn strip_hooks_keeps_an_empty_group_it_did_not_empty() {
+        let content = r#"{
+      "hooks": {
+        "PreToolUse": [
+          {"matcher":"Bash","hooks":[]}
+        ],
+        "SessionStart": [
+          {"matcher":"","hooks":[
+            {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+          ]}
+        ]
+      }
+    }"#;
+
+        let out = strip_ai_memory_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["hooks"].get("SessionStart").is_none(),
+            "the group our withdrawal emptied goes with its event"
+        );
+        assert_eq!(
+            v["hooks"]["PreToolUse"],
+            serde_json::json!([{"matcher": "Bash", "hooks": []}]),
+            "a group that was already empty is the user's and stays"
+        );
+    }
+
+    #[test]
+    fn strip_hooks_keeps_untouched_empty_event_array_and_empty_hooks_map() {
+        let with_sibling = r#"{
+      "hooks": {
+        "PreToolUse": [],
+        "SessionStart": [
+          {"matcher":"","hooks":[
+            {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+          ]}
+        ]
+      }
+    }"#;
+
+        let out = strip_ai_memory_hooks(with_sibling).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["hooks"].get("SessionStart").is_none(),
+            "the event our withdrawal emptied is removed"
+        );
+        assert_eq!(
+            v["hooks"]["PreToolUse"],
+            serde_json::json!([]),
+            "an untouched empty event array stays"
+        );
+
+        let untouched_empty_map = r#"{"hooks":{},"other":true}"#;
+        let out = strip_ai_memory_hooks(untouched_empty_map).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["hooks"],
+            serde_json::json!({}),
+            "an untouched empty hooks map stays"
+        );
+        assert_eq!(v["other"], serde_json::json!(true));
+
+        let flat_with_empty = r#"{
+      "PreToolUse": [],
+      "SessionStart": [
+        {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+      ]
+    }"#;
+        let out = strip_ai_memory_hooks_flat(flat_with_empty).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v.get("SessionStart").is_none());
+        assert_eq!(v["PreToolUse"], serde_json::json!([]));
+    }
+
+    #[test]
     fn strip_hooks_removes_exec_form_ours_preserves_exec_third_party_and_sibling() {
         let content = r#"{
       "hooks": {
@@ -3172,7 +3256,8 @@ mod tests {
                     ],
                     "Notify": [
                         {"hooks": []}
-                    ]
+                    ],
+                    "PermissionRequest": []
                 }
             }
         }"#;
@@ -3197,6 +3282,52 @@ mod tests {
         assert!(events.get("PreToolUse").is_none(), "emptied event removed");
         // A pre-existing empty group we did not touch stays.
         assert_eq!(events["Notify"].as_array().unwrap().len(), 1);
+        // A pre-existing empty event array ai-memory never wrote stays.
+        assert_eq!(events["PermissionRequest"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn strip_kiro_cli_v2_hooks_keeps_untouched_empty_event_and_hooks_map() {
+        let content = r#"{
+            "hooks": {
+                "agentSpawn": [],
+                "stop": [
+                    {"command": "/home/u/.ai-memory/hooks/kiro-cli/stop.sh"}
+                ]
+            }
+        }"#;
+        let out = strip_kiro_cli_v2_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v["hooks"].get("stop").is_none(), "emptied event removed");
+        assert_eq!(
+            v["hooks"]["agentSpawn"],
+            serde_json::json!([]),
+            "untouched empty event array stays"
+        );
+
+        let only_ours = r#"{
+            "hooks": {
+                "stop": [
+                    {"command": "/home/u/.ai-memory/hooks/kiro-cli/stop.sh"}
+                ]
+            }
+        }"#;
+        let out = strip_kiro_cli_v2_hooks(only_ours).unwrap();
+        assert_eq!(out.removed_events, vec!["stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v.get("hooks").is_none(), "emptied hooks map removed");
+
+        let untouched_empty = r#"{"hooks":{},"name":"kiro"}"#;
+        let out = strip_kiro_cli_v2_hooks(untouched_empty).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["hooks"],
+            serde_json::json!({}),
+            "untouched empty hooks map stays"
+        );
+        assert_eq!(v["name"], "kiro");
     }
 
     // Devin's hooks.v1.json: the root object IS the event map (no "hooks"
@@ -3283,6 +3414,45 @@ mod tests {
         let inner = v["ai-memory"]["Stop"][0]["hooks"].as_array().unwrap();
         assert_eq!(inner.len(), 1);
         assert_eq!(inner[0]["command"].as_str(), Some("/usr/bin/user-stop"));
+    }
+
+    #[test]
+    fn strip_antigravity_hooks_keeps_untouched_empty_event_and_group() {
+        let content = r#"{
+          "ai-memory": {
+            "Stop": [],
+            "PreInvocation": [
+              {"type":"command","command":"AI_MEMORY_HOOK_URL=http://h /x/session-start.sh"}
+            ]
+          }
+        }"#;
+
+        let out = strip_antigravity_hooks(content).unwrap();
+        assert_eq!(
+            out.removed_events,
+            vec!["ai-memory.PreInvocation".to_string()]
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["ai-memory"].get("PreInvocation").is_none(),
+            "emptied event removed"
+        );
+        assert_eq!(
+            v["ai-memory"]["Stop"],
+            serde_json::json!([]),
+            "untouched empty event array stays"
+        );
+
+        let untouched_group = r#"{"ai-memory":{},"my-group":{"Stop":[]}}"#;
+        let out = strip_antigravity_hooks(untouched_group).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["ai-memory"],
+            serde_json::json!({}),
+            "untouched empty ai-memory group stays"
+        );
+        assert_eq!(v["my-group"]["Stop"], serde_json::json!([]));
     }
 
     #[test]

@@ -40,6 +40,14 @@ version in [`docs/changelog/`](docs/changelog/):
   same `400` or `404` as a request with a search term. A blank query with a
   valid scope, or none, still answers `200 []`. (#2563)
 
+### Fixed
+
+- Stopped `ai-memory uninstall` from pruning pre-existing empty hook groups,
+  untouched empty event arrays, or untouched empty parent hook maps (`hooks`,
+  `ai-memory`) across JSON hook configs, ZCode, Kiro CLI v2, and Antigravity
+  when removing ai-memory's own hooks. Only groups, events, and maps emptied by
+  the withdrawal are removed. (#2561)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
