@@ -447,10 +447,7 @@ fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
 
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, session_id);
+    let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
 pub(crate) fn clear_session_id(data_dir: &Path, agent: AgentKind) {
@@ -4805,8 +4802,13 @@ mod tests {
 
             // The old finalizer matched its own ID before SessionStart
             // published the replacement, then recorded the end afterward.
-            let retired = session_id_state_path(data_dir, agent).with_extension("retired");
-            fs::write(&retired, previous_id).unwrap();
+            let slot = session_id_state_path(data_dir, agent);
+            assert_eq!(
+                fs::read_to_string(&slot).unwrap(),
+                format!("{current_id}\n")
+            );
+            let retired = slot.with_extension("retired");
+            fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
             assert_eq!(
                 session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
                 current
@@ -4814,7 +4816,9 @@ mod tests {
 
             clear_matching_session_id(data_dir, agent, current_id);
             clear_matching_session_id(data_dir, agent, previous_id);
-            assert_eq!(fs::read_to_string(retired).unwrap(), current_id);
+            assert_eq!(fs::read_to_string(&retired).unwrap(), current_id);
+            assert!(stored_session_id(data_dir, agent).is_none());
+            fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
             assert!(stored_session_id(data_dir, agent).is_none());
             assert_ne!(
                 session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),

@@ -514,11 +514,11 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
          Invoke-AiMemoryHook -Event 'post-tool-use' -Agent 'devin'; \
          Invoke-AiMemoryHook -Event 'session-end' -Agent 'devin'; \
          Record-Slot 'ws-end'; \
-         Set-Slot 'new-slot'; \
-         Set-Content -LiteralPath \"$slot.retired\" -Value 'old-slot' -NoNewline; \
+         [System.IO.File]::WriteAllText($slot, \"  new-slot `r`n\"); \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \" old-slot`r`n\"); \
          $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
          Add-Content -LiteralPath $report -Value ('late-retirement=' + $query); \
-         Set-Content -LiteralPath \"$slot.retired\" -Value 'new-slot' -NoNewline; \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \"  new-slot `r`n\"); \
          $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
          Add-Content -LiteralPath $report -Value ('retired-fallback-replaced=' + ($query -clike '&session_id=devin-*'))",
         lib = hook_lib()

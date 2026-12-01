@@ -1,4 +1,4 @@
-function Get-AiMemoryCwd {
+﻿function Get-AiMemoryCwd {
     param([string] $Payload, [string] $Agent = "")
     if (-not $Payload) { return $null }
     $IsCursorAgent = ($Agent -eq "cursor")
@@ -1020,6 +1020,16 @@ function Get-AiMemoryNativeSessionId {
     return $null
 }
 
+function Read-AiMemorySessionId {
+    param([string] $LiteralPath)
+    if (-not (Test-Path -LiteralPath $LiteralPath -PathType Leaf)) { return $null }
+    $Line = Get-Content -LiteralPath $LiteralPath -TotalCount 1 -ErrorAction SilentlyContinue
+    if ($null -eq $Line) { return $null }
+    $Trimmed = ([string]$Line).Trim()
+    if ([string]::IsNullOrEmpty($Trimmed)) { return $null }
+    return $Trimmed
+}
+
 function Get-AiMemorySessionIdQuery {
     param([string] $Agent, [string] $Event, [string] $NativeSessionId = "")
     if (-not [string]::IsNullOrWhiteSpace($NativeSessionId)) {
@@ -1031,10 +1041,9 @@ function Get-AiMemorySessionIdQuery {
 
     $Path = Get-AiMemorySessionIdPath -Agent $Agent
     $SessionId = $null
-    if ($Event -ne "session-start" -and (Test-Path $Path -PathType Leaf)) {
-        $SessionId = (Get-Content $Path -TotalCount 1 -ErrorAction SilentlyContinue)
-        if ($SessionId -and (Test-Path -LiteralPath "$Path.retired" -PathType Leaf) -and
-            $SessionId -ceq (Get-Content -LiteralPath "$Path.retired" -TotalCount 1 -ErrorAction SilentlyContinue)) {
+    if ($Event -ne "session-start") {
+        $SessionId = Read-AiMemorySessionId -LiteralPath $Path
+        if ($SessionId -and $SessionId -ceq (Read-AiMemorySessionId -LiteralPath "$Path.retired")) {
             $SessionId = $null
         }
     }

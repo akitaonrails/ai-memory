@@ -14,7 +14,9 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Preserved the fallback IDs of newly starting Devin and ZCode sessions
-  during concurrent `finalize-session` cleanup. ([#2519](https://github.com/akitaonrails/ai-memory/pull/2519))
+  during concurrent `finalize-session` cleanup, using atomic session-ID writes
+  and whitespace/CRLF-tolerant retirement checks across the native, shell, and
+  PowerShell hook bundles. (#2568)
 
 ## [3.6.5] - 2026-11-28
 
