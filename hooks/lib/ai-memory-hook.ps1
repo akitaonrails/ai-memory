@@ -1248,9 +1248,9 @@ function Invoke-AiMemoryHook {
     if ($env:AI_MEMORY_RUN_ID) {
         $QS += "&managed_run=$([Uri]::EscapeDataString($env:AI_MEMORY_RUN_ID))"
     }
-    # How a launcher started this session (#2180): forwarded only for the
-    # recognised `automation` token, as the native hook and the POSIX bundle do.
-    if ($env:AI_MEMORY_SESSION_ORIGIN -and ($env:AI_MEMORY_SESSION_ORIGIN -replace '\s', '').ToLowerInvariant() -eq 'automation') {
+    # How a launcher started this session (#2180): forwarded only for the exact
+    # lowercase `automation` wire token, matching SessionOrigin::parse_wire.
+    if ($env:AI_MEMORY_SESSION_ORIGIN -and $env:AI_MEMORY_SESSION_ORIGIN.Trim() -ceq 'automation') {
         $QS += "&session_origin=automation"
     }
     # Per-execution opt-out of the automatic handoff (#1951), forwarded only

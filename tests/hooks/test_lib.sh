@@ -427,7 +427,7 @@ assert_eq "powershell marker helper avoids read-only HOME" "ok" "$PS_HOME_STATIC
 # bundles, or a Windows automation session's prompts are harvested into the
 # operator's cross-project profile. Static, like the other PowerShell pins.
 PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \
-    && grep -Fq 'AI_MEMORY_SESSION_ORIGIN' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq '$env:AI_MEMORY_SESSION_ORIGIN.Trim() -ceq '\''automation'\''' hooks/lib/ai-memory-hook.ps1 \
     && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \
     && printf 'ok' || printf 'missing')
 assert_eq "both hook bundles forward an automation session origin" "ok" "$PS_SESSION_ORIGIN_STATIC"
@@ -2204,6 +2204,40 @@ if [ -n "$PSH" ]; then
     ps_devin_hook session-end "$PS_NATIVE" "ps-pin-1" set external
     assert_eq "powershell devin pinned native owned end clears slot" "missing" \
         "$([ -e "$PS_DEVIN_SLOT" ] && printf present || printf missing)"
+
+    PS_ORIGIN_LOG="$TMP/ps-session-origin.log"
+    ps_origin_hook() {
+        _po_set="$1"; _po_val="${2-}"
+        rm -f "$PS_ORIGIN_LOG"
+        printf '%s' "$PS_NATIVE" | (
+            unset AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_SESSION_ORIGIN
+            if [ "$_po_set" = "set" ]; then
+                AI_MEMORY_SESSION_ORIGIN="$_po_val"
+                export AI_MEMORY_SESSION_ORIGIN
+            fi
+            HOME="$TMP"
+            USERPROFILE="$TMP"
+            AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-origin-data")"
+            AI_MEMORY_TEST_LOG="$(host_path "$PS_ORIGIN_LOG")"
+            export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_LOG
+            "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+                ". '$PS_LIB'; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) Add-Content -LiteralPath \$env:AI_MEMORY_TEST_LOG -Value ('{0} {1}' -f \$Method.ToUpperInvariant(), \$Uri); return \$null }; Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'"
+        ) >/dev/null 2>&1 || true
+    }
+    ps_origin_hook set "automation"
+    assert_eq "powershell forwards AI_MEMORY_SESSION_ORIGIN=automation" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    ps_origin_hook set " automation "
+    assert_eq "powershell trims outer whitespace on AI_MEMORY_SESSION_ORIGIN" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    for _po_neg in "Automation" "auto mation" "interactive"; do
+        ps_origin_hook set "$_po_neg"
+        assert_eq "powershell rejects AI_MEMORY_SESSION_ORIGIN=$_po_neg" "no" \
+            "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+    done
+    ps_origin_hook unset
+    assert_eq "powershell omits session_origin when AI_MEMORY_SESSION_ORIGIN is unset" "no" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
 fi
 
 # --- summary ----------------------------------------------------------
