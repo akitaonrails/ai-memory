@@ -812,6 +812,385 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
 }
 
 #[test]
+fn docker_wrappers_mount_external_archive_dirs_and_verify_host_writes_contract() {
+    let posix = read_repo("bin/ai-memory");
+    assert!(
+        posix.contains("${HOST_ARCHIVE_DIR}:/host-archive:ro")
+            && posix.contains("${HOST_ARCHIVE_DIR}:/host-archive"),
+        "POSIX wrapper must mount external archive parent dirs at /host-archive (:ro for readers)"
+    );
+    assert!(
+        posix.contains("install-instructions | install-skills | uninstall | backup | backup-agents | export-okf | restore-agents)"),
+        "POSIX wrapper must include export-okf in WRITES_HOST_FILES"
+    );
+    assert!(
+        posix.contains("[ ! -s \"${EXPECTED_HOST_ARCHIVE}\" ]"),
+        "POSIX wrapper must verify non-empty host archive output after container exit"
+    );
+
+    let powershell = read_repo("bin/ai-memory.ps1");
+    assert!(
+        powershell.contains("${HostArchiveDir}:/host-archive:ro")
+            && powershell.contains("${HostArchiveDir}:/host-archive"),
+        "PowerShell wrapper must mount host archive parent dirs at /host-archive (:ro for readers)"
+    );
+    assert!(
+        powershell.contains("(Get-Item -LiteralPath $ExpectedHostArchive).Length -le 0"),
+        "PowerShell wrapper must verify non-empty host archive output after container exit"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let work_root = tempfile::tempdir().unwrap();
+    let work_sub = work_root.path().join("subdir");
+    std::fs::create_dir_all(&work_sub).unwrap();
+    let ext_tmp = tempfile::tempdir().unwrap();
+    let canon_ext = std::fs::canonicalize(ext_tmp.path()).unwrap();
+    let canon_work_root = std::fs::canonicalize(work_root.path()).unwrap();
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    let docker_args_file = bin_dir.path().join("docker-args.txt");
+    let docker = bin_dir.path().join("docker");
+    // Fake docker records argv and, unless AI_MEMORY_TEST_UNSHARED=1 is set,
+    // simulates writing a gzip archive into the bind-mounted /host-archive dir
+    // (or directly to the host path when inside $HOME / $PWD).
+    std::fs::write(
+        &docker,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         if [ \"${1:-}\" = info ]; then\n\
+           printf '[name=seccomp,profile=default]\\n'\n\
+           exit 0\n\
+         fi\n\
+         printf '%s\\n' \"$@\" >\"${AI_MEMORY_TEST_DOCKER_ARGS}\"\n\
+         if [ \"${AI_MEMORY_TEST_UNSHARED:-0}\" = 1 ]; then\n\
+           exit 0\n\
+         fi\n\
+         host_archive_dir=\"\"\n\
+         prev=\"\"\n\
+         dest=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"-v\" ]; then\n\
+             case \"$a\" in\n\
+               *:/host-archive) host_archive_dir=\"${a%:/host-archive}\" ;;\n\
+             esac\n\
+           fi\n\
+           if [ \"$prev\" = \"--project\" ]; then\n\
+             prev=\"\"\n\
+             continue\n\
+           fi\n\
+           case \"$a\" in\n\
+             --to=*) dest=\"${a#--to=}\" ;;\n\
+             -o=*) dest=\"${a#-o=}\" ;;\n\
+             --*)\n\
+               if [ \"$prev\" = \"--to\" ] || [ \"$prev\" = \"-o\" ]; then dest=\"$a\"; fi\n\
+               ;;\n\
+             -o?*) dest=\"${a#-o}\" ;;\n\
+             *)\n\
+               if [ \"$prev\" = \"--to\" ] || [ \"$prev\" = \"-o\" ]; then dest=\"$a\"; fi\n\
+               ;;\n\
+           esac\n\
+           prev=\"$a\"\n\
+         done\n\
+         case \"$dest\" in\n\
+           /host-archive/*)\n\
+             if [ -n \"$host_archive_dir\" ]; then\n\
+               printf 'gzip-bytes' >\"${host_archive_dir}/${dest#/host-archive/}\"\n\
+             fi\n\
+             ;;\n\
+         esac\n\
+         exit 0\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let run_case = |args: &[&str], unshared: bool| -> (std::process::Output, String) {
+        let _ = std::fs::remove_file(&docker_args_file);
+        let output = shell_script_command(&repo_root().join("bin/ai-memory"))
+            .current_dir(&work_sub)
+            .args(args)
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args_file)
+            .env("AI_MEMORY_TEST_UNSHARED", if unshared { "1" } else { "0" })
+            .env("AI_MEMORY_NO_TTY", "1")
+            .env("AI_MEMORY_NO_VERSION_CHECK", "1")
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env("HOME", fake_home.path())
+            .env_remove("AI_MEMORY_SERVER_URL")
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(&docker_args_file).unwrap_or_default();
+        (output, recorded)
+    };
+
+    // 1. Writer subcommands targeting external /tmp paths (all flag spellings) + ../ escape.
+    let snap = ext_tmp.path().join("snap.tar.gz");
+    let (out, recorded) = run_case(&["backup", "--to", &snap.to_string_lossy()], false);
+    assert!(
+        out.status.success(),
+        "backup --to /tmp/... failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains(&format!("-v\n{}:/host-archive\n", canon_ext.display())),
+        "expected rw /host-archive mount; got {recorded}"
+    );
+    assert!(
+        recorded.contains("--to\n/host-archive/snap.tar.gz"),
+        "expected --to rewritten to /host-archive/snap.tar.gz; got {recorded}"
+    );
+    assert!(snap.metadata().unwrap().len() > 0);
+
+    let okf = ext_tmp.path().join("okf.tar.gz");
+    let (out, recorded) = run_case(
+        &[
+            "export-okf",
+            "--project",
+            "-o",
+            &format!("-o={}", okf.display()),
+        ],
+        false,
+    );
+    assert!(
+        out.status.success(),
+        "export-okf -o=... failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains("--project\n-o\n-o=/host-archive/okf.tar.gz"),
+        "value of --project must be skipped and -o= rewritten; got {recorded}"
+    );
+    assert!(okf.metadata().unwrap().len() > 0);
+
+    let inline_short = ext_tmp.path().join("inline.tar.gz");
+    let (out, recorded) = run_case(
+        &["backup-agents", &format!("-o{}", inline_short.display())],
+        false,
+    );
+    assert!(out.status.success());
+    assert!(
+        recorded.contains("-o/host-archive/inline.tar.gz"),
+        "expected -o<path> rewritten; got {recorded}"
+    );
+    assert!(inline_short.metadata().unwrap().len() > 0);
+
+    let (out, recorded) = run_case(&["backup", "--to=../escaped.tar.gz"], false);
+    assert!(out.status.success());
+    assert!(
+        recorded.contains(&format!(
+            "-v\n{}:/host-archive\n",
+            canon_work_root.display()
+        )),
+        "expected ../ path escaping /work to mount canonical parent; got {recorded}"
+    );
+    assert!(recorded.contains("--to=/host-archive/escaped.tar.gz"));
+    assert!(work_root.path().join("escaped.tar.gz").exists());
+
+    // 2. Simulated unshared VM / remote DOCKER_HOST: container exits 0 without
+    // creating the host file -> wrapper MUST exit non-zero naming the host path.
+    let unshared = ext_tmp.path().join("unshared.tar.gz");
+    let (out, _) = run_case(&["backup", "--to", &unshared.to_string_lossy()], true);
+    assert!(
+        !out.status.success(),
+        "unshared/remote daemon leaving host archive absent must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&canon_ext.join("unshared.tar.gz").display().to_string()),
+        "diagnostic must name the missing host archive path; got {stderr}"
+    );
+
+    // backup-agents --dry-run creates no file by design, so exit 0 is preserved.
+    let dry = ext_tmp.path().join("dry.tar.gz");
+    let (out, recorded) = run_case(
+        &["backup-agents", "--dry-run", "--to", &dry.to_string_lossy()],
+        true,
+    );
+    assert!(
+        out.status.success(),
+        "backup-agents --dry-run must not fail host archive check: {stderr}"
+    );
+    assert!(recorded.contains("--to\n/host-archive/dry.tar.gz"));
+
+    // 3. Intentional /data container path stays untouched and skips host check.
+    let (out, recorded) = run_case(&["backup", "--to", "/data/snap.tar.gz"], true);
+    assert!(
+        out.status.success(),
+        "/data/snap.tar.gz must succeed without host post-check: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !recorded.contains("/host-archive"),
+        "/data path must not mount /host-archive; got {recorded}"
+    );
+    assert!(
+        recorded.contains("--to\n/data/snap.tar.gz"),
+        "/data path must stay untouched; got {recorded}"
+    );
+
+    // 4. Reader subcommands mount external parent read-only (:ro).
+    let (out, recorded) = run_case(
+        &["restore", "--from", &snap.to_string_lossy(), "--force"],
+        true,
+    );
+    assert!(out.status.success());
+    assert!(
+        recorded.contains(&format!("-v\n{}:/host-archive:ro\n", canon_ext.display())),
+        "restore must mount external archive parent :ro; got {recorded}"
+    );
+    assert!(recorded.contains("--from\n/host-archive/snap.tar.gz"));
+
+    let (out, recorded) = run_case(
+        &["restore-agents", "-i", &inline_short.to_string_lossy()],
+        true,
+    );
+    assert!(out.status.success());
+    assert!(recorded.contains(&format!("-v\n{}:/host-archive:ro\n", canon_ext.display())));
+    assert!(recorded.contains("-i\n/host-archive/inline.tar.gz"));
+
+    // 5. Invalid targets fail fast before invoking docker run.
+    for bad in [
+        ext_tmp
+            .path()
+            .join("missing-parent/snap.tar.gz")
+            .display()
+            .to_string(),
+        format!("{}/", ext_tmp.path().display()),
+        ext_tmp.path().display().to_string(),
+        "/root-level-snap.tar.gz".to_owned(),
+    ] {
+        let (out, recorded) = run_case(&["backup", "--to", &bad], false);
+        assert!(
+            !out.status.success(),
+            "bad archive target {bad} must fail fast"
+        );
+        assert!(
+            !recorded.starts_with("run\n"),
+            "bad archive target {bad} must not invoke docker run; got {recorded}"
+        );
+    }
+}
+
+#[test]
+fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
+    #[cfg(windows)]
+    let ps = ai_memory_test_support::powershell_exe();
+    #[cfg(not(windows))]
+    let ps = {
+        let available = Command::new("pwsh")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "exit 0",
+            ])
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !available {
+            return;
+        }
+        "pwsh"
+    };
+
+    let ext_tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    let docker_args_file = bin_dir.path().join("docker-args.txt");
+    #[cfg(windows)]
+    let docker = {
+        let script = bin_dir.path().join("docker.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        script
+    };
+    #[cfg(not(windows))]
+    let docker = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = bin_dir.path().join("docker");
+        std::fs::write(
+            &script,
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >\"$AI_MEMORY_TEST_DOCKER_ARGS\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    };
+
+    let run_ps1 = |args: &[&str]| -> (std::process::Output, String) {
+        let _ = std::fs::remove_file(&docker_args_file);
+        let mut cmd = Command::new(ps);
+        #[cfg(windows)]
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ]);
+        #[cfg(not(windows))]
+        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+        let out = cmd
+            .arg(repo_root().join("bin/ai-memory.ps1"))
+            .args(args)
+            .env("AI_MEMORY_DOCKER", &docker)
+            .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args_file)
+            .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+            .env_remove("AI_MEMORY_DATA_DIR")
+            .output()
+            .unwrap();
+        let recorded = std::fs::read_to_string(&docker_args_file).unwrap_or_default();
+        (out, recorded)
+    };
+
+    // Unshared/remote daemon exiting 0 without creating the host archive fails.
+    let unshared = ext_tmp.path().join("unshared.tar.gz");
+    let (out, recorded) = run_ps1(&["backup", "--to", &unshared.to_string_lossy()]);
+    assert!(
+        !out.status.success(),
+        "PowerShell wrapper must fail when host archive is absent after exit 0"
+    );
+    assert!(
+        recorded.contains(":/host-archive") && recorded.contains("/host-archive/unshared.tar.gz"),
+        "PowerShell wrapper must mount /host-archive and rewrite --to; got {recorded}"
+    );
+
+    // /data/snap.tar.gz stays untouched and succeeds.
+    let (out, recorded) = run_ps1(&["backup", "--to", "/data/snap.tar.gz"]);
+    assert!(
+        out.status.success(),
+        "PowerShell /data/snap.tar.gz failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("/data/snap.tar.gz"));
+
+    // restore --from mounts :ro and rewrites to /host-archive/snap.tar.gz.
+    let snap = ext_tmp.path().join("snap.tar.gz");
+    std::fs::write(&snap, b"gzip-bytes").unwrap();
+    let (out, recorded) = run_ps1(&["restore", "--from", &snap.to_string_lossy()]);
+    assert!(
+        out.status.success(),
+        "PowerShell restore failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        recorded.contains(":/host-archive:ro") && recorded.contains("/host-archive/snap.tar.gz"),
+        "PowerShell restore must mount /host-archive:ro; got {recorded}"
+    );
+}
+
+#[test]
 fn wrapper_updates_and_install_docs_use_verified_release_assets() {
     let wrapper = read_repo("bin/ai-memory");
     assert!(wrapper.contains("releases/latest/download/ai-memory-wrapper"));
@@ -3632,6 +4011,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_docker(&[subcommand], rootless_info);
@@ -3710,6 +4090,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_selinux(&[subcommand], selinux_info, "Enforcing");
@@ -4367,6 +4748,7 @@ mod slow {
             "backup",
             "restore",
             "backup-agents",
+            "export-okf",
             "restore-agents",
         ] {
             let args = run_wrapper_with_fake_podman(&[subcommand], true, true, "Enforcing");

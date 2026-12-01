@@ -1222,6 +1222,16 @@ A CLI grava o corpo da resposta em `--to`. Para um usuário de homelab,
 esta é a jogada padrão de "tirar um snapshot antes de fazer algo perigoso":
 execute `ai-memory backup` primeiro e depois prossiga.
 
+Quando invocados pelos wrappers Docker no host (`bin/ai-memory` e
+`bin/ai-memory.ps1`), `backup`, `backup-agents`, `export-okf` (`--to` / `-o`),
+`restore` e `restore-agents` (`--from` / `-i`) montam diretórios-pai existentes
+fora de `$HOME`/`$PWD` (como `/tmp` ou `C:\Temp`) em `/host-archive` (`:ro` em
+`restore` e `restore-agents`), preservando `/data` e `/data/*` para o volume do
+contêiner. Em gravações fora de `/data`, o wrapper também verifica na saída do
+contêiner se o arquivo de destino não vazio existe no host, falhando de forma
+explícita caso um `DOCKER_HOST` remoto ou diretório de VM não compartilhado
+impeça a criação local do arquivo.
+
 Este tarball é um **snapshot de dados** online, não uma imagem completa do host. Ele
 intencionalmente exclui `auth-tokens/`, os arquivos `auth-token` e `auth-header`
 do lado dos hooks, `raw/`, logs, modelos e uma configuração passada de fora do diretório de dados
