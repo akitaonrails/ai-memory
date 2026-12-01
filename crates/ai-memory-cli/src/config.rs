@@ -8179,7 +8179,15 @@ input_token_safety_margin = {margin}
         assert_eq!(default_embedder.model, "all-MiniLM-L6-v2");
         assert_eq!(default_embedder.dim, 384);
 
-        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+        for (configured, expected_id) in [
+            (
+                "intfloat/multilingual-e5-small",
+                "intfloat/multilingual-e5-small",
+            ),
+            ("multilingual-e5-small", "intfloat/multilingual-e5-small"),
+            ("BAAI/bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+            ("bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+        ] {
             let cfg = Config {
                 embedding_provider: Some("local".into()),
                 embedding_model: Some(configured.into()),
@@ -8187,7 +8195,7 @@ input_token_safety_margin = {margin}
             };
             let embedder = cfg.embedder_config().unwrap().unwrap();
             assert_eq!(embedder.provider, EmbedderChoice::Local);
-            assert_eq!(embedder.model, "intfloat/multilingual-e5-small");
+            assert_eq!(embedder.model, expected_id);
             assert_eq!(embedder.dim, 384);
         }
 
@@ -8201,6 +8209,7 @@ input_token_safety_margin = {margin}
         let msg = err.to_string();
         assert!(msg.contains("nonexistent-local-model"), "{msg}");
         assert!(msg.contains("intfloat/multilingual-e5-small"), "{msg}");
+        assert!(msg.contains("BAAI/bge-small-en-v1.5"), "{msg}");
     }
 
     #[test]
@@ -8230,9 +8239,17 @@ input_token_safety_margin = {margin}
 
     #[test]
     fn unset_provider_still_runs_the_local_model_embedding_model_names() {
-        // The documented way to pick the multilingual model needs no
+        // The documented way to pick an alternate local model needs no
         // provider line (config.default.toml, docs/local-embeddings.md).
-        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+        for (configured, expected_id) in [
+            (
+                "intfloat/multilingual-e5-small",
+                "intfloat/multilingual-e5-small",
+            ),
+            ("multilingual-e5-small", "intfloat/multilingual-e5-small"),
+            ("BAAI/bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+            ("bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+        ] {
             let cfg = Config {
                 embedding_model: Some(configured.into()),
                 ..Config::default()
@@ -8240,10 +8257,7 @@ input_token_safety_margin = {margin}
             let embedder = cfg.embedder_config().unwrap().unwrap();
             assert_eq!(embedder.provider, EmbedderChoice::Local, "{configured}");
             assert!(embedder.defaulted, "{configured}");
-            assert_eq!(
-                embedder.model, "intfloat/multilingual-e5-small",
-                "{configured}"
-            );
+            assert_eq!(embedder.model, expected_id, "{configured}");
         }
     }
 
@@ -8268,6 +8282,8 @@ input_token_safety_margin = {margin}
             (None, Some("   ")),
             (None, Some("all-MiniLM-L6-v2")),
             (None, Some("multilingual-e5-small")),
+            (None, Some("BAAI/bge-small-en-v1.5")),
+            (None, Some("bge-small-en-v1.5")),
             (Some("openai"), Some("text-embedding-3-small")),
             (Some("local"), Some("nonexistent-local-model")),
             (Some("none"), Some("text-embedding-3-small")),

@@ -10,6 +10,9 @@
 //! - `intfloat/multilingual-e5-small` (alias `multilingual-e5-small`,
 //!   384-dim, 100 languages, ~470 MB, asymmetric `"query: "` / `"passage: "`
 //!   prefixes applied automatically)
+//! - `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`, 384-dim,
+//!   English-focused, ~128 MB, `[CLS]` pooling and retrieval query prefix
+//!   applied automatically)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
