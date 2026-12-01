@@ -346,6 +346,110 @@ async fn project_search_refuses_a_restricted_project_without_a_grant() {
 }
 
 #[tokio::test]
+async fn blank_api_search_refuses_a_restricted_project_and_marks_empty_hits_no_store() {
+    let f = fixture(true).await;
+    let alice = human(&f.store, "alice").await;
+    let bob = human(&f.store, "bob").await;
+    f.store
+        .writer
+        .grant_memory(alice, f.alpha, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let app = web(&f, Recall::default());
+
+    for raw_q in ["", "%20%20%20"] {
+        let uri = format!("/api/v1/search?q={raw_q}&workspace=default&project=alpha");
+        let (status, body) = get(&app, &uri, Some(bob)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(body.contains("not authorized for alpha"), "{uri}: {body}");
+
+        for viewer in [Some(alice), None] {
+            let mut builder = Request::builder().uri(&uri);
+            if let Some(uid) = viewer {
+                builder = builder.extension(AuthorizedViewer(uid));
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} ({viewer:?})");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "{uri} ({viewer:?}) missing no-store"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"[]", "{uri} ({viewer:?})");
+        }
+    }
+
+    for q in ["", "   "] {
+        for payload in [
+            serde_json::json!({
+                "q": q,
+                "workspace": "default",
+                "project": "alpha"
+            }),
+            serde_json::json!({
+                "q": q,
+                "scopes": [{"workspace": "default", "project": "alpha"}]
+            }),
+        ] {
+            let ungranted = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/search")
+                .header("content-type", "application/json")
+                .extension(AuthorizedViewer(bob))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(ungranted).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{payload}: {body}");
+            assert!(
+                body.contains("not authorized for alpha"),
+                "{payload}: {body}"
+            );
+
+            for viewer in [Some(alice), None] {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/search")
+                    .header("content-type", "application/json");
+                if let Some(uid) = viewer {
+                    builder = builder.extension(AuthorizedViewer(uid));
+                }
+                let resp = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{payload} ({viewer:?})");
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("private, no-store"),
+                    "{payload} ({viewer:?}) missing no-store"
+                );
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(&bytes[..], b"[]", "{payload} ({viewer:?})");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_search_fails_closed_on_unknown_and_partial_scope() {
     let f = fixture(false).await;
     let app = web(&f, Recall::default());
