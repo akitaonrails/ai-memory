@@ -51,6 +51,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Mounted external host archive parent directories at `/host-archive` (`:ro`
+  for `restore` and `restore-agents`) across `backup`, `backup-agents`,
+  `export-okf`, `restore` and `restore-agents` in `bin/ai-memory` and
+  `bin/ai-memory.ps1`, added `export-okf` to `bin/ai-memory`'s host-file UID
+  and SELinux handling, and verified after container exit that non-`/data`
+  archive writes materialize a non-empty file on the host instead of vanishing
+  inside the disposable `--rm` container or a remote `DOCKER_HOST`. (#2582)
+
 - Forwarded the OMP, Cline, Prime Agent and Hermes config relocation variables
   (`OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`,
   `CLINE_MCP_SETTINGS_PATH`, `PRIME_AGENT_CODING_AGENT_DIR` and

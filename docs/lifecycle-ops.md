@@ -1313,6 +1313,16 @@ signature. An interrupted download or a body without that signature keeps the
 previous archive intact. Use `ai-memory backup` before making changes that may
 require restoring the snapshot.
 
+When invoked through the Docker host wrappers (`bin/ai-memory` and
+`bin/ai-memory.ps1`), `backup`, `backup-agents`, `export-okf` (`--to` / `-o`),
+`restore`, and `restore-agents` (`--from` / `-i`) bind-mount an existing host
+parent directory outside `$HOME`/`$PWD` (such as `/tmp` or `C:\Temp`) at
+`/host-archive` (`:ro` for `restore` and `restore-agents`), while leaving
+`/data` and `/data/*` to address the container's `/data` volume directly. For
+non-`/data` host paths, writer commands also verify after container exit that a
+non-empty archive file exists on the host, failing loudly if a remote
+`DOCKER_HOST` or unshared VM directory kept the output off the local disk.
+
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and
 `auth-header` files, `raw/`, logs, models, and a config passed from outside the
