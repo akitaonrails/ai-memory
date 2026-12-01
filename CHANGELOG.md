@@ -83,6 +83,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Followed a redirect when downloading the local embedding model only when it stays on HTTPS, so the host's CDN hop keeps working while an `http` downgrade is refused. Every downloaded file is still checked against its pinned SHA-256 before the atomic rename. ([#2535](https://github.com/akitaonrails/ai-memory/pull/2535))
 
+### Security
+
+- Updated `zip` to 9.9.0 in both the root workspace and `ai-memory-importer`
+  to remediate `zip-rs/zip2` security advisories, updated the Candle crates to
+  0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
+  0.23 across the workspace. (#2573)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

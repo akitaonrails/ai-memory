@@ -57,4 +57,4 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 required-git-spec = "rev"
-allow-git = ["https://github.com/zip-rs/zip2"]
+allow-git = []
