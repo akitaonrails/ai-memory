@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the Hermes Compose recipe to use the published image and persist
+  the active Hermes home and ai-memory hook spool across container recreation.
+  (#2183)
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed

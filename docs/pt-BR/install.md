@@ -2332,16 +2332,15 @@ inicialização populando um volume compartilhado):
 
 ```dockerfile
 # Dockerfile do Hermes
-FROM ghcr.io/nousresearch/hermes-agent:latest
+FROM nousresearch/hermes-agent:latest
 COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
 ```
 
 Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
 inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
-persista tanto `~/.hermes` (para que `config.yaml`,
-`shell-hooks-allowlist.json`, qualquer estado em `~/.hermes/hooks/` e
-`skills/` sobrevivam à recriação do contêiner) quanto um
-`AI_MEMORY_DATA_DIR` de cliente para o spool local de hooks:
+monte o volume do Hermes no `HERMES_HOME` da imagem (`/opt/data`). Mantenha
+o `AI_MEMORY_DATA_DIR` do cliente nesse mesmo volume gravável para preservar
+a configuração do agente e o spool de hooks ao recriar o contêiner.
 
 ```yaml
 services:
@@ -2355,27 +2354,26 @@ services:
 
   hermes:
     build: ./hermes
+    command: ["gateway", "run"]
     depends_on:
       - ai-memory
     environment:
       AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
       AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
-      AI_MEMORY_DATA_DIR: "/var/lib/ai-memory-client"
+      AI_MEMORY_DATA_DIR: "/opt/data/ai-memory-client"
     volumes:
-      - hermes-home:/root/.hermes
-      - hermes-spool:/var/lib/ai-memory-client
+      - hermes-home:/opt/data
       - ./my-repo:/workspace
 
 volumes:
   ai-memory-data:
   hermes-home:
-  hermes-spool:
 ```
 
-Execute `install-hooks`, `install-mcp` e `install-skills` de dentro do
-contêiner do Hermes para que os comandos gerados registrem
+Execute `install-hooks`, `install-mcp` e `install-skills` como o usuário
+`hermes` dentro do contêiner para que os comandos gerados registrem
 `/usr/local/bin/ai-memory` e `http://ai-memory:49374`, cole os blocos `hooks:`
-e `mcp_servers:` em `/root/.hermes/config.yaml` e aprove os hooks uma vez
+e `mcp_servers:` em `/opt/data/config.yaml` e aprove os hooks uma vez
 (`hermes --accept-hooks chat` ou `HERMES_ACCEPT_HOOKS=1`).
 
 **Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
