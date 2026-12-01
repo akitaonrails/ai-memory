@@ -186,6 +186,17 @@ pub const PAGE_CHECKPOINT_WALK_LIMIT: usize = 5_000;
 const HAND_EDIT: Option<ai_memory_core::TrustClass> =
     Some(ai_memory_core::TrustClass::OperatorAuthored);
 
+/// Provenance source for [`Wiki::restore_page_markdown`] (#2600).
+enum RestoreTrust {
+    /// Restore from a git checkpoint; carries the pre-conformance frontmatter
+    /// so the writer transaction resolves `trust_class` against the exact
+    /// checkpoint `generated.at` + metadata.
+    Checkpoint(serde_json::Value),
+    /// Restore from a retained SQLite `pages` row; carries that row's stored
+    /// `trust_class` directly.
+    Version(ai_memory_core::TrustClass),
+}
+
 /// Body + optional L0 abstract text a caller of `reindex_page_locked` should
 /// embed once it is safe to do so (i.e. after releasing whatever lock it
 /// took to call in). Captured before `upsert_page` moves `md.body` /
@@ -1634,8 +1645,16 @@ impl Wiki {
             )))
         })?;
         let md = parse(&raw)?;
-        self.restore_page_markdown(workspace_id, project_id, path, md, true)
-            .await
+        let checkpoint_frontmatter = md.frontmatter.clone();
+        self.restore_page_markdown(
+            workspace_id,
+            project_id,
+            path,
+            md,
+            true,
+            RestoreTrust::Checkpoint(checkpoint_frontmatter),
+        )
+        .await
     }
 
     /// Restore one retained SQLite page version as the new latest version.
@@ -1679,6 +1698,7 @@ impl Wiki {
                 body: version.body,
             },
             true,
+            RestoreTrust::Version(version.trust_class),
         )
         .await
     }
@@ -1690,6 +1710,7 @@ impl Wiki {
         path: PagePath,
         mut md: Markdown,
         keep_own_generated_at: bool,
+        restore_trust: RestoreTrust,
     ) -> WikiResult<PageId> {
         let (id, body, abstract_text) = {
             let _guard = self.mutation_lock.read().await;
@@ -1729,26 +1750,34 @@ impl Wiki {
                 .await?;
             let abs = self.confined_page_path(workspace_id, project_id, &path, Prepare::Parents)?;
             let installed = replace_file_with_rollback_snapshot(&self.git, &abs, raw.as_bytes())?;
-            let id = match self
-                .writer
-                .upsert_page_from_disk(NewPage {
-                    workspace_id,
-                    project_id,
-                    path,
-                    title,
-                    body: md.body,
-                    tier: meta.tier,
-                    frontmatter_json: md.frontmatter,
-                    pinned: meta.pinned,
-                    links,
-                    author_id: None,
-                    expires_at: meta.expires_at,
-                    entities: meta.entities,
-                    evidence: Vec::new(),
-                    trust_class: None,
-                })
-                .await
-            {
+            let mut new_page = NewPage {
+                workspace_id,
+                project_id,
+                path,
+                title,
+                body: md.body,
+                tier: meta.tier,
+                frontmatter_json: md.frontmatter,
+                pinned: meta.pinned,
+                links,
+                author_id: None,
+                expires_at: meta.expires_at,
+                entities: meta.entities,
+                evidence: Vec::new(),
+                trust_class: None,
+            };
+            let upserted = match restore_trust {
+                RestoreTrust::Checkpoint(checkpoint_frontmatter) => {
+                    self.writer
+                        .upsert_restored_checkpoint_from_disk(new_page, checkpoint_frontmatter)
+                        .await
+                }
+                RestoreTrust::Version(trust_class) => {
+                    new_page.trust_class = Some(trust_class);
+                    self.writer.upsert_page_from_disk(new_page).await
+                }
+            };
+            let id = match upserted {
                 Ok(id) => id,
                 Err(e) => {
                     rollback_or_inconsistent(&self.git, std::slice::from_ref(&installed), &e)?;

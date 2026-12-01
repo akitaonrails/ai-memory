@@ -357,14 +357,16 @@ fn package_managed_refusal(exe: &Path) -> Option<String> {
         ));
     }
     let path_str = exe.to_string_lossy();
-    for prefix in package_managed_prefixes() {
-        if path_str.starts_with(prefix) {
-            return Some(format!(
-                "refusing to self-upgrade a package-managed install at {}; \
-                 use your package manager (Homebrew, AUR, apt, …) instead",
-                exe.display()
-            ));
-        }
+    if crate::install_layout::is_homebrew_cellar_path(exe)
+        || package_managed_prefixes()
+            .iter()
+            .any(|prefix| path_str.starts_with(prefix))
+    {
+        return Some(format!(
+            "refusing to self-upgrade a package-managed install at {}; \
+             use your package manager (Homebrew, AUR, apt, …) instead",
+            exe.display()
+        ));
     }
     None
 }
@@ -2081,8 +2083,14 @@ mod tests {
 
     #[test]
     fn homebrew_is_package_managed() {
-        let exe = Path::new("/opt/homebrew/bin/ai-memory");
-        assert!(package_managed_refusal(exe).is_some());
+        for exe in [
+            "/opt/homebrew/bin/ai-memory",
+            "/opt/homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/usr/local/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+            "/srv/custom-homebrew/Cellar/ai-memory/3.6.6/libexec/ai-memory",
+        ] {
+            assert!(package_managed_refusal(Path::new(exe)).is_some(), "{exe}");
+        }
     }
 
     #[test]

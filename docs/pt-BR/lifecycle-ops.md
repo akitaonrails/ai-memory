@@ -1104,7 +1104,10 @@ O que acontece:
    verificar que ela agora pertence ao projeto e caminho solicitados. Ele compartilha
    o bloqueio do mesmo caminho com gravações e reindexação do observador, incluindo a leitura do
    frontmatter atual usado para preservar `generated.at`, depois grava o conteúdo
-   e faz upsert de uma nova linha de página mais recente para que busca, links e `/web` concordem com o disco.
+   e faz upsert de uma nova linha de página mais recente registrando o `trust_class`
+   limitado da versão restaurada (limitado no máximo a `model_generated` combinado com a
+   linhagem anterior do caminho e de exclusões quando o ponto de verificação git não possui
+   linha correspondente em `pages`) para que busca, links, proveniência e `/web` concordem com o disco.
 5. O servidor grava um ponto de verificação pós-restauração (`restore-page ...`) quando a árvore ativa
    for alterada.
 
@@ -1150,7 +1153,11 @@ e o frontmatter do ponto de verificação (`title`, `tier`, `tags`, `pinned`, `e
 `source_files`) passam pelo
 mesmo caminho que `memory_write_page`: o higienizador, a cadeia de admissão, a atribuição
 de gravação e a substituição se aplicam, e a versão que ele substitui permanece
-acessível. Metadados que `memory_write_page` recusaria são recusados aqui também,
+acessível. O `trust_class` de proveniência segue a mesma regra do `restore-page`: a nova linha
+mais recente registra o `trust_class` da própria versão restaurada quando há linha correspondente
+em `pages`, ou no máximo `model_generated` combinado com a linhagem sobrevivente e de auditoria de
+exclusão quando não há (nunca promovendo um ponto de verificação `tool_result` ou não indexado a
+`operator_authored`). Metadados que `memory_write_page` recusaria são recusados aqui também,
 antes que qualquer coisa seja gravada. Outras chaves de frontmatter não são transferidas.
 O escopo é resolvido uma única vez, sem criar nada, e a listagem, a leitura
 e a gravação usam todas esse único projeto.
@@ -1250,6 +1257,16 @@ O que acontece no servidor:
 A CLI grava o corpo da resposta em `--to`. Para um usuário de homelab,
 esta é a jogada padrão de "tirar um snapshot antes de fazer algo perigoso":
 execute `ai-memory backup` primeiro e depois prossiga.
+
+Quando invocados pelos wrappers Docker no host (`bin/ai-memory` e
+`bin/ai-memory.ps1`), `backup`, `backup-agents`, `export-okf` (`--to` / `-o`),
+`restore` e `restore-agents` (`--from` / `-i`) montam diretórios-pai existentes
+fora de `$HOME`/`$PWD` (como `/tmp` ou `C:\Temp`) em `/host-archive` (`:ro` em
+`restore` e `restore-agents`), preservando `/data` e `/data/*` para o volume do
+contêiner. Em gravações fora de `/data`, o wrapper também verifica na saída do
+contêiner se o arquivo de destino não vazio existe no host, falhando de forma
+explícita caso um `DOCKER_HOST` remoto ou diretório de VM não compartilhado
+impeça a criação local do arquivo.
 
 Este tarball é um **snapshot de dados** online, não uma imagem completa do host. Ele
 intencionalmente exclui `auth-tokens/`, os arquivos `auth-token` e `auth-header`

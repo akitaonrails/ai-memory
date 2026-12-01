@@ -20,8 +20,9 @@
 //! pypi-… tokens, Google AIza… and AQ.Ab… plus OAuth refresh tokens 1//…, Meta /
 //! Facebook Graph EAA…, Telegram bot tokens, GoHighLevel pit-…, Slack
 //! xoxb/xoxp…, AWS AKIA/ASIA…), PEM-bracketed private
-//! keys, URL-embedded credentials (`postgres://user:pass@host`), and
-//! dotless base64 JSON tokens (Cloudflare tunnel tokens), and anything
+//! keys, URL-embedded credentials (`postgres://user:pass@host`),
+//! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
+//! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
 //! PEPPER|SALT|…)=value` shape. Operators can extend the list via
 //! `[sanitize].extra_patterns` and exempt substrings via
@@ -701,20 +702,20 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
     // and so that bare `OPENAI_API_KEY=anything-at-all` still triggers
-    // even without `sk-` shape). In this rule and the two below, a quoted
+    // even without `sk-` shape). In this rule and the three below, a quoted
     // value ends at its closing quote, escapes inside it included: compact
     // JSON has no whitespace for `\S+` to stop at, so it would redact the
     // rest of the stored result and leave it unparseable. Text glued to the
     // closing quote (`"abc"tail`, shell concatenation) stays part of the
     // value; a JSON delimiter after the quote ends it.
     (
-        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*")?\s*[=:]\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)(ANTHROPIC_API_KEY|OPENAI_API_KEY|OPENROUTER_API_KEY|VOYAGE_API_KEY|MISTRAL_API_KEY|GROQ_API_KEY|HF_TOKEN|HUGGINGFACE_TOKEN|AWS_(SECRET_)?ACCESS_KEY[A-Z_]*|GITHUB_TOKEN|GH_TOKEN|GITLAB_TOKEN|GOOGLE_API_KEY|GEMINI_API_KEY|OLLAMA_API_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Generic env-var catch-all: any *_KEY / *_TOKEN / *_SECRET /
     // *_PASSWORD / *_CREDENTIAL[S] / *_PRIVATE_KEY assignment.
     (
-        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*")?\s*[=:]\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"(?i)\b[A-Z][A-Z0-9_]*_(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS|PRIVATE_KEY)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // The suffixes one step outside those: `*_KEY_ID` (the other half of an
@@ -724,7 +725,20 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // convention: as code identifiers (`api_key_id`, `password_salt`) they are
     // ordinary column and field names, and redaction is irreversible.
     (
-        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*")?\s*[=:]\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        "env_secret",
+    ),
+    // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
+    // and encrypted cookies derive from. `_BASE` is outside every suffix
+    // above, and besides the `SECRET_KEY_BASE` environment variable the name
+    // is written in lowercase or in Ruby/Elixir `=>` maps: decrypted Rails
+    // credentials read `secret_key_base: …`, a Phoenix endpoint config sets
+    // `secret_key_base: "…"`, and `ENV.to_h.inspect` / Elixir maps write
+    // `"SECRET_KEY_BASE" => "…"` or `%{"secret_key_base" => "…"}`.
+    // <https://guides.rubyonrails.org/security.html#session-storage>
+    // <https://hexdocs.pm/phoenix/deployment.html#handling-of-your-application-secrets>
+    (
+        r#"(?i)\bsecret_key_base(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Filesystem paths that commonly contain credentials. The separator
@@ -1277,6 +1291,58 @@ mod tests {
             "pub password_salt: String,",
             "struct Row { user_key_id: u64 }",
             "cache_key_id: abc123",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// `secret_key_base` ends in `_BASE`, outside every suffix the env rules
+    /// accept, so the key Rails and Phoenix derive their cookie keys from
+    /// reached storage verbatim in each form they write it in.
+    #[test]
+    fn scrubs_rails_and_phoenix_secret_key_base() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "fake0000".repeat(16);
+        for input in [
+            format!("SECRET_KEY_BASE={secret}"),
+            format!("export SECRET_KEY_BASE={secret}"),
+            // `heroku config` output.
+            format!("SECRET_KEY_BASE: {secret}"),
+            // Decrypted Rails credentials.
+            format!("secret_key_base: {secret}"),
+            // Single-quoted Ruby/Elixir assignment.
+            format!("secret_key_base = '{secret}'"),
+            // A Phoenix endpoint config.
+            format!("  secret_key_base: \"{secret}\","),
+            format!(r#"{{"secret_key_base":"{secret}"}}"#),
+            // Ruby `Hash#inspect` / symbol hash-rocket and Elixir string maps.
+            format!(":secret_key_base => \"{secret}\""),
+            format!("\"SECRET_KEY_BASE\" => \"{secret}\""),
+            format!(r#"%{{"secret_key_base" => "{secret}"}}"#),
+            format!("\"STRIPE_SECRET\" => \"{secret}\""),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(&secret), "{input} -> {out}");
+            assert!(!out.contains('>'), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+        }
+        assert_eq!(
+            s().scrub(&format!("secret_key_base = '{secret}'")),
+            "[REDACTED:env_secret]"
+        );
+    }
+
+    /// The control: the name with no value assigned stays readable, and so
+    /// does `SECRET_KEY_BASE_DUMMY`, the flag Rails' generated Dockerfile sets
+    /// to precompile assets without a real key, and ordinary 64-hex digests.
+    #[test]
+    fn secret_key_base_without_a_value_survives() {
+        let sha256 = format!("sha256: {}", "0123456789abcdef".repeat(4));
+        for keep in [
+            "RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile",
+            "Rails.application.secret_key_base",
+            "set SECRET_KEY_BASE before the first deploy",
+            sha256.as_str(),
         ] {
             assert_eq!(s().scrub(keep), keep);
         }

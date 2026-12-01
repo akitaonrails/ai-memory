@@ -208,3 +208,232 @@ fn install_hooks_env_opt_out_writes_absolute_exe() {
 
     assert_absolute_hook_commands(&config, &dir.path().canonicalize().unwrap().join("data"));
 }
+
+/// Homebrew `bin/ai-memory` execs `<prefix>/Cellar/ai-memory/<ver>/libexec/ai-memory`
+/// (#2591). Running `install-hooks --apply` and `install-mcp --stdio-bridge --apply`
+/// from that Cellar binary must replace stale older Cellar entries in-place with
+/// `<prefix>/opt/ai-memory/libexec/ai-memory`, preserve `--data-dir` and
+/// third-party hooks, stay idempotent on re-run, and leave plugin-managed
+/// agents alone in `setup`.
+#[test]
+fn homebrew_cellar_install_hooks_and_mcp_repair_to_opt_symlink_idempotently() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().canonicalize().unwrap();
+    let home = root.join("home");
+    let data_dir = root.join("custom-data");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let brew_prefix = root.join("opt/homebrew");
+    let cellar_libexec = brew_prefix.join("Cellar/ai-memory/3.6.7/libexec");
+    std::fs::create_dir_all(&cellar_libexec).unwrap();
+    let cellar_exe = cellar_libexec.join("ai-memory");
+    std::fs::hard_link(binary(), &cellar_exe)
+        .or_else(|_| std::fs::copy(binary(), &cellar_exe).map(|_| ()))
+        .expect("stage Cellar ai-memory binary");
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../hooks"),
+        cellar_libexec.join("hooks"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(brew_prefix.join("opt")).unwrap();
+    symlink(
+        "../Cellar/ai-memory/3.6.7",
+        brew_prefix.join("opt/ai-memory"),
+    )
+    .unwrap();
+
+    let opt_exe = brew_prefix.join("opt/ai-memory/libexec/ai-memory");
+    let stale_cellar_exe = brew_prefix.join("Cellar/ai-memory/3.6.1/libexec/ai-memory");
+
+    // Seed stale 3.6.1 Cellar hooks alongside a third-party PostToolUse hook.
+    let claude_settings = home.join(".claude/settings.json");
+    std::fs::create_dir_all(claude_settings.parent().unwrap()).unwrap();
+    let stale_stop = format!(
+        "{} --data-dir {} hook --event stop --agent claude-code --server-url http://127.0.0.1:49374",
+        posix_quote(&stale_cellar_exe.to_string_lossy()),
+        posix_quote(&data_dir.to_string_lossy()),
+    );
+    let third_party = "/usr/local/bin/third-party-audit --strict";
+    let seeded_hooks = serde_json::json!({
+        "hooks": {
+            "Stop": [{ "hooks": [{ "type": "command", "command": stale_stop }] }],
+            "PostToolUse": [{ "hooks": [{ "type": "command", "command": third_party }] }]
+        }
+    });
+    std::fs::write(
+        &claude_settings,
+        serde_json::to_string_pretty(&seeded_hooks).unwrap(),
+    )
+    .unwrap();
+
+    // Seed stale 3.6.1 Cellar mcp-bridge command.
+    let mcp_config = home.join(".claude.json");
+    let seeded_mcp = serde_json::json!({
+        "mcpServers": {
+            "ai-memory": {
+                "type": "stdio",
+                "command": stale_cellar_exe.to_string_lossy(),
+                "args": ["--data-dir", data_dir.to_string_lossy(), "mcp-bridge", "--server-url", "http://127.0.0.1:49374"]
+            }
+        }
+    });
+    std::fs::write(
+        &mcp_config,
+        serde_json::to_string_pretty(&seeded_mcp).unwrap(),
+    )
+    .unwrap();
+
+    let run_cellar = |args: &[&str], target_home: &Path| -> std::process::Output {
+        let mut cmd = hermetic(cellar_exe.to_str().unwrap());
+        cmd.env("HOME", target_home)
+            .env("USERPROFILE", target_home)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .args(args);
+        let out = cmd.output().expect("run Cellar ai-memory");
+        assert!(
+            out.status.success(),
+            "Cellar command {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+
+    run_cellar(
+        &[
+            "install-hooks",
+            "--agent",
+            "claude-code",
+            "--apply",
+            "--config-file",
+            claude_settings.to_str().unwrap(),
+        ],
+        &home,
+    );
+    let first_hooks_text = std::fs::read_to_string(&claude_settings).unwrap();
+    assert!(
+        !first_hooks_text.contains("Cellar/ai-memory"),
+        "stale or current Cellar path leaked into settings.json:\n{first_hooks_text}"
+    );
+    let all_cmds = commands(&claude_settings);
+    assert!(
+        all_cmds.iter().any(|c| c == third_party),
+        "third-party hook must survive repair: {all_cmds:?}"
+    );
+    let our_cmds = ai_memory_hook_commands(&claude_settings);
+    assert!(!our_cmds.is_empty());
+    let expected_prefix = format!(
+        "{} --data-dir {} hook --event ",
+        posix_quote(&opt_exe.to_string_lossy()),
+        posix_quote(&data_dir.to_string_lossy()),
+    );
+    for cmd in &our_cmds {
+        assert!(
+            cmd.starts_with(&expected_prefix),
+            "expected opt/ai-memory hook prefix {expected_prefix:?}, got {cmd:?}"
+        );
+    }
+
+    // Re-applying from the Cellar binary is idempotent (no duplicate entries).
+    run_cellar(
+        &[
+            "install-hooks",
+            "--agent",
+            "claude-code",
+            "--apply",
+            "--config-file",
+            claude_settings.to_str().unwrap(),
+        ],
+        &home,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&claude_settings).unwrap(),
+        first_hooks_text,
+        "second install-hooks --apply must be idempotent"
+    );
+
+    // install-mcp --session-aware --apply repairs stale Cellar command to opt/ai-memory too.
+    run_cellar(
+        &[
+            "install-mcp",
+            "--client",
+            "claude-code",
+            "--session-aware",
+            "--apply",
+            "--config-file",
+            mcp_config.to_str().unwrap(),
+        ],
+        &home,
+    );
+    let first_mcp_text = std::fs::read_to_string(&mcp_config).unwrap();
+    assert!(
+        !first_mcp_text.contains("Cellar/ai-memory"),
+        "Cellar path leaked into MCP config:\n{first_mcp_text}"
+    );
+    let mcp_json: Value = serde_json::from_str(&first_mcp_text).unwrap();
+    assert_eq!(
+        mcp_json["mcpServers"]["ai-memory"]["command"].as_str(),
+        Some(opt_exe.to_str().unwrap())
+    );
+    let bridge_args: Vec<&str> = mcp_json["mcpServers"]["ai-memory"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        bridge_args
+            .windows(2)
+            .any(|w| w == ["--data-dir", data_dir.to_str().unwrap()]),
+        "MCP bridge args must preserve --data-dir; got {bridge_args:?}"
+    );
+    run_cellar(
+        &[
+            "install-mcp",
+            "--client",
+            "claude-code",
+            "--session-aware",
+            "--apply",
+            "--config-file",
+            mcp_config.to_str().unwrap(),
+        ],
+        &home,
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mcp_config).unwrap(),
+        first_mcp_text,
+        "second install-mcp --session-aware --apply must be idempotent"
+    );
+
+    // Control: when the Claude Code marketplace plugin is enabled, `setup`
+    // recognizes it as plugin-managed instead of layering raw opt/ hooks over it.
+    let plugin_home = root.join("plugin-home");
+    std::fs::create_dir_all(plugin_home.join(".claude/projects")).unwrap();
+    std::fs::create_dir_all(plugin_home.join(".claude/plugins")).unwrap();
+    std::fs::write(
+        plugin_home.join(".claude/plugins/installed_plugins.json"),
+        r#"{"version":2,"plugins":{"ai-memory@ai-memory":[{"scope":"user","version":"3.6.7"}]}}"#,
+    )
+    .unwrap();
+    let plugin_settings = plugin_home.join(".claude/settings.json");
+    let initial_plugin_settings = r#"{"enabledPlugins":{"ai-memory@ai-memory":true}}"#;
+    std::fs::write(&plugin_settings, initial_plugin_settings).unwrap();
+
+    let plan_out = run_cellar(&["setup", "--plan", "--json"], &plugin_home);
+    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    let claude_entry = plan_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "claude-code")
+        .expect("claude-code in setup plan");
+    assert_eq!(claude_entry["wiring"], "plugin");
+    assert_eq!(
+        std::fs::read_to_string(&plugin_settings).unwrap(),
+        initial_plugin_settings
+    );
+}

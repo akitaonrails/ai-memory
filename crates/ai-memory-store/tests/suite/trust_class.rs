@@ -881,3 +881,216 @@ async fn hybrid_and_fts_ranking_demote_tool_result_below_operator_and_mixed_whil
         "bite check: with tool_result_weight = 1.0 the first-inserted tool_result page wins rank #1"
     );
 }
+
+#[tokio::test]
+async fn page_version_body_and_checkpoint_trust_class_preserve_version_and_deleted_lineage() {
+    let (_dir, store, ws, proj, _sid) = setup_store().await;
+
+    let path = PagePath::new("notes/history.md").unwrap();
+    let v1 = store
+        .writer
+        .upsert_page(page_with(
+            ws,
+            proj,
+            path.as_str(),
+            "v1 tool result body",
+            Vec::new(),
+            Some(TrustClass::ToolResult),
+        ))
+        .await
+        .unwrap();
+    let v2 = store
+        .writer
+        .upsert_page(page_with(
+            ws,
+            proj,
+            path.as_str(),
+            "v2 operator body",
+            Vec::new(),
+            Some(TrustClass::OperatorAuthored),
+        ))
+        .await
+        .unwrap();
+
+    // 1. `page_version_body` surfaces each retained version's own `trust_class`.
+    let v1_body = store
+        .reader
+        .page_version_body(ws, proj, path.to_string(), v1)
+        .await
+        .unwrap()
+        .expect("v1 body");
+    let v2_body = store
+        .reader
+        .page_version_body(ws, proj, path.to_string(), v2)
+        .await
+        .unwrap()
+        .expect("v2 body");
+    assert_eq!(v1_body.trust_class, TrustClass::ToolResult);
+    assert_eq!(v2_body.trust_class, TrustClass::OperatorAuthored);
+
+    // 2. `checkpoint_trust_class` resolves each checkpoint's exact version class.
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(
+                ws,
+                proj,
+                path.clone(),
+                v1_body.frontmatter.clone(),
+                v1_body.body.clone(),
+            )
+            .await
+            .unwrap(),
+        TrustClass::ToolResult,
+    );
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(
+                ws,
+                proj,
+                path.clone(),
+                v2_body.frontmatter.clone(),
+                v2_body.body.clone(),
+            )
+            .await
+            .unwrap(),
+        TrustClass::OperatorAuthored,
+    );
+
+    // 3. Adversarial delete lineage: `is_latest` is `v2` (`OperatorAuthored`),
+    // while superseded `v1` is `ToolResult`. `delete_page` must record the
+    // least-trusted class across ALL deleted rows (`ToolResult`), so restoring
+    // `v1` after hard deletion stays `ToolResult` instead of escalating.
+    assert!(
+        store
+            .writer
+            .delete_page(ws, proj, path.clone(), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(
+                ws,
+                proj,
+                path.clone(),
+                v1_body.frontmatter.clone(),
+                v1_body.body.clone(),
+            )
+            .await
+            .unwrap(),
+        TrustClass::ToolResult,
+        "delete_page must record least_trusted_of across all deleted versions, not just is_latest=1"
+    );
+
+    // 4. Deleted pure `OperatorAuthored` page falls back to `ModelGenerated`
+    // (never minting `OperatorAuthored` without a surviving `OperatorAuthored` row).
+    let op_path = PagePath::new("notes/pure-operator.md").unwrap();
+    let op_v1 = store
+        .writer
+        .upsert_page(page_with(
+            ws,
+            proj,
+            op_path.as_str(),
+            "pure operator body",
+            Vec::new(),
+            Some(TrustClass::OperatorAuthored),
+        ))
+        .await
+        .unwrap();
+    let op_body = store
+        .reader
+        .page_version_body(ws, proj, op_path.to_string(), op_v1)
+        .await
+        .unwrap()
+        .expect("op body");
+    assert!(
+        store
+            .writer
+            .delete_page(ws, proj, op_path.clone(), None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(ws, proj, op_path, op_body.frontmatter, op_body.body,)
+            .await
+            .unwrap(),
+        TrustClass::ModelGenerated,
+    );
+
+    // 5. `hard_delete_decayed_page_chain` records `least_trusted_of` across the
+    // entire decayed ancestry chain (`v1 = ToolResult` -> `v2 = OperatorAuthored` tombstone).
+    let decay_path = PagePath::new("notes/decayed-chain.md").unwrap();
+    let d1 = store
+        .writer
+        .upsert_page(page_with(
+            ws,
+            proj,
+            decay_path.as_str(),
+            "decayed tool body",
+            Vec::new(),
+            Some(TrustClass::ToolResult),
+        ))
+        .await
+        .unwrap();
+    let d1_body = store
+        .reader
+        .page_version_body(ws, proj, decay_path.to_string(), d1)
+        .await
+        .unwrap()
+        .expect("d1 body");
+    let d2 = store
+        .writer
+        .upsert_page(page_with(
+            ws,
+            proj,
+            decay_path.as_str(),
+            "decayed operator head",
+            Vec::new(),
+            Some(TrustClass::OperatorAuthored),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .soft_delete_for_decay_if_latest(ws, proj, decay_path.clone(), d2)
+            .await
+            .unwrap()
+    );
+    let deleted_chain = store
+        .writer
+        .hard_delete_decayed_page_chain(ws, proj, decay_path.clone(), d2, None, i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(deleted_chain, 2);
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(ws, proj, decay_path, d1_body.frontmatter, d1_body.body,)
+            .await
+            .unwrap(),
+        TrustClass::ToolResult,
+        "hard_delete_decayed_page_chain must record least_trusted_of across the entire chain"
+    );
+
+    // 6. Unindexed path with no `pages` or `audit_log` rows -> `ModelGenerated`.
+    assert_eq!(
+        store
+            .reader
+            .checkpoint_trust_class(
+                ws,
+                proj,
+                PagePath::new("notes/never-indexed.md").unwrap(),
+                serde_json::json!({ "title": "raw" }),
+                "unindexed raw git body".into(),
+            )
+            .await
+            .unwrap(),
+        TrustClass::ModelGenerated,
+    );
+}

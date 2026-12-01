@@ -238,6 +238,38 @@ pub fn upsert_page_from_disk(conn: &mut Connection, page: &NewPage) -> StoreResu
     Ok(id)
 }
 
+/// Restore a page from a git checkpoint, resolving its bounded `trust_class`
+/// and checking session-purge tombstones inside the same writer transaction
+/// (#2600).
+pub fn upsert_restored_checkpoint_from_disk(
+    conn: &mut Connection,
+    page: &NewPage,
+    checkpoint_frontmatter: &serde_json::Value,
+) -> StoreResult<PageId> {
+    let now = Timestamp::now().as_microsecond();
+    let tx = conn.transaction()?;
+    check_page_restore_allowed(
+        &tx,
+        page.workspace_id,
+        page.project_id,
+        &page.path,
+        checkpoint_frontmatter,
+    )?;
+    let resolved_trust = resolve_checkpoint_trust_class(
+        &tx,
+        page.workspace_id,
+        page.project_id,
+        &page.path,
+        checkpoint_frontmatter,
+        &page.body,
+    )?;
+    let mut restored = page.clone();
+    restored.trust_class = Some(resolved_trust);
+    let id = upsert_page_in_tx(&tx, &restored, now, false)?;
+    tx.commit()?;
+    Ok(id)
+}
+
 /// Check the original page metadata against session-purge tombstones.
 pub(crate) fn check_page_restore_allowed(
     conn: &Connection,
@@ -1656,7 +1688,7 @@ pub(crate) fn parse_trust_class_str(raw: &str) -> TrustClass {
 }
 
 #[cfg(test)]
-fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
+pub(crate) fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
     let sql = match table {
         "pages" => "SELECT 1 FROM pragma_table_info('pages') WHERE name = 'trust_class' LIMIT 1",
         "observations" => {
@@ -1672,7 +1704,7 @@ fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
 }
 
 #[cfg(not(test))]
-const fn has_trust_class_column(_conn: &Connection, _table: &str) -> bool {
+pub(crate) const fn has_trust_class_column(_conn: &Connection, _table: &str) -> bool {
     true
 }
 
@@ -2450,10 +2482,14 @@ pub(crate) fn upsert_page_in_tx(
             // page it reaffirmed (P2, docs/design-hindsight-borrowings.md
             // §3) — record the evidence against the still-current id.
             insert_evidence_in_tx(tx, &unchanged_id, page, now)?;
-            if has_trust_class
-                && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &unchanged_id)?
-            {
-                let folded = TrustClass::least_trusted(existing.trust_class, sources_trust);
+            if has_trust_class {
+                let mut folded = existing.trust_class;
+                if let Some(explicit) = page.trust_class {
+                    folded = TrustClass::least_trusted(folded, explicit);
+                }
+                if let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &unchanged_id)? {
+                    folded = TrustClass::least_trusted(folded, sources_trust);
+                }
                 if folded != existing.trust_class {
                     tx.execute(
                         "UPDATE pages SET trust_class = ?1 WHERE id = ?2",
@@ -2806,40 +2842,152 @@ fn portable_key_lineage_digest(
     hex
 }
 
-/// The `trust_class` recorded on the most recent hard page deletion at `page`'s
-/// path (from [`delete_page`] / [`delete_page_if_latest`] or
-/// [`hard_delete_decayed_page_chain`]), if any. Consulted only on
-/// non-escalating creates when neither a live version nor a `pages` tombstone
-/// survives, so `memory_delete_page` followed by `memory_write_page` or
-/// `memory_write_pages_batch` with `create_only: true` cannot launder a
-/// `tool_result` page into `operator_authored`, without storing plaintext page
-/// paths in `audit_log`.
+/// Least-trusted `trust_class` recorded across hard page deletions at
+/// `(workspace_id, project_id, path)` in `audit_log` (from [`delete_page`],
+/// [`delete_page_if_latest`], or [`hard_delete_decayed_page_chain`]), without
+/// storing plaintext page paths in `audit_log` (#2600).
+fn deleted_page_trust_at_coords(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &str,
+) -> StoreResult<Option<TrustClass>> {
+    let key_digest = portable_key_lineage_digest(workspace_id, project_id, path);
+    let mut stmt = conn.prepare_cached(
+        "SELECT json_extract(detail, '$.trust_class') \
+         FROM audit_log \
+         WHERE op IN ('delete_page', 'hard_delete_decayed') \
+           AND workspace_id = ?1 \
+           AND project_id = ?2 \
+           AND json_extract(detail, '$.portable_key_sha256') = ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![workspace_id.as_bytes(), project_id.as_bytes(), key_digest,],
+        |row| row.get::<_, Option<String>>(0),
+    )?;
+    let mut classes = Vec::new();
+    for row in rows {
+        if let Some(raw) = row? {
+            classes.push(parse_trust_class_str(&raw));
+        }
+    }
+    Ok(TrustClass::least_trusted_of(classes))
+}
+
+/// Resolve the bounded [`TrustClass`] for a git checkpoint at
+/// `(workspace_id, project_id, path)` (#2600):
+///
+/// 1. Match surviving/superseded/tombstoned `pages` rows at that 3-tuple with
+///    the same `body_sha256` in specificity order:
+///    - exact `generated.at` + conformed `strip_generated_at` frontmatter;
+///    - conformed `strip_generated_at` frontmatter (e.g. hand-edited file
+///      without `generated.at` or pre-OKF checkpoint);
+///    - `body_sha256` match at `(workspace_id, project_id, path)` —
+///      taking [`TrustClass::least_trusted_of`] across rows in the winning tier.
+/// 2. When no `pages` row matches `body_sha256` (e.g. hard-deleted page or an
+///    unindexed raw git commit), return [`TrustClass::least_trusted_of`] over
+///    `[ModelGenerated] ∪ surviving_pages_trust_at_path ∪ deleted_audit_trust_at_path`,
+///    so a deleted `ToolResult` page stays `ToolResult` and an unknown or
+///    deleted `OperatorAuthored` checkpoint falls back to `ModelGenerated`
+///    (never minting `OperatorAuthored` without a surviving `OperatorAuthored`
+///    version row).
+pub(crate) fn resolve_checkpoint_trust_class(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &PagePath,
+    frontmatter: &serde_json::Value,
+    body: &str,
+) -> StoreResult<TrustClass> {
+    if !has_trust_class_column(conn, "pages") {
+        return Ok(TrustClass::ModelGenerated);
+    }
+    let body_sha256: [u8; 32] = {
+        let mut hasher = Sha256::new();
+        hasher.update(body.as_bytes());
+        hasher.finalize().into()
+    };
+    let checkpoint_at = ai_memory_core::okf::generated_at(frontmatter);
+    let mut conformed = frontmatter.clone();
+    ai_memory_core::okf::conform_frontmatter(path.as_str(), &mut conformed);
+    let stripped_fm = ai_memory_core::okf::strip_generated_at(&conformed);
+
+    let mut stmt = conn.prepare_cached(
+        "SELECT frontmatter_json, trust_class FROM pages \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND body_sha256 = ?4",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            path.as_str(),
+            body_sha256.as_slice(),
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )?;
+
+    let mut tier1_exact = Vec::new();
+    let mut tier2_stripped = Vec::new();
+    let mut tier3_body = Vec::new();
+
+    for row in rows {
+        let (fm_str, tc_str) = row?;
+        let tc = parse_trust_class_str(&tc_str);
+        tier3_body.push(tc);
+
+        if let Ok(mut row_fm) = serde_json::from_str::<serde_json::Value>(&fm_str) {
+            let row_at = ai_memory_core::okf::generated_at(&row_fm).map(str::to_owned);
+            ai_memory_core::okf::conform_frontmatter(path.as_str(), &mut row_fm);
+            if ai_memory_core::okf::strip_generated_at(&row_fm) == stripped_fm {
+                tier2_stripped.push(tc);
+                if checkpoint_at.is_some() && row_at.as_deref() == checkpoint_at {
+                    tier1_exact.push(tc);
+                }
+            }
+        }
+    }
+
+    if let Some(tc) = TrustClass::least_trusted_of(tier1_exact) {
+        return Ok(tc);
+    }
+    if let Some(tc) = TrustClass::least_trusted_of(tier2_stripped) {
+        return Ok(tc);
+    }
+    if let Some(tc) = TrustClass::least_trusted_of(tier3_body) {
+        return Ok(tc);
+    }
+
+    let mut fallback = vec![TrustClass::ModelGenerated];
+    {
+        let mut surviving_stmt = conn.prepare_cached(
+            "SELECT trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
+        )?;
+        let surviving = surviving_stmt.query_map(
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                path.as_str(),
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        for tc_str in surviving {
+            fallback.push(parse_trust_class_str(&tc_str?));
+        }
+    }
+    if let Some(deleted_tc) =
+        deleted_page_trust_at_coords(conn, workspace_id, project_id, path.as_str())?
+    {
+        fallback.push(deleted_tc);
+    }
+    Ok(TrustClass::least_trusted_of(fallback).unwrap_or(TrustClass::ModelGenerated))
+}
+
 fn deleted_page_trust_at_path(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
 ) -> StoreResult<Option<TrustClass>> {
-    let key_digest =
-        portable_key_lineage_digest(page.workspace_id, page.project_id, page.path.as_str());
-    let raw: Option<String> = tx
-        .query_row(
-            "SELECT json_extract(detail, '$.trust_class') \
-             FROM audit_log \
-             WHERE op IN ('delete_page', 'hard_delete_decayed') \
-               AND workspace_id = ?1 \
-               AND project_id = ?2 \
-               AND json_extract(detail, '$.portable_key_sha256') = ?3 \
-             ORDER BY id DESC \
-             LIMIT 1",
-            params![
-                page.workspace_id.as_bytes(),
-                page.project_id.as_bytes(),
-                key_digest,
-            ],
-            |row| row.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(raw.as_deref().map(parse_trust_class_str))
+    deleted_page_trust_at_coords(tx, page.workspace_id, page.project_id, page.path.as_str())
 }
 
 /// The live page this create would share a file with on a case-folding or
@@ -5689,20 +5837,21 @@ fn delete_page_inner(
         return Ok(false);
     }
     let deleted_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
-        tx.query_row(
+        let mut stmt = tx.prepare_cached(
             "SELECT trust_class FROM pages \
-             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
-             ORDER BY is_latest DESC, COALESCE(superseded_at, updated_at) DESC \
-             LIMIT 1",
-            params![
-                workspace_id.as_bytes(),
-                project_id.as_bytes(),
-                path.as_str()
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|raw| parse_trust_class_str(&raw))
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
+        )?;
+        let classes = stmt
+            .query_map(
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    path.as_str()
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        TrustClass::least_trusted_of(classes.iter().map(|raw| parse_trust_class_str(raw)))
     } else {
         None
     };
@@ -5788,18 +5937,44 @@ pub fn hard_delete_decayed_page_chain(
     if current_latest != expected_latest {
         return Ok(0);
     }
-    let decayed_trust: Option<TrustClass> =
-        if current_latest.is_none() && has_trust_class_column(&tx, "pages") {
-            tx.query_row(
-                "SELECT trust_class FROM pages WHERE id = ?1",
-                params![tombstone_id.as_bytes()],
+    let decayed_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
+        let mut stmt = tx.prepare_cached(
+            "WITH RECURSIVE decay_chain(id) AS ( \
+                 SELECT id FROM pages \
+                 WHERE id = ?1 \
+                   AND workspace_id = ?2 \
+                   AND project_id = ?3 \
+                   AND path = ?4 \
+                   AND is_latest = 0 \
+                   AND superseded_at IS NOT NULL \
+                   AND superseded_at <= ?5 \
+                 UNION \
+                 SELECT parent.id \
+                 FROM decay_chain c \
+                 JOIN pages child ON child.id = c.id \
+                 JOIN pages parent ON parent.id = child.supersedes \
+                 WHERE parent.workspace_id = ?2 \
+                   AND parent.project_id = ?3 \
+                   AND parent.path = ?4 \
+             ) \
+             SELECT trust_class FROM pages WHERE id IN (SELECT id FROM decay_chain)",
+        )?;
+        let classes = stmt
+            .query_map(
+                params![
+                    tombstone_id.as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    path.as_str(),
+                    cutoff_us,
+                ],
                 |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|raw| parse_trust_class_str(&raw))
-        } else {
-            None
-        };
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        TrustClass::least_trusted_of(classes.iter().map(|raw| parse_trust_class_str(raw)))
+    } else {
+        None
+    };
     let n = tx.execute(
         "WITH RECURSIVE decay_chain(id) AS ( \
              SELECT id FROM pages \

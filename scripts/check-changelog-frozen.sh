@@ -13,7 +13,8 @@
 # [1.33.0]. Each found by hand, twice only because an unrelated merge
 # conflict forced someone to look at the file.
 #
-# Usage: check-changelog-frozen.sh [base-ref]   (default: origin/main)
+# Usage: check-changelog-frozen.sh [--allow-missing-base] [base-ref]
+#        (default: origin/main)
 #
 # Rejects a released section (in CHANGELOG.md or docs/changelog/) whose text
 # differs from the base branch's copy of that version, a compare link that
@@ -26,11 +27,43 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-BASE_REF="${1:-origin/main}"
-git rev-parse --verify "$BASE_REF" >/dev/null 2>&1 || {
-    echo "check-changelog-frozen: base ref '$BASE_REF' not found; skipping."
-    exit 0
+usage() {
+    echo "usage: check-changelog-frozen.sh [--allow-missing-base] [base-ref]" >&2
+    exit 2
 }
+
+ALLOW_MISSING_BASE=0
+BASE_REF=""
+BASE_SET=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --allow-missing-base)
+            ALLOW_MISSING_BASE=1
+            shift
+            ;;
+        -*)
+            usage
+            ;;
+        *)
+            if [ "$BASE_SET" -eq 1 ] || [ -z "$1" ]; then
+                usage
+            fi
+            BASE_REF="$1"
+            BASE_SET=1
+            shift
+            ;;
+    esac
+done
+BASE_REF="${BASE_REF:-origin/main}"
+
+if ! git rev-parse --verify --quiet --end-of-options "$BASE_REF^{commit}" >/dev/null; then
+    if [ "$ALLOW_MISSING_BASE" -eq 1 ]; then
+        echo "check-changelog-frozen: base ref '$BASE_REF' not found; skipping (--allow-missing-base)."
+        exit 0
+    fi
+    echo "check-changelog-frozen: base ref '$BASE_REF' not found. Fetch it (git fetch <remote> <branch>) or pass --allow-missing-base to skip deliberately." >&2
+    exit 1
+fi
 
 # Compare each released section against the base branch's copy of the same
 # version, rather than diffing line ranges since the merge base: the range form

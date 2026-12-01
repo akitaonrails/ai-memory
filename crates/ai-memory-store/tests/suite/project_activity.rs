@@ -309,3 +309,296 @@ async fn recent_restricted_activity_stays_hidden_until_the_viewer_has_a_grant() 
     assert_eq!(named.project_id, private.to_string());
     assert_eq!(named.last_activity, Some(timestamp(BASE + 100)));
 }
+
+#[tokio::test]
+async fn list_readable_project_names_matches_list_projects_with_stats_across_all_caller_rungs() {
+    use ai_memory_core::profile::EffectiveProfileShare;
+    use ai_memory_store::{ScopeCaller, create_global_scope, create_profile_scope};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let default_ws = store
+        .writer
+        .get_or_create_workspace(ai_memory_core::DEFAULT_WORKSPACE_NAME)
+        .await
+        .unwrap();
+    let team_ws = store.writer.get_or_create_workspace("team").await.unwrap();
+
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let viewer = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "viewer".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let outsider = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "outsider".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Shared `default/_global` + two private per-operator `_profile.<user_id>` scopes.
+    create_global_scope(&store.writer).await.unwrap();
+    let alice_profile = create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        default_ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let viewer_profile = create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        default_ws,
+        Some(viewer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice_profile.workspace_id, default_ws);
+    assert_eq!(viewer_profile.workspace_id, default_ws);
+    let alice_profile_name = ai_memory_core::profile::user_profile_project(alice);
+    let viewer_profile_name = ai_memory_core::profile::user_profile_project(viewer);
+
+    // Restricted project in `default`, plus a workspace grant on `default` for `viewer`:
+    // `viewer` must see `default/ws-granted-restricted` via the workspace grant, while
+    // `alice`'s private `default/_profile.<alice>` MUST remain hidden!
+    let (ws_granted_restricted, _) = store
+        .writer
+        .get_or_create_project_as(default_ws, "ws-granted-restricted", None, Some(alice))
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(ws_granted_restricted, AccessMode::Restricted)
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_workspace(viewer, default_ws, GrantLevel::Read, None)
+        .await
+        .unwrap();
+
+    // Open active project, open zero-activity project, creator-restricted zero-activity
+    // project, explicitly granted restricted project, and ungranted restricted project.
+    seed(&store, team_ws, "open-active", &[], None, Some(BASE)).await;
+    store
+        .writer
+        .get_or_create_project(team_ws, "open-empty", None)
+        .await
+        .unwrap();
+    let (creator_restricted, _) = store
+        .writer
+        .get_or_create_project_as(team_ws, "creator-restricted", None, Some(viewer))
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(creator_restricted, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let (granted_restricted, _) = store
+        .writer
+        .get_or_create_project_as(team_ws, "granted-restricted", None, Some(alice))
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(granted_restricted, AccessMode::Restricted)
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_memory(viewer, granted_restricted, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let (ungranted_restricted, _) = store
+        .writer
+        .get_or_create_project_as(team_ws, "ungranted-restricted", None, Some(alice))
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(ungranted_restricted, AccessMode::Restricted)
+        .await
+        .unwrap();
+
+    let sort_pairs = |mut v: Vec<(String, String)>| {
+        v.sort();
+        v
+    };
+    let stats_pairs = |rows: Vec<ai_memory_store::ProjectSummary>| {
+        sort_pairs(
+            rows.into_iter()
+                .map(|r| (r.workspace_name, r.project_name))
+                .collect(),
+        )
+    };
+
+    // 1. Unrestricted (including `None` ergonomics via `impl Into<ScopeCaller>`):
+    let unrestricted_from_none = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(None)
+            .await
+            .unwrap(),
+    );
+    let unrestricted = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(ScopeCaller::Unrestricted)
+            .await
+            .unwrap(),
+    );
+    let unrestricted_stats = stats_pairs(
+        store
+            .reader
+            .list_projects_with_stats(ScopeCaller::Unrestricted)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(unrestricted_from_none, unrestricted);
+    assert_eq!(unrestricted, unrestricted_stats);
+    assert_eq!(
+        unrestricted,
+        sort_pairs(vec![
+            ("default".into(), "_global".into()),
+            ("default".into(), alice_profile_name.clone()),
+            ("default".into(), viewer_profile_name.clone()),
+            ("default".into(), "ws-granted-restricted".into()),
+            ("team".into(), "creator-restricted".into()),
+            ("team".into(), "granted-restricted".into()),
+            ("team".into(), "open-active".into()),
+            ("team".into(), "open-empty".into()),
+            ("team".into(), "ungranted-restricted".into()),
+        ]),
+    );
+
+    // 2. ProxyUser: private `_profile.<user_id>` projects MUST be hidden (#2564 / GHSA-v4vw-rf7v-cxgf).
+    let proxy_names = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(ScopeCaller::ProxyUser)
+            .await
+            .unwrap(),
+    );
+    let proxy_stats = stats_pairs(
+        store
+            .reader
+            .list_projects_with_stats(ScopeCaller::ProxyUser)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(proxy_names, proxy_stats);
+    assert_eq!(
+        proxy_names,
+        sort_pairs(vec![
+            ("default".into(), "_global".into()),
+            ("default".into(), "ws-granted-restricted".into()),
+            ("team".into(), "creator-restricted".into()),
+            ("team".into(), "granted-restricted".into()),
+            ("team".into(), "open-active".into()),
+            ("team".into(), "open-empty".into()),
+            ("team".into(), "ungranted-restricted".into()),
+        ]),
+    );
+    assert!(!proxy_names.contains(&("default".into(), alice_profile_name.clone())));
+    assert!(!proxy_names.contains(&("default".into(), viewer_profile_name.clone())));
+
+    // 3. User(viewer): hides ungranted restricted and workspace-granted foreign `_profile.<alice>`,
+    // while keeping open, zero-activity, creator, project-granted, workspace-granted, own profile, and `_global`.
+    let viewer_from_some = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(Some(viewer))
+            .await
+            .unwrap(),
+    );
+    let viewer_names = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(ScopeCaller::User(viewer))
+            .await
+            .unwrap(),
+    );
+    let viewer_stats = stats_pairs(
+        store
+            .reader
+            .list_projects_with_stats(ScopeCaller::User(viewer))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(viewer_from_some, viewer_names);
+    assert_eq!(viewer_names, viewer_stats);
+    assert_eq!(
+        viewer_names,
+        sort_pairs(vec![
+            ("default".into(), "_global".into()),
+            ("default".into(), viewer_profile_name.clone()),
+            ("default".into(), "ws-granted-restricted".into()),
+            ("team".into(), "creator-restricted".into()),
+            ("team".into(), "granted-restricted".into()),
+            ("team".into(), "open-active".into()),
+            ("team".into(), "open-empty".into()),
+        ]),
+    );
+    assert!(!viewer_names.contains(&("team".into(), "ungranted-restricted".into())));
+    assert!(!viewer_names.contains(&("default".into(), alice_profile_name)));
+
+    // 4. User(outsider) control: zero grants, sees only open projects (including zero-activity) and `default/_global`.
+    let outsider_names = sort_pairs(
+        store
+            .reader
+            .list_readable_project_names(ScopeCaller::User(outsider))
+            .await
+            .unwrap(),
+    );
+    let outsider_stats = stats_pairs(
+        store
+            .reader
+            .list_projects_with_stats(ScopeCaller::User(outsider))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(outsider_names, outsider_stats);
+    assert_eq!(
+        outsider_names,
+        sort_pairs(vec![
+            ("default".into(), "_global".into()),
+            ("team".into(), "open-active".into()),
+            ("team".into(), "open-empty".into()),
+        ]),
+    );
+}

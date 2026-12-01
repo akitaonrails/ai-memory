@@ -146,6 +146,7 @@ fn run_powershell(program: &str, home: &Path, envs: &[(&str, &str)]) -> std::pro
         .env_remove("AI_MEMORY_AUTH_TOKEN")
         .env_remove("AI_MEMORY_HOOK_URL")
         .env_remove("AI_MEMORY_SESSION_ID")
+        .env_remove("AI_MEMORY_SESSION_ORIGIN")
         .env_remove("AI_MEMORY_CAPTURE_OWNER");
     for (key, value) in envs {
         command.env(key, value);
@@ -599,5 +600,69 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
             request.contains(&minted_qs),
             "expected {minted_qs} in {request:?}"
         );
+    }
+}
+
+#[test]
+fn powershell_hook_forwards_only_exact_lowercase_automation_session_origin() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let receiver = thread::spawn(move || {
+        let resp = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        serve_requests(&listener, &stop_flag, resp)
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let program = format!(
+        ". '{lib}'; \
+         $repo = $env:AI_MEMORY_TEST_REPO; \
+         $payload = @{{ cwd = $repo; session_id = 'origin-ps-1'; prompt = 'hi' }} | ConvertTo-Json -Compress; \
+         function Read-AiMemoryStdin {{ $payload }}; \
+         foreach ($v in @('automation', ' automation ', 'Automation', 'auto mation', 'interactive')) {{ \
+             $env:AI_MEMORY_SESSION_ORIGIN = $v; \
+             Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex' \
+         }}; \
+         Remove-Item Env:AI_MEMORY_SESSION_ORIGIN -ErrorAction SilentlyContinue; \
+         Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'",
+        lib = hook_lib()
+    );
+
+    let output = run_powershell(
+        &program,
+        home.path(),
+        &[
+            ("AI_MEMORY_HOOK_URL", server.as_str()),
+            ("AI_MEMORY_DATA_DIR", data_dir.to_str().unwrap()),
+            ("AI_MEMORY_TEST_REPO", repo.to_str().unwrap()),
+        ],
+    );
+    stop.store(true, Ordering::Release);
+    let requests = receiver.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "PowerShell session_origin harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.len(), 6, "unexpected: {requests:?}");
+    let expected = [true, true, false, false, false, false];
+    for (req, should_forward) in requests.iter().zip(expected) {
+        if should_forward {
+            assert!(
+                req.contains("&session_origin=automation"),
+                "expected &session_origin=automation in {req:?}"
+            );
+        } else {
+            assert!(
+                !req.contains("session_origin="),
+                "unexpected session_origin in {req:?}"
+            );
+        }
     }
 }

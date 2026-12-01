@@ -327,8 +327,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Security
 
 - Prevented `trust_class` provenance escalation on MCP page overwrites and
-  recreations. `memory_write_page` calls without `session_id` (including
-  `memory_restore_page`) and `memory_write_pages_batch` now cap the written
+  recreations. `memory_write_page` calls without `session_id` and
+  `memory_write_pages_batch` now cap the written
   version's `trust_class` against any superseded live version, decay or
   reconcile tombstone, or previously deleted page at that path, so overwriting
   or deleting and recreating a `tool_result` or `model_generated` page through
@@ -344,6 +344,81 @@ version in [`docs/changelog/`](docs/changelog/):
   equally-matching tool-output pages (`poison_hijack_rate == 0.0` on
   `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
   retrievable (#2164).
+
+## [3.6.7] - 2026-12-01
+
+### Fixed
+
+- Corrected the MCP tool count in `docs/ARCHITECTURE.md` to 27 and added `scripts/check-tool-count.sh` to the changelog CI job, so the documented counts cannot drift from the registered `#[tool(` handlers again. (#2597)
+
+- Made `check-changelog-frozen.sh` and `check-migrations-immutable.sh` fail when their base ref cannot be resolved instead of skipping green; `--allow-missing-base` keeps the deliberate fork or shallow-clone case. `tests/check_frozen_gates.sh` covers both gates, including a real edited released section and an edited shipped migration. (#2598)
+
+- Added `scripts/check-config-docs.py` (with unit tests in `tests/test_check_config_docs.py`) to the changelog CI job so every shipped and commented config key in `ai-memory-cli` and `config.default.toml` stays documented in `docs/config-properties.md`. (#2599)
+
+- Corrected the Hermes Compose recipe to use the published image and persist
+  the active Hermes home and ai-memory hook spool across container recreation.
+  (#2183, #2583)
+
+- Fixed the secret scrubbers in `ai-memory-core` and `ai-memory-client` letting
+  Rails' and Phoenix's `secret_key_base` reach storage or local spools
+  verbatim. The name ends in `_BASE`, a suffix no environment-variable rule
+  accepts, so `SECRET_KEY_BASE=…` in a `.env` file, `SECRET_KEY_BASE: …` in
+  `heroku config` output, `secret_key_base: …` in decrypted Rails credentials,
+  a Phoenix endpoint's `secret_key_base: "…"`, single-quoted assignments, and
+  Ruby/Elixir `=>` map entries were stored intact, although both frameworks
+  derive their cookie keys from it. Each form is now redacted, while Rails'
+  `SECRET_KEY_BASE_DUMMY=1` build flag stays as written. (#2589, #2590)
+
+- Refused a symlinked or otherwise non-regular file in every managed-transcript reader, not only the primary read: the cursor prefix hash, the Claude background and continuation probes, the Codex export reopen, the Kimi/Kiro/KiroV3/Grok metadata headers, the Command Code and Copilot headers, and the Antigravity history fallback now share the opener from #2351. A non-regular header reads as absent, so one planted link cannot abort adapter discovery. (#2594)
+
+- Forwarded `AI_MEMORY_SESSION_ORIGIN=automation` from the PowerShell hook bundle, matching the native hook and the POSIX bundle, so a Windows orchestrator-launched session's generated prompts are not harvested into the cross-project profile (#2180, #2595).
+
+- Warned before `ai-memory-wikisync` and `ai-memory-importer` send a bearer token over plain http to a non-loopback host, matching the relay. Loopback and https stay silent. (#2596)
+
+- Loaded the web search scope selector from readable project names without
+  recomputing activity statistics for every project on each search. (#2585)
+
+- Preserved the restored version's `trust_class` provenance across MCP
+  `memory_restore_page` and `/admin/restore-page` (`ai-memory restore-page`),
+  with a non-escalating `model_generated` and deleted-lineage floor when a git
+  checkpoint has no surviving `pages` row, so restoring a `tool_result` or
+  unindexed checkpoint cannot launder provenance to `operator_authored` and
+  restoring an `operator_authored` version rolls back cleanly. (#2600)
+
+- Mounted external host archive parent directories at `/host-archive` (`:ro`
+  for `restore` and `restore-agents`) across `backup`, `backup-agents`,
+  `export-okf`, `restore` and `restore-agents` in `bin/ai-memory` and
+  `bin/ai-memory.ps1`, added `export-okf` to `bin/ai-memory`'s host-file UID
+  and SELinux handling, and verified after container exit that non-`/data`
+  archive writes materialize a non-empty file on the host instead of vanishing
+  inside the disposable `--rm` container or a remote `DOCKER_HOST`. (#2582)
+
+- Forwarded the OMP, Cline, Prime Agent and Hermes config relocation variables
+  (`OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`,
+  `CLINE_MCP_SETTINGS_PATH`, `PRIME_AGENT_CODING_AGENT_DIR` and
+  `HERMES_DATA_DIR_SUFFIX`) through the POSIX and PowerShell container
+  wrappers, and translated `$HOME`-rooted relocation paths to `/host-home/...`
+  in `bin/ai-memory.ps1`. `install-mcp`, `setup-agent`, `install-skills`,
+  `doctor` and `uninstall` run in the helper container, so through the wrapper
+  `OMP_PROFILE=work ai-memory install-mcp --client omp --apply` wrote the
+  default profile's `mcp.json`, Windows `C:\Users\...` relocation paths missed
+  `/host-home`, and `uninstall` searched the default paths instead of the
+  relocated ones. (#2592, #2593)
+
+- Resolved Homebrew keg paths (`<prefix>/Cellar/ai-memory/<version>/libexec/ai-memory`)
+  through `<prefix>/opt/ai-memory/libexec/ai-memory` when rendering native
+  agent hooks and `mcp-bridge` entries (`install-hooks`, `install-mcp`, `setup`,
+  `setup-agent` and `run` auto-wire), matched custom `$HOMEBREW_PREFIX` Cellar
+  installs in `ai-memory upgrade`'s package-managed guard, and added Linuxbrew's
+  `/home/linuxbrew/.linuxbrew/bin/ai-memory` to the plugin hook launcher's GUI
+  `PATH` fallback so `brew upgrade ai-memory` and `brew cleanup` no longer
+  leave hooks pointing at deleted Cellar paths. (#2591)
+
+- Listed Pi among the agents that support `install-hooks --capture-assistant`
+  in CLI help, installer errors, configuration templates, and the installation
+  and architecture guides. (#2240, #2584)
+
+- Updated the Debian `bookworm-slim` container runtime digest, pinned CI GitHub Actions (`cargo-deny-action`, `codeql-action`, `install-nix-action`, `rust-cache`), and `ai-memory-ts`'s TypeDoc dev `minimatch` override to `11.0.10` (`GHSA-cf2h-pxjq-68xw`). (#2575, #2576, #2577, #2578, #2579, #2580)
 
 ## [3.6.6] - 2026-12-01
 
@@ -7027,7 +7102,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.6...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...HEAD
+[3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
 [3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
 [3.6.4]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.4

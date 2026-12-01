@@ -939,7 +939,7 @@ for mistaken handoff creation. `memory_feedback` implements the
 without conflating read and write semantics, and the access counter it
 supplements cannot tell "this page answered the question" from "this page
 wasted a read". The narrow-surface discipline still holds (every new tool
-has to justify its slot), but the count is now 25, not 10.
+has to justify its slot), but the count is now 27, not 10.
 
 The managed Agent Skills are a narrow prompt-packaging exception to the
 otherwise wiki-centered architecture. They are static `SKILL.md` files that
@@ -1316,9 +1316,10 @@ contradiction_band_max = 0.75      # (lower/upper cosine-similarity edge). The b
 # Capture / launch UX (all default-on where noted). Each has an AI_MEMORY_* env
 # override (AI_MEMORY_CAPTURE_ASSISTANT / AI_MEMORY_BACKFILL_ON_START /
 # AI_MEMORY_RUN_AUTOWIRE).
-capture_assistant = false          # server-side opt-in: honor a Claude Code / Codex
-                                   # client's sanitized assistant-final-message marker
-                                   # on Stop (#196). Client half is baked separately by
+capture_assistant = false          # server-side opt-in: honor a Claude Code, Codex,
+                                   # OpenCode 2, or Pi client's sanitized
+                                   # assistant-final-message marker on Stop (#196).
+                                   # Client half is baked separately by
                                    # `install-hooks --capture-assistant`.
 backfill_on_start = true           # on first SessionStart in a brand-new (empty) project,
                                    # import that project's existing local harness history

@@ -1074,7 +1074,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
    ai-memory install-hooks --agent codex --capture-assistant --apply
-   ai-memory install-hooks --agent opencode2 --capture-assistant --apply
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
@@ -1085,9 +1085,15 @@ antes de armazenar. Se qualquer um dos lados estiver desligado, ou o marcador es
 permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` preserva
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
-nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode2`), Antigravity CLI
-(`--agent antigravity-cli`, apelido `antigravity`) e Pi (`--agent pi`).
-O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
+nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
+(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
+o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
+`role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
+(nunca pelo HTTP próprio da extensão), que é o único caminho que executa o sanitizador, enquanto
+o Antigravity CLI lê o `content` final `DONE` `PLANNER_RESPONSE` do turno (`thinking` nunca é lido)
+no `transcriptPath` validado da conversa em um `Stop` de fim de turno.
 O texto do assistente é sensível em termos de privacidade. Leia as notas em
 `SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
 revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.
@@ -2327,8 +2333,10 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
 para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
-`ai-memory install-skills --scope global --agent hermes` as grava em
-`~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
+`ai-memory install-skills --scope global --agent hermes` as grava no diretório
+`skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
+Windows e `~/.hermes` nos demais sistemas). Nenhum workstream gerenciado
+(`ai-memory run hermes`) é reivindicado.
 
 #### Hermes em contêiner (Docker Compose)
 
@@ -2341,16 +2349,15 @@ inicialização populando um volume compartilhado):
 
 ```dockerfile
 # Dockerfile do Hermes
-FROM ghcr.io/nousresearch/hermes-agent:latest
+FROM nousresearch/hermes-agent:latest
 COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
 ```
 
 Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
 inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
-persista tanto `~/.hermes` (para que `config.yaml`,
-`shell-hooks-allowlist.json`, qualquer estado em `~/.hermes/hooks/` e
-`skills/` sobrevivam à recriação do contêiner) quanto um
-`AI_MEMORY_DATA_DIR` de cliente para o spool local de hooks:
+monte o volume do Hermes no `HERMES_HOME` da imagem (`/opt/data`). Mantenha
+o `AI_MEMORY_DATA_DIR` do cliente nesse mesmo volume gravável para preservar
+a configuração do agente e o spool de hooks ao recriar o contêiner.
 
 ```yaml
 services:
@@ -2364,28 +2371,38 @@ services:
 
   hermes:
     build: ./hermes
+    command: ["gateway", "run"]
     depends_on:
       - ai-memory
     environment:
       AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
       AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
-      AI_MEMORY_DATA_DIR: "/var/lib/ai-memory-client"
+      AI_MEMORY_DATA_DIR: "/opt/data/ai-memory-client"
     volumes:
-      - hermes-home:/root/.hermes
-      - hermes-spool:/var/lib/ai-memory-client
+      - hermes-home:/opt/data
       - ./my-repo:/workspace
 
 volumes:
   ai-memory-data:
   hermes-home:
-  hermes-spool:
 ```
 
-Execute `install-hooks`, `install-mcp` e `install-skills` de dentro do
-contêiner do Hermes para que os comandos gerados registrem
-`/usr/local/bin/ai-memory` e `http://ai-memory:49374`, cole os blocos `hooks:`
-e `mcp_servers:` em `/root/.hermes/config.yaml` e aprove os hooks uma vez
-(`hermes --accept-hooks chat` ou `HERMES_ACCEPT_HOOKS=1`).
+Execute `install-hooks --apply` (que persiste `/opt/data/ai-memory-client/auth-token`
+com permissão `0600` tanto para os hooks quanto para o `mcp-bridge`, de modo que
+o bloco `hooks:` impresso omita `--auth-token` e o ambiente MCP higienizado pelo
+Hermes continue autenticado), `install-mcp` e `install-skills` como o usuário
+`hermes` dentro do contêiner para que os comandos gerados registrem
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Cole os blocos `hooks:` e `mcp_servers:` impressos em `/opt/data/config.yaml` e
+aprove os hooks uma vez (`hermes --accept-hooks chat` ou
+`HERMES_ACCEPT_HOOKS=1`).
 
 **Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
 

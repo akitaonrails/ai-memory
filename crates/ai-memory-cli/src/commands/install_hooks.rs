@@ -2811,7 +2811,7 @@ fn overlay_kiro_cli_event_hooks(
 /// reads the turn's final `PLANNER_RESPONSE.content` inside the native Stop
 /// hook. Any other agent or a script-fallback platform cannot honor the opt-in,
 /// so the installer bails instead of enabling it silently.
-fn capture_assistant_allowed(agent: AgentChoice) -> bool {
+fn capture_assistant_agent_supported(agent: AgentChoice) -> bool {
     matches!(
         agent,
         AgentChoice::ClaudeCode
@@ -2819,7 +2819,11 @@ fn capture_assistant_allowed(agent: AgentChoice) -> bool {
             | AgentChoice::OpenCode2
             | AgentChoice::Pi
             | AgentChoice::AntigravityCli
-    ) && local_hook_policy_v1_supported()
+    )
+}
+
+fn capture_assistant_allowed(agent: AgentChoice) -> bool {
+    capture_assistant_agent_supported(agent) && local_hook_policy_v1_supported()
 }
 
 fn prompt_capture_options_allowed(agent: AgentChoice) -> bool {
@@ -10894,6 +10898,75 @@ mod tests {
             capture_assistant_allowed(AntigravityCli),
             local_hook_policy_v1_supported()
         );
+    }
+
+    #[test]
+    fn capture_assistant_supported_agents_stay_in_sync_across_locales_and_help() {
+        use clap::{CommandFactory as _, ValueEnum as _};
+
+        let clap_cmd = crate::cli::Cli::command();
+        let install_hooks_cmd = clap_cmd
+            .find_subcommand("install-hooks")
+            .expect("install-hooks subcommand");
+        let clap_help = install_hooks_cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "capture_assistant")
+            .and_then(|arg| arg.get_long_help().or_else(|| arg.get_help()))
+            .expect("--capture-assistant help")
+            .to_string();
+
+        for &agent in AgentChoice::value_variants() {
+            if !capture_assistant_agent_supported(agent) {
+                assert!(
+                    !capture_assistant_allowed(agent),
+                    "{agent:?} must be rejected by capture_assistant_allowed"
+                );
+                continue;
+            }
+            if local_hook_policy_v1_supported() {
+                assert!(capture_assistant_allowed(agent));
+            }
+            let cli_value = agent
+                .to_possible_value()
+                .expect("AgentChoice possible value")
+                .get_name()
+                .to_owned();
+            let display_name = match agent {
+                AgentChoice::ClaudeCode => "Claude Code",
+                AgentChoice::Codex => "Codex",
+                AgentChoice::OpenCode2 => "OpenCode 2",
+                AgentChoice::Pi => "Pi",
+                AgentChoice::AntigravityCli => "Antigravity CLI",
+                other => panic!(
+                    "update capture_assistant locale/help sync contract for newly supported {other:?}"
+                ),
+            };
+            assert!(
+                clap_help.contains(display_name),
+                "cli.rs --capture-assistant docstring missing {display_name}: {clap_help}"
+            );
+
+            for &language in ai_memory_core::i18n::Language::ALL {
+                let i18n = ai_memory_core::i18n::Localizer::new(language);
+                let rejection = i18n.text(
+                    "cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native",
+                );
+                let has_cli_token = rejection
+                    .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-'))
+                    .any(|token| token == cli_value);
+                assert!(
+                    has_cli_token,
+                    "{language:?} cli.ftl rejection missing --agent `{cli_value}`: {rejection}"
+                );
+
+                let localized_help =
+                    i18n.text("cli-help-root-install-hooks-capture-assistant-help");
+                assert!(
+                    localized_help.contains(display_name),
+                    "{language:?} cli-help.ftl missing `{display_name}`: {localized_help}"
+                );
+            }
+        }
     }
 
     #[test]

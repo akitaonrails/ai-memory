@@ -209,6 +209,11 @@ pub(crate) enum WriteCmd {
         page: NewPage,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
+    UpsertRestoredCheckpointFromDisk {
+        page: NewPage,
+        checkpoint_frontmatter: serde_json::Value,
+        reply: oneshot::Sender<StoreResult<PageId>>,
+    },
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
@@ -3557,6 +3562,28 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Restore a disk page from a git checkpoint, resolving its bounded
+    /// `trust_class` and checking session-purge tombstones atomically inside
+    /// the write transaction (#2600).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::SessionPurged`] for a purged summary, or the
+    /// writer/SQL errors from [`Self::upsert_page`].
+    pub async fn upsert_restored_checkpoint_from_disk(
+        &self,
+        page: NewPage,
+        checkpoint_frontmatter: serde_json::Value,
+    ) -> StoreResult<PageId> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertRestoredCheckpointFromDisk {
+            page,
+            checkpoint_frontmatter,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// [`Self::upsert_page`] only when `precondition` holds for the latest
     /// version at the page's path, checked in the write's own transaction.
     ///
@@ -4999,6 +5026,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::UpsertPageFromDisk { page, reply } => {
                 let result = ops::upsert_page_from_disk(&mut conn, &page);
                 send_or_warn(reply, result, "upsert_page_from_disk");
+            }
+            WriteCmd::UpsertRestoredCheckpointFromDisk {
+                page,
+                checkpoint_frontmatter,
+                reply,
+            } => {
+                let result = ops::upsert_restored_checkpoint_from_disk(
+                    &mut conn,
+                    &page,
+                    &checkpoint_frontmatter,
+                );
+                send_or_warn(reply, result, "upsert_restored_checkpoint_from_disk");
             }
             WriteCmd::UpsertPageIf {
                 page,

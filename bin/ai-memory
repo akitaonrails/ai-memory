@@ -53,6 +53,13 @@
 #   KIMI_CODE_HOME          Kimi Code config root (same)
 #   KIRO_HOME               Kiro CLI config root (same)
 #   HERMES_HOME             Hermes config root (same)
+#   HERMES_DATA_DIR_SUFFIX  Hermes default home name suffix (same)
+#   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
+#   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
+#   OMP_PROFILE             OMP profile name (same)
+#   PI_PROFILE              legacy OMP profile name (same)
+#   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
+#   PI_CONFIG_DIR           OMP config root name under $HOME (same)
 set -euo pipefail
 
 IMAGE="${AI_MEMORY_IMAGE:-docker.io/akitaonrails/ai-memory:latest}"
@@ -848,6 +855,13 @@ for var in \
   KIMI_CODE_HOME \
   KIRO_HOME \
   HERMES_HOME \
+  HERMES_DATA_DIR_SUFFIX \
+  PRIME_AGENT_CODING_AGENT_DIR \
+  CLINE_MCP_SETTINGS_PATH \
+  OMP_PROFILE \
+  PI_PROFILE \
+  PI_CODING_AGENT_DIR \
+  PI_CONFIG_DIR \
   CLAUDE_CODE_SESSION_ID \
   MUSE_SESSION_ID \
   ANTHROPIC_API_KEY \
@@ -910,10 +924,10 @@ case "${WRAPPER_SUBCOMMAND}" in
       WRITES_HOST_FILES=1
       ;;
     # uninstall edits the same host agent-config files the install-*
-    # commands write. Backups and agent-asset restores also write to host
-    # paths through the same $HOME/$PWD bind mounts, so they need the same
-    # rootless-Docker UID treatment.
-    install-instructions | install-skills | uninstall | backup | backup-agents | restore-agents)
+    # commands write. Backups, OKF exports, and agent-asset restores also write
+    # to host paths through bind mounts, so they need the same rootless-Docker
+    # UID treatment.
+    install-instructions | install-skills | uninstall | backup | backup-agents | export-okf | restore-agents)
       WRITES_HOST_FILES=1
       ;;
 esac
@@ -1118,6 +1132,230 @@ esac
 # binary can derive the *real* host-side project name from it. The
 # `commands::resolve_project_name` helper checks this env var first
 # and falls back to the cwd basename only if it's unset.
+# Archive commands (`backup`, `backup-agents`, `export-okf` via `--to`/`-o` and
+# `restore`, `restore-agents` via `--from`/`-i`) commonly target paths outside
+# `$HOME` and `$PWD` such as `/tmp/ai-memory-backup.tar.gz` or `../backup.tar.gz`.
+# Without an explicit bind mount those writes land inside the disposable `--rm`
+# container overlayfs and vanish when the helper exits (#2582). Keep intentional
+# `/data` container paths untouched, validate the host parent directory upfront,
+# mount external parents at `/host-archive` (`:ro` for readers), and verify on
+# the host that writer commands actually materialized a non-empty file.
+ARCHIVE_MOUNT_ARGS=()
+EXPECTED_HOST_ARCHIVE=""
+ARCHIVE_MODE=""
+case "${WRAPPER_SUBCOMMAND}" in
+  backup | backup-agents | export-okf) ARCHIVE_MODE="write" ;;
+  restore | restore-agents) ARCHIVE_MODE="read" ;;
+esac
+if [ -n "${ARCHIVE_MODE}" ]; then
+  ARCHIVE_OPT_FOUND=0
+  ARCHIVE_ARG_INDEX=-1
+  ARCHIVE_REWRITE_PREFIX=""
+  ARCHIVE_RAW_PATH=""
+  ARCHIVE_SKIP_REWRITE=0
+  ARCHIVE_DRY_RUN=0
+  archive_i=$((idx + 1))
+  while [ "${archive_i}" -lt "${#WRAPPER_ARGS[@]}" ]; do
+    arg="${WRAPPER_ARGS[$archive_i]}"
+    case "${arg}" in
+      --)
+        break
+        ;;
+      -h | --help | -V | --version)
+        ARCHIVE_SKIP_REWRITE=1
+        archive_i=$((archive_i + 1))
+        ;;
+      --dry-run)
+        if [ "${WRAPPER_SUBCOMMAND}" = "backup-agents" ]; then
+          ARCHIVE_DRY_RUN=1
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      --language | --data-dir | --config | --agents | --scope | --workspace | --project)
+        archive_i=$((archive_i + 2))
+        ;;
+      --to | -o)
+        if [ "${ARCHIVE_MODE}" = "write" ]; then
+          if [ "$((archive_i + 1))" -lt "${#WRAPPER_ARGS[@]}" ]; then
+            ARCHIVE_OPT_FOUND=1
+            ARCHIVE_ARG_INDEX=$((archive_i + 1))
+            ARCHIVE_REWRITE_PREFIX=""
+            ARCHIVE_RAW_PATH="${WRAPPER_ARGS[$((archive_i + 1))]}"
+            archive_i=$((archive_i + 2))
+          else
+            ARCHIVE_OPT_FOUND=0
+            break
+          fi
+        else
+          archive_i=$((archive_i + 1))
+        fi
+        ;;
+      --to=*)
+        if [ "${ARCHIVE_MODE}" = "write" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="--to="
+          ARCHIVE_RAW_PATH="${arg#--to=}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      -o=*)
+        if [ "${ARCHIVE_MODE}" = "write" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="-o="
+          ARCHIVE_RAW_PATH="${arg#-o=}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      --from | -i)
+        if [ "${ARCHIVE_MODE}" = "read" ]; then
+          if [ "$((archive_i + 1))" -lt "${#WRAPPER_ARGS[@]}" ]; then
+            ARCHIVE_OPT_FOUND=1
+            ARCHIVE_ARG_INDEX=$((archive_i + 1))
+            ARCHIVE_REWRITE_PREFIX=""
+            ARCHIVE_RAW_PATH="${WRAPPER_ARGS[$((archive_i + 1))]}"
+            archive_i=$((archive_i + 2))
+          else
+            ARCHIVE_OPT_FOUND=0
+            break
+          fi
+        else
+          archive_i=$((archive_i + 1))
+        fi
+        ;;
+      --from=*)
+        if [ "${ARCHIVE_MODE}" = "read" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="--from="
+          ARCHIVE_RAW_PATH="${arg#--from=}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      -i=*)
+        if [ "${ARCHIVE_MODE}" = "read" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="-i="
+          ARCHIVE_RAW_PATH="${arg#-i=}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      --*)
+        archive_i=$((archive_i + 1))
+        ;;
+      -o?*)
+        if [ "${ARCHIVE_MODE}" = "write" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="-o"
+          ARCHIVE_RAW_PATH="${arg#-o}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      -i?*)
+        if [ "${ARCHIVE_MODE}" = "read" ]; then
+          ARCHIVE_OPT_FOUND=1
+          ARCHIVE_ARG_INDEX=${archive_i}
+          ARCHIVE_REWRITE_PREFIX="-i"
+          ARCHIVE_RAW_PATH="${arg#-i}"
+        fi
+        archive_i=$((archive_i + 1))
+        ;;
+      *)
+        archive_i=$((archive_i + 1))
+        ;;
+    esac
+  done
+
+  if [ "${ARCHIVE_OPT_FOUND}" -eq 1 ] && [ "${ARCHIVE_SKIP_REWRITE}" -eq 0 ]; then
+    if [ -z "${ARCHIVE_RAW_PATH}" ]; then
+      echo "ai-memory: archive path must not be empty" >&2
+      exit 1
+    fi
+    IS_DATA_CONTAINER_PATH=0
+    case "${ARCHIVE_RAW_PATH}" in
+      /data | /data/*)
+        case "/${ARCHIVE_RAW_PATH}/" in
+          */../*) ;;
+          *) IS_DATA_CONTAINER_PATH=1 ;;
+        esac
+        ;;
+    esac
+    if [ "${IS_DATA_CONTAINER_PATH}" -eq 0 ]; then
+      case "${ARCHIVE_RAW_PATH}" in
+        */)
+          echo "ai-memory: archive target must be a file path, not a directory: ${ARCHIVE_RAW_PATH}" >&2
+          exit 1
+          ;;
+      esac
+      case "${ARCHIVE_RAW_PATH}" in
+        */*)
+          ARCHIVE_RAW_PARENT="${ARCHIVE_RAW_PATH%/*}"
+          [ -z "${ARCHIVE_RAW_PARENT}" ] && ARCHIVE_RAW_PARENT="/"
+          ARCHIVE_BASENAME="${ARCHIVE_RAW_PATH##*/}"
+          ;;
+        *)
+          ARCHIVE_RAW_PARENT="."
+          ARCHIVE_BASENAME="${ARCHIVE_RAW_PATH}"
+          ;;
+      esac
+      if [ -z "${ARCHIVE_BASENAME}" ] || [ "${ARCHIVE_BASENAME}" = "." ] || [ "${ARCHIVE_BASENAME}" = ".." ]; then
+        echo "ai-memory: archive target must name a file, not '${ARCHIVE_RAW_PATH}'" >&2
+        exit 1
+      fi
+      if [ -d "${ARCHIVE_RAW_PATH}" ]; then
+        echo "ai-memory: archive target is an existing directory: ${ARCHIVE_RAW_PATH}" >&2
+        exit 1
+      fi
+      if [ ! -d "${ARCHIVE_RAW_PARENT}" ] || ! HOST_ARCHIVE_DIR=$(cd -- "${ARCHIVE_RAW_PARENT}" 2>/dev/null && pwd -P); then
+        echo "ai-memory: archive parent directory does not exist on the host: ${ARCHIVE_RAW_PARENT}" >&2
+        exit 1
+      fi
+      if [ "${HOST_ARCHIVE_DIR}" = "/" ]; then
+        echo "ai-memory: refusing to bind-mount '/' for archive path '${ARCHIVE_RAW_PATH}'; choose a subdirectory such as /tmp" >&2
+        exit 1
+      fi
+
+      CANON_HOME=$(cd -- "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")
+      CANON_PWD=$(cd -- "${PWD}" 2>/dev/null && pwd -P || printf '%s' "${PWD}")
+      NEEDS_ARCHIVE_MOUNT=1
+      case "/${ARCHIVE_RAW_PATH}/" in
+        */../*) ;;
+        *)
+          case "${ARCHIVE_RAW_PATH}" in
+            "${HOME}"/*)
+              case "${HOST_ARCHIVE_DIR}" in
+                "${CANON_HOME}" | "${CANON_HOME}"/*) NEEDS_ARCHIVE_MOUNT=0 ;;
+              esac
+              ;;
+            /*) ;;
+            *)
+              case "${HOST_ARCHIVE_DIR}" in
+                "${CANON_PWD}" | "${CANON_PWD}"/*) NEEDS_ARCHIVE_MOUNT=0 ;;
+              esac
+              ;;
+          esac
+          ;;
+      esac
+
+      if [ "${NEEDS_ARCHIVE_MOUNT}" -eq 1 ]; then
+        if [ "${ARCHIVE_MODE}" = "read" ]; then
+          ARCHIVE_MOUNT_ARGS=(-v "${HOST_ARCHIVE_DIR}:/host-archive:ro")
+        else
+          ARCHIVE_MOUNT_ARGS=(-v "${HOST_ARCHIVE_DIR}:/host-archive")
+        fi
+        WRAPPER_ARGS[$ARCHIVE_ARG_INDEX]="${ARCHIVE_REWRITE_PREFIX}/host-archive/${ARCHIVE_BASENAME}"
+      fi
+
+      if [ "${ARCHIVE_MODE}" = "write" ] && [ "${ARCHIVE_DRY_RUN}" -eq 0 ]; then
+        EXPECTED_HOST_ARCHIVE="${HOST_ARCHIVE_DIR}/${ARCHIVE_BASENAME}"
+      fi
+    fi
+  fi
+fi
+
 HELPER_ARGS=(run --rm)
 # Bash 3.2 (still shipped by macOS) rejects an empty-array expansion under
 # `set -u`. The `array[@]+...` form appends only arrays with at least one item.
@@ -1132,10 +1370,11 @@ HELPER_ARGS+=(
   -e AI_MEMORY_HOST_CWD="${PWD}"
 )
 HELPER_ARGS+=(${SCOPE_ARGS[@]+"${SCOPE_ARGS[@]}"})
+HELPER_ARGS+=(${ARCHIVE_MOUNT_ARGS[@]+"${ARCHIVE_MOUNT_ARGS[@]}"})
 HELPER_ARGS+=(${USER_ARGS[@]+"${USER_ARGS[@]}"})
 HELPER_ARGS+=("${DATA_ARGS[@]}")
 HELPER_ARGS+=(${ENV_ARGS[@]+"${ENV_ARGS[@]}"})
-HELPER_ARGS+=("${IMAGE}" "$@")
+HELPER_ARGS+=("${IMAGE}" ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"})
 
 # The native binary renders completions into a buffer so a short consumer such
 # as `head` can close stdout without surfacing an error. Docker's streaming
@@ -1173,6 +1412,22 @@ if [ "${DROPS_VOLUME_TOKEN}" -eq 1 ]; then
   else
     exit $?
   fi
+fi
+
+if [ -n "${EXPECTED_HOST_ARCHIVE}" ]; then
+  if "${DOCKER}" "${HELPER_ARGS[@]}"; then
+    DOCKER_STATUS=0
+  else
+    DOCKER_STATUS=$?
+  fi
+  if [ "${DOCKER_STATUS}" -ne 0 ]; then
+    exit "${DOCKER_STATUS}"
+  fi
+  if [ ! -f "${EXPECTED_HOST_ARCHIVE}" ] || [ ! -s "${EXPECTED_HOST_ARCHIVE}" ]; then
+    echo "ai-memory: container exited successfully, but host archive was not created or is empty: ${EXPECTED_HOST_ARCHIVE} (check Docker file-sharing settings or remote DOCKER_HOST)" >&2
+    exit 1
+  fi
+  exit 0
 fi
 
 exec "${DOCKER}" "${HELPER_ARGS[@]}"

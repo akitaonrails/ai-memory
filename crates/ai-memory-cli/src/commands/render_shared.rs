@@ -2645,31 +2645,68 @@ fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
 /// embedded through the app's `current` junction when it exists: `scoop
 /// update` installs the next version beside it and `scoop cleanup` deletes
 /// the old one, while `current` follows the active version.
+///
+/// Likewise, a binary inside a Homebrew keg (`<prefix>/Cellar/<formula>/<ver>/…`,
+/// such as `libexec/ai-memory` reached through Homebrew's `bin/ai-memory` exec
+/// wrapper) is embedded through `<prefix>/opt/<formula>/…` (or `<prefix>/…`)
+/// when that link resolves back to the running keg (#2591).
 fn embedded_exe_from(raw: Option<PathBuf>) -> PathBuf {
-    embedded_exe_with(raw, Path::is_file)
+    embedded_exe_with_canonicalize(raw, Path::is_file, |path| std::fs::canonicalize(path).ok())
 }
 
 /// [`embedded_exe_from`] with the existence probe injected, so the store-path
 /// fallback is testable on hosts without a `/nix/store`.
+#[cfg(test)]
 fn embedded_exe_with(raw: Option<PathBuf>, is_file: impl Fn(&Path) -> bool) -> PathBuf {
+    embedded_exe_with_canonicalize(raw, &is_file, |path| {
+        is_file(path).then(|| path.to_path_buf())
+    })
+}
+
+fn embedded_exe_with_canonicalize(
+    raw: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+    canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+) -> PathBuf {
     let Some(exe) = raw else {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     };
     if is_nix_store_path(&exe) {
         return PathBuf::from(FALLBACK_HOOK_EXE);
     }
-    if let Some(current) = crate::install_layout::scoop_current_links(&exe)
+    let (candidate, had_deleted_suffix) = if is_file(&exe) {
+        (exe, false)
+    } else {
+        let stripped = strip_deleted_suffix(exe.clone());
+        let stripped_changed = stripped != exe;
+        (stripped, stripped_changed)
+    };
+    if let Some(current) = crate::install_layout::scoop_current_links(&candidate)
         .into_iter()
         .find(|link| is_file(link))
     {
         return current;
     }
-    if is_file(&exe) {
-        return exe;
+    let homebrew_candidates = crate::install_layout::homebrew_links(&candidate);
+    if !homebrew_candidates.is_empty() {
+        if is_file(&candidate) {
+            let resolved_candidate = canonicalize(&candidate);
+            if let Some(stable) = homebrew_candidates.into_iter().find(|link| {
+                is_file(link)
+                    && resolved_candidate
+                        .as_ref()
+                        .is_some_and(|expected| canonicalize(link).as_ref() == Some(expected))
+            }) {
+                return stable;
+            }
+        } else if had_deleted_suffix
+            && let Some(stable) = homebrew_candidates.into_iter().find(|link| is_file(link))
+        {
+            return stable;
+        }
     }
-    let stripped = strip_deleted_suffix(exe);
-    if is_file(&stripped) {
-        stripped
+    if is_file(&candidate) {
+        candidate
     } else {
         PathBuf::from(FALLBACK_HOOK_EXE)
     }
@@ -4297,6 +4334,114 @@ spoolFailedHook("http://127.0.0.1:1/hook?event=stop", { e: "acl" });
             embedded_exe_with(Some(versioned.clone()), |path| path == versioned),
             versioned
         );
+    }
+
+    #[test]
+    fn hook_rendered_from_a_homebrew_cellar_keg_uses_the_opt_link() {
+        for prefix in [
+            "/opt/homebrew",
+            "/usr/local",
+            "/home/linuxbrew/.linuxbrew",
+            "/srv/custom-homebrew",
+        ] {
+            let active_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.7/libexec/ai-memory"));
+            let opt_link = PathBuf::from(format!("{prefix}/opt/ai-memory/libexec/ai-memory"));
+            let prefix_link = PathBuf::from(format!("{prefix}/libexec/ai-memory"));
+
+            // Active keg resolves through opt/<formula>/... without canonicalizing
+            // the returned symlink back into Cellar.
+            let resolved = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(resolved, opt_link, "prefix={prefix}");
+
+            // When opt/<formula> is absent, falls back to <prefix>/<rest> if linked.
+            let fallback_prefix = embedded_exe_with_canonicalize(
+                Some(active_keg.clone()),
+                |p| p == active_keg || p == prefix_link,
+                |p| {
+                    if p == active_keg || p == prefix_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(fallback_prefix, prefix_link, "prefix={prefix}");
+
+            // Unlinked secondary keg control: when opt/ai-memory points to 3.6.7,
+            // invoking Cellar/ai-memory/3.6.1/... directly must NOT redirect to 3.6.7.
+            let secondary_keg =
+                PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.1/libexec/ai-memory"));
+            let secondary_resolved = embedded_exe_with_canonicalize(
+                Some(secondary_keg.clone()),
+                |p| p == secondary_keg || p == active_keg || p == opt_link,
+                |p| {
+                    if p == secondary_keg {
+                        Some(secondary_keg.clone())
+                    } else if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(secondary_resolved, secondary_keg, "prefix={prefix}");
+
+            // "(deleted)" upgrade fallback: old keg was unlinked while running,
+            // so the running process accepts the active opt/ai-memory link.
+            let deleted_old = PathBuf::from(format!("{} (deleted)", secondary_keg.display()));
+            let upgraded = embedded_exe_with_canonicalize(
+                Some(deleted_old),
+                |p| p == active_keg || p == opt_link,
+                |p| {
+                    if p == active_keg || p == opt_link {
+                        Some(active_keg.clone())
+                    } else {
+                        None
+                    }
+                },
+            );
+            assert_eq!(upgraded, opt_link, "prefix={prefix}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedded_exe_from_resolves_real_homebrew_opt_symlink_without_canonicalizing_to_cellar() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(root.path()).unwrap().join("opt/homebrew");
+        let active_dir = prefix.join("Cellar/ai-memory/3.6.7/libexec");
+        let secondary_dir = prefix.join("Cellar/ai-memory/3.6.1/libexec");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::create_dir_all(&secondary_dir).unwrap();
+        let active_exe = active_dir.join("ai-memory");
+        let secondary_exe = secondary_dir.join("ai-memory");
+        fs::write(&active_exe, b"3.6.7").unwrap();
+        fs::write(&secondary_exe, b"3.6.1").unwrap();
+        fs::create_dir_all(prefix.join("opt")).unwrap();
+        symlink("../Cellar/ai-memory/3.6.7", prefix.join("opt/ai-memory")).unwrap();
+
+        let expected_opt = prefix.join("opt/ai-memory/libexec/ai-memory");
+        assert_eq!(embedded_exe_from(Some(active_exe)), expected_opt);
+        assert_eq!(
+            embedded_exe_from(Some(secondary_exe.clone())),
+            secondary_exe
+        );
+
+        fs::remove_file(&secondary_exe).unwrap();
+        let deleted = PathBuf::from(format!("{} (deleted)", secondary_exe.display()));
+        assert_eq!(embedded_exe_from(Some(deleted)), expected_opt);
     }
 
     #[test]
