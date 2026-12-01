@@ -6260,7 +6260,7 @@ outcome: unknown
 
     #[test]
     fn antigravity_generic_tools_and_unrelated_events_fail_closed() {
-        for tool in ["read_url_content", "read_resource", "call_mcp_tool"] {
+        for tool in ["read_resource", "call_mcp_tool"] {
             let env = HookEnvelope::from_query_and_body(
                 HookQuery {
                     event: "post-tool-use".into(),
@@ -6279,6 +6279,27 @@ outcome: unknown
                 env.body_excerpt.as_deref(),
                 Some("tool_family: unknown\noutcome: unknown")
             );
+        }
+
+        for tool in ["read_url_content", "ask_user_question", "invoke_subagent"] {
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "post-tool-use".into(),
+                    agent: Some("antigravity-cli".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "toolCall": {
+                        "name": tool,
+                        "args": {"message": "NESTED_ARGUMENT_SENTINEL"}
+                    },
+                    "tool_response": "VISIBLE_NON_FILE_OUTPUT"
+                }),
+            );
+            let excerpt = env.body_excerpt.expect("classified non-file tool excerpt");
+            assert!(excerpt.starts_with("tool_family: non-file\noutcome: unknown"));
+            assert!(excerpt.contains("VISIBLE_NON_FILE_OUTPUT"));
+            assert!(!excerpt.contains("NESTED_ARGUMENT_SENTINEL"));
         }
 
         let notification = HookEnvelope::from_query_and_body(
