@@ -2469,12 +2469,22 @@ volumes:
   hermes-home:
 ```
 
-Run `install-hooks`, `install-mcp`, and `install-skills` as the `hermes` user
-inside the container so the generated commands record
-`/usr/local/bin/ai-memory` and `http://ai-memory:49374`. Paste the printed
-`hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml` and approve
-the hooks once (`hermes
---accept-hooks chat` or `HERMES_ACCEPT_HOOKS=1`).
+Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
+with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
+omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
+`install-mcp`, and `install-skills` as the `hermes` user inside the container so
+the generated commands record `/usr/local/bin/ai-memory` and
+`http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
+and approve the hooks once (`hermes --accept-hooks chat` or
+`HERMES_ACCEPT_HOOKS=1`).
 
 **Remote-server scope and `ignore_paths` trade-offs in containers:**
 

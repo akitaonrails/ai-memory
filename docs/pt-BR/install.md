@@ -2318,8 +2318,10 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
 para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
-`ai-memory install-skills --scope global --agent hermes` as grava em
-`~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
+`ai-memory install-skills --scope global --agent hermes` as grava no diretório
+`skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
+Windows e `~/.hermes` nos demais sistemas). Nenhum workstream gerenciado
+(`ai-memory run hermes`) é reivindicado.
 
 #### Hermes em contêiner (Docker Compose)
 
@@ -2370,11 +2372,22 @@ volumes:
   hermes-home:
 ```
 
-Execute `install-hooks`, `install-mcp` e `install-skills` como o usuário
+Execute `install-hooks --apply` (que persiste `/opt/data/ai-memory-client/auth-token`
+com permissão `0600` tanto para os hooks quanto para o `mcp-bridge`, de modo que
+o bloco `hooks:` impresso omita `--auth-token` e o ambiente MCP higienizado pelo
+Hermes continue autenticado), `install-mcp` e `install-skills` como o usuário
 `hermes` dentro do contêiner para que os comandos gerados registrem
-`/usr/local/bin/ai-memory` e `http://ai-memory:49374`, cole os blocos `hooks:`
-e `mcp_servers:` em `/opt/data/config.yaml` e aprove os hooks uma vez
-(`hermes --accept-hooks chat` ou `HERMES_ACCEPT_HOOKS=1`).
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`:
+
+```bash
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
+```
+
+Cole os blocos `hooks:` e `mcp_servers:` impressos em `/opt/data/config.yaml` e
+aprove os hooks uma vez (`hermes --accept-hooks chat` ou
+`HERMES_ACCEPT_HOOKS=1`).
 
 **Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
 
