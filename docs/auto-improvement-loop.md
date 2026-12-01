@@ -23,7 +23,12 @@ What that means for you:
 - **Shared / team server**: set `[auto_improve] require_approval =
   true`. On a server several people trust, an LLM should not
   auto-apply edits nobody reviewed. Proposals then wait in
-  `_pending/` until a human approves each one.
+  `_pending/` until a human approves each one. If only part of the wiki
+  needs that protection, `require_approval_prefixes` (for example
+  `["_rules/"]`) holds just the proposals under the configured prefixes
+  while the rest of each run is auto-approved. Both keys cover
+  auto-improve proposals only: ordinary consolidation writes a page of kind
+  `rule` to `_rules/` through its own path, without review.
 - **Cost**: one bounded LLM call per completed session that passes the
   preflight filters (minimum observations/duration); prompt and output
   sizes are capped in `[auto_improve]`.
@@ -32,6 +37,20 @@ A typical staged proposal sidecar looks like: the target path, the
 operation (create or patch), a confidence like `0.86`, the rationale,
 bounded evidence quotes from the session, and the exact body or edits.
 That is enough to approve or reject without opening anything else.
+
+Session reviews enforce `[auto_improve] max_input_tokens`, using an
+approximate UTF-8 bytes/4 estimate. The budget includes the rendered user
+prompt, system prompt, response schema and an envelope reserve. Recent-page
+context and observation evidence share that budget; oversized context is
+truncated before review. This remains an estimate, not an exact tokenizer or
+a guarantee of a provider's context limit.
+
+If the complete request still cannot fit, the reviewer makes no LLM call and
+returns `provider = "none"`, with rejection reason `input_budget_too_small`.
+Like an observation/duration preflight skip, a scheduled run records this in
+the audit trail and advances past the session instead of retrying the same
+infeasible configuration. After raising the input budget, rerun with an
+explicit session ID to review that session again.
 
 The rest of this page is the original design research plus
 implementation notes, kept for depth.
@@ -44,7 +63,8 @@ implementation notes, kept for depth.
 > targeted runs and catch-up. Both paths record validated proposals in the
 > pending-writes audit trail and auto-approve them through the normal wiki write
 > path by default. Admins can set `[auto_improve] require_approval = true` for
-> manual review.
+> manual review, or `require_approval_prefixes` to hold only the proposals
+> under a set of path prefixes.
 
 ## Executive Summary
 
@@ -222,7 +242,13 @@ The shipped feature is an audit-first learning reviewer:
 Auto-approval is the default, but it still records staged proposals and applies
 them through the same approval path. Admins who want a human queue set
 `[auto_improve] require_approval = true`; admins who want no automatic review set
-`[auto_improve.scheduler] enabled = false`.
+`[auto_improve.scheduler] enabled = false`. Admins who want to protect only a
+subset of the wiki set `require_approval_prefixes` (for example
+`["_rules/"]`): proposals whose stored target path starts with a configured
+prefix stay pending while the rest of the same run is auto-approved. `require_approval = true`
+still holds every proposal; the decision reads the stored target path, never
+the path the model claimed, and an unreadable stored detail is held, not
+approved.
 
 High-impact targets can also be guarded by an operator-supplied executable eval
 gate. `[auto_improve.eval]` defaults to disabled; when enabled, proposals whose
@@ -388,6 +414,7 @@ The exact names can change, but the shape should be explicit and conservative:
 ```toml
 [auto_improve]
 require_approval = false      # true leaves proposals pending for manual review
+# require_approval_prefixes = ["_rules/"]  # holds only the matching proposals
 min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
@@ -444,10 +471,35 @@ Note that `max_patchable_pages` still bounds how many of the matching pages are
 sent, and the recent-page list they are drawn from is ordered by recency, so a
 durable page that has not been updated recently can fall outside it.
 
+### Standing rules in the `_global` scope
+
+A rule written once in the reserved `_global` scope already applies to every
+project, but the reviewer reads only the reviewed project, so it can propose the
+same rule again as a project page. Set `include_global_titles = true` to list the
+`_global` scope's pages to the reviewer as well, one line each (path, title,
+kind, updated_at), with no body:
+
+```toml
+[auto_improve]
+include_global_titles = true
+```
+
+Validation then rejects a full-page proposal whose path or title matches a
+`_global` page, with the reason `duplicate_global_path` or
+`duplicate_global_title`. Those rejections feed the rejection context of later
+reviews like any other. The list is read-only: a `_global` page is never a patch
+target, and a review of the `_global` scope itself adds nothing, because its
+pages are already its own. Only `_global` is read. Every reader's default reads
+already include it, so no other project's pages reach the reviewer. The option
+is off by default, and with it off the prompt is unchanged. The per-session
+reviewer and the cross-session experience pass both follow it.
+
 
 `[auto_improve.scheduler]` controls whether and how often the server launches
 background review. `[auto_improve] require_approval` controls whether validated
-proposals are applied automatically or left pending. They intentionally do not
+proposals are applied automatically or left pending. `require_approval_prefixes`
+refines that policy: when the global switch is off, only proposals whose stored
+target path starts with one of the prefixes are held. They intentionally do not
 imply each other.
 
 `max_rejection_context` and `rejection_context_days` bound the persistent
@@ -507,7 +559,7 @@ them by default through the wiki mutation path. With `require_approval = true`,
 | `memory_auto_improve` | Manually review the newest completed session with no persisted auto-improvement run, or explicitly rerun a named session, and apply or stage validated proposals through the same path. An empty run records a preflight skip so the next implicit call advances. |
 | `ai-memory curator` | Rule-based, report-only maintenance review. |
 | `ai-memory curator --stage` | Stage exactly one curator report page for pending-writes approval. |
-| `ai-memory pending-writes list` | Show staged wiki changes. |
+| `ai-memory pending-writes list` | Show staged wiki changes in one workspace and project; an empty answer names the scope it read. |
 | `ai-memory pending-writes diff <id>` | Show markdown diff. |
 | `ai-memory pending-writes approve <id>` | Apply through the normal wiki mutation path. |
 | `ai-memory pending-writes reject <id>` | Discard proposal with audit trail. |
@@ -592,7 +644,9 @@ can notice already exists, and therefore what it may redundantly re-propose:
   not sent to the reviewer in full unless their folder is added. Patch
   proposals stay limited to `_rules/` and `procedures/` either way.
 - **The "recent pages" list is recency-ordered, one line per page** (path,
-  title, kind, updated_at), drawn from the project briefing. Because it is a flat
+  title, kind, updated_at), drawn from the project briefing. With
+  `include_global_titles` on, a second list of the same shape carries up to 100
+  pages from the reserved `_global` scope. Because it is a flat
   bounded list, a project with many pages only shows the reviewer the most
   recently updated ones. To keep those slots for durable knowledge, the
   auto-improve reviewer excludes `sessions/` pages from *its* recent-page context
@@ -652,9 +706,11 @@ Tests:
 Status: implemented as a server-side scheduler, not a SessionEnd hook trigger.
 The scheduler is enabled by default when an LLM provider exists, sleeps after
 each non-overlapping tick, and reviews newly completed sessions across every
-project after each project's persisted first-run watermark. It records a
-per-session claim before calling the LLM, so scheduled review is at-most-once per
-completed session unless an admin reruns auto-improve manually.
+project after each project's persisted first-run watermark. It records a per-session claim before calling the LLM, so scheduled review is
+at-most-once per completed session unless an admin reruns auto-improve manually.
+If the server shuts down or crashes while a review is in flight, the next
+exclusively-locked startup parks that orphaned claim with a warning pointing to
+`ai-memory auto-improve --session-id <id>`.
 
 Tests:
 

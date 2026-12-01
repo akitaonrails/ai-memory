@@ -1,6 +1,7 @@
 //! OpenAI Chat Completions client (with `response_format` JSON schema for
 //! structured output).
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -8,13 +9,15 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
+use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, Usage,
+    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
+    Usage,
 };
 
 /// Default OpenAI API base.
@@ -117,6 +120,9 @@ pub enum RequestDialect {
 pub struct OpenAiProvider {
     client: reqwest::Client,
     api_key: SecretString,
+    /// When set, the key comes from this file instead of `api_key`: read on
+    /// first use, re-read once after a `401` (see [`Self::post`]).
+    api_key_file: Option<ApiKeyFile>,
     base_url: String,
     model: String,
     dialect: RequestDialect,
@@ -166,6 +172,7 @@ impl OpenAiProvider {
         Ok(Self {
             client,
             api_key,
+            api_key_file: None,
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             dialect: RequestDialect::Official,
@@ -185,6 +192,14 @@ impl OpenAiProvider {
     #[must_use]
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    /// Read the API key from `path` instead of the key given to
+    /// [`Self::new`], so a key rotated in the file reaches a running server.
+    #[must_use]
+    pub(crate) fn with_api_key_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.api_key_file = Some(ApiKeyFile::new(path));
         self
     }
 
@@ -399,6 +414,15 @@ struct OpenAiUsage {
     completion_tokens: u32,
 }
 
+impl From<OpenAiUsage> for Usage {
+    fn from(usage: OpenAiUsage) -> Self {
+        Self {
+            input_tokens: usage.prompt_tokens,
+            output_tokens: usage.completion_tokens,
+        }
+    }
+}
+
 #[async_trait]
 impl LlmProvider for OpenAiProvider {
     fn name(&self) -> &'static str {
@@ -440,6 +464,19 @@ impl LlmProvider for OpenAiProvider {
         schema: serde_json::Value,
         operation_id: LlmOperationId,
     ) -> LlmResult<serde_json::Value> {
+        Ok(self
+            .complete_structured_with_usage(request, schema, Some(operation_id))
+            .await?
+            .value)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
+        let operation_id = operation_id.unwrap_or_default();
         self.complete_structured(request, schema, operation_id)
             .await
     }
@@ -472,7 +509,7 @@ impl OpenAiProvider {
         request: ChatRequest,
         mut schema: serde_json::Value,
         operation_id: LlmOperationId,
-    ) -> LlmResult<serde_json::Value> {
+    ) -> LlmResult<StructuredResponse> {
         // Strict-mode normalisation is an `Official` concern — compat
         // backends typically ignore `response_format` entirely and fall
         // back to "parse the first JSON object out of the text".
@@ -522,7 +559,10 @@ impl OpenAiProvider {
                 model: self.model.clone(),
             });
         };
-        serde_json::from_str::<serde_json::Value>(text).map_err(LlmError::from)
+        Ok(StructuredResponse {
+            value: serde_json::from_str(text)?,
+            usage: response.usage.map(Usage::from),
+        })
     }
 
     fn build_request<'a>(
@@ -616,10 +656,7 @@ impl OpenAiProvider {
             .unwrap_or_default();
         ChatResponse {
             text,
-            usage: response.usage.map(|u| Usage {
-                input_tokens: u.prompt_tokens,
-                output_tokens: u.completion_tokens,
-            }),
+            usage: response.usage.map(Usage::from),
             model: response.model,
         }
     }
@@ -629,13 +666,49 @@ impl OpenAiProvider {
         body: &B,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
+        let resp = match &self.api_key_file {
+            None => self.send(body, &operation_id, &self.api_key).await?,
+            Some(file) => {
+                let key = file.current().await?;
+                let resp = self.send(body, &operation_id, &key).await?;
+                // One retry, and only when the file now holds a different
+                // key: a file still holding the rejected key returns the
+                // 401 as is, so a stale token never loops.
+                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    resp
+                } else {
+                    match file.rotated(&key).await {
+                        Ok(Some(rotated)) => self.send(body, &operation_id, &rotated).await?,
+                        Ok(None) => resp,
+                        // The 401 is the failure to report; an unreadable
+                        // file mid-rewrite is only why it was not retried.
+                        Err(error) => {
+                            tracing::warn!(%error, "API key file not re-read after a 401");
+                            resp
+                        }
+                    }
+                }
+            }
+        };
+        if !resp.status().is_success() {
+            return Err(provider_error(resp).await);
+        }
+        response_json_limited::<OpenAiResponse>(resp).await
+    }
+
+    async fn send<B: Serialize>(
+        &self,
+        body: &B,
+        operation_id: &LlmOperationId,
+        api_key: &SecretString,
+    ) -> LlmResult<reqwest::Response> {
         let url = normalize_openai_base(&self.base_url, "chat/completions");
         debug!(url, "POST openai");
         let builder = self
             .client
             .post(&url)
             .timeout(self.timeout)
-            .bearer_auth(self.api_key.expose_secret())
+            .bearer_auth(api_key.expose_secret())
             .header("content-type", "application/json");
         // Both header layers go on in one `apply`, which replaces per name.
         // Adding them separately with `RequestBuilder::header` would *append*
@@ -658,7 +731,7 @@ impl OpenAiProvider {
                     }
                 }
                 if self.request_metadata_headers {
-                    insert_request_metadata(&mut headers, &operation_id);
+                    insert_request_metadata(&mut headers, operation_id);
                 }
                 headers.apply(builder)
             }
@@ -680,11 +753,7 @@ impl OpenAiProvider {
                 headers.apply(builder)
             }
         };
-        let resp = request.json(body).send().await?;
-        if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
-        }
-        response_json_limited::<OpenAiResponse>(resp).await
+        Ok(request.json(body).send().await?)
     }
 }
 
@@ -712,10 +781,16 @@ fn insert_request_metadata(headers: &mut ExtraHeaders, operation_id: &LlmOperati
 
 /// `true` when the engine reports the output stopped at the token budget
 /// rather than at a natural end. OpenAI and the local engines spell it
-/// `length`; engines that omit the field report `None` and are never
-/// truncated by this classifier.
+/// `length`. Some OpenAI-compatible gateways in front of Claude (seen with
+/// 9router relaying Claude Haiku) pass Anthropic's own `max_tokens` stop
+/// reason through unchanged
+/// (<https://docs.anthropic.com/en/api/handling-stop-reasons>). Engines that
+/// omit the field report `None` and are never truncated by this classifier.
 pub(crate) fn is_length_truncated(finish_reason: Option<&str>) -> bool {
-    finish_reason.is_some_and(|reason| reason.trim().eq_ignore_ascii_case("length"))
+    finish_reason.is_some_and(|reason| {
+        let reason = reason.trim();
+        reason.eq_ignore_ascii_case("length") || reason.eq_ignore_ascii_case("max_tokens")
+    })
 }
 
 /// Recursively normalise a JSON schema for OpenAI Structured Outputs
@@ -1540,6 +1615,9 @@ mod tests {
         // still classify, and every other stop reason must not.
         assert!(is_length_truncated(Some(" length ")));
         assert!(is_length_truncated(Some("LENGTH")));
+        // Anthropic's spelling, relayed as-is by some compatible gateways.
+        assert!(is_length_truncated(Some("max_tokens")));
+        assert!(is_length_truncated(Some("MAX_TOKENS")));
         assert!(!is_length_truncated(None));
         assert!(!is_length_truncated(Some("stop")));
         assert!(!is_length_truncated(Some("tool_calls")));

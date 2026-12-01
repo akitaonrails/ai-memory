@@ -23,9 +23,11 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use serde_json::json;
 
-use crate::cli::{InstallMcpArgs, McpClient, SchemaFlavor};
+use crate::cli::{InstallMcpArgs, McpClient, SchemaFlavor, ToolProfileArg};
 use crate::commands::apply_shared::{ApplyOutcome, apply_atomic, mutate_json, mutate_toml};
-use crate::commands::path_util::{claude_config_dir, home_dir};
+use crate::commands::path_util::{
+    claude_config_dir, devin_user_config_dir_in, home_dir, strip_windows_verbatim_prefix,
+};
 use crate::commands::render_shared::{
     bearer_header_value, hook_embedded_exe_path, mask_secret, shell_quote, yaml_single_quote,
 };
@@ -227,6 +229,7 @@ fn preview_snippet(mut args: InstallMcpArgs) -> Result<String> {
         McpClient::GeminiCli => render_gemini_cli(&args)?,
         McpClient::QwenCode => render_qwen_code(&args)?,
         McpClient::Qoder => render_json_mcp_fragment(&args)?,
+        McpClient::WorkBuddy => render_json_mcp_fragment(&args)?,
         McpClient::Openclaw => render_openclaw(&args)?,
         McpClient::Pi => render_pi(&args)?,
         McpClient::Omp => render_omp(&args)?,
@@ -373,8 +376,9 @@ fn is_bridge_command(command: &str) -> bool {
 }
 
 /// Arguments of the session-less bridge for `args`: the URL carries the
-/// client's schema-flavor marker, because the bridge forwards `tools/list`
-/// to it verbatim and the client is the one that needs the dialect.
+/// client's schema-flavor and tool-profile markers, and an explicit
+/// `--tool-profile core` also passes `--profile core` so the bridge enforces
+/// the 8-tool allowlist locally as well as upstream.
 fn session_less_bridge_args(args: &InstallMcpArgs) -> Vec<String> {
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
     let mut argv = vec![
@@ -383,8 +387,19 @@ fn session_less_bridge_args(args: &InstallMcpArgs) -> Vec<String> {
         "--server-url".to_owned(),
         flavored_url_for(args, base_url),
     ];
+    argv.extend(bridge_tool_profile_args(args));
     argv.extend(bridge_data_dir_args(args));
     argv
+}
+
+/// `--profile <marker>` for a bridge entry when [`InstallMcpArgs::tool_profile`]
+/// selects a non-default profile (`core`), else nothing.
+fn bridge_tool_profile_args(args: &InstallMcpArgs) -> Vec<String> {
+    args.tool_profile
+        .and_then(ToolProfileArg::marker)
+        .map_or_else(Vec::new, |profile| {
+            vec!["--profile".to_owned(), profile.to_owned()]
+        })
 }
 
 /// `--data-dir <dir>` for a bridge entry when [`InstallMcpArgs::bridge_data_dir`]
@@ -393,9 +408,13 @@ fn bridge_data_dir_args(args: &InstallMcpArgs) -> Vec<String> {
     args.bridge_data_dir
         .as_ref()
         .map_or_else(Vec::new, |data_dir| {
+            // The data dir is canonical, so on Windows it carries the `\\?\`
+            // verbatim prefix. Hermes rewrote that into `C:\?\C:\...` and the
+            // bridge could not start (#2203); pass the plain drive path, as
+            // `setup` and the DSH configPath (#2032) already do.
             vec![
                 "--data-dir".to_owned(),
-                data_dir.to_string_lossy().into_owned(),
+                strip_windows_verbatim_prefix(&data_dir.to_string_lossy()).into_owned(),
             ]
         })
 }
@@ -431,6 +450,98 @@ pub(crate) fn bridge_entry_url(entry: &serde_json::Value) -> Option<&str> {
         .position(|arg| *arg == "--server-url")
         .and_then(|i| argv.get(i + 1))
         .copied()
+}
+
+/// Extract an explicit `--profile` / `--tool-profile` `core` flag from a bridge
+/// entry, if any.
+pub(crate) fn bridge_entry_tool_profile(entry: &serde_json::Value) -> Option<ToolProfileArg> {
+    let entry = entry
+        .get("transport")
+        .filter(|transport| transport.is_object())
+        .unwrap_or(entry);
+    let argv: Vec<&str> = match entry.get("command")? {
+        serde_json::Value::String(command) if is_bridge_command(command) => entry
+            .get("args")?
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        serde_json::Value::Array(command) => {
+            let mut words = command.iter().filter_map(serde_json::Value::as_str);
+            if !words.next().is_some_and(is_bridge_command) {
+                return None;
+            }
+            words.collect()
+        }
+        _ => return None,
+    };
+    if argv.first() != Some(&"mcp-bridge") {
+        return None;
+    }
+    argv.windows(2).find_map(|pair| match pair {
+        ["--profile" | "--tool-profile", "core"] => Some(ToolProfileArg::Core),
+        ["--profile" | "--tool-profile", "full"] => Some(ToolProfileArg::Full),
+        _ => None,
+    })
+}
+
+/// Non-default tool profile pinned on an existing entry (via `?profile=core` on
+/// its URL or `--profile core` on its `mcp-bridge` argv), so `auth enable`
+/// re-registrations preserve it.
+pub(crate) fn existing_entry_tool_profile(
+    client: McpClient,
+    path: &Path,
+    name: &str,
+) -> Option<ToolProfileArg> {
+    let text = fs::read_to_string(path).ok()?;
+    if matches!(client, McpClient::Codex | McpClient::Grok) {
+        let doc: toml_edit::DocumentMut = text.parse().ok()?;
+        let table = doc.get("mcp_servers")?.get(name)?.as_table_like()?;
+        let as_json = json!({
+            "url": table.get("url").and_then(toml_edit::Item::as_str),
+            "command": table.get("command").and_then(toml_edit::Item::as_str),
+            "args": table.get("args").and_then(toml_edit::Item::as_array).map(|args| {
+                args.iter().filter_map(toml_edit::Value::as_str).collect::<Vec<_>>()
+            }),
+        });
+        return bridge_entry_tool_profile(&as_json)
+            .or_else(|| entry_endpoint(&as_json).and_then(pinned_url_tool_profile));
+    }
+    let location = json_mcp_location(client)?;
+    let root: serde_json::Value = jsonc_parser::parse_to_ast(
+        &text,
+        &jsonc_parser::CollectOptions::default(),
+        &ParseOptions::default(),
+    )
+    .ok()?
+    .value
+    .map_or(serde_json::Value::Null, Into::into);
+    let pointers: &[&str] = match location {
+        JsonMcpLocation::RootMcpServers => &["/mcpServers"],
+        JsonMcpLocation::RootMcp => &["/mcp"],
+        JsonMcpLocation::NestedMcpServers => &["/mcp/servers"],
+        JsonMcpLocation::RootServers => &["/servers"],
+        JsonMcpLocation::RootContextServers => &["/context_servers"],
+        JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
+    };
+    let entry = pointers
+        .iter()
+        .find_map(|pointer| root.pointer(pointer).and_then(|servers| servers.get(name)))?;
+    bridge_entry_tool_profile(entry).or_else(|| {
+        existing_entry_endpoint(client, path, name)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(pinned_url_tool_profile)
+    })
+}
+
+fn pinned_url_tool_profile(url: &str) -> Option<ToolProfileArg> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| match pair {
+        "profile=core" => Some(ToolProfileArg::Core),
+        _ => None,
+    })
 }
 
 /// What the entry `name` in `client`'s config file at `path` targets: an
@@ -551,9 +662,11 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
             "args": bridge,
             "timeout": GEMINI_MCP_TIMEOUT_MS,
         }),
-        McpClient::Cursor | McpClient::VsCodeCopilot | McpClient::Swival | McpClient::Zero => {
-            typed("stdio")
-        }
+        McpClient::Cursor
+        | McpClient::VsCodeCopilot
+        | McpClient::Swival
+        | McpClient::Zero
+        | McpClient::WorkBuddy => typed("stdio"),
         McpClient::Freebuff => {
             let env = args
                 .auth_token
@@ -744,6 +857,9 @@ pub(crate) fn mcp_config_path_with(
     };
     Ok(match client {
         McpClient::ClaudeCode => claude_code_config_path_in(env("CLAUDE_CONFIG_DIR"))?,
+        // WorkBuddy keeps MCP servers in a dedicated mcp.json beside its
+        // settings.json, under the root `mcpServers` map.
+        McpClient::WorkBuddy => home()?.join(".workbuddy").join("mcp.json"),
         McpClient::Codex => codex_config_path_in(env("CODEX_HOME"))?,
         // Project scope is `.grok/config.toml` under cwd/repo; pass
         // --config-file for that case rather than inventing a second default.
@@ -797,7 +913,7 @@ pub(crate) fn mcp_config_path_with(
                 )
             }
         }
-        McpClient::GeminiCli => home()?.join(".gemini").join("settings.json"),
+        McpClient::GeminiCli => gemini_home_in(env("GEMINI_CLI_HOME"))?.join("settings.json"),
         McpClient::QwenCode => home()?.join(".qwen").join("settings.json"),
         McpClient::Qoder => home()?.join(".qoder").join("settings.json"),
         McpClient::Openclaw => home()?.join(".openclaw").join("config.json"),
@@ -825,7 +941,11 @@ pub(crate) fn mcp_config_path_with(
         // (workspace scopes like .zcode/config.json exist, but user scope
         // is the install default for every other client too).
         McpClient::Zcode => home()?.join(".zcode").join("cli").join("config.json"),
-        McpClient::Devin => home()?.join(".devin").join("config.json"),
+        McpClient::Devin => {
+            devin_user_config_dir_in(env("APPDATA"), home().ok().as_deref(), cfg!(windows))
+                .context("could not locate $HOME for ~/.config/devin/mcp_config.json")?
+                .join("mcp_config.json")
+        }
         // Kimi Code keeps its data dir at $KIMI_CODE_HOME when set,
         // falling back to ~/.kimi-code; MCP servers live in mcp.json at
         // that root.
@@ -1032,7 +1152,7 @@ fn codex_config_path_in(env_override: Option<std::ffi::OsString>) -> Result<Path
 /// Kimi Code's data dir: `$KIMI_CODE_HOME` when set and not blank, else
 /// `~/.kimi-code`. The env value comes in as a parameter so tests can
 /// exercise both branches without mutating process env.
-fn kimi_code_home(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+pub(crate) fn kimi_code_home(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
         return Ok(dir);
     }
@@ -1051,6 +1171,20 @@ fn kiro_home(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
     Ok(home_dir()
         .context("could not locate $HOME for Kiro configuration")?
         .join(".kiro"))
+}
+
+/// Google Gemini CLI's configuration directory: `$GEMINI_CLI_HOME/.gemini` when
+/// `GEMINI_CLI_HOME` is set and not blank, otherwise `~/.gemini`. Gemini CLI's
+/// `Storage.getGlobalGeminiDir()` replaces `os.homedir()` with
+/// `GEMINI_CLI_HOME` before appending `.gemini`, so both `settings.json` and
+/// `tmp/` live under this directory.
+pub(crate) fn gemini_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir.join(".gemini"));
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.gemini/settings.json")?
+        .join(".gemini"))
 }
 
 /// GitHub Copilot CLI's configuration directory: `$COPILOT_HOME` when set and
@@ -1302,6 +1436,7 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         | McpClient::GeminiCli
         | McpClient::QwenCode
         | McpClient::Qoder
+        | McpClient::WorkBuddy
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::Devin
@@ -1359,7 +1494,7 @@ fn build_json_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
             bail!("internal: DeepSeek Harness MCP config is a Cordis YAML patch, not JSON")
         }
         McpClient::Hermes => {
-            bail!("internal: Hermes Agent MCP config is ~/.hermes/config.yaml, not JSON")
+            bail!("internal: Hermes Agent MCP config is its home's config.yaml, not JSON")
         }
         _ => build_mcp_entry(args),
     }
@@ -1759,10 +1894,30 @@ fn flavored_mcp_url(server_url: &str, flavor: &str) -> String {
 /// adding it here would leave those entries behind.
 pub(crate) const FLAVOR_MARKERS: [&str; 3] = ["moonshot", "bedrock", "gemini"];
 
+/// Every non-default tool-profile marker `install-mcp --tool-profile` can write
+/// into an MCP URL (`profile=core`). `uninstall` walks this alongside
+/// [`FLAVOR_MARKERS`] in both query-parameter orders so profiled entries are
+/// cleanly removed.
+pub(crate) const PROFILE_MARKERS: [&str; 1] = ["core"];
+
 /// [`flavored_mcp_url`] for a marker already in hand — what `uninstall` needs
 /// to rebuild each candidate URL form without knowing the flavor type.
 pub(crate) fn flavored_mcp_url_for_marker(server_url: &str, marker: &str) -> String {
     flavored_mcp_url(server_url, marker)
+}
+
+/// Append `profile=<profile>` idempotently to an MCP endpoint URL.
+pub(crate) fn profiled_mcp_url(server_url: &str, profile: &str) -> String {
+    let marker = format!("profile={profile}");
+    let url = server_url.trim();
+    let already_marked = url
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair == marker));
+    if already_marked {
+        return url.to_string();
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}{marker}")
 }
 
 /// The dialect a client always needs, from its name alone. Only clients with a
@@ -1777,18 +1932,20 @@ fn client_default_flavor(client: McpClient) -> Option<&'static str> {
 }
 
 /// The URL to write into the client config: the endpoint plus whichever
-/// `?flavor=` marker applies. An explicit `--flavor` wins over the client's
-/// built-in default, which is safe in one direction only by construction —
-/// every flavor is at least as permissive as any default, so an override can
-/// relax the advertised schema but never tighten it past what the client needs.
+/// `?flavor=` and `?profile=` markers apply. Leaving `--tool-profile` unset or
+/// `full` keeps the URL byte-identical to prior installs.
 pub(crate) fn flavored_url_for(args: &InstallMcpArgs, server_url: &str) -> String {
-    match args
+    let url = match args
         .flavor
         .map(SchemaFlavor::marker)
         .or_else(|| client_default_flavor(args.client))
     {
         Some(marker) => flavored_mcp_url(server_url, marker),
         None => server_url.to_string(),
+    };
+    match args.tool_profile.and_then(ToolProfileArg::marker) {
+        Some(profile) => profiled_mcp_url(&url, profile),
+        None => url,
     }
 }
 
@@ -1807,8 +1964,8 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let server_url = flavored.as_str();
     let mut entry = serde_json::Map::new();
     match args.client {
-        McpClient::ClaudeCode => {
-            if args.session_aware {
+        McpClient::ClaudeCode | McpClient::WorkBuddy => {
+            if args.client == McpClient::ClaudeCode && args.session_aware {
                 entry.insert("type".into(), json!("stdio"));
                 entry.insert("command".into(), json!(bridge_command()));
                 let mut argv = vec![
@@ -1816,6 +1973,7 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                     "--server-url".to_owned(),
                     base_url.to_owned(),
                 ];
+                argv.extend(bridge_tool_profile_args(args));
                 argv.extend(bridge_data_dir_args(args));
                 entry.insert("args".into(), json!(argv));
                 if let Some(token) = &args.auth_token {
@@ -2042,7 +2200,8 @@ fn build_mcp_entry_opencode2(args: &InstallMcpArgs) -> Result<serde_json::Value>
 
 fn build_mcp_entry_openclaw(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("url".into(), json!(server_url));
     entry.insert("transport".into(), json!("streamable-http"));
@@ -2057,7 +2216,8 @@ fn build_mcp_entry_openclaw(args: &InstallMcpArgs) -> Result<serde_json::Value> 
 /// `type: "http"` + `url` + a `headers` map (issue #156).
 fn build_mcp_entry_zero(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("type".into(), json!("http"));
     entry.insert("url".into(), json!(server_url));
@@ -2074,7 +2234,8 @@ fn build_mcp_entry_zero(args: &InstallMcpArgs) -> Result<serde_json::Value> {
 /// emits nothing else (issue #511).
 fn build_mcp_entry_zcode(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("type".into(), json!("http"));
     entry.insert("url".into(), json!(server_url));
@@ -2112,6 +2273,11 @@ fn build_mcp_entry_muse(args: &InstallMcpArgs) -> Result<serde_json::Value> {
         json!("--server-url"),
         json!(base_url),
     ];
+    argv.extend(
+        bridge_tool_profile_args(args)
+            .into_iter()
+            .map(|arg| json!(arg)),
+    );
     argv.extend(bridge_data_dir_args(args).into_iter().map(|arg| json!(arg)));
     entry.insert("args".into(), serde_json::Value::Array(argv));
     if let Some(token) = &args.auth_token {
@@ -2211,7 +2377,8 @@ fn codex_upsert_mcp_server(
             .and_then(|server| server.get("tools")),
     );
     let mut server = Table::new();
-    server["url"] = value(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    server["url"] = value(flavored_url_for(args, base_url));
     // Auto-approve ai-memory's tool calls. Without this, Codex
     // prompts on EVERY tool invocation ("approve memory_query?"
     // "approve memory_briefing?" …) which makes the MCP unusable
@@ -2305,7 +2472,8 @@ fn grok_upsert_mcp_server(
         upsert_toml_mcp_server(doc, &args.name, server);
         return Ok(());
     }
-    server["url"] = value(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    server["url"] = value(flavored_url_for(args, base_url));
     server["enabled"] = value(true);
     if let Some(b) = bearer_header_value(args.auth_token.as_deref()) {
         let mut headers = Table::new();
@@ -2348,37 +2516,54 @@ fn upsert_toml_mcp_server(doc: &mut toml_edit::DocumentMut, name: &str, server: 
 
 fn render_claude_code(args: &InstallMcpArgs, config_path: &Path) -> Result<String> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let http_url = flavored_url_for(args, base_url);
+    let http_url_arg = if http_url.contains('?') {
+        shell_quote(&http_url)
+    } else {
+        http_url
+    };
     let cli_line = if args.session_aware {
         let env = args
             .auth_token
             .as_deref()
             .map(|token| format!(" --env \"AI_MEMORY_AUTH_TOKEN={token}\""))
             .unwrap_or_default();
+        let profile = args
+            .tool_profile
+            .and_then(ToolProfileArg::marker)
+            .map_or_else(String::new, |marker| format!(" --profile {marker}"));
         let data_dir = args
             .bridge_data_dir
             .as_ref()
             .map_or_else(String::new, |path| {
-                format!(" --data-dir {}", shell_quote(&path.to_string_lossy()))
+                // The canonical data dir carries the Windows `\\?\` verbatim
+                // prefix; strip it as `bridge_data_dir_args` does so the
+                // `claude mcp add` snippet names the plain drive path, not the
+                // prefix Hermes mangled into `C:\?\C:\...` (#2203).
+                let data_dir = strip_windows_verbatim_prefix(&path.to_string_lossy()).into_owned();
+                format!(" --data-dir {}", shell_quote(&data_dir))
             });
         format!(
-            "claude mcp add --transport stdio{env} {name} -- \\\n    {command} mcp-bridge --server-url {url}{data_dir}",
+            "claude mcp add --transport stdio{env} {name} -- \\\n    {command} mcp-bridge --server-url {url}{profile}{data_dir}",
             name = args.name,
             command = shell_quote(&bridge_command()),
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = base_url,
+            profile = profile,
             data_dir = data_dir,
         )
     } else if let Some(b) = &bearer {
         format!(
             "claude mcp add --transport http {name} {url} \\\n    --header \"Authorization: {b}\"",
             name = args.name,
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = http_url_arg,
             b = b,
         )
     } else {
         format!(
             "claude mcp add --transport http {name} {url}",
             name = args.name,
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = http_url_arg,
         )
     };
     let snippet = render_json_mcp_fragment(args)?;
@@ -2697,7 +2882,8 @@ fn render_dsh_snippet(args: &InstallMcpArgs) -> String {
     // a valid `--name 123` into an integer `serverName`, and a URL or token
     // carrying `"`, `\` or ` #` would no longer parse as one string.
     let name = yaml_single_quote(&args.name);
-    let url = yaml_single_quote(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let url = yaml_single_quote(&flavored_url_for(args, base_url));
     let mut out = String::new();
     out.push_str("- insert:\n");
     out.push_str(&format!("    - id: {name}\n"));
@@ -2764,13 +2950,14 @@ fn render_hermes(args: &InstallMcpArgs) -> String {
     };
     format!(
         "# Hermes Agent - merge the entry below into the `mcp_servers:` map of\n\
-         # ~/.hermes/config.yaml ($HERMES_HOME/config.yaml), then restart\n\
+         # the Hermes home's config.yaml (`$HERMES_HOME`, else `~/.hermes` or\n\
+         # `%LOCALAPPDATA%\\hermes` on Windows), then restart\n\
          # Hermes; a running gateway reloads MCP servers within about a minute.\n\
          #\n\
          # Hermes does not read an MCP server's instructions, so the routing\n\
          # rules reach the model through the ai-memory skills\n\
          # (`ai-memory install-skills --scope global --agent hermes`, into\n\
-         # ~/.hermes/skills) and the handoff `install-hooks --agent hermes`\n\
+         # that home's skills/) and the handoff `install-hooks --agent hermes`\n\
          # brings into the next primary-session turn.\n\
          {token_note}\
          {snippet}\n",
@@ -2796,7 +2983,7 @@ fn render_hermes_snippet(args: &InstallMcpArgs) -> String {
 }
 
 /// Why `install-mcp --client hermes --apply` writes nothing, and what to do.
-const HERMES_MCP_APPLY_GUIDANCE: &str = "Hermes Agent keeps MCP servers in ~/.hermes/config.yaml, a YAML file ai-memory does not edit; refusing to write MCP config. Re-run without --apply to print the mcp_servers entry, then merge it into ~/.hermes/config.yaml ($HERMES_HOME/config.yaml).";
+const HERMES_MCP_APPLY_GUIDANCE: &str = "Hermes Agent keeps MCP servers in its home's config.yaml (`$HERMES_HOME`, else `~/.hermes`, or `%LOCALAPPDATA%\\hermes` on Windows), a YAML file ai-memory does not edit; refusing to write MCP config. Re-run without --apply to print the mcp_servers entry, then merge it into that config.yaml.";
 
 fn render_pi(args: &InstallMcpArgs) -> Result<String> {
     Ok(pi_mcp_render_guidance(args))
@@ -2872,7 +3059,7 @@ fn render_antigravity_cli(args: &InstallMcpArgs) -> Result<String> {
 
 fn render_devin(args: &InstallMcpArgs) -> Result<String> {
     Ok(format!(
-        "# Devin CLI — merge into ~/.devin/config.json:\n\
+        "# Devin CLI — merge into ~/.config/devin/mcp_config.json:\n\
          #\n\
          # Devin uses `mcpServers` with HTTP transport and optional Bearer auth.\n\
          {snippet}\n",
@@ -3043,10 +3230,27 @@ mod tests {
             config_file: None,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,
         }
+    }
+
+    #[test]
+    fn bridge_data_dir_args_strip_windows_verbatim_prefix() {
+        // The canonical data dir carries `\\?\` on Windows, which Hermes
+        // mangled into `C:\?\C:\...` so the bridge never started (#2203).
+        // The strip is lexical, so this runs on any host.
+        let mut args = args_for(McpClient::Hermes);
+        args.bridge_data_dir = Some(PathBuf::from(r"\\?\C:\Users\me\AppData\Local\ai-memory"));
+        assert_eq!(
+            bridge_data_dir_args(&args),
+            [
+                "--data-dir".to_owned(),
+                r"C:\Users\me\AppData\Local\ai-memory".to_owned(),
+            ]
+        );
     }
 
     fn args_with_token(client: McpClient) -> InstallMcpArgs {
@@ -3059,6 +3263,7 @@ mod tests {
             config_file: None,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,
@@ -4053,7 +4258,7 @@ mod tests {
         // The model never sees ai-memory's MCP instructions in Hermes, so the
         // header points at what carries them instead.
         assert!(rendered.contains("does not read an MCP server's instructions"));
-        assert!(rendered.contains("~/.hermes/skills"));
+        assert!(rendered.contains("that home's skills/"));
         assert!(rendered.contains("next primary-session turn"));
     }
 
@@ -4076,11 +4281,11 @@ mod tests {
         let error = apply_to_config_file(&ai_memory_core::i18n::Localizer::default(), &args)
             .expect_err("apply must be refused");
         let message = format!("{error}");
-        assert!(message.contains("~/.hermes/config.yaml"), "{message}");
+        assert!(message.contains("config.yaml"), "{message}");
         assert!(message.contains("without --apply"), "{message}");
         assert!(!message.contains("test-token-deadbeef"), "{message}");
         let error = mcp_config_path(McpClient::Hermes).expect_err("no writable config");
-        assert!(format!("{error}").contains("~/.hermes/config.yaml"));
+        assert!(format!("{error}").contains("config.yaml"));
         assert!(json_mcp_location(McpClient::Hermes).is_none());
         assert!(build_json_mcp_entry(&args_for(McpClient::Hermes)).is_err());
     }
@@ -4595,6 +4800,29 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_session_aware_render_strips_the_windows_verbatim_data_dir() {
+        // The `claude mcp add` snippet renders `args.bridge_data_dir` directly,
+        // not through `bridge_data_dir_args`, so it is a second site of the
+        // same bug: the canonical dir carries the Windows `\\?\` prefix Hermes
+        // mangled into `C:\?\C:\...` (#2203). The snippet must name the plain
+        // drive path, as the bridge entry does. The strip is lexical, so this
+        // runs on any host.
+        let mut args = args_for(McpClient::ClaudeCode);
+        args.session_aware = true;
+        args.bridge_data_dir = Some(PathBuf::from(r"\\?\C:\Users\me\AppData\Local\ai-memory"));
+        let out =
+            render_claude_code(&args, std::path::Path::new("/stores/claude/.claude.json")).unwrap();
+        assert!(
+            out.contains(r"C:\Users\me\AppData\Local\ai-memory"),
+            "the snippet must name the data dir:\n{out}"
+        );
+        assert!(
+            !out.contains(r"\\?\"),
+            "the snippet must not carry the verbatim prefix:\n{out}"
+        );
+    }
+
+    #[test]
     fn bridge_command_names_the_binary_by_absolute_path_outside_a_container() {
         let exe = PathBuf::from("/opt/ai-memory/ai-memory");
         assert_eq!(
@@ -4721,6 +4949,7 @@ mod tests {
             McpClient::GeminiCli => render_gemini_cli(&args).unwrap(),
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -4765,6 +4994,7 @@ mod tests {
             McpClient::GeminiCli,
             McpClient::QwenCode,
             McpClient::Qoder,
+            McpClient::WorkBuddy,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -4815,6 +5045,7 @@ mod tests {
             McpClient::GeminiCli,
             McpClient::QwenCode,
             McpClient::Qoder,
+            McpClient::WorkBuddy,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -4868,6 +5099,34 @@ mod tests {
         assert!(entry.get("url").is_none());
     }
 
+    /// WorkBuddy reads MCP servers from `~/.workbuddy/mcp.json` under the
+    /// root `mcpServers` map, in Claude Code's HTTP shape (`type: "http"`,
+    /// `url`, `headers`). A token from a file instead routes it to the
+    /// session-less stdio bridge.
+    #[test]
+    fn workbuddy_writes_a_claude_shaped_http_entry_at_its_own_path() {
+        let mut args = args_with_token(McpClient::WorkBuddy);
+        // `build_json_mcp_entry` takes the endpoint as given; the `/mcp`
+        // suffix is added by `effective_mcp_server_url` in `run`.
+        args.server_url = Some("http://memory:49374/mcp".into());
+        let entry = build_json_mcp_entry(&args).unwrap();
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], "http://memory:49374/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer test-token-deadbeef"
+        );
+        assert!(matches!(
+            json_mcp_location(McpClient::WorkBuddy),
+            Some(JsonMcpLocation::RootMcpServers)
+        ));
+        assert!(
+            mcp_config_path(McpClient::WorkBuddy)
+                .unwrap()
+                .ends_with(".workbuddy/mcp.json")
+        );
+    }
+
     fn render_for_test(client: McpClient) -> String {
         let args = args_for(client);
         match args.client {
@@ -4883,6 +5142,7 @@ mod tests {
             McpClient::GeminiCli => render_gemini_cli(&args).unwrap(),
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -6345,6 +6605,32 @@ mod tests {
     }
 
     #[test]
+    fn devin_default_mcp_config_path_and_render_use_config_dir() {
+        let path = mcp_config_path_with(McpClient::Devin, &|_| None).unwrap();
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("mcp_config.json")
+        );
+        #[cfg(not(windows))]
+        {
+            let parent = path.parent().unwrap();
+            assert_eq!(parent.file_name().and_then(|s| s.to_str()), Some("devin"));
+            assert_eq!(
+                parent
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .and_then(|s| s.to_str()),
+                Some(".config")
+            );
+        }
+
+        let rendered = render_devin(&args_with_token(McpClient::Devin)).unwrap();
+        assert!(rendered.contains("~/.config/devin/mcp_config.json"));
+        assert!(!rendered.contains("~/.devin/config.json"));
+    }
+
+    #[test]
     fn devin_apply_writes_mcp_servers() {
         let args = args_with_token(McpClient::Devin);
         let tmp = tempfile::TempDir::new().unwrap();
@@ -6721,6 +7007,122 @@ mod tests {
                 .unwrap()
                 .get("ai.memory")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn profiled_mcp_url_and_flavored_url_for_preserve_defaults_and_compose_cleanly() {
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp", "core"),
+            "http://127.0.0.1:49374/mcp?profile=core"
+        );
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp?profile=core", "core"),
+            "http://127.0.0.1:49374/mcp?profile=core"
+        );
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp?flavor=moonshot", "core"),
+            "http://127.0.0.1:49374/mcp?flavor=moonshot&profile=core"
+        );
+
+        // Unset and Full leave every client URL 100% byte-identical.
+        let mut cursor = args_for(McpClient::Cursor);
+        cursor.server_url = Some("https://memory.example/mcp".into());
+        let baseline = build_mcp_entry(&cursor).unwrap();
+        cursor.tool_profile = Some(ToolProfileArg::Full);
+        assert_eq!(build_mcp_entry(&cursor).unwrap(), baseline);
+
+        // Core appends ?profile=core on HTTP clients and composes after ?flavor=.
+        cursor.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            build_mcp_entry(&cursor).unwrap()["url"],
+            "https://memory.example/mcp?profile=core"
+        );
+
+        let mut kimi = args_for(McpClient::KimiCode);
+        kimi.server_url = Some("https://memory.example/mcp".into());
+        kimi.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            build_mcp_entry(&kimi).unwrap()["url"],
+            "https://memory.example/mcp?flavor=moonshot&profile=core"
+        );
+        kimi.flavor = Some(SchemaFlavor::Gemini);
+        assert_eq!(
+            build_mcp_entry(&kimi).unwrap()["url"],
+            "https://memory.example/mcp?flavor=gemini&profile=core"
+        );
+
+        let mut codex = args_for(McpClient::Codex);
+        codex.server_url = Some("https://memory.example/mcp".into());
+        codex.tool_profile = Some(ToolProfileArg::Core);
+        let mut doc = toml_edit::DocumentMut::new();
+        codex_upsert_mcp_server(&mut doc, &codex).unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["ai-memory"]["url"].as_str(),
+            Some("https://memory.example/mcp?profile=core")
+        );
+    }
+
+    #[test]
+    fn session_aware_and_session_less_bridge_entries_wire_tool_profile_core_cleanly() {
+        let mut claude = args_for(McpClient::ClaudeCode);
+        claude.server_url = Some("https://memory.example/mcp".into());
+        claude.session_aware = true;
+        claude.tool_profile = Some(ToolProfileArg::Core);
+
+        let entry = build_mcp_entry(&claude).unwrap();
+        let argv: Vec<&str> = entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "mcp-bridge",
+                "--server-url",
+                "https://memory.example/mcp",
+                "--profile",
+                "core",
+            ]
+        );
+        assert_eq!(
+            bridge_entry_url(&entry),
+            Some("https://memory.example/mcp"),
+            "session-aware bridge must keep bare --server-url for uninstall matching"
+        );
+        assert_eq!(
+            bridge_entry_tool_profile(&entry),
+            Some(ToolProfileArg::Core)
+        );
+
+        let mut muse = args_for(McpClient::Muse);
+        muse.server_url = Some("https://memory.example/mcp".into());
+        muse.tool_profile = Some(ToolProfileArg::Core);
+        let muse_entry = build_mcp_entry_muse(&muse).unwrap();
+        assert_eq!(
+            bridge_entry_url(&muse_entry),
+            Some("https://memory.example/mcp")
+        );
+        assert_eq!(
+            bridge_entry_tool_profile(&muse_entry),
+            Some(ToolProfileArg::Core)
+        );
+
+        let mut hermes = args_for(McpClient::Hermes);
+        hermes.server_url = Some("https://memory.example/mcp".into());
+        hermes.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            session_less_bridge_args(&hermes),
+            vec![
+                "mcp-bridge",
+                "--no-session-id",
+                "--server-url",
+                "https://memory.example/mcp?profile=core",
+                "--profile",
+                "core",
+            ]
         );
     }
 }

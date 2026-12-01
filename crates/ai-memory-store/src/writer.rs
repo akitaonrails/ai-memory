@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ai_memory_core::{
-    AgentKind, AgentMessage, ApiCredentialId, HandoffAcceptance, HandoffId, IdentityKey,
+    AgentKind, AgentMessage, ApiCredentialId, Handoff, HandoffAcceptance, HandoffId, IdentityKey,
     ManagedRunId, MessageClaim, MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage,
     NewSession, NewSessionUsage, NewUser, ObservationId, OwnerFilter, PageId, PagePath, ProjectId,
     Sanitized, SessionDisplayName, SessionId, UserId, UserRole, WorkspaceId,
@@ -37,16 +37,19 @@ use crate::session_consolidation::SessionConsolidationJob;
 use crate::users::{self, TOKEN_HASH_LEN};
 use crate::web_sessions::{self, WebSession};
 use crate::workstream::{
-    FinishWorkstreamRun, FinishedWorkstreamRun, LinkManagedRunSessionInScope,
-    LinkOrAdoptManagedRunSession, ManagedRunSessionLink, PrepareWorkstreamRun,
-    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunSessionLink,
+    PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    StoredWorkstreamSummary,
 };
 
 /// Result of atomically claiming the startup context assembled for one hook.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct StartupContextAcceptance {
     /// The requested single-use handoff changed from open to accepted.
     pub handoff_accepted: bool,
+    /// The handoff as claimed, captured before the claim transaction commits.
+    pub handoff: Option<Handoff>,
     /// The requested managed synchronization packet changed to delivered.
     pub managed_context_accepted: bool,
 }
@@ -77,11 +80,17 @@ pub(crate) enum WriteCmd {
     SetAccessMode {
         project_id: ProjectId,
         mode: crate::AccessMode,
+        changed_by: Option<ai_memory_core::UserId>,
         reply: oneshot::Sender<StoreResult<Option<crate::AccessMode>>>,
     },
     SetProjectProfileFlags {
         project_id: ProjectId,
         flags: crate::ProjectProfileFlags,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+    SetProjectRetrievalCriteria {
+        project_id: ProjectId,
+        criteria: crate::RetrievalCriteria,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     RecordProfileHarvest {
@@ -171,8 +180,29 @@ pub(crate) enum WriteCmd {
         fingerprint: String,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    RecordConsolidationChunk {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        chunk_fingerprint: String,
+        extraction_json: String,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+    LoadConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        reply: oneshot::Sender<StoreResult<Vec<ops::ConsolidationChunkRecord>>>,
+    },
+    ClearConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     UpsertPage {
         page: NewPage,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
     UpsertPageFromDisk {
@@ -182,6 +212,13 @@ pub(crate) enum WriteCmd {
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
+        cap_to_prior_lineage: bool,
+        reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
+    },
+    /// Atomically write or attach a summary and stamp its ended session.
+    BackfillSessionSummary {
+        candidate: crate::SessionSummaryBackfillCandidate,
+        page: Option<Box<NewPage>>,
         reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
     },
     UpsertPageBatch {
@@ -190,6 +227,7 @@ pub(crate) enum WriteCmd {
     },
     UpsertPageBatchIf {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalBatchUpsert>>,
     },
     DeletePage {
@@ -199,7 +237,7 @@ pub(crate) enum WriteCmd {
         /// Authenticated operator recorded in the `audit_log` row (NULL when
         /// single-user / unauthenticated).
         author_id: Option<ai_memory_core::UserId>,
-        reply: oneshot::Sender<StoreResult<()>>,
+        reply: oneshot::Sender<StoreResult<bool>>,
     },
     DeletePageIfLatest {
         workspace_id: WorkspaceId,
@@ -342,6 +380,11 @@ pub(crate) enum WriteCmd {
         session_id: SessionId,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
+    RequeueTransportFailedSessionConsolidations {
+        now: i64,
+        limit: usize,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
     InsertHandoff {
         handoff: NewHandoff,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
@@ -456,6 +499,13 @@ pub(crate) enum WriteCmd {
         session: Option<String>,
         reply: oneshot::Sender<StoreResult<u32>>,
     },
+    /// Record one opt-in per-session retrieval call and its hits, then prune
+    /// the session's history to the newest `retention_cap` records (#2038).
+    RecordRetrievalHistory {
+        record: Box<crate::retrieval_history::NewRetrievalHistory>,
+        retention_cap: u32,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     /// Drop one implicit (query → page) association (#1941).
     ForgetQuerySignal {
         workspace_id: WorkspaceId,
@@ -485,6 +535,13 @@ pub(crate) enum WriteCmd {
         tombstone_id: PageId,
         expected_latest_id: Option<PageId>,
         cutoff_us: i64,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
+    PruneTokenCallTools {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     PruneConsolidatedObservations {
@@ -573,6 +630,18 @@ pub(crate) enum WriteCmd {
     /// the actor. See [`WriterHandle::checkpoint_and_close`].
     Close {
         reply: oneshot::Sender<()>,
+    },
+    /// Atomically replace the persisted wiki file fingerprints table.
+    ReplaceWikiFileFingerprints {
+        rows: Vec<crate::WikiFileFingerprintRow>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+    /// Atomically apply incremental upserts and deletes to the persisted wiki
+    /// file fingerprints table.
+    ApplyWikiFileFingerprintDelta {
+        upserts: Vec<crate::WikiFileFingerprintRow>,
+        deletes: Vec<(WorkspaceId, ProjectId, PagePath)>,
+        reply: oneshot::Sender<StoreResult<()>>,
     },
     /// Test seam: read `PRAGMA journal_size_limit` off the writer's own
     /// connection, the only place the pragma is set.
@@ -732,6 +801,19 @@ pub(crate) enum WriteCmd {
         revoked_by: Option<UserId>,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    GrantWorkspace {
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+        level: crate::GrantLevel,
+        granted_by: Option<UserId>,
+        reply: oneshot::Sender<StoreResult<crate::grants::GrantOutcome>>,
+    },
+    RevokeWorkspace {
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+        revoked_by: Option<UserId>,
+        reply: oneshot::Sender<StoreResult<bool>>,
+    },
     CreateHumanUser {
         new_user: NewUser,
         role: UserRole,
@@ -858,14 +940,20 @@ pub(crate) enum WriteCmd {
         error: String,
         reply: oneshot::Sender<StoreResult<u32>>,
     },
+    ParkInterruptedAutoImproveClaims {
+        now: jiff::Timestamp,
+        reply: oneshot::Sender<StoreResult<Vec<crate::auto_improve::InterruptedAutoImproveClaim>>>,
+    },
     RecordMaintenanceJobSuccess {
         job: crate::maintenance::MaintenanceJob,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     PrepareWorkstreamRun {
         input: PrepareWorkstreamRun,
+        legacy: Option<LegacyWorkstreamFingerprints>,
         owner_user: Option<String>,
         force_unlock: bool,
+        fresh: bool,
         reply: oneshot::Sender<StoreResult<PreparedWorkstreamRun>>,
     },
     HeartbeatManagedRun {
@@ -893,7 +981,7 @@ pub(crate) enum WriteCmd {
     },
     LinkOrAdoptManagedRunSession {
         input: LinkOrAdoptManagedRunSession,
-        boundary: crate::workstream::ClaudeSessionBoundary,
+        boundary: crate::workstream::ManagedSessionBoundary,
         reply: oneshot::Sender<StoreResult<ManagedRunSessionLink>>,
     },
     LinkManagedRunSessionInScope {
@@ -919,7 +1007,18 @@ pub(crate) enum WriteCmd {
     },
     RenameWorkstream {
         input: RenameWorkstream,
+        legacy: Option<LegacyWorkstreamFingerprints>,
         reply: oneshot::Sender<StoreResult<RenamedWorkstream>>,
+    },
+    ListRecentWorkstreams {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        repo_fingerprint: String,
+        worktree_fingerprint: String,
+        legacy: Option<LegacyWorkstreamFingerprints>,
+        limit: usize,
+        offset: usize,
+        reply: oneshot::Sender<StoreResult<Vec<StoredWorkstreamSummary>>>,
     },
     AuthorizeProject {
         workspace_id: WorkspaceId,
@@ -1091,10 +1190,27 @@ impl WriterHandle {
         project_id: ProjectId,
         mode: crate::AccessMode,
     ) -> StoreResult<Option<crate::AccessMode>> {
+        self.set_access_mode_as(project_id, mode, None).await
+    }
+
+    /// Set a project's access mode and audit the change with its operator.
+    /// `None` identifies the root bearer, which has no users row. Repeats are
+    /// not audited. Returns the previous mode, or `None` for a missing project.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates SQL errors without committing an unaudited change.
+    pub async fn set_access_mode_as(
+        &self,
+        project_id: ProjectId,
+        mode: crate::AccessMode,
+        changed_by: Option<ai_memory_core::UserId>,
+    ) -> StoreResult<Option<crate::AccessMode>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::SetAccessMode {
             project_id,
             mode,
+            changed_by,
             reply: tx,
         })
         .await?;
@@ -1116,6 +1232,28 @@ impl WriterHandle {
         self.send(WriteCmd::SetProjectProfileFlags {
             project_id,
             flags,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Persist a project's `[retrieval]` criteria (forwarded from its marker at
+    /// session start). A no-op when they already match; a `None` field clears
+    /// the column back to "inherit the global default".
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error.
+    pub async fn set_project_retrieval_criteria(
+        &self,
+        project_id: ProjectId,
+        criteria: crate::RetrievalCriteria,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::SetProjectRetrievalCriteria {
+            project_id,
+            criteria,
             reply: tx,
         })
         .await?;
@@ -1510,6 +1648,74 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ClearBootstrapProgress {
             fingerprint,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Durably record one validated map-reduce consolidation stage, keyed by
+    /// the full typed scope plus a content-derived fingerprint.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn record_consolidation_chunk(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        chunk_fingerprint: String,
+        extraction_json: String,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RecordConsolidationChunk {
+            workspace_id,
+            project_id,
+            session_id,
+            chunk_fingerprint,
+            extraction_json,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Load every recorded map-reduce stage for one session's scope.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn load_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Vec<ops::ConsolidationChunkRecord>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::LoadConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete every recorded map-reduce stage for one session's scope.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn clear_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ClearConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
             reply: tx,
         })
         .await?;
@@ -2005,6 +2211,25 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Passively requeue up to `limit` transport-unreachable consolidation jobs
+    /// (`state = 'failed'` or `state = 'pending'` in slow outage backoff) whose
+    /// attempt count is still below [`crate::TRANSPORT_RECOVERY_MAX_ATTEMPTS`].
+    /// Returns the number of rows updated.
+    pub async fn requeue_transport_failed_session_consolidations(
+        &self,
+        now: i64,
+        limit: usize,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RequeueTransportFailedSessionConsolidations {
+            now,
+            limit,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Insert a new handoff in `open` state.
     ///
     /// # Errors
@@ -2461,6 +2686,27 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Record one opt-in per-session retrieval call and its returned hits,
+    /// pruning the session's history to the newest `retention_cap` records. See
+    /// [`crate::retrieval_history::record_retrieval_history`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn record_retrieval_history(
+        &self,
+        record: crate::retrieval_history::NewRetrievalHistory,
+        retention_cap: u32,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RecordRetrievalHistory {
+            record: Box::new(record),
+            retention_cap,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Drop one implicit (query → page) association, returning whether a row
     /// was removed. See [`ops::forget_query_page_signal`].
     ///
@@ -2556,6 +2802,29 @@ impl WriterHandle {
             tombstone_id,
             expected_latest_id,
             cutoff_us,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete one bounded batch of old token call tools for closed sessions.
+    ///
+    /// # Errors
+    /// Returns a writer or database error.
+    pub async fn prune_token_call_tools(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PruneTokenCallTools {
+            workspace_id,
+            project_id,
+            cutoff_us,
+            batch,
             reply: tx,
         })
         .await?;
@@ -2787,6 +3056,37 @@ impl WriterHandle {
             // dropped sender means the actor stopped without answering.
             let _ = rx.await;
         }
+    }
+
+    /// Atomically replace all persisted wiki file fingerprints.
+    pub async fn replace_wiki_file_fingerprints(
+        &self,
+        rows: Vec<crate::WikiFileFingerprintRow>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ReplaceWikiFileFingerprints { rows, reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Atomically apply incremental upserts and deletes to persisted wiki file
+    /// fingerprints without scanning or probing unchanged rows.
+    pub async fn apply_wiki_file_fingerprint_delta(
+        &self,
+        upserts: Vec<crate::WikiFileFingerprintRow>,
+        deletes: Vec<(WorkspaceId, ProjectId, PagePath)>,
+    ) -> StoreResult<()> {
+        if upserts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ApplyWikiFileFingerprintDelta {
+            upserts,
+            deletes,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
     /// `PRAGMA journal_size_limit` as the writer's connection reports it.
@@ -3166,8 +3466,33 @@ impl WriterHandle {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatchIf { pages, reply: tx })
-            .await?;
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_pages_batch_if`], capping each entry's explicit
+    /// `trust_class` against its path's prior live, tombstoned, or deleted
+    /// lineage so an unattributed MCP batch cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_pages_batch_if_non_escalating`].
+    pub async fn upsert_pages_batch_if_non_escalating(
+        &self,
+        pages: Vec<(NewPage, ops::PagePrecondition)>,
+    ) -> StoreResult<ops::ConditionalBatchUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3179,7 +3504,30 @@ impl WriterHandle {
     /// propagates the SQL error from [`ops::upsert_page`].
     pub async fn upsert_page(&self, page: NewPage) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPage { page, reply: tx }).await?;
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page`], capping any explicit `page.trust_class` against
+    /// the path's prior live, tombstoned, or deleted lineage so an
+    /// unattributed MCP overwrite or recreate cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_page_non_escalating`].
+    pub async fn upsert_page_non_escalating(&self, page: NewPage) -> StoreResult<PageId> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3212,6 +3560,48 @@ impl WriterHandle {
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page_if`], capping any explicit `page.trust_class`
+    /// against the path's prior live, tombstoned, or deleted lineage.
+    ///
+    /// # Errors
+    /// As [`Self::upsert_page_if`].
+    pub async fn upsert_page_if_non_escalating(
+        &self,
+        page: NewPage,
+        precondition: ops::PagePrecondition,
+    ) -> StoreResult<ops::ConditionalUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageIf {
+            page,
+            precondition,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Atomically write or attach the selected summary and stamp its ended
+    /// session. Returns a mismatch when the session or page moved.
+    ///
+    /// # Errors
+    /// Propagates store or writer errors.
+    pub async fn backfill_session_summary(
+        &self,
+        candidate: crate::SessionSummaryBackfillCandidate,
+        page: Option<NewPage>,
+    ) -> StoreResult<ops::ConditionalUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::BackfillSessionSummary {
+            candidate,
+            page: page.map(Box::new),
             reply: tx,
         })
         .await?;
@@ -3221,7 +3611,9 @@ impl WriterHandle {
     /// Delete every version of a page (by path) from the index. The wiki file
     /// removal is the caller's concern; this drops the derived rows so the
     /// page stops appearing in search/recent (the watcher does NOT reconcile
-    /// file deletions — it only handles create/modify events).
+    /// file deletions — it only handles create/modify events). Idempotent;
+    /// returns `true` when a page existed and was removed, `false` for a no-op
+    /// delete of an absent path.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or a
@@ -3232,7 +3624,7 @@ impl WriterHandle {
         project_id: ProjectId,
         path: PagePath,
         author_id: Option<ai_memory_core::UserId>,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeletePage {
             workspace_id,
@@ -3362,6 +3754,54 @@ impl WriterHandle {
         self.send(WriteCmd::RevokeMemory {
             user_id,
             repository_id,
+            revoked_by,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Grant `user_id` `level` on every project of `workspace_id`, present
+    /// and future; see [`crate::grants::grant_workspace`].
+    ///
+    /// # Errors
+    /// Writer closed, an unknown workspace, or SQL.
+    pub async fn grant_workspace(
+        &self,
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+        level: crate::GrantLevel,
+        granted_by: Option<UserId>,
+    ) -> StoreResult<crate::grants::GrantOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::GrantWorkspace {
+            user_id,
+            workspace_id,
+            level,
+            granted_by,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Revoke the workspace grant `user_id` holds on `workspace_id`. Project
+    /// grants inside the workspace stay in force.
+    ///
+    /// Returns whether anything was in force to revoke.
+    ///
+    /// # Errors
+    /// Writer closed or SQL.
+    pub async fn revoke_workspace(
+        &self,
+        user_id: UserId,
+        workspace_id: WorkspaceId,
+        revoked_by: Option<UserId>,
+    ) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RevokeWorkspace {
+            user_id,
+            workspace_id,
             revoked_by,
             reply: tx,
         })
@@ -3798,6 +4238,24 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Park any in-flight auto-improve scheduler claims left behind by a prior
+    /// server shutdown or crash before a review run was recorded.
+    ///
+    /// Callers must invoke this only while holding the exclusive serve lock so
+    /// a second unguarded process cannot park an active sibling's claim.
+    ///
+    /// # Errors
+    /// Returns an error when the writer is closed or the transaction fails.
+    pub async fn park_interrupted_auto_improve_claims(
+        &self,
+        now: jiff::Timestamp,
+    ) -> StoreResult<Vec<crate::auto_improve::InterruptedAutoImproveClaim>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ParkInterruptedAutoImproveClaims { now, reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Persist a global maintenance job's successful completion time.
     pub async fn record_maintenance_job_success(
         &self,
@@ -3835,11 +4293,42 @@ impl WriterHandle {
         owner_user: Option<String>,
         force_unlock: bool,
     ) -> StoreResult<PreparedWorkstreamRun> {
+        self.prepare_workstream_run_owned_with_options(input, owner_user, force_unlock, false)
+            .await
+    }
+
+    /// Select a workstream, optionally replacing this same operator's active
+    /// lease and/or leaving `native_session_id` unset for a `--fresh` launch.
+    pub async fn prepare_workstream_run_owned_with_options(
+        &self,
+        input: PrepareWorkstreamRun,
+        owner_user: Option<String>,
+        force_unlock: bool,
+        fresh: bool,
+    ) -> StoreResult<PreparedWorkstreamRun> {
+        self.prepare_workstream_run_with_legacy(input, None, owner_user, force_unlock, fresh)
+            .await
+    }
+
+    /// Select a workstream after migrating any legacy remote-seeded workstreams
+    /// onto the canonical fingerprints, optionally replacing this same
+    /// operator's active lease and/or leaving `native_session_id` unset for a
+    /// `--fresh` launch (#2413, #2423).
+    pub async fn prepare_workstream_run_with_legacy(
+        &self,
+        input: PrepareWorkstreamRun,
+        legacy: Option<LegacyWorkstreamFingerprints>,
+        owner_user: Option<String>,
+        force_unlock: bool,
+        fresh: bool,
+    ) -> StoreResult<PreparedWorkstreamRun> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PrepareWorkstreamRun {
             input,
+            legacy,
             owner_user,
             force_unlock,
+            fresh,
             reply: tx,
         })
         .await?;
@@ -3916,22 +4405,24 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::LinkOrAdoptManagedRunSession {
             input,
-            boundary: crate::workstream::ClaudeSessionBoundary::Other,
+            boundary: crate::workstream::ManagedSessionBoundary::Other,
             reply: tx,
         })
         .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Relink an ID-selected Claude run after an authorized SessionStart
-    /// `clear` (to a never-seen native id) or `resume` (to one this
-    /// workstream held and no other live run holds). Rechecks the checkout,
-    /// operator, live lease and native-session boundary in the same
-    /// transaction that publishes the new current session.
-    pub async fn relink_managed_claude_session(
+    /// Relink an ID-selected Claude Code or Codex run after an authorized
+    /// SessionStart `clear` / `startup` (to a never-seen native id) or `resume`
+    /// (for Claude Code, to one this workstream held and no other live run
+    /// holds; for Codex, to one not held by another live run and not foreign to
+    /// the run's scope or operator). Rechecks the checkout, operator, live
+    /// lease and native-session boundary in the same transaction that publishes
+    /// the new current session.
+    pub async fn relink_managed_session(
         &self,
         input: LinkOrAdoptManagedRunSession,
-        boundary: crate::workstream::ClaudeSessionBoundary,
+        boundary: crate::workstream::ManagedSessionBoundary,
     ) -> StoreResult<ManagedRunSessionLink> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::LinkOrAdoptManagedRunSession {
@@ -3967,11 +4458,12 @@ impl WriterHandle {
     /// SessionStart response.
     ///
     /// When a managed run was requested but is no longer claimable, the
-    /// handoff remains open and both result fields are false. `busy_since` is
+    /// handoff remains open and neither context is returned. `busy_since` is
     /// the same cutoff the selection used
     /// ([`crate::ReaderPool::startup_handoff`]), re-applied in the claim's
     /// transaction: a baton whose open source captured anything after it stays
-    /// open.
+    /// open. A successful handoff claim returns its snapshot from that same
+    /// transaction, so a checkpoint refreshed after selection is not lost.
     pub async fn accept_startup_context(
         &self,
         handoff: Option<HandoffAcceptance>,
@@ -4034,9 +4526,51 @@ impl WriterHandle {
         &self,
         input: RenameWorkstream,
     ) -> StoreResult<RenamedWorkstream> {
+        self.rename_workstream_with_legacy(input, None).await
+    }
+
+    /// Retitle one checkout-local workstream after migrating any legacy
+    /// remote-seeded workstreams onto the canonical fingerprints (#2423).
+    pub async fn rename_workstream_with_legacy(
+        &self,
+        input: RenameWorkstream,
+        legacy: Option<LegacyWorkstreamFingerprints>,
+    ) -> StoreResult<RenamedWorkstream> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::RenameWorkstream { input, reply: tx })
-            .await?;
+        self.send(WriteCmd::RenameWorkstream {
+            input,
+            legacy,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Migrate any legacy remote-seeded workstreams onto the canonical
+    /// fingerprints and list one bounded page for that checkout (#2423).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn recent_workstreams_page_migrating(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        repo_fingerprint: String,
+        worktree_fingerprint: String,
+        legacy: Option<LegacyWorkstreamFingerprints>,
+        limit: usize,
+        offset: usize,
+    ) -> StoreResult<Vec<StoredWorkstreamSummary>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ListRecentWorkstreams {
+            workspace_id,
+            project_id,
+            repo_fingerprint,
+            worktree_fingerprint,
+            legacy,
+            limit,
+            offset,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -4100,9 +4634,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::SetAccessMode {
                 project_id,
                 mode,
+                changed_by,
                 reply,
             } => {
-                let result = crate::grants::set_access_mode(&conn, project_id, mode);
+                let result = crate::grants::set_access_mode(
+                    &conn,
+                    project_id,
+                    mode,
+                    changed_by,
+                    jiff::Timestamp::now().as_microsecond(),
+                );
                 send_or_warn(reply, result, "set_access_mode");
             }
             WriteCmd::SetProjectProfileFlags {
@@ -4112,6 +4653,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = crate::profile::set_project_profile_flags(&conn, project_id, flags);
                 send_or_warn(reply, result, "set_project_profile_flags");
+            }
+            WriteCmd::SetProjectRetrievalCriteria {
+                project_id,
+                criteria,
+                reply,
+            } => {
+                let result = crate::retrieval_criteria::set_project_retrieval_criteria(
+                    &conn, project_id, criteria,
+                );
+                send_or_warn(reply, result, "set_project_retrieval_criteria");
             }
             WriteCmd::RecordProfileHarvest {
                 workspace_id,
@@ -4350,8 +4901,54 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::clear_bootstrap_progress(&conn, &fingerprint);
                 send_or_warn(reply, result, "clear_bootstrap_progress");
             }
-            WriteCmd::UpsertPage { page, reply } => {
-                let result = ops::upsert_page(&mut conn, &page);
+            WriteCmd::RecordConsolidationChunk {
+                workspace_id,
+                project_id,
+                session_id,
+                chunk_fingerprint,
+                extraction_json,
+                reply,
+            } => {
+                let result = ops::record_consolidation_chunk(
+                    &conn,
+                    &workspace_id,
+                    &project_id,
+                    &session_id,
+                    &chunk_fingerprint,
+                    &extraction_json,
+                );
+                send_or_warn(reply, result, "record_consolidation_chunk");
+            }
+            WriteCmd::LoadConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                reply,
+            } => {
+                let result =
+                    ops::load_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
+                send_or_warn(reply, result, "load_consolidation_chunks");
+            }
+            WriteCmd::ClearConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                reply,
+            } => {
+                let result =
+                    ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
+                send_or_warn(reply, result, "clear_consolidation_chunks");
+            }
+            WriteCmd::UpsertPage {
+                page,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_non_escalating(&mut conn, &page)
+                } else {
+                    ops::upsert_page(&mut conn, &page)
+                };
                 send_or_warn(reply, result, "upsert_page");
             }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
@@ -4361,10 +4958,23 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::UpsertPageIf {
                 page,
                 precondition,
+                cap_to_prior_lineage,
                 reply,
             } => {
-                let result = ops::upsert_page_if(&mut conn, &page, precondition);
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_if_non_escalating(&mut conn, &page, precondition)
+                } else {
+                    ops::upsert_page_if(&mut conn, &page, precondition)
+                };
                 send_or_warn(reply, result, "upsert_page_if");
+            }
+            WriteCmd::BackfillSessionSummary {
+                candidate,
+                page,
+                reply,
+            } => {
+                let result = ops::backfill_session_summary(&mut conn, &candidate, page.as_deref());
+                send_or_warn(reply, result, "backfill_session_summary");
             }
             WriteCmd::DeletePage {
                 workspace_id,
@@ -4399,8 +5009,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::upsert_pages_batch(&mut conn, &pages);
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
-            WriteCmd::UpsertPageBatchIf { pages, reply } => {
-                let result = ops::upsert_pages_batch_if(&mut conn, &pages);
+            WriteCmd::UpsertPageBatchIf {
+                pages,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages)
+                } else {
+                    ops::upsert_pages_batch_if(&mut conn, &pages)
+                };
                 send_or_warn(reply, result, "upsert_pages_batch_if");
             }
             WriteCmd::BeginSession { session, reply } => {
@@ -4631,6 +5249,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     );
                 send_or_warn(reply, result, "reconcile_session_consolidation_completed");
             }
+            WriteCmd::RequeueTransportFailedSessionConsolidations { now, limit, reply } => {
+                let result =
+                    crate::session_consolidation::requeue_transport_failed(&mut conn, now, limit);
+                send_or_warn(
+                    reply,
+                    result,
+                    "requeue_transport_failed_session_consolidations",
+                );
+            }
             WriteCmd::InsertHandoff { handoff, reply } => {
                 let result = ops::insert_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "insert_handoff");
@@ -4796,6 +5423,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "record_query_page_signal");
             }
+            WriteCmd::RecordRetrievalHistory {
+                record,
+                retention_cap,
+                reply,
+            } => {
+                let result = crate::retrieval_history::record_retrieval_history(
+                    &mut conn,
+                    &record,
+                    retention_cap,
+                );
+                send_or_warn(reply, result, "record_retrieval_history");
+            }
             WriteCmd::ForgetQuerySignal {
                 workspace_id,
                 project_id,
@@ -4876,6 +5515,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     cutoff_us,
                 );
                 send_or_warn(reply, result, "hard_delete_decayed_page_chain");
+            }
+            WriteCmd::PruneTokenCallTools {
+                workspace_id,
+                project_id,
+                cutoff_us,
+                batch,
+                reply,
+            } => {
+                let result = ops::prune_token_call_tools(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    cutoff_us,
+                    batch,
+                );
+                send_or_warn(reply, result, "prune_token_call_tools");
             }
             WriteCmd::PruneConsolidatedObservations {
                 workspace_id,
@@ -5000,6 +5655,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 rx.close();
                 while rx.blocking_recv().is_some() {}
                 break;
+            }
+            WriteCmd::ReplaceWikiFileFingerprints { rows, reply } => {
+                let result = replace_wiki_file_fingerprints_tx(&mut conn, &rows);
+                send_or_warn(reply, result, "replace_wiki_file_fingerprints");
+            }
+            WriteCmd::ApplyWikiFileFingerprintDelta {
+                upserts,
+                deletes,
+                reply,
+            } => {
+                let result = apply_wiki_file_fingerprint_delta_tx(&mut conn, &upserts, &deletes);
+                send_or_warn(reply, result, "apply_wiki_file_fingerprint_delta");
             }
             #[cfg(test)]
             WriteCmd::JournalSizeLimit { reply } => {
@@ -5243,6 +5910,38 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "revoke_memory");
             }
+            WriteCmd::GrantWorkspace {
+                user_id,
+                workspace_id,
+                level,
+                granted_by,
+                reply,
+            } => {
+                let result = crate::grants::grant_workspace(
+                    &conn,
+                    user_id,
+                    workspace_id,
+                    level,
+                    granted_by,
+                    jiff::Timestamp::now().as_microsecond(),
+                );
+                send_or_warn(reply, result, "grant_workspace");
+            }
+            WriteCmd::RevokeWorkspace {
+                user_id,
+                workspace_id,
+                revoked_by,
+                reply,
+            } => {
+                let result = crate::grants::revoke_workspace(
+                    &conn,
+                    user_id,
+                    workspace_id,
+                    revoked_by,
+                    jiff::Timestamp::now().as_microsecond(),
+                );
+                send_or_warn(reply, result, "revoke_workspace");
+            }
             WriteCmd::CreateHumanUser {
                 new_user,
                 role,
@@ -5479,21 +6178,29 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "record_auto_improve_claim_failure");
             }
+            WriteCmd::ParkInterruptedAutoImproveClaims { now, reply } => {
+                let result = crate::auto_improve::park_interrupted_claims(&mut conn, now);
+                send_or_warn(reply, result, "park_interrupted_auto_improve_claims");
+            }
             WriteCmd::RecordMaintenanceJobSuccess { job, reply } => {
                 let result = crate::maintenance::record_success(&conn, job);
                 send_or_warn(reply, result, "record_maintenance_job_success");
             }
             WriteCmd::PrepareWorkstreamRun {
                 input,
+                legacy,
                 owner_user,
                 force_unlock,
+                fresh,
                 reply,
             } => {
-                let result = crate::workstream::prepare_run(
+                let result = crate::workstream::prepare_run_with_legacy(
                     &mut conn,
                     &input,
+                    legacy.as_ref(),
                     owner_user.as_deref(),
                     force_unlock,
+                    fresh,
                 );
                 send_or_warn(reply, result, "prepare_workstream_run");
             }
@@ -5588,17 +6295,36 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     if managed_run_id.is_some() && !managed_context_accepted {
                         return Ok(StartupContextAcceptance::default());
                     }
-                    let handoff_accepted = match handoff {
-                        Some(acceptance) => ops::accept_handoff_in_transaction(
-                            &tx,
-                            &acceptance,
-                            Some(busy_since.as_microsecond()),
-                        )?,
-                        None => false,
+                    let handoff = match handoff {
+                        Some(acceptance)
+                            if ops::accept_handoff_in_transaction(
+                                &tx,
+                                &acceptance,
+                                Some(busy_since.as_microsecond()),
+                            )? =>
+                        {
+                            // Checkpoints refresh an open row in place. Capture
+                            // what the claim consumed, not the earlier selection.
+                            Some(tx.query_row(
+                                "SELECT id, workspace_id, project_id, from_session_id, from_agent, \
+                                        to_agent, cwd, summary, open_questions, next_steps, \
+                                        files_touched, state, created_at, accepted_by, accepted_at, \
+                                        accepted_by_session, owner_user, accepted_by_user, manual \
+                                 FROM handoffs WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+                                rusqlite::params![
+                                    acceptance.handoff_id.as_bytes(),
+                                    acceptance.workspace_id.as_bytes(),
+                                    acceptance.project_id.as_bytes(),
+                                ],
+                                crate::reader::row_to_handoff,
+                            )??)
+                        }
+                        _ => None,
                     };
                     tx.commit()?;
                     Ok(StartupContextAcceptance {
-                        handoff_accepted,
+                        handoff_accepted: handoff.is_some(),
+                        handoff,
                         managed_context_accepted,
                     })
                 })();
@@ -5617,13 +6343,156 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 };
                 send_or_warn(reply, result, "finish_workstream_run");
             }
-            WriteCmd::RenameWorkstream { input, reply } => {
-                let result = crate::workstream::rename(&mut conn, &input);
+            WriteCmd::RenameWorkstream {
+                input,
+                legacy,
+                reply,
+            } => {
+                let result =
+                    crate::workstream::rename_with_legacy(&mut conn, &input, legacy.as_ref());
                 send_or_warn(reply, result, "rename_workstream");
+            }
+            WriteCmd::ListRecentWorkstreams {
+                workspace_id,
+                project_id,
+                repo_fingerprint,
+                worktree_fingerprint,
+                legacy,
+                limit,
+                offset,
+                reply,
+            } => {
+                let result = crate::workstream::list_recent_migrating(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    &repo_fingerprint,
+                    &worktree_fingerprint,
+                    legacy.as_ref(),
+                    limit,
+                    offset,
+                );
+                send_or_warn(reply, result, "list_recent_workstreams");
             }
         }
     }
     tracing::debug!("writer thread exiting cleanly");
+}
+
+const DELETE_WIKI_FILE_FINGERPRINT_SQL: &str = "\
+    DELETE FROM wiki_file_fingerprints \
+     WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3";
+
+const UPSERT_WIKI_FILE_FINGERPRINT_SQL: &str = "\
+    INSERT INTO wiki_file_fingerprints \
+     (workspace_id, project_id, path, file_len, mtime_secs, mtime_nanos, inode, ctime_secs, ctime_nanos) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+     ON CONFLICT (workspace_id, project_id, path) DO UPDATE SET \
+       file_len = excluded.file_len, mtime_secs = excluded.mtime_secs, \
+       mtime_nanos = excluded.mtime_nanos, inode = excluded.inode, \
+       ctime_secs = excluded.ctime_secs, ctime_nanos = excluded.ctime_nanos \
+     WHERE (file_len, mtime_secs, mtime_nanos, inode, ctime_secs, ctime_nanos) \
+       IS NOT (excluded.file_len, excluded.mtime_secs, excluded.mtime_nanos, \
+               excluded.inode, excluded.ctime_secs, excluded.ctime_nanos)";
+
+fn replace_wiki_file_fingerprints_tx(
+    conn: &mut Connection,
+    rows: &[crate::WikiFileFingerprintRow],
+) -> StoreResult<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Write only what changed (#2375): one edited file used to delete and
+    // re-insert the whole table on the single writer.
+    {
+        let keep: std::collections::HashSet<([u8; 16], [u8; 16], &str)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    *row.workspace_id.as_bytes(),
+                    *row.project_id.as_bytes(),
+                    row.path.as_str(),
+                )
+            })
+            .collect();
+        let gone: Vec<([u8; 16], [u8; 16], String)> = {
+            let mut select =
+                tx.prepare("SELECT workspace_id, project_id, path FROM wiki_file_fingerprints")?;
+            let mut existing = select.query([])?;
+            let mut gone = Vec::new();
+            while let Some(r) = existing.next()? {
+                let ws: [u8; 16] = r.get(0)?;
+                let proj: [u8; 16] = r.get(1)?;
+                let path = r.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+                if !keep.contains(&(ws, proj, path)) {
+                    gone.push((ws, proj, path.to_owned()));
+                }
+            }
+            gone
+        };
+        if !gone.is_empty() {
+            let mut delete = tx.prepare(DELETE_WIKI_FILE_FINGERPRINT_SQL)?;
+            for (ws, proj, path) in &gone {
+                delete.execute(rusqlite::params![ws.as_slice(), proj.as_slice(), path])?;
+            }
+        }
+    }
+    if !rows.is_empty() {
+        // An unchanged row matches the WHERE of DO UPDATE as false: no write.
+        let mut stmt = tx.prepare(UPSERT_WIKI_FILE_FINGERPRINT_SQL)?;
+        for row in rows {
+            stmt.execute(rusqlite::params![
+                row.workspace_id.as_bytes().as_slice(),
+                row.project_id.as_bytes().as_slice(),
+                row.path.as_str(),
+                i64::try_from(row.file_len).unwrap_or(i64::MAX),
+                row.mtime_secs,
+                i64::from(row.mtime_nanos),
+                i64::try_from(row.inode).unwrap_or(i64::MAX),
+                row.ctime_secs,
+                row.ctime_nanos,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply_wiki_file_fingerprint_delta_tx(
+    conn: &mut Connection,
+    upserts: &[crate::WikiFileFingerprintRow],
+    deletes: &[(WorkspaceId, ProjectId, PagePath)],
+) -> StoreResult<()> {
+    if upserts.is_empty() && deletes.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !deletes.is_empty() {
+        let mut delete = tx.prepare(DELETE_WIKI_FILE_FINGERPRINT_SQL)?;
+        for (ws, proj, path) in deletes {
+            delete.execute(rusqlite::params![
+                ws.as_bytes().as_slice(),
+                proj.as_bytes().as_slice(),
+                path.as_str(),
+            ])?;
+        }
+    }
+    if !upserts.is_empty() {
+        let mut upsert = tx.prepare(UPSERT_WIKI_FILE_FINGERPRINT_SQL)?;
+        for row in upserts {
+            upsert.execute(rusqlite::params![
+                row.workspace_id.as_bytes().as_slice(),
+                row.project_id.as_bytes().as_slice(),
+                row.path.as_str(),
+                i64::try_from(row.file_len).unwrap_or(i64::MAX),
+                row.mtime_secs,
+                i64::from(row.mtime_nanos),
+                i64::try_from(row.inode).unwrap_or(i64::MAX),
+                row.ctime_secs,
+                row.ctime_nanos,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5631,6 +6500,184 @@ mod tests {
     use super::*;
     use crate::Store;
     use ai_memory_core::{NewPage, PagePath, Tier};
+
+    /// #2375: one changed wiki file made the reconcile pass delete every
+    /// persisted fingerprint and insert them all again on the single writer.
+    /// Only the rows that changed, appeared or disappeared may be written.
+    #[test]
+    fn replacing_wiki_fingerprints_writes_only_the_rows_that_changed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/V103__wiki_file_fingerprints.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE probe (deleted INTEGER, inserted INTEGER, updated INTEGER);
+             INSERT INTO probe VALUES (0, 0, 0);
+             CREATE TRIGGER probe_d AFTER DELETE ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET deleted = deleted + 1; END;
+             CREATE TRIGGER probe_i AFTER INSERT ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET inserted = inserted + 1; END;
+             CREATE TRIGGER probe_u AFTER UPDATE ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET updated = updated + 1; END;",
+        )
+        .unwrap();
+        let (ws, proj) = (WorkspaceId::new(), ProjectId::new());
+        let row = |path: &str, file_len: u64| crate::WikiFileFingerprintRow {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(path).unwrap(),
+            file_len,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            inode: 0,
+            ctime_secs: 0,
+            ctime_nanos: 0,
+        };
+        let first: Vec<_> = (0..100).map(|i| row(&format!("notes/{i}.md"), 1)).collect();
+        replace_wiki_file_fingerprints_tx(&mut conn, &first).unwrap();
+        conn.execute(
+            "UPDATE probe SET deleted = 0, inserted = 0, updated = 0",
+            [],
+        )
+        .unwrap();
+
+        let mut next = first.clone();
+        next[0].file_len = 2; // changed
+        next.remove(1); // gone
+        next.push(row("notes/new.md", 1)); // new
+        replace_wiki_file_fingerprints_tx(&mut conn, &next).unwrap();
+
+        let counts: (i64, i64, i64) = conn
+            .query_row("SELECT deleted, inserted, updated FROM probe", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(counts, (1, 1, 1), "(deleted, inserted, updated)");
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wiki_file_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 100);
+        let changed: i64 = conn
+            .query_row(
+                "SELECT file_len FROM wiki_file_fingerprints WHERE path = 'notes/0.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(changed, 2);
+
+        conn.execute(
+            "UPDATE probe SET deleted = 0, inserted = 0, updated = 0",
+            [],
+        )
+        .unwrap();
+        replace_wiki_file_fingerprints_tx(&mut conn, &next).unwrap();
+        let unchanged: (i64, i64, i64) = conn
+            .query_row("SELECT deleted, inserted, updated FROM probe", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            unchanged,
+            (0, 0, 0),
+            "a pass with nothing changed writes nothing"
+        );
+    }
+
+    #[test]
+    fn applying_wiki_fingerprint_delta_writes_only_changed_and_deleted_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/V103__wiki_file_fingerprints.sql"
+        ))
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE probe (deleted INTEGER, inserted INTEGER, updated INTEGER);
+             INSERT INTO probe VALUES (0, 0, 0);
+             CREATE TRIGGER probe_d AFTER DELETE ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET deleted = deleted + 1; END;
+             CREATE TRIGGER probe_i AFTER INSERT ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET inserted = inserted + 1; END;
+             CREATE TRIGGER probe_u AFTER UPDATE ON wiki_file_fingerprints
+                 BEGIN UPDATE probe SET updated = updated + 1; END;",
+        )
+        .unwrap();
+        let (ws, proj) = (WorkspaceId::new(), ProjectId::new());
+        let row = |path: &str, file_len: u64| crate::WikiFileFingerprintRow {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(path).unwrap(),
+            file_len,
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            inode: 0,
+            ctime_secs: 0,
+            ctime_nanos: 0,
+        };
+        let initial: Vec<_> = (0..100).map(|i| row(&format!("notes/{i}.md"), 1)).collect();
+        apply_wiki_file_fingerprint_delta_tx(&mut conn, &initial, &[]).unwrap();
+        conn.execute(
+            "UPDATE probe SET deleted = 0, inserted = 0, updated = 0",
+            [],
+        )
+        .unwrap();
+
+        // Update 1 row, insert 1 new row, delete 1 row; 98 rows are untouched.
+        let upserts = vec![row("notes/0.md", 2), row("notes/new.md", 1)];
+        let deletes = vec![(ws, proj, PagePath::new("notes/1.md").unwrap())];
+        apply_wiki_file_fingerprint_delta_tx(&mut conn, &upserts, &deletes).unwrap();
+
+        let counts: (i64, i64, i64) = conn
+            .query_row("SELECT deleted, inserted, updated FROM probe", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(counts, (1, 1, 1), "(deleted, inserted, updated)");
+        let stored: i64 = conn
+            .query_row("SELECT COUNT(*) FROM wiki_file_fingerprints", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 100);
+        let changed: i64 = conn
+            .query_row(
+                "SELECT file_len FROM wiki_file_fingerprints WHERE path = 'notes/0.md'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(changed, 2);
+
+        // Empty delta writes nothing.
+        conn.execute(
+            "UPDATE probe SET deleted = 0, inserted = 0, updated = 0",
+            [],
+        )
+        .unwrap();
+        apply_wiki_file_fingerprint_delta_tx(&mut conn, &[], &[]).unwrap();
+        let empty: (i64, i64, i64) = conn
+            .query_row("SELECT deleted, inserted, updated FROM probe", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(empty, (0, 0, 0), "empty delta writes nothing");
+
+        // Re-upserting an identical row writes nothing.
+        apply_wiki_file_fingerprint_delta_tx(&mut conn, &[row("notes/0.md", 2)], &[]).unwrap();
+        let noop_upsert: (i64, i64, i64) = conn
+            .query_row("SELECT deleted, inserted, updated FROM probe", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            noop_upsert,
+            (0, 0, 0),
+            "identical upsert must not trigger an update"
+        );
+    }
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -5649,6 +6696,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -5956,6 +7004,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();

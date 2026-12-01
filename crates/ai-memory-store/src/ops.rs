@@ -9,8 +9,8 @@ use std::collections::{BTreeSet, HashSet};
 use ai_memory_core::{
     AgentKind, EntityId, HandoffAcceptance, HandoffId, IdentityKey, LinkTarget, MessageClaim,
     MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage, NewSession, NewSessionUsage,
-    ObservationId, ObservationKind, OwnerFilter, PageEvidence, PageId, PagePath, ProjectId,
-    SessionId, WorkspaceId,
+    ObservationId, ObservationKind, OwnerFilter, PageEvidence, PageEvidenceKind, PageId, PagePath,
+    ProjectId, SessionId, SourceObservations, TrustClass, WorkspaceId,
 };
 
 /// Summary returned by [`reorg_sessions`] and exposed via
@@ -197,9 +197,24 @@ pub struct EmbeddingWrite {
 ///
 /// Returns the id of the page row that should now be considered current.
 pub fn upsert_page(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, false)
+}
+
+/// [`upsert_page`], capping any explicit `page.trust_class` against the path's
+/// prior live, tombstoned, or deleted version so an unattributed MCP overwrite
+/// or delete-then-recreate cannot escalate provenance.
+pub fn upsert_page_non_escalating(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, true)
+}
+
+fn upsert_page_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<PageId> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let result_id = upsert_page_in_tx(&tx, page, now)?;
+    let result_id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(result_id)
 }
@@ -218,7 +233,7 @@ pub fn upsert_page_from_disk(conn: &mut Connection, page: &NewPage) -> StoreResu
         &page.path,
         &page.frontmatter_json,
     )?;
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, false)?;
     tx.commit()?;
     Ok(id)
 }
@@ -309,6 +324,25 @@ pub fn upsert_page_if(
     page: &NewPage,
     precondition: PagePrecondition,
 ) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, false)
+}
+
+/// [`upsert_page_if`], capping any explicit `page.trust_class` against the
+/// path's prior live, tombstoned, or deleted version.
+pub fn upsert_page_if_non_escalating(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, true)
+}
+
+fn upsert_page_if_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<ConditionalUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let current = latest_page_id_in_tx(&tx, page)?;
@@ -319,9 +353,112 @@ pub fn upsert_page_if(
     if !holds {
         return Ok(ConditionalUpsert::Mismatch { current });
     }
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(ConditionalUpsert::Upserted(id))
+}
+
+/// Common selection and stamp predicates for a backfill candidate (`s`).
+pub(crate) const BACKFILL_SCOPE_AND_JOB_AVAILABLE: &str = "
+    NOT EXISTS (
+        SELECT 1 FROM purged_scopes t WHERE t.workspace_id = s.workspace_id
+          AND (t.project_id = s.project_id OR t.project_id = zeroblob(16))
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM session_consolidation_jobs j WHERE j.session_id = s.id
+          AND j.state IN ('pending', 'running')
+    )";
+
+/// Conditionally materialize the page, then stamp its session in one
+/// transaction. If the session CAS loses, the page and index changes roll
+/// back with it. Without a new page, only the selected live agent page can
+/// be attached.
+pub(crate) fn backfill_session_summary(
+    conn: &mut Connection,
+    candidate: &crate::SessionSummaryBackfillCandidate,
+    page: Option<&NewPage>,
+) -> StoreResult<ConditionalUpsert> {
+    let workspace = candidate.workspace_id.as_bytes();
+    let project = candidate.project_id.as_bytes();
+    let session = candidate.session_id.as_bytes();
+    let session_text = candidate.session_id.to_string();
+    let path = format!("sessions/{session_text}.md");
+    let tx = conn.transaction()?;
+    let scope_exists = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE workspace_id = ?1 AND id = ?2)",
+        params![workspace, project],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !scope_exists {
+        return Ok(ConditionalUpsert::Mismatch { current: None });
+    }
+    let current: Option<(Vec<u8>, Option<String>, bool)> = tx
+        .query_row(
+            "SELECT id, CAST(json_extract(frontmatter_json, '$.session_id') AS TEXT),
+                    COALESCE(json_extract(frontmatter_json, '$.consolidated_by') = 'agent', 0)
+             FROM pages
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
+            params![workspace, project, path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let current_id = current
+        .as_ref()
+        .map(|(id, _, _)| PageId::from_slice(id))
+        .transpose()?;
+    let mismatch = ConditionalUpsert::Mismatch {
+        current: current_id,
+    };
+    if !candidate.substantive
+        || current_id != candidate.seen_page_id
+        || current
+            .as_ref()
+            .and_then(|(_, owner, _)| owner.as_deref())
+            .is_some_and(|owner| owner != session_text)
+    {
+        return Ok(mismatch);
+    }
+    let page_id = match page {
+        Some(page)
+            if page.workspace_id == candidate.workspace_id
+                && page.project_id == candidate.project_id
+                && page.path.as_str() == path
+                && page.frontmatter_json["session_id"].as_str() == Some(session_text.as_str()) =>
+        {
+            upsert_page_in_tx(&tx, page, Timestamp::now().as_microsecond(), false)?
+        }
+        None if let Some(id) = current_id
+            && current.as_ref().is_some_and(|(_, _, by_agent)| *by_agent) =>
+        {
+            id
+        }
+        _ => return Ok(mismatch),
+    };
+
+    let sql = format!(
+        "UPDATE sessions AS s SET summary_page_id = ?1, ended_observation_count = ?2
+         WHERE s.id = ?3 AND s.workspace_id = ?4 AND s.project_id = ?5
+           AND s.ended_at = ?6 AND s.summary_page_id IS NULL
+           AND (SELECT COUNT(*) FROM observations WHERE session_id = s.id) = ?2
+           AND NOT EXISTS (SELECT 1 FROM purged_sessions WHERE session_id = s.id)
+           AND {BACKFILL_SCOPE_AND_JOB_AVAILABLE}"
+    );
+    let changed = tx.execute(
+        &sql,
+        params![
+            page_id.as_bytes(),
+            candidate.observation_count,
+            session,
+            workspace,
+            project,
+            candidate.ended_at
+        ],
+    )?;
+    if changed == 0 {
+        return Ok(mismatch);
+    }
+    tx.commit()?;
+    Ok(ConditionalUpsert::Upserted(page_id))
 }
 
 /// Upsert a batch only when every page precondition holds in the batch's
@@ -329,6 +466,23 @@ pub fn upsert_page_if(
 pub fn upsert_pages_batch_if(
     conn: &mut Connection,
     pages: &[(NewPage, PagePrecondition)],
+) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, false)
+}
+
+/// [`upsert_pages_batch_if`], capping each entry's explicit `trust_class`
+/// against its path's prior live, tombstoned, or deleted version.
+pub fn upsert_pages_batch_if_non_escalating(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, true)
+}
+
+fn upsert_pages_batch_if_with_lineage_mode(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+    cap_to_prior_lineage: bool,
 ) -> StoreResult<ConditionalBatchUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
@@ -344,7 +498,7 @@ pub fn upsert_pages_batch_if(
     }
     let mut ids = Vec::with_capacity(pages.len());
     for (page, _) in pages {
-        ids.push(upsert_page_in_tx(&tx, page, now)?);
+        ids.push(upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?);
     }
     tx.commit()?;
     Ok(ConditionalBatchUpsert::Upserted(ids))
@@ -1466,7 +1620,7 @@ pub fn upsert_pages_batch(conn: &mut Connection, pages: &[NewPage]) -> StoreResu
     let tx = conn.transaction()?;
     let mut out = Vec::with_capacity(pages.len());
     for page in pages {
-        let id = upsert_page_in_tx(&tx, page, now)?;
+        let id = upsert_page_in_tx(&tx, page, now, false)?;
         out.push(id);
     }
     tx.commit()?;
@@ -1480,6 +1634,46 @@ struct ExistingPageVersion {
     title: String,
     tier: String,
     pinned: i64,
+    trust_class: TrustClass,
+}
+
+/// Convert the SQL rank (`0 = tool_result`, `1 = model_generated`,
+/// `2 = operator_authored`) back to [`TrustClass`].
+pub(crate) const fn trust_class_from_rank(rank: i64) -> TrustClass {
+    match rank {
+        0 => TrustClass::ToolResult,
+        1 => TrustClass::ModelGenerated,
+        _ => TrustClass::OperatorAuthored,
+    }
+}
+
+/// Parse a stored `trust_class` column string, defaulting to
+/// [`TrustClass::ModelGenerated`] only if unrecognized (CHECK constraint
+/// prevents unknown values in migrated databases).
+pub(crate) fn parse_trust_class_str(raw: &str) -> TrustClass {
+    raw.parse::<TrustClass>()
+        .unwrap_or(TrustClass::ModelGenerated)
+}
+
+#[cfg(test)]
+fn has_trust_class_column(conn: &Connection, table: &str) -> bool {
+    let sql = match table {
+        "pages" => "SELECT 1 FROM pragma_table_info('pages') WHERE name = 'trust_class' LIMIT 1",
+        "observations" => {
+            "SELECT 1 FROM pragma_table_info('observations') WHERE name = 'trust_class' LIMIT 1"
+        }
+        _ => return false,
+    };
+    conn.query_row(sql, [], |row| row.get::<_, i64>(0))
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+#[cfg(not(test))]
+const fn has_trust_class_column(_conn: &Connection, _table: &str) -> bool {
+    true
 }
 
 /// Normalise a page path into FTS-friendly search text, indexing BOTH forms
@@ -1729,6 +1923,53 @@ pub(crate) fn backfill_cjk_indexes(conn: &mut Connection) -> StoreResult<CjkBack
 /// the whole indexed prefix, so the pass slowed down as it went: quadratic in
 /// the row count, hours of startup on a store with 1.6 million observations
 /// (#1652).
+fn has_backfill_watermarks_table(conn: &Connection) -> StoreResult<bool> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backfill_watermarks')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn load_backfill_watermark(conn: &Connection, name: &str) -> StoreResult<Option<i64>> {
+    if !has_backfill_watermarks_table(conn)? {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT max_rowid FROM backfill_watermarks WHERE name = ?1",
+        params![name],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn save_backfill_watermark_if_advanced(
+    conn: &Connection,
+    table: &str,
+    name: &str,
+    prev: Option<i64>,
+) -> StoreResult<()> {
+    if !has_backfill_watermarks_table(conn)? {
+        return Ok(());
+    }
+    let max_rowid: Option<i64> =
+        conn.query_row(&format!("SELECT MAX(rowid) FROM {table}"), [], |row| {
+            row.get(0)
+        })?;
+    if let Some(max_r) = max_rowid
+        && prev.is_none_or(|p| max_r > p)
+    {
+        conn.execute(
+            "INSERT INTO backfill_watermarks (name, max_rowid) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET max_rowid = excluded.max_rowid",
+            params![name, max_r],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn backfill_cjk_indexes_in_batches(
     conn: &mut Connection,
     batch: i64,
@@ -1738,8 +1979,14 @@ pub(crate) fn backfill_cjk_indexes_in_batches(
     let batch = batch.max(1);
     let mut summary = CjkBackfillSummary::default();
 
-    let mut from = i64::MIN;
-    loop {
+    let pages_watermark = load_backfill_watermark(conn, "cjk_pages")?;
+    let mut from = match pages_watermark {
+        Some(w) if w == i64::MAX => i64::MAX,
+        Some(w) => w + 1,
+        None => i64::MIN,
+    };
+    let mut pages_done = pages_watermark == Some(i64::MAX);
+    while !pages_done {
         let tx = conn.transaction()?;
         let rows: Vec<PageRow> = {
             let mut stmt = tx.prepare(
@@ -1755,19 +2002,31 @@ pub(crate) fn backfill_cjk_indexes_in_batches(
         };
         if rows.is_empty() {
             tx.commit()?;
-            break;
+            pages_done = true;
+            continue;
         }
         for (rowid, title, body, path_search) in &rows {
             index_page_cjk(&tx, *rowid, title, body, path_search)?;
-            from = rowid.saturating_add(1);
+            if *rowid == i64::MAX {
+                pages_done = true;
+            } else {
+                from = rowid + 1;
+            }
         }
         summary.pages += rows.len() as u64;
         tx.commit()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
     }
+    save_backfill_watermark_if_advanced(conn, "pages", "cjk_pages", pages_watermark)?;
 
-    from = i64::MIN;
-    loop {
+    let obs_watermark = load_backfill_watermark(conn, "cjk_observations")?;
+    from = match obs_watermark {
+        Some(w) if w == i64::MAX => i64::MAX,
+        Some(w) => w + 1,
+        None => i64::MIN,
+    };
+    let mut obs_done = obs_watermark == Some(i64::MAX);
+    while !obs_done {
         let tx = conn.transaction()?;
         let rows: Vec<ObservationRow> = {
             let mut stmt = tx.prepare(
@@ -1783,16 +2042,22 @@ pub(crate) fn backfill_cjk_indexes_in_batches(
         };
         if rows.is_empty() {
             tx.commit()?;
-            break;
+            obs_done = true;
+            continue;
         }
         for (rowid, title, body) in &rows {
             index_observation_cjk(&tx, *rowid, title, body)?;
-            from = rowid.saturating_add(1);
+            if *rowid == i64::MAX {
+                obs_done = true;
+            } else {
+                from = rowid + 1;
+            }
         }
         summary.observations += rows.len() as u64;
         tx.commit()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").ok();
     }
+    save_backfill_watermark_if_advanced(conn, "observations", "cjk_observations", obs_watermark)?;
     Ok(summary)
 }
 
@@ -1881,6 +2146,12 @@ pub struct EntityBackfillSummary {
 /// `ON CONFLICT DO NOTHING`). Superseded versions are left untouched.
 pub fn backfill_entity_index(conn: &mut Connection) -> StoreResult<EntityBackfillSummary> {
     type CandidateRow = (Vec<u8>, Vec<u8>, Vec<u8>, String, i64);
+    let watermark = load_backfill_watermark(conn, "entity_pages")?;
+    let from = match watermark {
+        Some(w) if w == i64::MAX => return Ok(EntityBackfillSummary::default()),
+        Some(w) => w + 1,
+        None => i64::MIN,
+    };
     let tx = conn.transaction()?;
     let mut summary = EntityBackfillSummary::default();
     {
@@ -1888,12 +2159,13 @@ pub fn backfill_entity_index(conn: &mut Connection) -> StoreResult<EntityBackfil
             let mut stmt = tx.prepare(
                 "SELECT p.id, p.workspace_id, p.project_id, p.frontmatter_json, p.created_at \
                  FROM pages p \
-                 WHERE p.is_latest = 1 \
+                 WHERE p.rowid >= ?1 \
+                   AND p.is_latest = 1 \
                    AND NOT EXISTS ( \
                        SELECT 1 FROM entity_page_links l WHERE l.page_id = p.id \
                    )",
             )?;
-            stmt.query_map([], |row| {
+            stmt.query_map(params![from], |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -1937,6 +2209,7 @@ pub fn backfill_entity_index(conn: &mut Connection) -> StoreResult<EntityBackfil
         }
     }
     tx.commit()?;
+    save_backfill_watermark_if_advanced(conn, "pages", "entity_pages", watermark)?;
     Ok(summary)
 }
 
@@ -1990,14 +2263,22 @@ pub fn backfill_page_windows_in_batches(
     let batch = batch.max(1);
     let mut summary = PageWindowBackfillSummary::default();
 
+    let watermark = load_backfill_watermark(conn, "page_windows")?;
+    let from = match watermark {
+        Some(w) if w == i64::MAX => return Ok(summary),
+        Some(w) => w + 1,
+        None => i64::MIN,
+    };
+
     // Cheap up-front cursor size. On an already-migrated store this is 0 and
     // the loop below exits on its first empty batch without any write.
     let remaining: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM pages WHERE valid_from IS NULL",
-        [],
+        "SELECT COUNT(*) FROM pages WHERE rowid >= ?1 AND valid_from IS NULL",
+        params![from],
         |row| row.get(0),
     )?;
     if remaining == 0 {
+        save_backfill_watermark_if_advanced(conn, "pages", "page_windows", watermark)?;
         return Ok(summary);
     }
     tracing::info!(
@@ -2078,6 +2359,7 @@ pub(crate) fn upsert_page_in_tx(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
     now: i64,
+    cap_to_prior_lineage: bool,
 ) -> StoreResult<PageId> {
     let path_search = path_search_text(page.path.as_str());
     let body_sha256: [u8; 32] = {
@@ -2104,8 +2386,32 @@ pub(crate) fn upsert_page_in_tx(
         .and_then(serde_json::Value::as_bool)
         .and_then(|flag| flag.then_some(now));
 
-    let existing: Option<ExistingPageVersion> = tx
-        .query_row(
+    let has_trust_class = has_trust_class_column(tx, "pages");
+    let existing: Option<ExistingPageVersion> = if has_trust_class {
+        tx.query_row(
+            "SELECT id, body_sha256, frontmatter_json, title, tier, pinned, trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
+            params![
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                page.path.as_str(),
+            ],
+            |row| {
+                let trust_str: String = row.get(6)?;
+                Ok(ExistingPageVersion {
+                    id: row.get(0)?,
+                    body_sha256: row.get(1)?,
+                    frontmatter_json: row.get(2)?,
+                    title: row.get(3)?,
+                    tier: row.get(4)?,
+                    pinned: row.get(5)?,
+                    trust_class: parse_trust_class_str(&trust_str),
+                })
+            },
+        )
+        .optional()?
+    } else {
+        tx.query_row(
             "SELECT id, body_sha256, frontmatter_json, title, tier, pinned FROM pages \
              WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
             params![
@@ -2121,10 +2427,12 @@ pub(crate) fn upsert_page_in_tx(
                     title: row.get(3)?,
                     tier: row.get(4)?,
                     pinned: row.get(5)?,
+                    trust_class: TrustClass::ModelGenerated,
                 })
             },
         )
-        .optional()?;
+        .optional()?
+    };
 
     if let Some(existing) = existing {
         let existing_fm: serde_json::Value =
@@ -2141,11 +2449,36 @@ pub(crate) fn upsert_page_in_tx(
             // reconsolidation from a different session still cites the
             // page it reaffirmed (P2, docs/design-hindsight-borrowings.md
             // §3) — record the evidence against the still-current id.
-            insert_evidence_in_tx(tx, &unchanged_id, &page.evidence, now)?;
+            insert_evidence_in_tx(tx, &unchanged_id, page, now)?;
+            if has_trust_class
+                && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &unchanged_id)?
+            {
+                let folded = TrustClass::least_trusted(existing.trust_class, sources_trust);
+                if folded != existing.trust_class {
+                    tx.execute(
+                        "UPDATE pages SET trust_class = ?1 WHERE id = ?2",
+                        params![folded.as_str(), unchanged_id.as_bytes()],
+                    )?;
+                }
+            }
             return Ok(unchanged_id);
         }
         let frontmatter_str = stamped_frontmatter(conformed, now)?;
         let new_id = PageId::new();
+        // Citationless rewrites (`page.trust_class == None` and no
+        // `page_sources`) inherit the superseded version's trust class so a
+        // patch or automated rewrite cannot launder `tool_result` into
+        // `operator_authored` (#2164). Non-escalating writes also cap any
+        // explicit `page.trust_class` against the superseded version's class
+        // so an unattributed MCP full-page overwrite cannot escalate it.
+        let initial_trust = if cap_to_prior_lineage {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(explicit, existing.trust_class),
+                None => existing.trust_class,
+            }
+        } else {
+            page.trust_class.unwrap_or(existing.trust_class)
+        };
         // The page-grain ingestion window closes in the same statement,
         // same instant (issue #656, docs/design-page-ingestion-windows.md).
         tx.execute(
@@ -2159,31 +2492,60 @@ pub(crate) fn upsert_page_in_tx(
              WHERE page_id = ?1 AND superseded_at IS NULL",
             params![&existing.id, now],
         )?;
-        tx.execute(
-            "INSERT INTO pages \
-             (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
-              frontmatter_json, is_latest, supersedes, pinned, author_id, \
-              created_at, updated_at, expires_at, valid_from, compacted_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16)",
-            params![
-                new_id.as_bytes(),
-                page.workspace_id.as_bytes(),
-                page.project_id.as_bytes(),
-                page.path.as_str(),
-                path_search,
-                page.title,
-                tier_str,
-                page.body,
-                body_sha256.as_slice(),
-                frontmatter_str,
-                &existing.id,
-                i64::from(page.pinned),
-                page.author_id.map(|id| id.as_bytes().to_vec()),
-                now,
-                page.expires_at.map(|ts| ts.as_microsecond()),
-                compacted_at,
-            ],
-        )?;
+        if has_trust_class {
+            tx.execute(
+                "INSERT INTO pages \
+                 (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
+                  frontmatter_json, is_latest, supersedes, pinned, author_id, \
+                  created_at, updated_at, expires_at, valid_from, compacted_at, trust_class) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16, ?17)",
+                params![
+                    new_id.as_bytes(),
+                    page.workspace_id.as_bytes(),
+                    page.project_id.as_bytes(),
+                    page.path.as_str(),
+                    path_search,
+                    page.title,
+                    tier_str,
+                    page.body,
+                    body_sha256.as_slice(),
+                    frontmatter_str,
+                    &existing.id,
+                    i64::from(page.pinned),
+                    page.author_id.map(|id| id.as_bytes().to_vec()),
+                    now,
+                    page.expires_at.map(|ts| ts.as_microsecond()),
+                    compacted_at,
+                    initial_trust.as_str(),
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO pages \
+                 (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
+                  frontmatter_json, is_latest, supersedes, pinned, author_id, \
+                  created_at, updated_at, expires_at, valid_from, compacted_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16)",
+                params![
+                    new_id.as_bytes(),
+                    page.workspace_id.as_bytes(),
+                    page.project_id.as_bytes(),
+                    page.path.as_str(),
+                    path_search,
+                    page.title,
+                    tier_str,
+                    page.body,
+                    body_sha256.as_slice(),
+                    frontmatter_str,
+                    &existing.id,
+                    i64::from(page.pinned),
+                    page.author_id.map(|id| id.as_bytes().to_vec()),
+                    now,
+                    page.expires_at.map(|ts| ts.as_microsecond()),
+                    compacted_at,
+                ],
+            )?;
+        }
         index_page_cjk(
             tx,
             tx.last_insert_rowid(),
@@ -2194,7 +2556,24 @@ pub(crate) fn upsert_page_in_tx(
         replace_links_in_tx(tx, &new_id, page)?;
         attach_entities_in_tx(tx, &new_id, page, now)?;
         refresh_incoming_links_for_path(tx, page, &new_id)?;
-        insert_evidence_in_tx(tx, &new_id, &page.evidence, now)?;
+        insert_evidence_in_tx(tx, &new_id, page, now)?;
+        if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)?
+        {
+            let final_trust = if cap_to_prior_lineage {
+                TrustClass::least_trusted(sources_trust, initial_trust)
+            } else {
+                match page.trust_class {
+                    Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                    None => sources_trust,
+                }
+            };
+            if final_trust != initial_trust {
+                tx.execute(
+                    "UPDATE pages SET trust_class = ?1 WHERE id = ?2",
+                    params![final_trust.as_str(), new_id.as_bytes()],
+                )?;
+            }
+        }
         audit(
             tx,
             "supersede_page",
@@ -2242,6 +2621,23 @@ pub(crate) fn upsert_page_in_tx(
     // inventing a new one. `valid_to` is left as the tombstone wrote it
     // (the instant the page actually went missing), not bumped to `now`.
     let tombstone = most_recent_tombstone_at_path(tx, page)?;
+    let tombstone_trust = if has_trust_class {
+        tombstone
+            .as_ref()
+            .and_then(|tombstone_id| {
+                tx.query_row(
+                    "SELECT trust_class FROM pages WHERE id = ?1",
+                    params![tombstone_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .map(|raw| parse_trust_class_str(&raw))
+    } else {
+        None
+    };
     if let Some(tombstone_id) = &tombstone {
         tx.execute(
             "UPDATE pages SET superseded_at = NULL WHERE id = ?1",
@@ -2250,31 +2646,76 @@ pub(crate) fn upsert_page_in_tx(
     }
     let frontmatter_str = stamped_frontmatter(conformed, now)?;
     let new_id = PageId::new();
-    tx.execute(
-        "INSERT INTO pages \
-         (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
-          frontmatter_json, is_latest, supersedes, pinned, author_id, created_at, updated_at, \
-          expires_at, valid_from, compacted_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16)",
-        params![
-            new_id.as_bytes(),
-            page.workspace_id.as_bytes(),
-            page.project_id.as_bytes(),
-            page.path.as_str(),
-            path_search,
-            page.title,
-            tier_str,
-            page.body,
-            body_sha256.as_slice(),
-            frontmatter_str,
-            tombstone,
-            i64::from(page.pinned),
-            page.author_id.map(|id| id.as_bytes().to_vec()),
-            now,
-            page.expires_at.map(|ts| ts.as_microsecond()),
-            compacted_at,
-        ],
-    )?;
+    let initial_trust = if cap_to_prior_lineage {
+        let prior_lineage_trust = match tombstone_trust {
+            Some(prior) => Some(prior),
+            None if has_trust_class => deleted_page_trust_at_path(tx, page)?,
+            None => None,
+        };
+        match (page.trust_class, prior_lineage_trust) {
+            (Some(explicit), Some(prior)) => TrustClass::least_trusted(explicit, prior),
+            (Some(explicit), None) => explicit,
+            (None, Some(prior)) => prior,
+            (None, None) => TrustClass::ModelGenerated,
+        }
+    } else {
+        page.trust_class
+            .unwrap_or_else(|| tombstone_trust.unwrap_or(TrustClass::ModelGenerated))
+    };
+    if has_trust_class {
+        tx.execute(
+            "INSERT INTO pages \
+             (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
+              frontmatter_json, is_latest, supersedes, pinned, author_id, created_at, updated_at, \
+              expires_at, valid_from, compacted_at, trust_class) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16, ?17)",
+            params![
+                new_id.as_bytes(),
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                page.path.as_str(),
+                path_search,
+                page.title,
+                tier_str,
+                page.body,
+                body_sha256.as_slice(),
+                frontmatter_str,
+                tombstone,
+                i64::from(page.pinned),
+                page.author_id.map(|id| id.as_bytes().to_vec()),
+                now,
+                page.expires_at.map(|ts| ts.as_microsecond()),
+                compacted_at,
+                initial_trust.as_str(),
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO pages \
+             (id, workspace_id, project_id, path, path_search, title, tier, body, body_sha256, \
+              frontmatter_json, is_latest, supersedes, pinned, author_id, created_at, updated_at, \
+              expires_at, valid_from, compacted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13, ?14, ?14, ?15, ?14, ?16)",
+            params![
+                new_id.as_bytes(),
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                page.path.as_str(),
+                path_search,
+                page.title,
+                tier_str,
+                page.body,
+                body_sha256.as_slice(),
+                frontmatter_str,
+                tombstone,
+                i64::from(page.pinned),
+                page.author_id.map(|id| id.as_bytes().to_vec()),
+                now,
+                page.expires_at.map(|ts| ts.as_microsecond()),
+                compacted_at,
+            ],
+        )?;
+    }
     index_page_cjk(
         tx,
         tx.last_insert_rowid(),
@@ -2285,7 +2726,23 @@ pub(crate) fn upsert_page_in_tx(
     replace_links_in_tx(tx, &new_id, page)?;
     attach_entities_in_tx(tx, &new_id, page, now)?;
     refresh_incoming_links_for_path(tx, page, &new_id)?;
-    insert_evidence_in_tx(tx, &new_id, &page.evidence, now)?;
+    insert_evidence_in_tx(tx, &new_id, page, now)?;
+    if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)? {
+        let final_trust = if cap_to_prior_lineage {
+            TrustClass::least_trusted(sources_trust, initial_trust)
+        } else {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                None => sources_trust,
+            }
+        };
+        if final_trust != initial_trust {
+            tx.execute(
+                "UPDATE pages SET trust_class = ?1 WHERE id = ?2",
+                params![final_trust.as_str(), new_id.as_bytes()],
+            )?;
+        }
+    }
     audit(
         tx,
         if tombstone.is_some() {
@@ -2328,6 +2785,61 @@ fn most_recent_tombstone_at_path(
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?)
+}
+
+fn portable_key_lineage_digest(
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let portable_key = ai_memory_core::portable_page_key(path);
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(project_id.as_bytes());
+    hasher.update(portable_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The `trust_class` recorded on the most recent hard page deletion at `page`'s
+/// path (from [`delete_page`] / [`delete_page_if_latest`] or
+/// [`hard_delete_decayed_page_chain`]), if any. Consulted only on
+/// non-escalating creates when neither a live version nor a `pages` tombstone
+/// survives, so `memory_delete_page` followed by `memory_write_page` or
+/// `memory_write_pages_batch` with `create_only: true` cannot launder a
+/// `tool_result` page into `operator_authored`, without storing plaintext page
+/// paths in `audit_log`.
+fn deleted_page_trust_at_path(
+    tx: &rusqlite::Transaction<'_>,
+    page: &NewPage,
+) -> StoreResult<Option<TrustClass>> {
+    let key_digest =
+        portable_key_lineage_digest(page.workspace_id, page.project_id, page.path.as_str());
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(detail, '$.trust_class') \
+             FROM audit_log \
+             WHERE op IN ('delete_page', 'hard_delete_decayed') \
+               AND workspace_id = ?1 \
+               AND project_id = ?2 \
+               AND json_extract(detail, '$.portable_key_sha256') = ?3 \
+             ORDER BY id DESC \
+             LIMIT 1",
+            params![
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                key_digest,
+            ],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw.as_deref().map(parse_trust_class_str))
 }
 
 /// The live page this create would share a file with on a case-folding or
@@ -2428,7 +2940,7 @@ fn replace_links_in_tx(
         if !seen.insert(key) {
             continue;
         }
-        let to_page_id = latest_page_id_for_link(tx, page, link)?;
+        let to_page_id = latest_page_id_for_link(tx, &page.workspace_id, &page.project_id, link)?;
         let to_page_blob = to_page_id.as_ref().map(|id| &id.as_bytes()[..]);
         tx.execute(
             "INSERT INTO links \
@@ -2457,17 +2969,105 @@ fn replace_links_in_tx(
 fn insert_evidence_in_tx(
     tx: &rusqlite::Transaction<'_>,
     page_id: &PageId,
-    evidence: &[PageEvidence],
+    page: &NewPage,
     now: i64,
 ) -> StoreResult<()> {
-    for e in evidence {
+    for e in &page.evidence {
         tx.execute(
             "INSERT OR IGNORE INTO page_evidence (page_id, source_kind, source_id, created_at) \
              VALUES (?1, ?2, ?3, ?4)",
             params![page_id.as_bytes(), e.kind.as_str(), e.source_id, now],
         )?;
+        insert_page_sources_in_tx(tx, page_id, page, e, now)?;
     }
     Ok(())
+}
+
+/// Record which observations a session citation says the page was compiled
+/// from (`page_sources`, V112, #2164), in the page-upsert transaction.
+///
+/// The rows take the page's own coordinate, and an observation is recorded
+/// only when it belongs to the cited session inside that same workspace and
+/// project. A listed id that is unknown, belongs to another session or sits
+/// in another project is skipped: a write can never make a page name an
+/// observation its project does not hold. `INSERT OR IGNORE` on the
+/// `(page_id, observation_id)` key makes a repeated compile of an unchanged
+/// version add only the sources it had not named yet.
+fn insert_page_sources_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    page_id: &PageId,
+    page: &NewPage,
+    evidence: &PageEvidence,
+    now: i64,
+) -> StoreResult<()> {
+    if evidence.kind != PageEvidenceKind::Session {
+        return Ok(());
+    }
+    // `source_id` is opaque to `page_evidence`; here it has to be the session
+    // the observations belong to, so anything else records no source.
+    let Ok(session_id) = evidence.source_id.parse::<SessionId>() else {
+        return Ok(());
+    };
+    match &evidence.observations {
+        SourceObservations::Unrecorded => {}
+        SourceObservations::Listed(observation_ids) => {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO page_sources \
+                     (workspace_id, project_id, page_id, observation_id, created_at) \
+                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 FROM observations o \
+                 WHERE o.id = ?3 AND o.session_id = ?4 \
+                   AND o.workspace_id = ?5 AND o.project_id = ?6",
+            )?;
+            for observation_id in observation_ids {
+                stmt.execute(params![
+                    page_id.as_bytes(),
+                    now,
+                    observation_id.as_bytes(),
+                    session_id.as_bytes(),
+                    page.workspace_id.as_bytes(),
+                    page.project_id.as_bytes(),
+                ])?;
+            }
+        }
+        SourceObservations::WholeSession => {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_sources \
+                     (workspace_id, project_id, page_id, observation_id, created_at) \
+                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 FROM observations o \
+                 WHERE o.session_id = ?3 AND o.workspace_id = ?4 AND o.project_id = ?5",
+                params![
+                    page_id.as_bytes(),
+                    now,
+                    session_id.as_bytes(),
+                    page.workspace_id.as_bytes(),
+                    page.project_id.as_bytes(),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Least-trusted `observations.trust_class` among the `page_sources` rows
+/// recorded for `page_id` in this transaction, or `None` when `page_id` has
+/// no `page_sources` rows whose observation is still present (#2164).
+fn page_sources_trust_class_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    page_id: &PageId,
+) -> StoreResult<Option<TrustClass>> {
+    let rank: Option<i64> = tx.query_row(
+        "SELECT MIN(CASE o.trust_class \
+             WHEN 'tool_result' THEN 0 \
+             WHEN 'model_generated' THEN 1 \
+             ELSE 2 \
+         END) \
+         FROM page_sources ps \
+         JOIN observations o ON o.id = ps.observation_id \
+         WHERE ps.page_id = ?1",
+        params![page_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    Ok(rank.map(trust_class_from_rank))
 }
 
 /// Workspace recorded on a scoped link. A project-only `[[_global:path]]`
@@ -2490,17 +3090,18 @@ fn link_workspace_name(link: &LinkTarget) -> Option<&str> {
 /// `[[_global:path]]` link always resolves in the default workspace.
 fn latest_page_id_for_link(
     tx: &rusqlite::Transaction<'_>,
-    page: &NewPage,
+    source_workspace: &WorkspaceId,
+    source_project: &ProjectId,
     link: &LinkTarget,
 ) -> StoreResult<Option<PageId>> {
     let (workspace_blob, project_blob): (Vec<u8>, Vec<u8>) = match &link.project {
         None => (
-            page.workspace_id.as_bytes().to_vec(),
-            page.project_id.as_bytes().to_vec(),
+            source_workspace.as_bytes().to_vec(),
+            source_project.as_bytes().to_vec(),
         ),
         Some(project_name) => {
             let workspace_blob: Vec<u8> = match link_workspace_name(link) {
-                None => page.workspace_id.as_bytes().to_vec(),
+                None => source_workspace.as_bytes().to_vec(),
                 Some(workspace_name) => {
                     let found: Option<Vec<u8>> = tx
                         .query_row(
@@ -2540,6 +3141,68 @@ fn latest_page_id_for_link(
     bytes
         .map(|bytes| PageId::from_slice(&bytes).map_err(StoreError::from))
         .transpose()
+}
+
+/// Re-resolve every project-only cross-project link whose source page lives in
+/// `from_workspace` or `to_workspace`, so a true-move's live graph matches a
+/// clean reindex of the same Markdown (#2264).
+///
+/// A project-only `[[project:path]]` edge (`to_workspace IS NULL`, `to_project`
+/// set) resolves against the source page's own workspace, so moving a project
+/// between workspaces changes which page those edges point at: the moved
+/// project's outgoing edges follow it to `to_workspace`, and edges in either
+/// workspace that name the moved project gain or lose their target. Edges in
+/// any other workspace are unaffected, which is why the scan is bounded to
+/// these two. Explicit workspace-qualified edges (`to_workspace` set, which
+/// includes `_global`) and bare same-project edges (`to_project` NULL, repointed
+/// by page id as versions change) resolve the same before and after the move and
+/// are left untouched. An edge whose destination is absent in the resolved
+/// workspace becomes unresolved (`to_page_id` NULL), as a clean reindex would
+/// leave it.
+fn reresolve_project_only_links_after_move_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    from_workspace: &WorkspaceId,
+    to_workspace: &WorkspaceId,
+) -> StoreResult<()> {
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE l.to_workspace IS NULL AND l.to_project IS NOT NULL \
+           AND p.workspace_id IN (?1, ?2)",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![from_workspace.as_bytes(), to_workspace.as_bytes()],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_project, to_path) in rows {
+        let source_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let source_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: None,
+            project: Some(to_project),
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
 }
 
 fn refresh_incoming_links_for_path(
@@ -2702,6 +3365,10 @@ fn begin_session_row(conn: &Connection, session: &NewSession) -> StoreResult<()>
         .cwd
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
+    // `begin_session` creates interactive and system sessions (MCP `begin`,
+    // backfill, maintenance), which never carry a launcher origin, so this path
+    // leaves `sessions.origin` at its NULL default (#2180). The hook ingest path
+    // (`admit_hook_session_event`) is the only writer of a non-NULL origin.
     conn.execute(
         "INSERT INTO sessions \
          (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user) \
@@ -3343,9 +4010,9 @@ pub fn insert_observation(
 /// Ingest-keys older than this are swept opportunistically on every keyed
 /// insert. Ordinary keys only need to outlive the client spool (7 days + retry
 /// backoff); recovery keys remain tied to their stored session until it is purged.
-const INGEST_KEY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
+pub(crate) const INGEST_KEY_TTL_MICROS: i64 = 30 * 24 * 60 * 60 * 1_000_000;
 
-fn recovery_ingest_key(key: &str) -> bool {
+pub(crate) fn recovery_ingest_key(key: &str) -> bool {
     key.strip_prefix("recovery_").is_some_and(|digest| {
         digest.len() == 55 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
@@ -3496,14 +4163,15 @@ pub fn admit_hook_session_event(
         Option<i64>,
         u64,
         Option<String>,
+        Option<String>,
     );
     let existing: Option<Row> = tx.query_row(
-        "SELECT workspace_id, project_id, agent_kind, actor_user, ended_at, ended_observation_count, cwd FROM sessions WHERE id = ?1",
+        "SELECT workspace_id, project_id, agent_kind, actor_user, ended_at, ended_observation_count, cwd, origin FROM sessions WHERE id = ?1",
         params![session.id.as_bytes()],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
     ).optional()?;
     let (owner, ended_at, ended_count, stored_cwd, scope) = match existing {
-        Some((ws, project, agent, owner, ended_at, ended_count, cwd)) => {
+        Some((ws, project, agent, owner, ended_at, ended_count, cwd, stored_origin)) => {
             // Corrupt owners fail closed, including for Any recovery. Owner
             // and agent identify WHO the session belongs to, so a mismatch
             // there is a genuine UUID collision and is terminal. The owner is
@@ -3549,6 +4217,20 @@ pub fn admit_hook_session_event(
                 tx.commit()?;
                 return Ok(HookSessionAdmission::InvalidScopedEnd);
             }
+            // A session row can be created by the handoff-accept path before
+            // this automation-tagged capture event arrives (#2180). Stamp the
+            // origin the first time an automation event meets a row that has
+            // none, so the profile harvester's origin filter is reliable no
+            // matter which path created the row. The `origin IS NULL` guard
+            // bounds this to one effective write per session.
+            if let Some(origin) = session.origin
+                && stored_origin.is_none()
+            {
+                tx.execute(
+                    "UPDATE sessions SET origin = ?2 WHERE id = ?1 AND origin IS NULL",
+                    params![session.id.as_bytes(), origin.as_str()],
+                )?;
+            }
             let scope = if session_end {
                 (
                     WorkspaceId::from_slice(&ws)?,
@@ -3580,8 +4262,8 @@ pub fn admit_hook_session_event(
             // back to it when absent (live capture).
             let started_at = session.occurred_at.unwrap_or(now);
             tx.execute(
-                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref()],
+                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref(), session.origin.map(|o| o.as_str())],
             )?;
             (
                 session.actor_user.clone(),
@@ -3611,16 +4293,16 @@ pub fn admit_hook_session_event(
         agent_kind: session.agent_kind,
         owner,
     };
-    if session_end && ended_at.is_some() {
-        let count: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-            params![session.id.as_bytes()],
-            |r| r.get(0),
-        )?;
-        if count <= ended_count {
-            tx.commit()?;
-            return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
-        }
+    if session_end
+        && ended_at.is_some()
+        && !crate::reader::session_has_substantive_work_after_watermark(
+            &tx,
+            session.id,
+            ended_count,
+        )?
+    {
+        tx.commit()?;
+        return Ok(HookSessionAdmission::AlreadyEnded { session: guard });
     }
     let ingest = if let Some(key) = ingest_key {
         tx.execute(
@@ -4211,26 +4893,51 @@ fn insert_observation_row(conn: &Connection, obs: &NewObservation) -> StoreResul
         }
         _ => (None, None),
     };
-    let result = conn.execute(
-        "INSERT INTO observations \
-         (id, session_id, workspace_id, project_id, kind, extension, source_event, title, body, \
-          importance, created_at, file_path) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        params![
-            id.as_bytes(),
-            obs.session_id.as_bytes(),
-            obs.workspace_id.as_bytes(),
-            obs.project_id.as_bytes(),
-            kind,
-            extension,
-            source_event,
-            obs.title,
-            obs.body,
-            importance,
-            now,
-            obs.file_path,
-        ],
-    );
+    let trust_class = obs.effective_trust_class().as_str();
+    let result = if has_trust_class_column(conn, "observations") {
+        conn.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, extension, source_event, title, body, \
+              importance, created_at, file_path, trust_class) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                id.as_bytes(),
+                obs.session_id.as_bytes(),
+                obs.workspace_id.as_bytes(),
+                obs.project_id.as_bytes(),
+                kind,
+                extension,
+                source_event,
+                obs.title,
+                obs.body,
+                importance,
+                now,
+                obs.file_path,
+                trust_class,
+            ],
+        )
+    } else {
+        conn.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, extension, source_event, title, body, \
+              importance, created_at, file_path) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id.as_bytes(),
+                obs.session_id.as_bytes(),
+                obs.workspace_id.as_bytes(),
+                obs.project_id.as_bytes(),
+                kind,
+                extension,
+                source_event,
+                obs.title,
+                obs.body,
+                importance,
+                now,
+                obs.file_path,
+            ],
+        )
+    };
     // Historical migration tests stop before V99 and exercise this helper
     // against that frozen schema, as with `finish_cjk_index_write`. A real
     // Store migrates first, so a missing column stays a fatal error in every
@@ -4918,15 +5625,16 @@ pub fn soft_delete_for_reconcile_if_latest(
 /// file deletions, so the derived rows must be dropped explicitly or the
 /// page keeps surfacing in search/recent with stale content. FK cascades
 /// drop outgoing links + embeddings; the `pages_fts_ad` trigger keeps FTS in
-/// sync; incoming links are set to NULL (unresolved). Idempotent.
+/// sync; incoming links are set to NULL (unresolved). Idempotent; returns
+/// `true` when a page existed and was removed, `false` for a no-op delete.
 pub fn delete_page(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     path: &PagePath,
     author_id: Option<ai_memory_core::UserId>,
-) -> StoreResult<()> {
-    delete_page_inner(conn, workspace_id, project_id, path, None, author_id).map(|_| ())
+) -> StoreResult<bool> {
+    delete_page_inner(conn, workspace_id, project_id, path, None, author_id)
 }
 
 /// Delete every version of `path` only when `expected_latest_id` is still its
@@ -4980,6 +5688,24 @@ fn delete_page_inner(
     {
         return Ok(false);
     }
+    let deleted_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
+        tx.query_row(
+            "SELECT trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
+             ORDER BY is_latest DESC, COALESCE(superseded_at, updated_at) DESC \
+             LIMIT 1",
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                path.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| parse_trust_class_str(&raw))
+    } else {
+        None
+    };
     let rows = tx.execute(
         "DELETE FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
         params![
@@ -5001,7 +5727,19 @@ fn delete_page_inner(
     // Only audit a real deletion — a no-op delete (0 rows) writes nothing, so
     // the trail isn't polluted with idempotent misses.
     if rows > 0 {
-        audit(
+        let detail = match deleted_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "delete_page",
             Some(workspace_id.as_bytes()),
@@ -5009,6 +5747,7 @@ fn delete_page_inner(
             page_id.as_ref(),
             author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -5049,6 +5788,18 @@ pub fn hard_delete_decayed_page_chain(
     if current_latest != expected_latest {
         return Ok(0);
     }
+    let decayed_trust: Option<TrustClass> =
+        if current_latest.is_none() && has_trust_class_column(&tx, "pages") {
+            tx.query_row(
+                "SELECT trust_class FROM pages WHERE id = ?1",
+                params![tombstone_id.as_bytes()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| parse_trust_class_str(&raw))
+        } else {
+            None
+        };
     let n = tx.execute(
         "WITH RECURSIVE decay_chain(id) AS ( \
              SELECT id FROM pages \
@@ -5086,7 +5837,19 @@ pub fn hard_delete_decayed_page_chain(
                )",
             params![workspace_id.as_bytes(), project_id.as_bytes()],
         )?;
-        audit(
+        let detail = match decayed_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "hard_delete_decayed",
             Some(workspace_id.as_bytes()),
@@ -5094,6 +5857,7 @@ pub fn hard_delete_decayed_page_chain(
             Some(tombstone_id.as_bytes()),
             None,
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -5139,6 +5903,27 @@ pub(crate) const OBSERVATION_PRUNE_SESSION_GUARD_SQL: &str = "EXISTS ( \
     SELECT COUNT(*) FROM observations current \
     WHERE current.session_id = s.id \
 )";
+
+/// Delete one bounded batch of tool references for old calls in closed sessions.
+/// Calls and session totals are retained.
+///
+/// # Errors
+/// Propagates SQLite errors.
+pub fn prune_token_call_tools(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cutoff_us: i64,
+    batch: usize,
+) -> StoreResult<usize> {
+    if batch == 0 {
+        return Ok(0);
+    }
+    let tx = conn.transaction()?;
+    let n = tx.execute("DELETE FROM token_call_tools WHERE (session_id, call_id, tool_id, relation) IN (SELECT t.session_id, t.call_id, t.tool_id, t.relation FROM sessions s JOIN token_calls c ON c.session_id=s.id JOIN token_call_tools t ON t.session_id=c.session_id AND t.call_id=c.call_id WHERE s.workspace_id=?1 AND s.project_id=?2 AND s.ended_at IS NOT NULL AND c.observed_at < ?3 LIMIT ?4)", params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us, i64::try_from(batch).unwrap_or(i64::MAX)])?;
+    tx.commit()?;
+    Ok(n)
+}
 
 /// Permanently delete one bounded batch of raw observations belonging to
 /// sessions that were already distilled into a live summary page.
@@ -6120,10 +6905,19 @@ pub fn cancel_handoff(
 // V64__agent_messages.sql. Modeled on the handoff claim-once discipline above.
 // ---------------------------------------------------------------------------
 
-/// Store-boundary bound for a message field (16 KiB — the last gate; MCP
-/// callers scrub and cap tighter). Reuses the handoff field budget.
-const MESSAGE_FIELD_MAX_BYTES: usize = HANDOFF_FIELD_MAX_BYTES;
-const MESSAGE_EVIDENCE_MAX_BYTES: usize = 1_000;
+/// Store-boundary bound for a message field (the last gate; MCP and web
+/// callers scrub and cap the body at 8 000 characters first). 32 KiB holds
+/// 8 000 characters even at UTF-8's four-bytes-per-character worst case, so a
+/// message inside the published character budget is never silently truncated
+/// here, as it was when this reused the 16 KiB handoff budget (#2241). The
+/// handoff budget stays 16 KiB.
+const MESSAGE_FIELD_MAX_BYTES: usize = 32 * 1024;
+/// Store-boundary bound for `evidence` (the last gate; MCP and web callers
+/// scrub and cap evidence at 1 000 characters first). 4 KiB holds 1 000
+/// characters at UTF-8's four-byte worst case plus margin for the MCP tool's
+/// character-cap notice, so valid evidence is never silently truncated here
+/// (#2283).
+const MESSAGE_EVIDENCE_MAX_BYTES: usize = 4 * 1024;
 
 /// Maximum pending messages one recipient project may hold. A full inbox
 /// rejects new sends, so a hostile or buggy sender cannot flood a recipient's
@@ -7245,10 +8039,12 @@ SELECT id, workspace_id, project_id, path, length(body), substr(body, 1, ?1) \
 /// measurement of what the confirmed run would do.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReclaimLedgerVersionsSummary {
-    /// Ledger `(workspace, project, path)` coordinates holding residue.
+    /// Distinct ledger `(workspace, project, path)` coordinates selected.
     pub ledger_paths: u64,
     /// `pages` rows selected for deletion.
     pub pages_deleted: u64,
+    /// Selected live ledger rows.
+    pub latest_deleted: u64,
     /// Bytes of page body those rows carried. Logical payload, not freed
     /// bytes: the file only shrinks when `compacted` ran.
     pub bytes_deleted: u64,
@@ -7383,6 +8179,7 @@ pub fn reclaim_ledger_versions(
     let mut summary = ReclaimLedgerVersionsSummary {
         ledger_paths: ledger_paths.len() as u64,
         pages_deleted: doomed.len() as u64,
+        latest_deleted: 0,
         bytes_deleted,
         dropped_latest: false,
         bytes_before,
@@ -7412,9 +8209,18 @@ pub fn reclaim_ledger_versions(
             }
             let id: Vec<u8> = row.get(0)?;
             latest.push(PageId::from_slice(&id)?);
+            let workspace: Vec<u8> = row.get(3)?;
+            let project: Vec<u8> = row.get(4)?;
+            ledger_paths.insert((
+                WorkspaceId::from_slice(&workspace)?.to_string(),
+                ProjectId::from_slice(&project)?.to_string(),
+                row.get(5)?,
+            ));
             bytes_deleted = bytes_deleted.saturating_add(row.get::<_, i64>(1)?.max(0) as u64);
         }
-        summary.pages_deleted += latest.len() as u64;
+        summary.latest_deleted = latest.len() as u64;
+        summary.ledger_paths = ledger_paths.len() as u64;
+        summary.pages_deleted += summary.latest_deleted;
         summary.bytes_deleted = bytes_deleted;
         summary.dropped_latest = !latest.is_empty();
         doomed.extend(latest);
@@ -7854,6 +8660,25 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![session_id.to_string()],
     )?;
 
+    // Opt-in retrieval history (#2038) this session recorded. Scoped to this
+    // project because the row is keyed by `(workspace, project, session)` and a
+    // session recorded its retrievals only in the project it queried; the
+    // per-hit rows cascade from the `retrieval_history` delete.
+    tx.execute(
+        "DELETE FROM retrieval_history \
+          WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+    )?;
+
+    // Map-reduce consolidation checkpoints for this session. FK cascade covers
+    // this when foreign_keys = ON; the explicit delete guarantees cleanup even
+    // on connections that did not enable foreign keys.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+          WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+        rusqlite::params![&wid[..], &pid[..], &sid[..]],
+    )?;
+
     // Tombstone before the row goes, in the same transaction: a purge that
     // committed the deletion but not the tombstone would be undone by the
     // next spool drain (#387).
@@ -8033,6 +8858,105 @@ pub fn clear_bootstrap_progress(conn: &Connection, fingerprint: &str) -> StoreRe
     conn.execute(
         "DELETE FROM bootstrap_chunk_progress WHERE fingerprint = ?1",
         params![fingerprint],
+    )?;
+    Ok(())
+}
+
+/// One recorded map-reduce consolidation stage, loaded for resume.
+/// Reuse decisions compare the content fingerprint, so the table's
+/// `created_at` bookkeeping column cannot change which stages resume.
+#[derive(Debug, Clone)]
+pub struct ConsolidationChunkRecord {
+    /// Content-derived fingerprint of the stage.
+    pub chunk_fingerprint: String,
+    /// The stage's validated output, serialized as JSON.
+    pub extraction_json: String,
+}
+
+/// Durably record one validated map-reduce stage. The scope triple is part
+/// of the primary key, so a foreign scope can neither read nor clobber it.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn record_consolidation_chunk(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+    chunk_fingerprint: &str,
+    extraction_json: &str,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO consolidation_chunk_progress \
+         (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+            chunk_fingerprint,
+            extraction_json,
+            Timestamp::now().as_microsecond(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Load every recorded stage for one session's scope, ordered by
+/// fingerprint — deterministic and independent of the wall clock.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn load_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+) -> StoreResult<Vec<ConsolidationChunkRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT chunk_fingerprint, extraction_json \
+         FROM consolidation_chunk_progress \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3 \
+         ORDER BY chunk_fingerprint",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                session_id.as_bytes(),
+            ],
+            |row| {
+                Ok(ConsolidationChunkRecord {
+                    chunk_fingerprint: row.get(0)?,
+                    extraction_json: row.get(1)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Delete every recorded stage for one session's scope. Called after a
+/// successful publication; a crash before this delete is reconciled by the
+/// anchor page's marker.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn clear_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+) -> StoreResult<()> {
+    conn.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+        ],
     )?;
     Ok(())
 }
@@ -8249,7 +9173,23 @@ pub fn purge_project(
     // Query signals this project's sessions filed under OTHER projects carry
     // their query text; the cascade below only reaches this project's rows.
     // Must run before the cascade removes the sessions it matches against.
-    delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    // A project id paired with another workspace deletes no project, so it
+    // must not take that live project's signals either.
+    let owned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
+        rusqlite::params![&pid[..], workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    if owned {
+        delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+    }
+
+    // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+          WHERE workspace_id = ?1 AND project_id = ?2",
+        rusqlite::params![workspace_id.as_bytes(), &pid[..]],
+    )?;
 
     // Cascade handles pages / sessions / observations / handoffs /
     // page_embeddings. The workspace row is intentionally left intact —
@@ -8505,6 +9445,11 @@ pub fn delete_workspace(
     // Same cross-scope query-signal cleanup as `purge_project`, before the
     // cascade removes the sessions it matches against.
     delete_query_signals_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
+    // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE workspace_id = ?1",
+        rusqlite::params![&wid[..]],
+    )?;
     let removed = tx.execute(
         "DELETE FROM workspaces WHERE id = ?1",
         rusqlite::params![&wid[..]],
@@ -8687,6 +9632,12 @@ pub fn move_project_workspace(
         "UPDATE pages SET workspace_id = ?1 WHERE project_id = ?2",
         params![&to[..], &pid[..]],
     )? as u64;
+    // `page_sources` repeats its page's coordinate (V112), so it follows the
+    // page; left behind, the old workspace's deletion would cascade it away.
+    tx.execute(
+        "UPDATE page_sources SET workspace_id = ?1 WHERE project_id = ?2",
+        params![&to[..], &pid[..]],
+    )?;
     let sessions_moved = tx.execute(
         "UPDATE sessions SET workspace_id = ?1 WHERE project_id = ?2",
         params![&to[..], &pid[..]],
@@ -8739,8 +9690,9 @@ pub fn move_project_workspace(
         params![&to[..], &pid[..], &from[..]],
     )? as u64;
     // The remaining tables that carry the workspace beside the project id.
-    // Left behind, an entity or a feedback row stops matching reads keyed on
-    // the new workspace, and a purge tombstone stops matching the moved
+    // Left behind, an entity, feedback, or retrieval-history row stops
+    // matching reads keyed on the new workspace (and would cascade on source
+    // workspace deletion), and a purge tombstone stops matching the moved
     // project's session ids, so a purged session could be recreated.
     for table in [
         "entities",
@@ -8750,6 +9702,7 @@ pub fn move_project_workspace(
         "profile_entry_ledger",
         "profile_harvest_marks",
         "query_page_signals",
+        "retrieval_history",
     ] {
         tx.execute(
             &format!(
@@ -8781,6 +9734,12 @@ pub fn move_project_workspace(
         )));
     }
 
+    // The restamp above moved the pages but left their resolved cross-project
+    // link edges pointing at the old workspace. Project-only edges resolve
+    // against the source page's own workspace, so re-resolve them now to match
+    // a clean reindex (#2264).
+    reresolve_project_only_links_after_move_in_tx(&tx, from_workspace, to_workspace)?;
+
     tx.commit()?;
     Ok(MoveSummary {
         pages_moved,
@@ -8805,7 +9764,10 @@ pub fn move_project_workspace(
 /// change, so embeddings, evidence, access rows and graph edges follow their
 /// versions automatically. Same-path page collisions are represented by a
 /// new target version supplied by the wiki layer; both prior histories remain
-/// superseded and queryable.
+/// superseded and queryable. The source's repository identity and its derived
+/// name keys move to a target that carries no identity, so identity-based
+/// resolution reaches the merged project; a target that already has one keeps
+/// it.
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -9012,8 +9974,10 @@ pub fn merge_project(
         "auto_improve_scheduler_claims",
         "session_consolidation_jobs",
         "page_feedback",
+        "page_sources",
         "purged_sessions",
         "query_page_signals",
+        "retrieval_history",
     ] {
         tx.execute(
             &format!("UPDATE {table} SET project_id = ?1 WHERE project_id = ?2"),
@@ -9181,7 +10145,29 @@ pub fn merge_project(
                 params![dst, page.path.as_str()],
                 |row| row.get(0),
             )?;
-            let merged_id = upsert_page_in_tx(&tx, merged, now)?;
+            // The merged body carries the source head's text after the
+            // target's, so it must not inherit the target head's trust class
+            // alone: it takes the less trusted of the two heads (#2164).
+            let mut merged = merged.clone();
+            if has_trust_class_column(&tx, "pages") {
+                let rank: Option<i64> = tx.query_row(
+                    "SELECT MIN(CASE trust_class \
+                         WHEN 'tool_result' THEN 0 \
+                         WHEN 'model_generated' THEN 1 \
+                         ELSE 2 \
+                     END) \
+                     FROM pages WHERE id IN (?1, ?2)",
+                    params![
+                        page.source_page_id.as_bytes(),
+                        page.target_page_id.as_ref().map(PageId::as_bytes),
+                    ],
+                    |row| row.get(0),
+                )?;
+                let heads = rank.map(trust_class_from_rank);
+                merged.trust_class =
+                    TrustClass::least_trusted_of(heads.into_iter().chain(merged.trust_class));
+            }
+            let merged_id = upsert_page_in_tx(&tx, &merged, now, false)?;
             tx.execute(
                 "UPDATE pages SET created_at = ?2 WHERE id = ?1",
                 params![merged_id.as_bytes(), created_at],
@@ -9214,6 +10200,20 @@ pub fn merge_project(
         &serde_json::json!({"source_project_id": source_project.to_string()}).to_string(),
     )?;
 
+    // The repository identity routes a checkout's captures and managed runs
+    // to its project, and it lives on the row deleted below. Dropped with the
+    // source, nothing resolves that checkout to the merged project and its
+    // next capture can open a new one beside it (#2156). Read it now and hand
+    // it over once the unique identity index is free.
+    let source_identity: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT identity, identity_source, canonical_name, legacy_name \
+             FROM projects WHERE id = ?1 AND workspace_id = ?2",
+            params![src, ws],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+
     let deleted = tx.execute(
         "DELETE FROM projects WHERE id = ?1 AND workspace_id = ?2",
         params![src, ws],
@@ -9222,6 +10222,25 @@ pub fn merge_project(
         return Err(StoreError::NotFound(
             "source project disappeared during merge".into(),
         ));
+    }
+    // An identity already on the target is never overwritten, the rule
+    // `adopt_project_identity` follows: one project routes one repository.
+    if let Some((identity, identity_source, canonical_name, legacy_name)) = source_identity
+        && !identity.is_empty()
+    {
+        tx.execute(
+            "UPDATE projects SET identity = ?1, identity_source = ?2, \
+             canonical_name = ?3, legacy_name = ?4 \
+             WHERE id = ?5 AND workspace_id = ?6 AND identity = ''",
+            params![
+                identity,
+                identity_source,
+                canonical_name,
+                legacy_name,
+                dst,
+                ws,
+            ],
+        )?;
     }
     if commit {
         tx.commit()?;
@@ -9335,7 +10354,9 @@ pub struct MoveSessionSummary {
 /// `handoffs` it produced, its consolidation jobs, auto-improve runs,
 /// scheduler claim, profile prompt candidates, and ingest keys) into
 /// `(target_workspace, target_project)` in ONE transaction, plus its
-/// `sessions/<session_id>.md` page per `pages`.
+/// `sessions/<session_id>.md` page per `pages` (along with its
+/// `page_feedback`, `query_page_signals`, and `entity_page_links` when moving
+/// pages).
 ///
 /// Dependent rows are matched by session id alone, so a hybrid session whose
 /// events were scattered over other scopes (mid-session routing before the
@@ -9496,6 +10517,7 @@ pub fn move_session(
     summary.consolidation_jobs = restamp("session_consolidation_jobs", "session_id")?;
     summary.auto_improve_runs = restamp("auto_improve_runs", "session_id")?;
     summary.auto_improve_claims = restamp("auto_improve_scheduler_claims", "session_id")?;
+    restamp("retrieval_history", "session_id")?;
 
     // Profile evidence harvested from this session's prompts, keyed by
     // `session:<id>`. Re-stamped so later convergence attributes the
@@ -9566,6 +10588,23 @@ pub fn move_session(
                 if taken.is_some() || candidate_latest > 1 {
                     return Err(StoreError::PagePathTaken { path: page_path });
                 }
+                // The moved versions' `page_sources` rows repeat the page
+                // coordinate (V112); re-stamp them first, while the pages
+                // can still be found under the scope they are leaving.
+                tx.execute(
+                    &format!(
+                        "UPDATE page_sources SET workspace_id = ?4, project_id = ?5 \
+                         WHERE page_id IN ( \
+                             SELECT id FROM pages WHERE {page_scope_sql} AND path = ?3)"
+                    ),
+                    params![
+                        page_scope_params.0,
+                        page_scope_params.1,
+                        page_path.as_str(),
+                        &to_ws[..],
+                        &to_proj[..],
+                    ],
+                )?;
                 summary.page_versions_moved = tx.execute(
                     &format!(
                         "UPDATE pages SET workspace_id = ?4, project_id = ?5 \
@@ -9631,6 +10670,9 @@ pub fn move_session(
         }
         summary.page_path = Some(page_path.clone());
     }
+    if matches!(pages, PagesMode::Move) {
+        migrate_moved_page_metadata(&tx, &page_path, &to_ws[..], &to_proj[..])?;
+    }
     summary.page_versions_in_target = tx.query_row(
         "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
         params![&to_ws[..], &to_proj[..], page_path.as_str()],
@@ -9653,6 +10695,110 @@ pub fn move_session(
         tx.rollback()?;
     }
     Ok(summary)
+}
+
+struct MismatchedEntityLink {
+    entity_id: Vec<u8>,
+    name: String,
+    created_at: i64,
+    valid_from: Option<i64>,
+    superseded_at: Option<i64>,
+}
+
+/// Re-stamp `page_feedback`, `query_page_signals`, and `entity_page_links`
+/// for all `sessions/<id>.md` versions now residing in `(to_ws, to_proj)`.
+fn migrate_moved_page_metadata(
+    tx: &rusqlite::Transaction<'_>,
+    page_path: &str,
+    to_ws: &[u8],
+    to_proj: &[u8],
+) -> StoreResult<()> {
+    let target_page_ids: Vec<Vec<u8>> = tx
+        .prepare(
+            "SELECT id FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
+        )?
+        .query_map(params![to_ws, to_proj, page_path], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for page_id in target_page_ids {
+        tx.execute(
+            "UPDATE page_feedback SET workspace_id = ?1, project_id = ?2 \
+             WHERE page_id = ?3 AND NOT (workspace_id = ?1 AND project_id = ?2)",
+            params![to_ws, to_proj, &page_id[..]],
+        )?;
+        tx.execute(
+            "UPDATE OR IGNORE query_page_signals SET workspace_id = ?1, project_id = ?2 \
+             WHERE page_id = ?3 AND NOT (workspace_id = ?1 AND project_id = ?2)",
+            params![to_ws, to_proj, &page_id[..]],
+        )?;
+        tx.execute(
+            "DELETE FROM query_page_signals \
+             WHERE page_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
+            params![&page_id[..], to_ws, to_proj],
+        )?;
+        let old_links: Vec<MismatchedEntityLink> = tx
+            .prepare(
+                "SELECT e.id, e.name, e.created_at, l.valid_from, l.superseded_at \
+                 FROM entity_page_links l \
+                 JOIN entities e ON e.id = l.entity_id \
+                 WHERE l.page_id = ?1 \
+                   AND NOT (e.workspace_id = ?2 AND e.project_id = ?3)",
+            )?
+            .query_map(params![&page_id[..], to_ws, to_proj], |row| {
+                Ok(MismatchedEntityLink {
+                    entity_id: row.get(0)?,
+                    name: row.get(1)?,
+                    created_at: row.get(2)?,
+                    valid_from: row.get(3)?,
+                    superseded_at: row.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        for link in old_links {
+            let new_entity_id = EntityId::new();
+            let name = link.name.as_str();
+            let target_entity_id: Vec<u8> = tx.query_row(
+                "INSERT INTO entities (id, workspace_id, project_id, name, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (workspace_id, project_id, name) \
+                 DO UPDATE SET name = excluded.name \
+                 RETURNING id",
+                params![
+                    new_entity_id.as_bytes(),
+                    to_ws,
+                    to_proj,
+                    name,
+                    link.created_at
+                ],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO entity_page_links \
+                     (entity_id, page_id, valid_from, superseded_at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT (entity_id, page_id) DO NOTHING",
+                params![
+                    target_entity_id,
+                    &page_id[..],
+                    link.valid_from,
+                    link.superseded_at
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM entity_page_links WHERE entity_id = ?1 AND page_id = ?2",
+                params![&link.entity_id[..], &page_id[..]],
+            )?;
+            tx.execute(
+                "DELETE FROM entities \
+                 WHERE id = ?1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM entity_page_links l WHERE l.entity_id = entities.id \
+                   )",
+                params![&link.entity_id[..]],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove embedding rows in a workspace/project scope whose `(provider, model, dim)`
@@ -9952,6 +11098,7 @@ pub(crate) mod tests {
                 agent_kind: kind,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             };
             begin_session(&mut conn, &session).unwrap_or_else(|e| {
                 panic!(
@@ -10173,6 +11320,128 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn token_retention_preserves_scope_boundary_tools_and_totals() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other-ws").unwrap();
+        let other_ws_proj = get_or_create_project(&mut conn, &other_ws, "default", None).unwrap();
+        let closed = SessionId::new();
+        let open = SessionId::new();
+        let foreign = SessionId::new();
+        let foreign_ws = SessionId::new();
+        for (sid, workspace, project, ended) in [
+            (closed, ws, proj, true),
+            (open, ws, proj, false),
+            (foreign, ws, other, true),
+            (foreign_ws, other_ws, other_ws_proj, true),
+        ] {
+            begin_session(&mut conn, &hook_session(sid, workspace, project, None)).unwrap();
+            if ended {
+                conn.execute(
+                    "UPDATE sessions SET ended_at=1 WHERE id=?1",
+                    params![sid.as_bytes()],
+                )
+                .unwrap();
+            }
+            for (id, at) in [("old", 99_i64), ("boundary", 100)] {
+                conn.execute("INSERT INTO token_calls(session_id,call_id,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,observed_at) VALUES(?1,?2,10,2,0,0,?3)", params![sid.as_bytes(),id,at]).unwrap();
+                conn.execute("INSERT INTO token_call_tools(session_id,call_id,tool_id,tool_name,relation) VALUES(?1,?2,'t','test','requested')", params![sid.as_bytes(),id]).unwrap();
+            }
+        }
+        conn.execute("INSERT INTO session_usage(session_id,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,updated_at) VALUES(?1,25,4,0,0,1)", params![closed.as_bytes()]).unwrap();
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 100, 1).unwrap(),
+            1
+        );
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 100, 1).unwrap(),
+            0
+        );
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT COUNT(*) FROM token_calls"), 8);
+        assert_eq!(count("SELECT COUNT(*) FROM token_call_tools"), 7);
+        assert_eq!(count("SELECT input_tokens FROM session_usage"), 25);
+        for sid in [open, foreign, foreign_ws] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM token_call_tools WHERE session_id=?1 AND call_id='old'",
+                    params![sid.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+        }
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM token_call_tools WHERE session_id=?1 AND call_id='boundary'",
+                params![closed.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn token_tool_prune_then_resume_preserves_call_identity_and_totals() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, ws, proj, None)).unwrap();
+        let call = |id: &str, input| ai_memory_core::TokenCall {
+            context: None,
+            call_id: id.into(),
+            input_tokens: input,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: None,
+        };
+        let old = call("old", 20);
+        upsert_token_calls(&mut conn, sid, std::slice::from_ref(&old)).unwrap();
+        conn.execute(
+            "UPDATE token_calls SET observed_at=1 WHERE session_id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO token_call_tools(session_id,call_id,tool_id,tool_name,relation) VALUES(?1,'old','t','test','requested')", params![sid.as_bytes()]).unwrap();
+        conn.execute(
+            "UPDATE sessions SET ended_at=1 WHERE id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        assert_eq!(
+            prune_token_call_tools(&mut conn, ws, proj, 2, 1).unwrap(),
+            1
+        );
+        let n: i64 = conn
+            .query_row(
+                "SELECT input_tokens FROM session_usage WHERE session_id=?1",
+                params![sid.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 20);
+        let old_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM token_calls WHERE session_id=?1 AND call_id='old'",
+                params![sid.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            old_count, 1,
+            "prune must preserve the original call before replay"
+        );
+        conn.execute(
+            "UPDATE sessions SET ended_at=NULL WHERE id=?1",
+            params![sid.as_bytes()],
+        )
+        .unwrap();
+        upsert_token_calls(&mut conn, sid, &[old, call("new", 10)]).unwrap();
+        let result: (i64, i64) = conn.query_row("SELECT input_tokens,(SELECT COUNT(*) FROM token_calls WHERE session_id=?1) FROM session_usage WHERE session_id=?1", params![sid.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(result, (30, 2));
+    }
+
+    #[test]
     fn token_calls_are_atomic_idempotent_and_follow_session_deletion() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         let sid = SessionId::new();
@@ -10251,6 +11520,7 @@ pub(crate) mod tests {
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: owner.map(str::to_owned),
+            origin: None,
         }
     }
 
@@ -10267,6 +11537,7 @@ pub(crate) mod tests {
             body: "observation".into(),
             importance: 5,
             file_path: None,
+            trust_class: None,
         }
     }
 
@@ -10559,6 +11830,7 @@ pub(crate) mod tests {
 
             occurred_at: None,
             file_path: None,
+            trust_class: None,
         };
         insert_observation(&mut conn, &stray).unwrap();
 
@@ -10667,6 +11939,7 @@ pub(crate) mod tests {
 
             occurred_at: None,
             file_path: None,
+            trust_class: None,
         };
         insert_observation(&mut conn, &stray_observation).unwrap();
 
@@ -11004,6 +12277,7 @@ pub(crate) mod tests {
 
             occurred_at: None,
             file_path: None,
+            trust_class: None,
         };
         insert_observation(&mut conn, &collateral_obs).unwrap();
 
@@ -12773,6 +14047,7 @@ pub(crate) mod tests {
 
             occurred_at: None,
             file_path: None,
+            trust_class: None,
         };
         insert_observation(&mut conn, &stray_observation).unwrap();
 
@@ -13093,6 +14368,7 @@ pub(crate) mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -13613,6 +14889,52 @@ pub(crate) mod tests {
             large < small * 3,
             "doubling the rows must not triple the work: {small} steps for 100, {large} for 200"
         );
+    }
+
+    #[test]
+    fn cjk_and_entity_backfill_watermarks_skip_already_scanned_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut conn = unindexed_cjk_fixture(200);
+        conn.execute_batch(
+            "CREATE TABLE backfill_watermarks (
+                name TEXT PRIMARY KEY,
+                max_rowid INTEGER NOT NULL
+            ) WITHOUT ROWID;",
+        )
+        .unwrap();
+
+        let first = backfill_cjk_indexes_in_batches(&mut conn, 50).unwrap();
+        assert_eq!((first.pages, first.observations), (200, 200));
+
+        let visits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&visits);
+        conn.progress_handler(
+            1,
+            Some(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        )
+        .unwrap();
+
+        let second = backfill_cjk_indexes_in_batches(&mut conn, 50).unwrap();
+        assert_eq!(second, CjkBackfillSummary::default());
+        let idle_steps = visits.load(Ordering::Relaxed);
+        assert!(
+            idle_steps < 1000,
+            "second CJK backfill with watermark must be O(1), took {idle_steps} VM steps"
+        );
+
+        // Inserting a new row above the watermark must still be indexed.
+        conn.progress_handler(1, None::<fn() -> bool>).unwrap();
+        conn.execute(
+            "INSERT INTO observations (rowid, title, body) VALUES (201, 'new', '支付新词')",
+            [],
+        )
+        .unwrap();
+        let third = backfill_cjk_indexes_in_batches(&mut conn, 50).unwrap();
+        assert_eq!((third.pages, third.observations), (0, 1));
     }
 
     /// A checkpoint a reader holds back must not fail the operation it follows:
@@ -14245,6 +15567,7 @@ pub(crate) mod tests {
         p.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-a".into(),
+            observations: Default::default(),
         }];
         let id = upsert_page(&mut conn, &p).unwrap();
         assert_eq!(evidence_count(&conn, &id), 1);
@@ -14252,6 +15575,7 @@ pub(crate) mod tests {
         p.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-b".into(),
+            observations: Default::default(),
         }];
         let id2 = upsert_page(&mut conn, &p).unwrap();
         assert_eq!(id2, id, "unchanged content must not create a new version");
@@ -14279,6 +15603,7 @@ pub(crate) mod tests {
         p2.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-a".into(),
+            observations: Default::default(),
         }];
         let id2 = upsert_page(&mut conn, &p2).unwrap();
         assert_ne!(id2, id1, "changed body supersedes to a new version");
@@ -14299,6 +15624,7 @@ pub(crate) mod tests {
         p.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-a".into(),
+            observations: Default::default(),
         }];
         let id = upsert_page(&mut conn, &p).unwrap();
         assert_eq!(evidence_count(&conn, &id), 1);
@@ -14786,6 +16112,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: Some("/repo".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -14886,6 +16213,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: Some("/repo".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -14923,6 +16251,7 @@ pub(crate) mod tests {
                 body: "README.md".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -14968,6 +16297,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: Some("/repo".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -14985,6 +16315,7 @@ pub(crate) mod tests {
                 body: String::new(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -15016,6 +16347,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: Some("/repo".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15033,6 +16365,7 @@ pub(crate) mod tests {
                 body: "do the thing".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -15078,6 +16411,7 @@ pub(crate) mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 },
             )
             .unwrap();
@@ -15095,6 +16429,7 @@ pub(crate) mod tests {
                     body: "b".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -15128,6 +16463,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: Some("/repo".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15334,6 +16670,7 @@ pub(crate) mod tests {
                     agent_kind,
                     cwd: Some(std::path::PathBuf::from(r"C:\GIT\ai-memory")),
                     actor_user: None,
+                    origin: None,
                 },
             )
             .unwrap();
@@ -15365,6 +16702,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15409,6 +16747,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15440,6 +16779,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15470,6 +16810,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15504,6 +16845,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15535,6 +16877,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15553,6 +16896,7 @@ pub(crate) mod tests {
                 body: "observation".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -15581,6 +16925,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -15599,6 +16944,7 @@ pub(crate) mod tests {
                 body: "observation".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -16365,6 +17711,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -16382,6 +17729,7 @@ pub(crate) mod tests {
                 body: "b".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
         )
         .unwrap();
@@ -16414,6 +17762,7 @@ pub(crate) mod tests {
                 lease_owner: "test".into(),
             },
             None,
+            false,
             false,
         )
         .unwrap();
@@ -16644,6 +17993,126 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(src_pages, 1, "rollback must preserve source pages");
+    }
+
+    /// A true move re-resolves project-only cross-project edges so the live
+    /// graph matches a clean reindex of the same Markdown (#2264). A
+    /// `[[infra:notes/target]]` edge resolves against the source page's own
+    /// workspace, so after the move it must point at the destination
+    /// workspace's `infra`, become unresolved where that project is absent,
+    /// and leave explicit (`[[default/infra:…]]`) and bare (`[[notes/local]]`)
+    /// edges untouched.
+    #[test]
+    fn move_project_workspace_rebinds_project_only_cross_project_links() {
+        let (_tmp, mut conn, default_ws, scratch) = fresh_db(); // default/scratch
+        let infra_default = get_or_create_project(&mut conn, &default_ws, "infra", None).unwrap();
+        let other_default = get_or_create_project(&mut conn, &default_ws, "other", None).unwrap();
+        let moved_ws = get_or_create_workspace(&mut conn, "moved").unwrap();
+        let infra_moved = get_or_create_project(&mut conn, &moved_ws, "infra", None).unwrap();
+        // Deliberately no `moved/other`, so that edge goes unresolved on move.
+
+        // Distinct targets, one per infra project, plus a bare local target and
+        // an `other` target that only exists in the source workspace.
+        let target_default_id = upsert_page(
+            &mut conn,
+            &page(default_ws, infra_default, "notes/target.md", "d"),
+        )
+        .unwrap();
+        let target_moved_id = upsert_page(
+            &mut conn,
+            &page(moved_ws, infra_moved, "notes/target.md", "m"),
+        )
+        .unwrap();
+        let local_id =
+            upsert_page(&mut conn, &page(default_ws, scratch, "notes/local.md", "l")).unwrap();
+        let other_id = upsert_page(
+            &mut conn,
+            &page(default_ws, other_default, "notes/x.md", "x"),
+        )
+        .unwrap();
+
+        let tgt = |p: &str| PagePath::new(p).unwrap();
+        let mut source = page(default_ws, scratch, "notes/source.md", "source");
+        source.links = vec![
+            // Implicit cross-project: workspace omitted, resolves to the
+            // source's own workspace.
+            LinkTarget {
+                workspace: None,
+                project: Some("infra".into()),
+                path: tgt("notes/target.md"),
+                relation: None,
+            },
+            // Explicit workspace-qualified control: must stay on default/infra.
+            LinkTarget {
+                workspace: Some("default".into()),
+                project: Some("infra".into()),
+                path: tgt("notes/target.md"),
+                relation: None,
+            },
+            // Bare same-project control: follows the moved page by id.
+            LinkTarget {
+                workspace: None,
+                project: None,
+                path: tgt("notes/local.md"),
+                relation: None,
+            },
+            // Implicit cross-project with no destination in the new workspace.
+            LinkTarget {
+                workspace: None,
+                project: Some("other".into()),
+                path: tgt("notes/x.md"),
+                relation: None,
+            },
+        ];
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+
+        let edge = |conn: &Connection, from: &PageId, pred: &str| -> Option<PageId> {
+            conn.query_row(
+                &format!("SELECT to_page_id FROM links WHERE from_page_id = ?1 AND {pred}"),
+                params![from.as_bytes()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        let implicit =
+            "to_workspace IS NULL AND to_project = 'infra' AND to_path = 'notes/target.md'";
+        let explicit =
+            "to_workspace = 'default' AND to_project = 'infra' AND to_path = 'notes/target.md'";
+        let bare = "to_project IS NULL AND to_path = 'notes/local.md'";
+        let dangling = "to_workspace IS NULL AND to_project = 'other' AND to_path = 'notes/x.md'";
+
+        // Before the move everything resolves in the default workspace.
+        assert_eq!(edge(&conn, &source_id, implicit), Some(target_default_id));
+        assert_eq!(edge(&conn, &source_id, explicit), Some(target_default_id));
+        assert_eq!(edge(&conn, &source_id, bare), Some(local_id));
+        assert_eq!(edge(&conn, &source_id, dangling), Some(other_id));
+
+        move_project_workspace(&mut conn, &scratch, &default_ws, &moved_ws).unwrap();
+
+        // The implicit edge rebinds to the destination workspace's infra; the
+        // `other` edge, absent in `moved`, goes unresolved; explicit and bare
+        // edges are unchanged. This matches a clean reindex of the same files.
+        assert_eq!(
+            edge(&conn, &source_id, implicit),
+            Some(target_moved_id),
+            "project-only edge must rebind to the destination workspace"
+        );
+        assert_eq!(
+            edge(&conn, &source_id, dangling),
+            None,
+            "project-only edge absent in the destination must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, &source_id, explicit),
+            Some(target_default_id),
+            "explicit workspace-qualified edge must not move"
+        );
+        assert_eq!(
+            edge(&conn, &source_id, bare),
+            Some(local_id),
+            "bare same-project edge follows its page by id"
+        );
     }
 
     #[test]
@@ -17013,6 +18482,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -17031,6 +18501,7 @@ pub(crate) mod tests {
                     body: "zebra token body".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -17584,6 +19055,7 @@ pub(crate) mod tests {
                     body: "zebra token body".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -18200,6 +19672,7 @@ pub(crate) mod tests {
                     body: "body".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -18282,6 +19755,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -18350,6 +19824,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -18563,6 +20038,7 @@ pub(crate) mod tests {
                     body: "body".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -18656,6 +20132,7 @@ pub(crate) mod tests {
                     body: "existing observation survives table rebuild".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -19152,6 +20629,7 @@ pub(crate) mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 },
             )
             .is_err(),
@@ -19169,6 +20647,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             },
         )
         .unwrap();
@@ -19187,6 +20666,7 @@ pub(crate) mod tests {
             body: "b".into(),
             importance: 5,
             file_path: None,
+            trust_class: None,
         };
         assert!(
             insert_observation(&mut conn, &mismatched_obs).is_err(),
@@ -19389,6 +20869,73 @@ pub(crate) mod tests {
         assert_eq!(name_and_identity(&conn, &remote).1, "github.com/acme/api");
     }
 
+    /// The split renaming cannot repair: both halves hold sessions, so the
+    /// operator merges the remote-named project into the folder-named one,
+    /// the direction `ai-memory run` prints. The repository identity sits on
+    /// the row the merge deletes. It has to end up on the survivor, or the
+    /// next capture from that checkout opens a third project.
+    #[test]
+    fn merge_project_hands_the_repository_identity_to_the_surviving_project() {
+        let coordinates = |conn: &Connection, id: &ProjectId| -> [String; 4] {
+            conn.query_row(
+                "SELECT identity, identity_source, canonical_name, legacy_name \
+                 FROM projects WHERE id = ?1",
+                [id.as_bytes()],
+                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+            )
+            .unwrap()
+        };
+
+        let (_tmp, mut conn, ws, _) = fresh_db();
+        let (folder, remote) = split_projects(&mut conn, &ws);
+        let session = SessionId::new();
+        begin_session(&mut conn, &hook_session(session, ws, remote, None)).unwrap();
+        end_session(&mut conn, &session, None).unwrap();
+        let carried = coordinates(&conn, &remote);
+        assert_eq!(carried[0], "github.com/acme/api");
+        assert!(coordinates(&conn, &folder).iter().all(String::is_empty));
+
+        // A dry run leaves the identity where it was.
+        merge_project(&mut conn, ws, remote, folder, &[], false).unwrap();
+        assert_eq!(coordinates(&conn, &remote), carried);
+        assert!(coordinates(&conn, &folder).iter().all(String::is_empty));
+
+        merge_project(&mut conn, ws, remote, folder, &[], true).unwrap();
+        assert_eq!(coordinates(&conn, &folder), carried);
+        assert_eq!(name_and_identity(&conn, &folder).0, "api");
+        let (resolved, _) = resolve_project_by_identity(
+            &mut conn,
+            &ws,
+            &acme_api_identity(),
+            ai_memory_core::repository_identity::IdentityStyle::Path,
+            false,
+            "acme-api",
+            None,
+            None,
+            None,
+            crate::AccessMode::Open,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved, folder,
+            "identity-based resolution must reach the merged project"
+        );
+
+        // A target that already belongs to another repository keeps its own
+        // identity: one project routes one repository.
+        let (_tmp, mut conn, ws, _) = fresh_db();
+        let (folder, remote) = split_projects(&mut conn, &ws);
+        conn.execute(
+            "UPDATE projects SET identity = 'github.com/acme/other', \
+             identity_source = 'git_remote' WHERE id = ?1",
+            [folder.as_bytes()],
+        )
+        .unwrap();
+        merge_project(&mut conn, ws, remote, folder, &[], true).unwrap();
+        let (_, kept) = name_and_identity(&conn, &folder);
+        assert_eq!(kept, "github.com/acme/other");
+    }
+
     #[test]
     fn rename_project_after_purge_returns_not_found() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
@@ -19535,6 +21082,7 @@ pub(crate) mod tests {
                 lease_owner: "test".to_string(),
             },
             None,
+            false,
             false,
         )
         .expect("opening a managed run should succeed")
@@ -21822,6 +23370,195 @@ pub(crate) mod tests {
             !crate::auto_improve::claim_scheduler_session(&mut conn, ws, proj, session.id, ended)
                 .unwrap(),
             "the re-parked session must stay out of the scheduler queue"
+        );
+    }
+
+    /// The map-reduce checkpoint key is the full typed scope. Even an
+    /// identical fingerprint under another workspace, project or session
+    /// must be invisible to both load and clear.
+    #[test]
+    fn consolidation_chunk_progress_is_scoped_per_workspace_project_session() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let ws = get_or_create_workspace(&mut conn, "ws-own").unwrap();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let proj = get_or_create_project(&mut conn, &ws, "proj-own", None).unwrap();
+        let proj_other = get_or_create_project(&mut conn, &ws, "proj-other", None).unwrap();
+        let proj_ws_other =
+            get_or_create_project(&mut conn, &ws_other, "proj-ws-other", None).unwrap();
+        let make_session = |conn: &mut Connection, w: WorkspaceId, p: ProjectId| {
+            let sid = ai_memory_core::SessionId::new();
+            begin_session(
+                conn,
+                &NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: w,
+                    project_id: p,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                },
+            )
+            .unwrap();
+            sid
+        };
+        let session = make_session(&mut conn, ws, proj);
+        let foreign = [
+            (
+                ws_other,
+                proj_ws_other,
+                make_session(&mut conn, ws_other, proj_ws_other),
+            ),
+            (ws, proj_other, make_session(&mut conn, ws, proj_other)),
+            (ws, proj, make_session(&mut conn, ws, proj)),
+        ];
+        for (other_ws, other_proj, other_session) in &foreign {
+            record_consolidation_chunk(
+                &conn,
+                other_ws,
+                other_proj,
+                other_session,
+                "same-fingerprint",
+                "foreign stage",
+            )
+            .unwrap();
+        }
+        record_consolidation_chunk(&conn, &ws, &proj, &session, "same-fingerprint", "own stage")
+            .unwrap();
+        let loaded = load_consolidation_chunks(&conn, &ws, &proj, &session).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].extraction_json, "own stage");
+        clear_consolidation_chunks(&conn, &ws, &proj, &session).unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws, &proj, &session)
+                .unwrap()
+                .is_empty()
+        );
+        for (other_ws, other_proj, other_session) in &foreign {
+            let rows =
+                load_consolidation_chunks(&conn, other_ws, other_proj, other_session).unwrap();
+            assert_eq!(rows.len(), 1, "a foreign scope must keep its own row");
+            assert_eq!(rows[0].extraction_json, "foreign stage");
+        }
+    }
+
+    #[test]
+    fn purge_clears_consolidation_chunk_progress_for_session_project_and_workspace() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let ws1 = get_or_create_workspace(&mut conn, "ws-1").unwrap();
+        let ws2 = get_or_create_workspace(&mut conn, "ws-2").unwrap();
+        let proj1a = get_or_create_project(&mut conn, &ws1, "proj-1a", None).unwrap();
+        let proj1b = get_or_create_project(&mut conn, &ws1, "proj-1b", None).unwrap();
+        let proj2 = get_or_create_project(&mut conn, &ws2, "proj-2", None).unwrap();
+
+        let make_session = |conn: &mut Connection, w: WorkspaceId, p: ProjectId| {
+            let sid = ai_memory_core::SessionId::new();
+            begin_session(
+                conn,
+                &NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: w,
+                    project_id: p,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                },
+            )
+            .unwrap();
+            record_consolidation_chunk(conn, &w, &p, &sid, "fp-1", "{\"extractions\":[]}").unwrap();
+            sid
+        };
+
+        let s1 = make_session(&mut conn, ws1, proj1a);
+        let s2 = make_session(&mut conn, ws1, proj1a);
+        let s3 = make_session(&mut conn, ws1, proj1b);
+        let s4 = make_session(&mut conn, ws2, proj2);
+
+        // 1. Session purge removes only s1's chunk progress.
+        purge_session(
+            &mut conn,
+            ws1,
+            proj1a,
+            s1,
+            None,
+            Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s2)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Project purge removes s2's chunk progress, leaving sibling project and workspace intact.
+        purge_project(
+            &mut conn,
+            &ws1,
+            &proj1a,
+            "ws-1/proj-1a",
+            None,
+            true,
+            Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1a, &s2)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. Workspace delete removes s3's chunk progress, leaving ws2 intact.
+        delete_workspace(&mut conn, &ws1, true, Compaction::Skip, PurgeMode::Commit).unwrap();
+        assert!(
+            load_consolidation_chunks(&conn, &ws1, &proj1b, &s3)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_consolidation_chunks(&conn, &ws2, &proj2, &s4)
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

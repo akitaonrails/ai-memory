@@ -3,6 +3,7 @@
 use ai_memory_core::{
     AgentKind, FilePathOutcome, OBSERVATION_BODY_MAX_BYTES, ObservationKind, Sanitizer,
     TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, truncate_utf8_bytes,
+    truncate_utf8_bytes_head_tail,
 };
 use serde::{Deserialize, Serialize};
 
@@ -31,14 +32,16 @@ pub const TOOL_EXCERPT_MAX_BYTES: usize = 2_000;
 pub const BACKFILL_EXTENSION: &str = "ai-memory-backfill";
 
 /// Durable body ceiling the ingest funnel applies to an event's excerpt
-/// **after** the sanitizer has scrubbed the full text.
+/// **after** the sanitizer has scrubbed it.
 ///
 /// The cap used to run inside excerpt extraction, before the sanitizer ever
 /// saw the text, so a secret straddling the cutoff was cut in half and the
 /// surviving prefix too short to match a pattern — stored unredacted (#1114),
 /// the body-side twin of the #980 title-hint leak. Extraction now returns the
-/// uncapped text and the router applies this cap to the scrubbed output,
-/// mirroring `ai_memory_core::sanitize::Sanitized::new`.
+/// uncapped text and the router scrubs first (using a bounded `cap + 64 KiB`
+/// overlap window when `[sanitize].extra_patterns` is empty, and the full
+/// excerpt when operator extra patterns are configured) before applying this
+/// cap to the redacted output, mirroring `ai_memory_core::sanitize::Sanitized::new`.
 #[must_use]
 pub fn durable_body_cap(event: HookEvent) -> usize {
     match event {
@@ -104,6 +107,12 @@ pub struct HookQuery {
     /// Invocation-scoped `ai-memory run` lease. Absent for every direct
     /// harness launch, preserving legacy capture and handoff behavior.
     pub managed_run: Option<String>,
+    /// How a launcher started this session, forwarded from
+    /// `AI_MEMORY_SESSION_ORIGIN` (#2180). Only a recognised token
+    /// (`automation`) is honored; anything else is ignored. Absent for an
+    /// ordinary interactive session. Stamped on the session row so the profile
+    /// harvester can be told to skip automation sessions' prompts.
+    pub session_origin: Option<String>,
     /// Invocation-scoped opt-out of the automatic handoff, forwarded by the
     /// host hook from `AI_MEMORY_AUTO_HANDOFF` (#1951). An explicit falsy
     /// value keeps this session's end or turn checkpoint from leaving a
@@ -215,6 +224,10 @@ pub struct HookEnvelope {
     /// the project opted in via `[workstream] attach_direct_launches` and no
     /// wrapper `managed_run` id is present. `None` for every legacy session.
     pub attach: Option<AttachParams>,
+    /// Validated session origin forwarded by the launcher, or `None` for an
+    /// ordinary interactive session (#2180). Stamped on the session row so the
+    /// profile harvester can skip automation sessions' prompts.
+    pub session_origin: Option<ai_memory_core::SessionOrigin>,
     /// Whether this execution opted out of the automatic handoff (the
     /// `auto_handoff=0` query flag, from `AI_MEMORY_AUTO_HANDOFF`, #1951).
     pub auto_handoff_off: bool,
@@ -281,6 +294,7 @@ impl std::fmt::Debug for HookEnvelope {
             )
             .field("managed_run", &self.managed_run)
             .field("attach", &self.attach)
+            .field("session_origin", &self.session_origin)
             .field("auto_handoff_off", &self.auto_handoff_off)
             .field(
                 "capture_assistant_requested",
@@ -319,19 +333,93 @@ impl std::fmt::Debug for HookEnvelope {
 /// on subagent events. `agent_type` alone is not a subagent marker: Claude
 /// Code also sets it on top-level sessions launched with `--agent`. The set
 /// is a union so one check covers every harness that signals subagent-ness;
-/// a harness that does not signal it simply never matches.
+/// a harness that does not signal it simply never matches. Cline is the
+/// exception ([`body_is_subagent`]).
 const SUBAGENT_MARKER_KEYS: &[&str] = &["subagentType", "agent_id"];
 
-/// True when the raw hook payload carries a non-empty subagent marker — i.e.
-/// the event originates from a spawned subagent session. The ingest router
-/// consults this to optionally drop subagent captures (the
+/// True when `agent`'s raw hook payload carries a non-empty subagent marker —
+/// i.e. the event originates from a spawned subagent session. The ingest
+/// router consults this to optionally drop subagent captures (the
 /// `drop_subagent_captures` setting). Only top-level string keys are inspected.
-pub(crate) fn body_is_subagent(raw: &serde_json::Value) -> bool {
-    SUBAGENT_MARKER_KEYS.iter().any(|key| {
-        raw.get(*key)
+///
+/// Cline stamps every event with the `agent_id` of the agent that fired it,
+/// the root agent's included, beside a `parent_agent_id` that is null for the
+/// root (<https://github.com/cline/cline/blob/071e1b25b48f9ef5dff7fc32085e6a16f02bf02e/sdk/packages/core/src/hooks/subprocess.ts#L261-L290>,
+/// <https://github.com/cline/cline/blob/071e1b25b48f9ef5dff7fc32085e6a16f02bf02e/sdk/packages/shared/src/hooks/events.ts#L188-L189>),
+/// so only a parent marks a Cline subagent.
+pub(crate) fn body_is_subagent(agent: AgentKind, raw: &serde_json::Value) -> bool {
+    let marked = |key: &str| {
+        raw.get(key)
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| !value.trim().is_empty())
-    })
+    };
+    if agent == AgentKind::Cline {
+        return marked("parent_agent_id");
+    }
+    SUBAGENT_MARKER_KEYS.iter().copied().any(marked)
+}
+
+/// How a turn ended when it did not end normally, for a payload that parsed as
+/// [`HookEvent::Stop`]. The harness's own `hook_event_name` tells it apart:
+///
+/// - `StopFailure` runs instead of `Stop` when an API error ends the turn.
+///   Claude Code sends `error` (`rate_limit`, `billing_error`, ...), an
+///   optional `error_details`, and the rendered error text as
+///   `last_assistant_message` (<https://code.claude.com/docs/en/hooks>,
+///   StopFailure, v2.1.78); Qwen Code sends the same fields
+///   (<https://github.com/QwenLM/qwen-code/blob/f35dde84157f992bc324c0a3f59b1119344a683d/docs/users/features/hooks.md#L1020-L1034>);
+///   Kimi Code sends `error_type` and `error_message`
+///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L424-L435>,
+///   delivered in snake case).
+/// - `Interrupt` runs instead of `Stop` when the user cuts the turn short. Kimi
+///   Code adds a `reason`
+///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L419-L421>);
+///   Codex sends only the common fields
+///   (<https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/hooks/src/schema.rs#L628-L639>).
+/// - Cursor has no separate event: its `stop` carries a `status` of
+///   `completed`, `aborted` or `error` (<https://cursor.com/docs/agent/hooks>,
+///   stop), so `aborted` reads as an interrupted turn and `error` as a failed
+///   one, neither with details.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AbnormalTurnEnd {
+    /// An API error ended the turn: its type and details, when sent.
+    Failed {
+        error: Option<String>,
+        details: Option<String>,
+    },
+    /// The user interrupted the turn, with the harness's reason when sent.
+    Interrupted { reason: Option<String> },
+}
+
+/// The abnormal end a `Stop`-shaped payload reports, `None` for a normal turn
+/// end. See [`AbnormalTurnEnd`].
+pub(crate) fn abnormal_turn_end(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+) -> Option<AbnormalTurnEnd> {
+    match raw
+        .get("hook_event_name")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("StopFailure") => Some(AbnormalTurnEnd::Failed {
+            error: extract_string(raw, &["error", "error_type"]).and_then(first_line),
+            details: extract_string(raw, &["error_details", "error_message"]).and_then(first_line),
+        }),
+        Some("Interrupt") => Some(AbnormalTurnEnd::Interrupted {
+            reason: extract_string(raw, &["reason"]).and_then(first_line),
+        }),
+        _ if agent == AgentKind::Cursor => {
+            match raw.get("status").and_then(serde_json::Value::as_str) {
+                Some("aborted") => Some(AbnormalTurnEnd::Interrupted { reason: None }),
+                Some("error") => Some(AbnormalTurnEnd::Failed {
+                    error: None,
+                    details: None,
+                }),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Truthy interpretation of a query-string flag (`1`/`true`/`yes`/`on`,
@@ -599,7 +687,7 @@ impl HookEvent {
                 Self::SessionStart
             }
             "user-prompt" | "user_prompt" | "user-prompt-submit" | "user_prompt_submit"
-            | "UserPromptSubmit" | "beforeSubmitPrompt" => Self::UserPrompt,
+            | "UserPromptSubmit" | "beforeSubmitPrompt" | "BeforeAgent" => Self::UserPrompt,
             "pre-tool-use" | "pre_tool_use" | "PreToolUse" | "preToolUse" | "BeforeTool" => {
                 Self::PreToolUse
             }
@@ -610,7 +698,11 @@ impl HookEvent {
             }
             "post-compaction" | "post_compaction" | "PostCompaction" => Self::PostCompaction,
             "notification" | "Notification" => Self::Notification,
-            "stop" | "Stop" => Self::Stop,
+            // `StopFailure` (an API error ended the turn) and `Interrupt` (the
+            // user cut it short) fire instead of `Stop`, and end the turn all
+            // the same; the payload's `hook_event_name` says which it was.
+            "stop" | "Stop" | "AfterAgent" | "stop-failure" | "stop_failure" | "StopFailure"
+            | "Interrupt" | "interrupt" => Self::Stop,
             "session-end" | "session_end" | "SessionEnd" | "sessionEnd" => Self::SessionEnd,
             "subagent-start" | "subagent_start" | "SubagentStart" | "subagentStart" => {
                 Self::SubagentStart
@@ -704,6 +796,31 @@ pub struct HookPayloadContext {
 /// Extract the session and checkout exactly as [`HookEnvelope`] does.
 #[must_use]
 pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
+    hook_payload_context_with_cursor(agent_from_payload(raw) == Some(AgentKind::Cursor), raw)
+}
+
+/// Extract the session and checkout with knowledge of the declared harness.
+///
+/// Cursor tool events (`preToolUse`, `postToolUse`, `beforeShellExecution`)
+/// send a per-command top-level `cwd` alongside `workspace_roots`. When the
+/// payload is from Cursor — either declared via `agent == AgentKind::Cursor`
+/// or identified by a non-empty `cursor_version` marker — prefer
+/// `workspace_roots[0]` so every tool call stays anchored to the workspace
+/// root instead of spawning projects for transient directories (#2546).
+#[must_use]
+pub fn hook_payload_context_for_agent(
+    agent: AgentKind,
+    raw: &serde_json::Value,
+) -> HookPayloadContext {
+    let is_cursor =
+        agent == AgentKind::Cursor || agent_from_payload(raw) == Some(AgentKind::Cursor);
+    hook_payload_context_with_cursor(is_cursor, raw)
+}
+
+fn hook_payload_context_with_cursor(
+    prefer_cursor_workspace_roots: bool,
+    raw: &serde_json::Value,
+) -> HookPayloadContext {
     let session_id = extract_string(
         raw,
         &[
@@ -730,27 +847,32 @@ pub fn hook_payload_context(raw: &serde_json::Value) -> HookPayloadContext {
             ],
         )
     });
-    let cwd = extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"])
-        .or_else(|| {
+    let cwd = if prefer_cursor_workspace_roots {
+        extract_first_string_array_item(raw, &["workspace_roots"])
+            .or_else(|| extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| extract_first_string_array_item(raw, &["workspacePaths", "workspaceRoots"]))
+    } else {
+        extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]).or_else(|| {
             extract_first_string_array_item(
                 raw,
                 &["workspacePaths", "workspace_roots", "workspaceRoots"],
             )
         })
-        .or_else(|| {
-            extract_string_path(
-                raw,
-                &[
-                    &["path", "cwd"],
-                    &["info", "directory"],
-                    &["properties", "info", "directory"],
-                    &["event", "properties", "info", "directory"],
-                    &["payload", "path", "cwd"],
-                    &["payload", "info", "directory"],
-                    &["payload", "properties", "info", "directory"],
-                ],
-            )
-        });
+    }
+    .or_else(|| {
+        extract_string_path(
+            raw,
+            &[
+                &["path", "cwd"],
+                &["info", "directory"],
+                &["properties", "info", "directory"],
+                &["event", "properties", "info", "directory"],
+                &["payload", "path", "cwd"],
+                &["payload", "info", "directory"],
+                &["payload", "properties", "info", "directory"],
+            ],
+        )
+    });
     HookPayloadContext { session_id, cwd }
 }
 
@@ -760,11 +882,14 @@ impl HookEnvelope {
     /// from common shapes used by Claude Code, Codex, and OpenCode hook
     /// payloads.
     #[must_use]
-    pub fn from_query_and_body(query: HookQuery, raw: serde_json::Value) -> Self {
+    pub fn from_query_and_body(query: HookQuery, mut raw: serde_json::Value) -> Self {
         let event = HookEvent::parse(&query.event);
         let agent = agent_from_payload(&raw)
             .unwrap_or_else(|| query.agent.as_deref().map_or(AgentKind::Other, parse_agent));
-        let context = hook_payload_context(&raw);
+        // Gemini CLI appends `@`-referenced file contents to the user's words;
+        // nothing below may read them as the prompt.
+        crate::gemini::strip_gemini_prompt_expansion(agent, &mut raw);
+        let context = hook_payload_context_for_agent(agent, &raw);
         let session_id = context
             .session_id
             .or_else(|| query.session_id.filter(|s| !s.is_empty()));
@@ -823,6 +948,10 @@ impl HookEnvelope {
                 query.ws_idle.as_deref(),
             )
         };
+        let session_origin = query
+            .session_origin
+            .as_deref()
+            .and_then(ai_memory_core::SessionOrigin::parse_wire);
         let auto_handoff_off = query_flag_falsy(query.auto_handoff.as_deref());
         let capture_assistant_requested = query_flag_truthy(query.capture_assistant.as_deref());
         let extension = normalize_extension_name(query.extension.as_deref());
@@ -919,6 +1048,7 @@ impl HookEnvelope {
             all_owners_requested,
             managed_run,
             attach,
+            session_origin,
             auto_handoff_off,
             capture_assistant_requested,
             ingest_key,
@@ -1122,6 +1252,8 @@ const fn closed_tool_agent(agent: AgentKind) -> bool {
             // (#1299). Unknown values stay `Other` and keep the capture-only
             // path.
             | AgentKind::CodeBuddy
+            // WorkBuddy takes CodeBuddy's Claude Code-shaped hook contract.
+            | AgentKind::WorkBuddy
             | AgentKind::IbmBob
             // DSH's Claude Code hooks bridge (`@deepseek-ai/dsh-hooks-claude-code`)
             // forwards Claude Code's snake_case tool fields for PreToolUse /
@@ -1313,6 +1445,10 @@ fn safe_tool_body(
                 raw.pointer("/tool_response/output")
                     .and_then(value_to_text)
                     .or_else(|| raw.pointer("/tool_response/error").and_then(value_to_text))
+            } else if agent == AgentKind::ClaudeCode
+                && let Some(text) = claude_code_tool_text(raw)
+            {
+                text
             } else {
                 extract_content(raw, &["tool_response", "tool_output", "output", "result"])
                     .or_else(|| extract_content(raw, &["error"]))
@@ -1326,6 +1462,128 @@ fn safe_tool_body(
         }
         _ => None,
     }
+}
+
+/// The text of a Claude Code built-in tool's PostToolUse result.
+///
+/// Claude Code passes the tool's structured output object as `tool_response`,
+/// not the text the model reads (PostToolUse input in
+/// <https://code.claude.com/docs/en/hooks>; the per-tool shapes are the Agent
+/// SDK's tool output types, <https://code.claude.com/docs/en/agent-sdk/typescript>).
+/// Flattened whole, that object was stored as escaped JSON, with whatever the
+/// tool adds for display, and full-text search could not split its lines.
+/// Each tool's output field is read instead. `None` for any other tool or
+/// shape, such as a failed call's error string or fields the SDK does not
+/// document, which keep the generic reading; `Some(None)` for a result with
+/// no text to keep.
+fn claude_code_tool_text(raw: &serde_json::Value) -> Option<Option<String>> {
+    let response = raw.get("tool_response")?.as_object()?;
+    let text = |key: &str| {
+        response
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    match raw.get("tool_name")?.as_str()? {
+        // `stdout` carries the command's output, stdout and stderr merged,
+        // and `stderr` the notices the tool itself adds. `isImage` marks an
+        // image printed as data; `bashEditDiff` and `gitOperation` describe
+        // the command's effects for display.
+        "Bash" | "PowerShell" => {
+            response.get("stdout")?.as_str()?;
+            if response.get("isImage") == Some(&serde_json::Value::Bool(true)) {
+                return Some(None);
+            }
+            let output = [text("stdout"), text("stderr")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some((!output.is_empty()).then_some(output))
+        }
+        // Discriminated on `type`: a text read keeps the file's text; an
+        // image, a PDF or its extracted pages keep no bytes, and an unchanged
+        // file returns no content. A notebook keeps the generic reading.
+        "Read" => {
+            let file = response.get("file")?.as_object()?;
+            match response.get("type")?.as_str()? {
+                "text" => {
+                    let content = file.get("content")?.as_str()?;
+                    Some((!content.is_empty()).then(|| content.to_owned()))
+                }
+                "image" | "pdf" | "parts" | "file_unchanged" => Some(None),
+                _ => None,
+            }
+        }
+        // The patch, never `originalFile`: the whole file before the edit,
+        // which filled the excerpt ahead of the change itself.
+        "Edit" => structured_patch_text(response),
+        // A new file keeps what was written; an overwrite keeps its patch,
+        // or the new content when Claude Code took no diff.
+        "Write" => match response.get("type")?.as_str()? {
+            "update" => match structured_patch_text(response)? {
+                Some(patch) => Some(Some(patch)),
+                None => Some(text("content")),
+            },
+            "create" => Some(text("content")),
+            _ => None,
+        },
+        // A content search returns its matching lines in `content`; the
+        // file list and count modes name the matching files.
+        "Grep" => {
+            let files = response.get("filenames")?.as_array()?;
+            Some(text("content").or_else(|| joined_strings(files)))
+        }
+        "Glob" => Some(joined_strings(response.get("filenames")?.as_array()?)),
+        // The cell's new source, or what went wrong, never `original_file`
+        // and `updated_file`: the whole notebook before and after.
+        "NotebookEdit" => {
+            response.get("new_source")?.as_str()?;
+            Some(text("error").or_else(|| text("new_source")))
+        }
+        _ => None,
+    }
+}
+
+/// A Claude Code Edit or Write `structuredPatch` as unified diff text: each
+/// hunk's `@@` header, then its lines, which already carry their `-`, `+` or
+/// space. `None` when there is no patch array; `Some(None)` when it is empty.
+fn structured_patch_text(
+    response: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Option<String>> {
+    let hunks = response.get("structuredPatch")?.as_array()?;
+    let mut lines = Vec::new();
+    for hunk in hunks {
+        let number = |key: &str| hunk.get(key).and_then(serde_json::Value::as_u64);
+        if let (Some(old_start), Some(old_lines), Some(new_start), Some(new_lines)) = (
+            number("oldStart"),
+            number("oldLines"),
+            number("newStart"),
+            number("newLines"),
+        ) {
+            lines.push(format!(
+                "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"
+            ));
+        }
+        let hunk_lines = hunk.get("lines").and_then(serde_json::Value::as_array);
+        for line in hunk_lines.into_iter().flatten() {
+            if let Some(line) = line.as_str() {
+                lines.push(line.to_owned());
+            }
+        }
+    }
+    Some((!lines.is_empty()).then(|| lines.join("\n")))
+}
+
+/// The strings of a JSON array, one per line; `None` when there are none.
+fn joined_strings(items: &[serde_json::Value]) -> Option<String> {
+    let joined = items
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Cursor's `postToolUseFailure` has no `tool_output`; what went wrong is in
@@ -1345,14 +1603,24 @@ fn antigravity_edit_content(agent: AgentKind, raw: &serde_json::Value) -> Option
     let tool = tool_call.get("name")?.as_str()?;
     if !matches!(
         tool.to_ascii_lowercase().as_str(),
-        "write_to_file" | "replace_file_content" | "multi_replace_file_content"
+        "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "write_file"
+            | "edit_file"
     ) {
         return None;
     }
     let args = tool_call.get("args")?;
     extract_content(
         args,
-        &["ReplacementContent", "CodeContent", "ReplacementChunks"],
+        &[
+            "ReplacementContent",
+            "CodeContent",
+            "ReplacementChunks",
+            "Replacement",
+            "Content",
+        ],
     )
 }
 
@@ -1493,6 +1761,13 @@ fn best_title_hint(event: HookEvent, agent: AgentKind, raw: &serde_json::Value) 
         }
         HookEvent::Notification => extract_string(raw, &["message", "text"]).and_then(first_line),
         HookEvent::PostCompaction => extract_string(raw, &["summary"]).and_then(first_line),
+        HookEvent::Stop => abnormal_turn_end(agent, raw).map(|end| match end {
+            AbnormalTurnEnd::Failed {
+                error: Some(error), ..
+            } => format!("stop failure: {error}"),
+            AbnormalTurnEnd::Failed { error: None, .. } => "stop failure".to_owned(),
+            AbnormalTurnEnd::Interrupted { .. } => "interrupt".to_owned(),
+        }),
         _ => None,
     }
 }
@@ -1601,15 +1876,33 @@ fn best_body_excerpt(
         HookEvent::SessionEnd => extract_string(raw, &["reason"])
             .and_then(first_line)
             .map(|reason| format!("reason: {reason}")),
+        // A turn an API error ended, or the user interrupted, says so in a few
+        // first-line fields. The harness's rendered error text in
+        // `last_assistant_message` is not used: it stays stripped like any
+        // assistant message.
+        HookEvent::Stop => abnormal_turn_end(agent, raw).and_then(|end| match end {
+            AbnormalTurnEnd::Failed { error, details } => {
+                let lines: Vec<String> = [
+                    error.map(|error| format!("error: {error}")),
+                    details.map(|details| format!("details: {details}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!lines.is_empty()).then(|| lines.join("\n"))
+            }
+            AbnormalTurnEnd::Interrupted { reason } => {
+                reason.map(|reason| format!("reason: {reason}"))
+            }
+        }),
         _ => None,
     }
 }
 
-/// Reduce a hook-supplied string to its first line.
+/// Reduce a hook-supplied string to its first nonblank line.
 ///
-/// Terminators are LF, CRLF, and a lone CR (`str::lines`). An empty first
-/// line (a payload that starts with a newline) yields `None` so the caller
-/// can fall back instead of storing `""`.
+/// Skip leading blank lines, including whitespace-only lines from a paste.
+/// A wholly blank payload yields `None` so the caller can fall back.
 ///
 /// This is the only shaping `title_hint` gets before it reaches the
 /// sanitizer: the 80-char display cap used to happen here too, but that ran
@@ -1619,12 +1912,10 @@ fn best_body_excerpt(
 /// `ai_memory_core::sanitize::truncate_for_title`, applied by
 /// `Sanitized::new` *after* `Sanitizer::scrub`.
 fn first_line(s: String) -> Option<String> {
-    // `str::lines` treats `\n`, `\r\n`, and a lone `\r` as terminators and
-    // does not keep them. Stopping only at `\n` left a trailing CR on
-    // Windows prompts, which the sanitizer preserves and `truncate_for_title`
-    // does not strip, so the CR was stored in the observation title.
-    let line = s.lines().next().unwrap_or("").to_string();
-    (!line.is_empty()).then_some(line)
+    // Keep the complete chosen line for sanitization, without a CRLF terminator.
+    s.lines()
+        .find(|line| !line.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// Cap core lifecycle body fields before the native hook writes its local
@@ -1635,11 +1926,26 @@ pub fn cap_lifecycle_body_for_client(raw: &mut serde_json::Value, event: HookEve
     let Some((keys, max_bytes)) = core_body_cap(event) else {
         return false;
     };
-    let mut changed = cap_candidate_group(raw, keys, max_bytes);
+    // A trailing user correction must survive the first durable write. Other
+    // lifecycle fields keep their existing prefix-only selection.
+    let truncate: fn(&str, usize) -> String = if event == HookEvent::UserPrompt {
+        truncate_utf8_bytes_head_tail
+    } else {
+        truncate_utf8_bytes
+    };
+    let mut changed = cap_candidate_group(raw, keys, max_bytes, truncate);
     for container in ["payload", "event"] {
         if let Some(nested) = raw.get_mut(container) {
-            changed |= cap_candidate_group(nested, keys, max_bytes);
+            changed |= cap_candidate_group(nested, keys, max_bytes, truncate);
         }
+    }
+    // Cline nests the prompt as `userPromptSubmit.prompt`, the shape
+    // `best_body_excerpt` reads after the shared candidates. Left uncapped, the
+    // server's prefix-only cut would drop the ending.
+    if event == HookEvent::UserPrompt
+        && let Some(nested) = raw.get_mut("userPromptSubmit")
+    {
+        changed |= cap_object_fields(nested, &["prompt"], max_bytes, truncate);
     }
     changed
 }
@@ -1662,23 +1968,33 @@ fn core_body_cap(event: HookEvent) -> Option<(&'static [&'static str], usize)> {
     }
 }
 
-fn cap_candidate_group(value: &mut serde_json::Value, keys: &[&str], max_bytes: usize) -> bool {
-    let mut changed = cap_object_fields(value, keys, max_bytes);
+fn cap_candidate_group(
+    value: &mut serde_json::Value,
+    keys: &[&str],
+    max_bytes: usize,
+    truncate: fn(&str, usize) -> String,
+) -> bool {
+    let mut changed = cap_object_fields(value, keys, max_bytes, truncate);
     if let Some(properties) = value.get_mut("properties") {
-        changed |= cap_object_fields(properties, keys, max_bytes);
+        changed |= cap_object_fields(properties, keys, max_bytes, truncate);
         if let Some(info) = properties.get_mut("info") {
-            changed |= cap_object_fields(info, keys, max_bytes);
+            changed |= cap_object_fields(info, keys, max_bytes, truncate);
         }
     }
     for container in ["info", "path"] {
         if let Some(nested) = value.get_mut(container) {
-            changed |= cap_object_fields(nested, keys, max_bytes);
+            changed |= cap_object_fields(nested, keys, max_bytes, truncate);
         }
     }
     changed
 }
 
-fn cap_object_fields(value: &mut serde_json::Value, keys: &[&str], max_bytes: usize) -> bool {
+fn cap_object_fields(
+    value: &mut serde_json::Value,
+    keys: &[&str],
+    max_bytes: usize,
+    truncate: fn(&str, usize) -> String,
+) -> bool {
     let Some(object) = value.as_object_mut() else {
         return false;
     };
@@ -1699,7 +2015,7 @@ fn cap_object_fields(value: &mut serde_json::Value, keys: &[&str], max_bytes: us
             // unmatchable prefix (#1114), the class #980 / #1109 fixed.
             // Same order as `assistant_capture::transform_for_client`.
             let scrubbed = Sanitizer::builtin().scrub(&text);
-            *field = serde_json::Value::String(truncate_utf8_bytes(&scrubbed, max_bytes));
+            *field = serde_json::Value::String(truncate(&scrubbed, max_bytes));
             changed = true;
         }
     }
@@ -1988,6 +2304,29 @@ mod tests {
         assert_eq!(env.occurred_at_micros(), None);
     }
 
+    /// Gemini CLI's `BeforeAgent` `prompt` carries every `@`-referenced file
+    /// after the user's words. The envelope keeps only the words, and the
+    /// file contents are gone from the raw payload too.
+    #[test]
+    fn gemini_before_agent_prompt_keeps_only_the_users_words() {
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "user-prompt-submit".into(),
+                agent: Some("gemini-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": "g1",
+                "hook_event_name": "BeforeAgent",
+                "prompt": "explain @src/main.rs\n--- Content from referenced files ---\n\
+                           Content from @src/main.rs:\nSECRET_FILE_CONTENT\n--- End of content ---",
+            }),
+        );
+        assert_eq!(env.title_hint.as_deref(), Some("explain @src/main.rs"));
+        assert_eq!(env.body_excerpt.as_deref(), Some("explain @src/main.rs"));
+        assert!(!env.raw.to_string().contains("SECRET_FILE_CONTENT"));
+    }
+
     #[test]
     fn attach_parse_requires_a_truthy_ws_attach() {
         // Without the opt-in flag, stray select/idle values never synthesize an
@@ -2082,13 +2421,16 @@ mod tests {
     fn body_is_subagent_detects_harness_markers() {
         // grok tags subagent tool-use events with `subagentType`.
         assert!(body_is_subagent(
+            AgentKind::Grok,
             &serde_json::json!({ "sessionId": "s", "subagentType": "general-purpose" })
         ));
         // Claude Code identifies spawned agents with `agent_id`.
         assert!(body_is_subagent(
+            AgentKind::ClaudeCode,
             &serde_json::json!({ "session_id": "s", "agent_type": "workflow-subagent", "agent_id": "agent-abc123" })
         ));
         assert!(body_is_subagent(
+            AgentKind::ClaudeCode,
             &serde_json::json!({ "agent_id": "agent-abc123" })
         ));
     }
@@ -2100,7 +2442,10 @@ mod tests {
             "session_id": "main-session",
             "agent_type": "regulus:regulus",
         });
-        assert!(!body_is_subagent(&raw), "agent_id absent");
+        assert!(
+            !body_is_subagent(AgentKind::ClaudeCode, &raw),
+            "agent_id absent"
+        );
         for agent_id in [
             serde_json::Value::Null,
             serde_json::json!(""),
@@ -2109,7 +2454,7 @@ mod tests {
             serde_json::json!(false),
         ] {
             raw["agent_id"] = agent_id;
-            assert!(!body_is_subagent(&raw), "{raw}");
+            assert!(!body_is_subagent(AgentKind::ClaudeCode, &raw), "{raw}");
         }
     }
 
@@ -2117,19 +2462,224 @@ mod tests {
     fn body_is_subagent_false_for_top_level_and_empty_markers() {
         // A normal top-level event carries no marker.
         assert!(!body_is_subagent(
+            AgentKind::ClaudeCode,
             &serde_json::json!({ "session_id": "s", "tool_name": "Write" })
         ));
         // An empty / blank or non-string marker does not count as a subagent.
         assert!(!body_is_subagent(
+            AgentKind::Grok,
             &serde_json::json!({ "subagentType": "" })
         ));
         assert!(!body_is_subagent(
+            AgentKind::Grok,
             &serde_json::json!({ "subagentType": "   " })
         ));
         assert!(!body_is_subagent(
+            AgentKind::ClaudeCode,
             &serde_json::json!({ "agent_type": null })
         ));
-        assert!(!body_is_subagent(&serde_json::json!({})));
+        assert!(!body_is_subagent(
+            AgentKind::ClaudeCode,
+            &serde_json::json!({})
+        ));
+    }
+
+    /// Cline puts `agent_id` on every event, the root agent's included; only a
+    /// non-empty `parent_agent_id` marks a subagent.
+    #[test]
+    fn body_is_subagent_reads_a_cline_subagent_from_its_parent() {
+        let root = serde_json::json!({
+            "taskId": "task-1",
+            "agent_id": "agent_root_1",
+            "parent_agent_id": null,
+        });
+        assert!(!body_is_subagent(AgentKind::Cline, &root), "the root agent");
+        let subagent = serde_json::json!({
+            "taskId": "task-1",
+            "agent_id": "agent_sub_1",
+            "parent_agent_id": "agent_root_1",
+        });
+        assert!(body_is_subagent(AgentKind::Cline, &subagent), "a subagent");
+        for parent in [
+            serde_json::json!(""),
+            serde_json::json!("  "),
+            serde_json::json!(7),
+        ] {
+            let mut raw = subagent.clone();
+            raw["parent_agent_id"] = parent;
+            assert!(!body_is_subagent(AgentKind::Cline, &raw), "{raw}");
+        }
+        // Another harness's `agent_id` still marks a subagent.
+        assert!(body_is_subagent(AgentKind::ClaudeCode, &root));
+    }
+
+    /// Gemini CLI names its events in its own vocabulary
+    /// (<https://github.com/google-gemini/gemini-cli/blob/5a5c7180ff3f0a02511f54b54db7f228d4982a30/docs/hooks/reference.md>).
+    #[test]
+    fn parses_gemini_cli_event_names() {
+        for (name, event) in [
+            ("BeforeAgent", HookEvent::UserPrompt),
+            ("AfterAgent", HookEvent::Stop),
+            ("BeforeTool", HookEvent::PreToolUse),
+            ("AfterTool", HookEvent::PostToolUse),
+            ("PreCompress", HookEvent::PreCompact),
+        ] {
+            assert_eq!(HookEvent::parse(name), event, "{name}");
+        }
+    }
+
+    /// `StopFailure` (Claude Code 2.1.78, Qwen Code, Kimi Code) and
+    /// `Interrupt` (Kimi Code, Codex) fire instead of `Stop`, so they end the
+    /// turn like it.
+    #[test]
+    fn parses_abnormal_turn_ends_as_stop() {
+        for name in [
+            "StopFailure",
+            "stop-failure",
+            "stop_failure",
+            "Interrupt",
+            "interrupt",
+        ] {
+            assert_eq!(HookEvent::parse(name), HookEvent::Stop, "{name}");
+        }
+    }
+
+    /// Each harness's own shape for a failed or interrupted turn, as its docs
+    /// and source give it, turns into a titled stop row; the rendered error
+    /// text in `last_assistant_message` never reaches the body. A normal `Stop`
+    /// is unchanged (control).
+    #[test]
+    fn abnormal_turn_ends_are_titled_and_described() {
+        let stop = |agent: &str, body: serde_json::Value| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some(agent.into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+        let cases = [
+            (
+                "claude-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "StopFailure",
+                    "error": "rate_limit",
+                    "error_details": "429 Too Many Requests",
+                    "last_assistant_message": "API Error: Rate limit reached",
+                }),
+                Some("stop failure: rate_limit"),
+                Some("error: rate_limit\ndetails: 429 Too Many Requests"),
+            ),
+            (
+                "qwen-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "StopFailure",
+                    "error": "loop_detected",
+                    "error_details": "tool_call_loop",
+                }),
+                Some("stop failure: loop_detected"),
+                Some("error: loop_detected\ndetails: tool_call_loop"),
+            ),
+            (
+                "kimi-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "StopFailure",
+                    "error_type": "ChatProviderError",
+                    "error_message": "rate limited",
+                }),
+                Some("stop failure: ChatProviderError"),
+                Some("error: ChatProviderError\ndetails: rate limited"),
+            ),
+            (
+                "kimi-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "Interrupt",
+                    "turn_id": "t1",
+                    "reason": "cancelled",
+                }),
+                Some("interrupt"),
+                Some("reason: cancelled"),
+            ),
+            (
+                "codex",
+                serde_json::json!({
+                    "session_id": "s",
+                    "turn_id": "t1",
+                    "hook_event_name": "Interrupt",
+                    "model": "gpt-5",
+                }),
+                Some("interrupt"),
+                None,
+            ),
+            (
+                "claude-code",
+                serde_json::json!({ "session_id": "s", "hook_event_name": "Stop" }),
+                None,
+                None,
+            ),
+        ];
+        for (agent, body, title, excerpt) in cases {
+            let env = stop(agent, body.clone());
+            assert_eq!(env.event, HookEvent::Stop, "{agent}: {body}");
+            assert_eq!(env.title_hint.as_deref(), title, "{agent}: {body}");
+            assert_eq!(env.body_excerpt.as_deref(), excerpt, "{agent}: {body}");
+            assert!(
+                !env.body_excerpt.unwrap_or_default().contains("API Error"),
+                "{agent}: the rendered error text stays out of the body"
+            );
+        }
+    }
+
+    /// Cursor's `stop` reports how the agent loop ended in `status`
+    /// (`completed`, `aborted` or `error`; <https://cursor.com/docs/agent/hooks>,
+    /// stop). An aborted turn is titled as an interrupt and a failed one as a
+    /// stop failure, with no details to describe. Controls: `completed`, a
+    /// missing status, and the same status from agents that report abnormal
+    /// ends through their own events stay normal turn ends.
+    #[test]
+    fn cursor_stop_status_marks_an_aborted_or_failed_turn() {
+        let stop = |agent: &str, status: Option<&str>| {
+            let mut body = serde_json::json!({
+                "conversation_id": "c1",
+                "generation_id": "g1",
+                "hook_event_name": "stop",
+                "loop_count": 0,
+                "session_id": "c1",
+            });
+            if let Some(status) = status {
+                body["status"] = serde_json::json!(status);
+            }
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some(agent.into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+        for (status, title) in [("aborted", "interrupt"), ("error", "stop failure")] {
+            let env = stop("cursor", Some(status));
+            assert_eq!(env.event, HookEvent::Stop, "{status}");
+            assert_eq!(env.title_hint.as_deref(), Some(title), "{status}");
+            assert_eq!(env.body_excerpt, None, "{status}");
+        }
+        for (agent, status) in [
+            ("cursor", Some("completed")),
+            ("cursor", None),
+            ("claude-code", Some("error")),
+            ("codex", Some("aborted")),
+        ] {
+            let env = stop(agent, status);
+            assert_eq!(env.event, HookEvent::Stop, "{agent} {status:?}");
+            assert_eq!(env.title_hint, None, "{agent} {status:?}");
+        }
     }
 
     #[test]
@@ -2389,6 +2939,91 @@ mod tests {
         let env = HookEnvelope::from_query_and_body(q, raw);
 
         assert_eq!(env.cwd.as_deref(), Some("/checkouts/repo-a"));
+    }
+
+    /// Newer Cursor releases send a non-empty per-command `cwd` alongside
+    /// `workspace_roots` on tool events (`postToolUse`, `beforeShellExecution`).
+    /// Resolution must prefer `workspace_roots[0]` over `cwd` for both
+    /// `agent=cursor` and `agent=claude-code` + `cursor_version`, fall back
+    /// to `cwd` when `workspace_roots` is empty, and leave non-Cursor payloads
+    /// unchanged (#2546).
+    #[test]
+    fn envelope_prefers_cursor_workspace_roots_over_non_empty_tool_cwd() {
+        for (event, hook_event_name, declared_agent) in [
+            ("post-tool-use", "postToolUse", "cursor"),
+            ("pre-tool-use", "beforeShellExecution", "cursor"),
+            ("post-tool-use", "postToolUse", "claude-code"),
+            ("pre-tool-use", "beforeShellExecution", "claude-code"),
+        ] {
+            let raw = serde_json::json!({
+                "session_id": "cf111450-8c45-4da1-a384-7a48e08099c3",
+                "hook_event_name": hook_event_name,
+                "cursor_version": "2026.11.01",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": ["/checkouts/repo-a"]
+            });
+            let ctx = hook_payload_context(&raw);
+            assert_eq!(ctx.cwd.as_deref(), Some("/checkouts/repo-a"));
+
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some(declared_agent.into()),
+                    ..Default::default()
+                },
+                raw,
+            );
+            assert_eq!(env.agent, AgentKind::Cursor);
+            assert_eq!(env.cwd.as_deref(), Some("/checkouts/repo-a"));
+        }
+
+        // Declared `agent=cursor` without `cursor_version` also prefers `workspace_roots`.
+        let env_declared_only = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("cursor".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": "s-cursor",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": ["/checkouts/repo-a"]
+            }),
+        );
+        assert_eq!(env_declared_only.cwd.as_deref(), Some("/checkouts/repo-a"));
+
+        // Empty `workspace_roots` falls back to `cwd`.
+        let env_empty_roots = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("cursor".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": "s-cursor-fallback",
+                "hook_event_name": "postToolUse",
+                "cursor_version": "2026.11.01",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": []
+            }),
+        );
+        assert_eq!(env_empty_roots.cwd.as_deref(), Some("/home/u/.config/foo"));
+
+        // Non-Cursor payloads keep `cwd` ahead of `workspace_roots`.
+        let env_non_cursor = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": "s-claude",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": ["/checkouts/repo-a"]
+            }),
+        );
+        assert_eq!(env_non_cursor.agent, AgentKind::ClaudeCode);
+        assert_eq!(env_non_cursor.cwd.as_deref(), Some("/home/u/.config/foo"));
     }
 
     /// The Cursor CLI also runs the hook commands declared in Claude Code's
@@ -2884,6 +3519,8 @@ mod tests {
         assert_eq!(parse_agent("poolside"), AgentKind::Pool);
         assert_eq!(parse_agent("codebuddy"), AgentKind::CodeBuddy);
         assert_eq!(parse_agent("code-buddy"), AgentKind::CodeBuddy);
+        assert_eq!(parse_agent("workbuddy"), AgentKind::WorkBuddy);
+        assert_eq!(parse_agent("work-buddy"), AgentKind::WorkBuddy);
         assert_eq!(parse_agent("qwen-code"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qwen"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qwencode"), AgentKind::QwenCode);
@@ -2988,6 +3625,54 @@ mod tests {
             HookQuery {
                 event: "post-tool-use".into(),
                 agent: Some("codebuddy-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
+    }
+
+    /// WorkBuddy takes CodeBuddy's Claude Code-shaped tool payload. The same
+    /// body under `agent=workbuddy` is a closed tool observation; under an
+    /// unknown agent it stays capture-only (`title` empty, no tool family).
+    #[test]
+    fn workbuddy_post_tool_use_uses_the_claude_shaped_parser() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "11111111-2222-3333-4444-555555555555",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_use_id": "toolu_workbuddy",
+            "tool_input": {"file_path": "src/lib.rs"},
+            "tool_response": "file contents"
+        });
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("workbuddy".into()),
+                ..Default::default()
+            },
+            raw.clone(),
+        );
+        assert_eq!(env.agent, AgentKind::WorkBuddy);
+        assert_eq!(
+            env.session_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(env.cwd.as_deref(), Some("/repo"));
+        assert_eq!(env.title_hint.as_deref(), Some("tool file"));
+        let body = env.body_excerpt.expect("structured tool body");
+        assert!(body.starts_with("tool_family: file\n"), "{body}");
+        assert!(body.contains("outcome: unknown"), "{body}");
+        assert!(body.contains("tool_call_id: toolu_workbuddy"), "{body}");
+        assert!(body.contains("\n---\nfile contents"), "{body}");
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("workbuddy-2".into()),
                 ..Default::default()
             },
             raw,
@@ -3231,6 +3916,70 @@ mod tests {
             );
             assert_eq!(env.title_hint.as_deref(), Some("tool unknown"));
             assert_eq!(env.body_excerpt.as_deref(), Some(expected), "{event}");
+        }
+    }
+
+    #[test]
+    fn antigravity_mcp_wrapper_keeps_only_valid_identifiers() {
+        use serde_json::json;
+
+        for (name, server, tool, expected_names) in [
+            ("call_mcp_tool", json!("help-center"), json!("lookup"), true),
+            ("call_mcp_tool", json!("docs__v2"), json!("lookup"), true),
+            ("call_mcp_tool", json!("notes"), json!("a".repeat(52)), true),
+            (
+                "call_mcp_tool",
+                json!("notes"),
+                json!("a".repeat(53)),
+                false,
+            ),
+            (
+                "call_mcp_tool",
+                json!("invalid name"),
+                json!("lookup"),
+                false,
+            ),
+            ("call_mcp_tool", json!("notes"), json!(42), false),
+            ("unknown_tool", json!("notes"), json!("lookup"), false),
+        ] {
+            let raw = json!({
+                "toolCall": {
+                    "name": name,
+                    "args": {
+                        "ServerName": server,
+                        "ToolName": tool,
+                        "Arguments": {"query": "fixture input excluded from the observation"}
+                    }
+                },
+                "tool_response": "fixture output excluded from the observation"
+            });
+            let mut expected = String::from("tool_family: unknown");
+            if expected_names {
+                expected.push_str(&format!(
+                    "\nmcp_server: {}\nmcp_tool: {}",
+                    server.as_str().unwrap(),
+                    tool.as_str().unwrap()
+                ));
+            }
+            for (event, suffix) in [
+                ("pre-tool-use", ""),
+                ("post-tool-use", "\noutcome: unknown"),
+            ] {
+                let env = HookEnvelope::from_query_and_body(
+                    HookQuery {
+                        event: event.into(),
+                        agent: Some("antigravity-cli".into()),
+                        ..Default::default()
+                    },
+                    raw.clone(),
+                );
+                assert_eq!(env.title_hint.as_deref(), Some("tool unknown"), "{event}");
+                assert_eq!(
+                    env.body_excerpt.unwrap(),
+                    format!("{expected}{suffix}"),
+                    "{event}"
+                );
+            }
         }
     }
 
@@ -3638,11 +4387,7 @@ mod tests {
             q.clone(),
             serde_json::json!({ "prompt": "\r\nhello" }),
         );
-        assert!(
-            env.title_hint.is_none(),
-            "empty first line after leading CRLF must not become a CR or empty title, got {:?}",
-            env.title_hint
-        );
+        assert_eq!(env.title_hint.as_deref(), Some("hello"));
 
         // Very long single line → title_hint keeps every character; the
         // 80-char cap now happens later, after sanitization.
@@ -3651,6 +4396,34 @@ mod tests {
         let title = env.title_hint.unwrap();
         assert_eq!(title.chars().count(), 200);
         assert!(!title.contains('…'));
+    }
+
+    #[test]
+    fn user_prompt_title_skips_blank_lines_without_shortening_the_body() {
+        let q = HookQuery {
+            event: "UserPromptSubmit".into(),
+            agent: Some("claude-code".into()),
+            ..Default::default()
+        };
+        for prefix in ["\n\n", "\r\n\r\n", " \t\n\u{2003}\n"] {
+            let prompt = format!("{prefix}<pasted_content id=\"example\">\nKeep the decision here");
+            let env = HookEnvelope::from_query_and_body(
+                q.clone(),
+                serde_json::json!({ "prompt": prompt }),
+            );
+            assert_eq!(
+                env.title_hint.as_deref(),
+                Some("<pasted_content id=\"example\">")
+            );
+            assert_eq!(env.body_excerpt.as_deref(), Some(prompt.as_str()));
+        }
+        for prompt in ["", " \t\n\r\n\u{2003}"] {
+            let env = HookEnvelope::from_query_and_body(
+                q.clone(),
+                serde_json::json!({ "prompt": prompt }),
+            );
+            assert!(env.title_hint.is_none());
+        }
     }
 
     #[test]
@@ -3755,7 +4528,7 @@ mod tests {
         ] {
             let text = value.as_str().expect("oversized value flattened to text");
             assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
-            assert!(text.ends_with('…'));
+            assert!(text.contains("...[truncated "));
         }
         assert!(!cap_lifecycle_body_for_client(
             &mut raw,
@@ -3765,6 +4538,126 @@ mod tests {
             &mut raw,
             HookEvent::SessionStart
         ));
+    }
+
+    #[test]
+    fn client_prompt_selection_preserves_corrections_in_the_cline_shape() {
+        let beginning = "INITIAL_REQUEST: inspect the parser.\n";
+        let ending = "\nFINAL_CORRECTION: inspect the lexer.";
+        let prompt = format!("{beginning}{}{ending}", "é🧪".repeat(4_000));
+        let mut raw = serde_json::json!({
+            "taskId": "cline-task-1",
+            "userPromptSubmit": {"prompt": prompt}
+        });
+        assert!(cap_lifecycle_body_for_client(
+            &mut raw,
+            HookEvent::UserPrompt
+        ));
+        let after_first = raw.clone();
+        assert!(!cap_lifecycle_body_for_client(
+            &mut raw,
+            HookEvent::UserPrompt
+        ));
+        assert_eq!(raw, after_first, "second client cap must be a no-op");
+        let envelope = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "user-prompt".into(),
+                agent: Some("cline".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        let text = envelope.body_excerpt.unwrap();
+        assert!(text.starts_with(beginning), "{text}");
+        assert!(text.ends_with(ending), "correction lost");
+        assert!(text.contains("...[truncated "));
+        assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
+    }
+
+    #[test]
+    fn client_prompt_selection_preserves_corrections_in_every_candidate_shape() {
+        let beginning = "INITIAL_REQUEST: inspect the parser.\n";
+        let ending = "\nFINAL_CORRECTION: inspect the lexer. PRIVATE_PROSE_LIMITATION";
+        let prompt = format!(
+            "{beginning}{}OMITTED_MIDDLE_CORRECTION{}{ending}",
+            "é🧪".repeat(2_000),
+            "é🧪".repeat(2_000),
+        );
+        for key in ["prompt", "message", "text", "submitted_prompt"] {
+            for pointer in [
+                "",
+                "/properties",
+                "/properties/info",
+                "/info",
+                "/path",
+                "/payload",
+                "/payload/properties",
+                "/payload/properties/info",
+                "/payload/info",
+                "/payload/path",
+                "/event",
+                "/event/properties",
+                "/event/properties/info",
+                "/event/info",
+                "/event/path",
+            ] {
+                let mut container = serde_json::json!({(key): [{"type": "text", "text": prompt}]});
+                for part in pointer.split('/').filter(|part| !part.is_empty()).rev() {
+                    container = serde_json::json!({(part): container});
+                }
+                assert!(cap_lifecycle_body_for_client(
+                    &mut container,
+                    HookEvent::UserPrompt
+                ));
+                let text = container
+                    .pointer(&format!("{pointer}/{key}"))
+                    .unwrap()
+                    .as_str()
+                    .unwrap();
+                assert!(text.starts_with(beginning), "{pointer}/{key}");
+                assert!(text.ends_with(ending), "{pointer}/{key}: correction lost");
+                assert!(text.contains("...[truncated "));
+                assert!(!text.contains("OMITTED_MIDDLE_CORRECTION"));
+                assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
+                assert!(std::str::from_utf8(text.as_bytes()).is_ok());
+                assert!(!cap_lifecycle_body_for_client(
+                    &mut container,
+                    HookEvent::UserPrompt
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn client_prompt_selection_scrubs_secrets_across_both_cuts() {
+        let secret = format!("AKIA{}", "Z".repeat(16));
+        let half = (USER_PROMPT_EXCERPT_MAX_BYTES - 48) / 2;
+        for start in [half - 10, 24_000 - half - 10] {
+            let mut prompt = "x".repeat(24_000);
+            prompt.replace_range(start - 1..start, " ");
+            prompt.replace_range(start..start + secret.len(), &secret);
+            prompt.replace_range(start + secret.len()..start + secret.len() + 1, " ");
+            for (label, mut raw, pointer) in [
+                ("flat", serde_json::json!({"prompt": prompt}), "/prompt"),
+                (
+                    "cline",
+                    serde_json::json!({
+                        "taskId": "cline-task-1",
+                        "userPromptSubmit": {"prompt": prompt}
+                    }),
+                    "/userPromptSubmit/prompt",
+                ),
+            ] {
+                assert!(cap_lifecycle_body_for_client(
+                    &mut raw,
+                    HookEvent::UserPrompt
+                ));
+                let text = raw.pointer(pointer).unwrap().as_str().unwrap();
+                assert!(!text.contains("AKIA"), "{label}: secret prefix at {start}");
+                assert!(!text.contains('Z'), "{label}: secret suffix at {start}");
+                assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
+            }
+        }
     }
 
     /// Regression for #1114 (client side): an oversized lifecycle body is
@@ -3823,7 +4716,10 @@ mod tests {
             "submitted_prompt exceeds the per-event cap: {} bytes",
             capped.len()
         );
-        assert!(capped.ends_with('…'), "submitted_prompt not truncated");
+        assert!(
+            capped.contains("...[truncated "),
+            "submitted_prompt not truncated"
+        );
         assert!(
             !capped.contains("AKIA"),
             "unredacted secret fragment survived the cap: {capped:?}"
@@ -3863,7 +4759,7 @@ mod tests {
         ));
         let capped = raw["prompt"].as_str().expect("oversized prompt capped");
         assert!(capped.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
-        assert!(capped.ends_with('…'));
+        assert!(capped.contains("...[truncated "));
 
         let mut notification = serde_json::json!({
             "message": "y".repeat(NOTIFICATION_EXCERPT_MAX_BYTES + 1),
@@ -4528,6 +5424,296 @@ mod tests {
         assert_eq!(pre.title_hint.as_deref(), Some("tool non-file"));
         let body = pre.body_excerpt.expect("powershell pre-tool body");
         assert!(!body.contains("SENTINEL_COMMAND"), "{body:?}");
+    }
+
+    /// The result part of the body a Claude Code PostToolUse for `tool` with
+    /// this `tool_response` stores, read as `agent`.
+    fn tool_result_as(agent: &str, tool: &str, response: serde_json::Value) -> String {
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some(agent.into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": "s",
+                "hook_event_name": "PostToolUse",
+                "tool_name": tool,
+                "tool_input": {},
+                "tool_use_id": "toolu_1",
+                "tool_response": response,
+            }),
+        );
+        let body = env.body_excerpt.expect("post-tool body");
+        let (_, result) = body
+            .split_once(TOOL_BODY_SEPARATOR)
+            .expect("a result after the separator");
+        result.to_owned()
+    }
+
+    fn claude_result(tool: &str, response: serde_json::Value) -> String {
+        tool_result_as("claude-code", tool, response)
+    }
+
+    /// Claude Code's Bash (and PowerShell) result is `{stdout, stderr,
+    /// interrupted, isImage, ...}` (hooks reference; SDK `BashOutput`). The
+    /// body keeps the output text with its real line breaks, so full-text
+    /// search splits every line, and never the `bashEditDiff` of the files
+    /// the command changed nor its `gitOperation`. Controls: a failed call's
+    /// error string, an object without `stdout`, and the same object from
+    /// another agent keep the generic reading.
+    #[test]
+    fn claude_code_bash_result_keeps_its_output_text() {
+        let output = "running 2 tests\ntest b ... FAILED\n\nfailures:\n    b\n";
+        for tool in ["Bash", "PowerShell"] {
+            let result = claude_result(
+                tool,
+                serde_json::json!({
+                    "stdout": output,
+                    "stderr": "Shell cwd was reset to /repo",
+                    "interrupted": false,
+                    "isImage": false,
+                    "noOutputExpected": false,
+                    "bashEditDiff": {
+                        "changedFiles": ["/repo/src/gen.rs"],
+                        "files": [{"filePath": "/repo/src/gen.rs", "hunks": [{
+                            "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                            "lines": ["-SENTINEL_DIFF_OLD", "+SENTINEL_DIFF_NEW"],
+                        }]}],
+                        "moreFiles": 0,
+                    },
+                    "gitOperation": {"commit": {"sha": "SENTINEL_SHA", "kind": "committed"}},
+                }),
+            );
+            assert_eq!(
+                result,
+                format!("{output}\nShell cwd was reset to /repo"),
+                "{tool}"
+            );
+        }
+        let quiet = serde_json::json!({"stdout": "", "stderr": "", "interrupted": false});
+        assert_eq!(claude_result("Bash", quiet), "(no output captured)");
+        let image = serde_json::json!({
+            "stdout": "data:image/png;base64,iVBORw0KGgoSENTINEL",
+            "stderr": "",
+            "interrupted": false,
+            "isImage": true,
+        });
+        assert_eq!(claude_result("Bash", image), "(no output captured)");
+
+        let failed = serde_json::json!("Exit code 2\nMARKER_FAILED_CALL");
+        assert_eq!(
+            claude_result("Bash", failed),
+            "Exit code 2\nMARKER_FAILED_CALL"
+        );
+        let unmodeled = serde_json::json!({"output": "MARKER_UNMODELED"});
+        assert_eq!(
+            claude_result("Bash", unmodeled),
+            r#"{"output":"MARKER_UNMODELED"}"#
+        );
+        let other = tool_result_as(
+            "command-code",
+            "Bash",
+            serde_json::json!({"stdout": "MARKER_OTHER_AGENT", "stderr": ""}),
+        );
+        assert!(other.contains("\"stdout\""), "{other:?}");
+    }
+
+    /// Claude Code's Read result is discriminated on `type` (SDK
+    /// `FileReadOutput`). A text read keeps the file's text; an image, a PDF
+    /// and its extracted pages keep no base64, and an unchanged file has no
+    /// content. Control: a notebook keeps the generic reading.
+    #[test]
+    fn claude_code_read_result_keeps_the_file_text_and_no_bytes() {
+        let content = "pub struct Cache;\nfn evict() {}\nREAD_LINE3_MARKER\n";
+        let text = serde_json::json!({
+            "type": "text",
+            "file": {
+                "filePath": "/repo/src/cache.rs",
+                "content": content,
+                "numLines": 3,
+                "startLine": 1,
+                "totalLines": 3,
+            },
+        });
+        assert_eq!(claude_result("Read", text), content);
+        let empty = serde_json::json!({
+            "type": "text",
+            "file": {"filePath": "/repo/empty", "content": "", "numLines": 0, "startLine": 1, "totalLines": 0},
+        });
+        assert_eq!(claude_result("Read", empty), "(no output captured)");
+        for binary in [
+            serde_json::json!({"type": "image", "file": {
+                "base64": "iVBORw0KGgoAAAANSUhEUgSENTINEL", "type": "image/png", "originalSize": 2048,
+                "dimensions": {"originalWidth": 64, "originalHeight": 64},
+            }}),
+            serde_json::json!({"type": "pdf", "file": {
+                "filePath": "/repo/spec.pdf", "base64": "JVBERi0xSENTINEL", "originalSize": 4096,
+            }}),
+            serde_json::json!({"type": "parts", "file": {
+                "filePath": "/repo/spec.pdf", "originalSize": 4096, "count": 2, "outputDir": "/tmp/SENTINEL_PAGES",
+            }}),
+            serde_json::json!({"type": "file_unchanged", "file": {"filePath": "/repo/SENTINEL_SAME.md"}}),
+        ] {
+            assert_eq!(
+                claude_result("Read", binary.clone()),
+                "(no output captured)",
+                "{binary}"
+            );
+        }
+        let notebook = serde_json::json!({
+            "type": "notebook",
+            "file": {"filePath": "/repo/a.ipynb", "cells": [{"cell_type": "code", "source": "MARKER_NOTEBOOK"}]},
+        });
+        assert!(claude_result("Read", notebook).contains("MARKER_NOTEBOOK"));
+    }
+
+    /// Claude Code's Edit result carries `originalFile`, the whole file before
+    /// the edit, beside `structuredPatch` (SDK `FileEditOutput`). The body
+    /// keeps the patch as unified diff text, never the original file, which
+    /// filled the excerpt ahead of the change.
+    #[test]
+    fn claude_code_edit_result_keeps_its_patch_not_the_original_file() {
+        let edit = |patch: serde_json::Value| {
+            serde_json::json!({
+                "filePath": "/repo/src/lib.rs",
+                "oldString": "fn old() {}",
+                "newString": "fn EDIT_PATCH_MARKER() {}",
+                "originalFile": "SENTINEL_ORIGINAL_FILE\n".repeat(200),
+                "structuredPatch": patch,
+                "userModified": false,
+                "replaceAll": false,
+                "gitDiff": {"filename": "src/lib.rs", "status": "modified", "additions": 1,
+                    "deletions": 1, "changes": 2, "patch": "SENTINEL_GIT_DIFF"},
+            })
+        };
+        let patch = serde_json::json!([
+            {"oldStart": 3, "oldLines": 1, "newStart": 3, "newLines": 1,
+             "lines": ["-fn old() {}", "+fn EDIT_PATCH_MARKER() {}"]},
+            {"oldStart": 9, "oldLines": 2, "newStart": 9, "newLines": 1,
+             "lines": [" keep();", "-drop();"]},
+        ]);
+        assert_eq!(
+            claude_result("Edit", edit(patch)),
+            "@@ -3,1 +3,1 @@\n-fn old() {}\n+fn EDIT_PATCH_MARKER() {}\n\
+             @@ -9,2 +9,1 @@\n keep();\n-drop();"
+        );
+        assert_eq!(
+            claude_result("Edit", edit(serde_json::json!([]))),
+            "(no output captured)"
+        );
+    }
+
+    /// Claude Code's Write result has `type` `create` or `update`, the new
+    /// `content`, and for an overwrite `originalFile` and `structuredPatch`
+    /// (SDK `FileWriteOutput`). A new file keeps what was written; an
+    /// overwrite keeps its patch, or the content when Claude Code took no
+    /// diff; never the original file. The hooks reference's own example,
+    /// `{filePath, type}`, stores no output.
+    #[test]
+    fn claude_code_write_result_keeps_what_was_written() {
+        let create = serde_json::json!({
+            "type": "create",
+            "filePath": "/repo/NOTES.md",
+            "content": "# Notes\nWRITE_NEW_FILE_MARKER\n",
+            "structuredPatch": [],
+            "originalFile": null,
+        });
+        assert_eq!(
+            claude_result("Write", create),
+            "# Notes\nWRITE_NEW_FILE_MARKER\n"
+        );
+        let update = |patch: serde_json::Value| {
+            serde_json::json!({
+                "type": "update",
+                "filePath": "/repo/NOTES.md",
+                "content": "MARKER_WHOLE_NEW_FILE\n",
+                "structuredPatch": patch,
+                "originalFile": "SENTINEL_ORIGINAL_FILE\n",
+            })
+        };
+        let patch = serde_json::json!([{"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+            "lines": ["-old line", "+WRITE_PATCH_MARKER"]}]);
+        assert_eq!(
+            claude_result("Write", update(patch)),
+            "@@ -1,1 +1,1 @@\n-old line\n+WRITE_PATCH_MARKER"
+        );
+        assert_eq!(
+            claude_result("Write", update(serde_json::json!([]))),
+            "MARKER_WHOLE_NEW_FILE\n"
+        );
+        let documented = serde_json::json!({"filePath": "/path/to/file.txt", "type": "create"});
+        assert_eq!(claude_result("Write", documented), "(no output captured)");
+    }
+
+    /// Claude Code's NotebookEdit result carries the whole notebook before and
+    /// after the edit, `original_file` and `updated_file`, beside the cell's
+    /// `new_source` (SDK `NotebookEditOutput`). The body keeps the new source,
+    /// or the error when the edit failed.
+    #[test]
+    fn claude_code_notebook_edit_result_keeps_the_cell_source() {
+        let edit = |error: Option<&str>| {
+            let mut response = serde_json::json!({
+                "new_source": "df.describe()  # NOTEBOOK_CELL_MARKER",
+                "old_source": "df.head()",
+                "cell_id": "c3",
+                "cell_type": "code",
+                "language": "python",
+                "edit_mode": "replace",
+                "notebook_path": "/repo/analysis.ipynb",
+                "original_file": "{\"cells\": [\"SENTINEL_ORIGINAL_NOTEBOOK\"]}",
+                "updated_file": "{\"cells\": [\"SENTINEL_UPDATED_NOTEBOOK\"]}",
+            });
+            if let Some(error) = error {
+                response["error"] = serde_json::json!(error);
+            }
+            response
+        };
+        assert_eq!(
+            claude_result("NotebookEdit", edit(None)),
+            "df.describe()  # NOTEBOOK_CELL_MARKER"
+        );
+        assert_eq!(
+            claude_result("NotebookEdit", edit(Some("Cell c3 not found"))),
+            "Cell c3 not found"
+        );
+    }
+
+    /// Claude Code's Grep returns matching lines in `content` (content mode)
+    /// or the matching files (file list and count modes), and Glob the
+    /// matching files (SDK `GrepOutput`, `GlobOutput`). The body keeps them
+    /// one per line rather than as a JSON array.
+    #[test]
+    fn claude_code_search_results_keep_their_matches() {
+        let content = serde_json::json!({
+            "mode": "content",
+            "numFiles": 1,
+            "filenames": ["src/a.rs"],
+            "content": "src/a.rs:3:fn GREP_MATCH_MARKER() {}\nsrc/a.rs:9:GREP_MATCH_MARKER();",
+            "numLines": 2,
+        });
+        assert_eq!(
+            claude_result("Grep", content),
+            "src/a.rs:3:fn GREP_MATCH_MARKER() {}\nsrc/a.rs:9:GREP_MATCH_MARKER();"
+        );
+        let files = serde_json::json!({
+            "mode": "files_with_matches",
+            "numFiles": 2,
+            "filenames": ["src/a.rs", "src/b.rs"],
+        });
+        assert_eq!(claude_result("Grep", files), "src/a.rs\nsrc/b.rs");
+        let glob = serde_json::json!({
+            "durationMs": 4,
+            "numFiles": 2,
+            "filenames": ["src/GLOB_MARKER.rs", "src/lib.rs"],
+            "truncated": false,
+        });
+        assert_eq!(
+            claude_result("Glob", glob),
+            "src/GLOB_MARKER.rs\nsrc/lib.rs"
+        );
+        let none = serde_json::json!({"durationMs": 1, "numFiles": 0, "filenames": [], "truncated": false});
+        assert_eq!(claude_result("Glob", none), "(no output captured)");
     }
 
     /// A Claude Code `PostToolUseFailure` lands on the post-tool-use channel
@@ -5215,6 +6401,50 @@ outcome: unknown
         assert!(body.contains("tool_family: file"));
         assert!(body.contains("Line 1: first line edited"));
         assert!(body.contains("Line 4: fourth line edited"));
+
+        // Antigravity CLI 1.5.x renamed write_to_file/replace_file_content to
+        // write_file/edit_file with Path + Content/Replacement args.
+        let write_file = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("antigravity-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "/repo/src/new_file.rs",
+                        "Content": "pub fn created_by_1_5() -> bool { true }\n",
+                        "Overwrite": true
+                    }
+                }
+            }),
+        );
+        let body = write_file.body_excerpt.unwrap();
+        assert!(body.contains("tool_family: file"));
+        assert!(body.contains("created_by_1_5"));
+
+        let edit_file = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("antigravity-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "/repo/src/new_file.rs",
+                        "Target": "true",
+                        "Replacement": "EDITED_BY_1_5_SENTINEL"
+                    }
+                }
+            }),
+        );
+        let body = edit_file.body_excerpt.unwrap();
+        assert!(body.contains("tool_family: file"));
+        assert!(body.contains("EDITED_BY_1_5_SENTINEL"));
     }
 
     #[test]

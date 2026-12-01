@@ -8,6 +8,7 @@
 pub mod active_project;
 pub mod actor;
 pub mod agent_backup;
+pub mod auto_improve_approval;
 pub mod compaction_recap;
 pub mod error;
 pub mod excerpt;
@@ -31,11 +32,13 @@ pub mod routing_skills;
 pub mod scaffolding;
 pub use scaffolding::{
     is_codex_memory_agent_cwd, looks_like_codex_generated_prompt, looks_like_codex_instructions,
-    looks_like_codex_memory_agent_prompt, looks_like_markup_block, looks_like_scaffolding,
+    looks_like_codex_memory_agent_prompt, looks_like_machine_turn, looks_like_markup_block,
+    looks_like_scaffolding,
 };
 pub mod routing_snippet;
 pub mod sanitize;
 pub mod slots;
+pub mod trust;
 pub mod user;
 mod workstream;
 
@@ -68,6 +71,9 @@ pub use agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetKind, AgentAssetScope, AgentBackupEntry,
     AgentBackupManifest, HostInfo,
 };
+pub use auto_improve_approval::{
+    auto_improve_approval_policy, auto_improve_prefixes_active, auto_improve_requires_approval,
+};
 pub use error::{MemoryError, MemoryResult};
 pub use handoff::{
     Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffOrigin, HandoffScope,
@@ -85,14 +91,14 @@ pub use message::{
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,
-    Observation, ObservationKind, SessionDisplayName, TOOL_BODY_HEADER_MAX_CHARS,
+    Observation, ObservationKind, SessionDisplayName, SessionOrigin, TOOL_BODY_HEADER_MAX_CHARS,
     TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, TokenCall, TokenCallContext, TokenToolRef,
     TokenToolRelation, valid_file_path_key,
 };
 pub use page::{
-    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, NewPage, Page, PageEvidence,
-    PageEvidenceKind, Relation, Tier, frontmatter_entity_names, normalize_entities,
-    normalize_entity, parse_expires_at_instant,
+    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, MAX_PAGE_SOURCE_PATH_LEN,
+    NewPage, Page, PageEvidence, PageEvidenceKind, PageSource, Relation, SourceObservations, Tier,
+    frontmatter_entity_names, normalize_entities, normalize_entity, parse_expires_at_instant,
 };
 pub use routing_snippet::{
     COMPACT_SNIPPET_BODY, MARKER_END, MARKER_START, SNIPPET_BODY, compact_block,
@@ -106,6 +112,7 @@ pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,
     slot_placement,
 };
+pub use trust::TrustClass;
 pub use user::{
     ApiCredential, EXTERNAL_API_KEY_PREFIX, MAX_EMAIL_LEN, MAX_HUMAN_PASSWORD_BYTES,
     MAX_USERNAME_LEN, MIN_HUMAN_PASSWORD_BYTES, NATIVE_API_KEY_PREFIX, NewUser,

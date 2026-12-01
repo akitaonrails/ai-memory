@@ -191,6 +191,13 @@ async fn dispatch(
         Command::Search(args) => commands::search::run(&config, args).await,
         Command::Recent(args) => commands::recent::run(&config, args).await,
         Command::ReadPage(args) => commands::read_page::run(&config, args).await,
+        Command::Call(args) => {
+            let exit_code = commands::call::run(&config, args).await?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::WritePage(args) => commands::write_page::run(&config, args).await,
         Command::DeletePage(args) => commands::delete_page::run(&config, args).await,
         Command::Serve(args) => commands::serve::run(&config, args).await,
@@ -218,6 +225,7 @@ async fn dispatch(
         Command::LlmTest(args) => commands::llm_test::run(&config, args).await,
         Command::ForgetSweep(args) => commands::forget_sweep::run(&config, args).await,
         Command::Lint(args) => commands::lint::run(&config, args).await,
+        Command::CheckDiff(args) => commands::check_diff::run(&config, args).await,
         Command::Curator(args) => commands::curator::run(&config, args).await,
         Command::AutoImproveReport(args) => commands::auto_improve_report::run(&config, args).await,
         Command::AutoImprove(args) => commands::auto_improve::run(&config, args).await,
@@ -239,6 +247,9 @@ async fn dispatch(
         Command::Reorg(args) => commands::reorg::run(&config, args).await,
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
+        Command::BackfillSessionSummaries(args) => {
+            commands::backfill_session_summaries::run(&config, args).await
+        }
         Command::RenameProject(args) => commands::rename_project::run(&config, args).await,
         Command::RepairSplit(args) => commands::repair_split::run(&config, args).await,
         Command::MoveProject(args) => commands::move_project::run(&config, args).await,

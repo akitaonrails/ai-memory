@@ -9,7 +9,7 @@ use askama::Template;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 
 use crate::markdown;
 use crate::state::WebState;
@@ -35,6 +35,7 @@ pub(crate) struct NamespaceQuery {
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
@@ -43,8 +44,8 @@ pub(crate) async fn handler(
     // A query string that does not parse at all (a repeated key) is ignored
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
-    let viewer_id = viewer.as_ref().map(|axum::Extension(v)| v.user());
-    if let Err(refusal) = super::authorize_read(&state, viewer, &workspace, &project).await {
+    let caller = super::caller_from_auth(level, viewer);
+    if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
         return localized_refusal_response(&i18n, &refusal);
     }
     let meta = match state.reader.page_meta(&workspace, &project, &path).await {
@@ -89,7 +90,7 @@ pub(crate) async fn handler(
             meta.workspace_id,
             meta.project_id,
             meta.path.clone(),
-            viewer_id,
+            caller,
             RELATED_LIMIT,
         )
         .await
@@ -124,7 +125,7 @@ pub(crate) async fn handler(
         &meta,
         &workspace,
         &project,
-        viewer_id,
+        caller,
         super::api::owner_filter_for(actor),
         &query.knowledge,
     )
@@ -184,7 +185,7 @@ pub(crate) async fn handler(
     }
     .render())
     {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -229,6 +230,19 @@ async fn namespace_or_not_found(
         return not_found_response(i18n);
     }
     let prefix = format!("{namespace}/");
+    // Ask whether the namespace holds a live page before loading the
+    // project's pages. The answer for an unmatched path is no, and answering
+    // "not found" by listing every page in the project made each stale link
+    // or probe cost a full read.
+    match state
+        .reader
+        .has_unexpired_page_under_prefix(workspace, project, &prefix)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return not_found_response(i18n),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
     let all = match state.reader.list_unexpired_pages(workspace, project).await {
         Ok(p) => p,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -298,7 +312,7 @@ async fn namespace_or_not_found(
     }
     .render())
     {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -351,7 +365,9 @@ pub(crate) fn not_found_response(i18n: &ai_memory_core::i18n::Localizer) -> Resp
     let html = NotFoundView { i18n: i18n.clone() }
         .render()
         .unwrap_or_else(|_| "<h1>Not found</h1>".to_owned());
-    (StatusCode::NOT_FOUND, Html(html)).into_response()
+    let mut response = super::private_page(html);
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
 }
 
 #[cfg(test)]

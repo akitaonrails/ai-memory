@@ -15,10 +15,10 @@ use std::sync::Arc;
 use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
     Handoff, HandoffContent, HandoffId, HandoffLifecycle, HandoffOrigin, HandoffScope,
-    HandoffState, IdentityKey, ManagedRunId, MessageBox, Observation, ObservationId,
+    HandoffState, IdentityKey, ManagedRunId, MessageBox, MessageId, Observation, ObservationId,
     ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId,
-    TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, User, UserId, WorkspaceId, WorkstreamEvent,
-    WorkstreamId,
+    TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TrustClass, User, UserId, WorkspaceId,
+    WorkstreamEvent, WorkstreamId,
 };
 use jiff::Timestamp;
 use parking_lot::Mutex;
@@ -123,8 +123,8 @@ fn history_visible(table: &str, now_param: &str) -> String {
 /// "May read" is what [`crate::authorize_project`] admits for
 /// [`crate::ProjectAccess::Read`]: a project that is not `restricted` (an
 /// unrecognised mode reads as open there too), one the viewer created, or one
-/// they hold any grant on — every level admits a read, and a test pins the two
-/// together. The global
+/// they hold any grant on, directly or through its workspace — every level
+/// admits a read, and a test pins the two together. The global
 /// preferences scope is always readable: it is shared by construction (see
 /// `lookup_global_scope`).
 ///
@@ -134,25 +134,31 @@ fn history_visible(table: &str, now_param: &str) -> String {
 /// tells them how much is being hidden.
 pub(crate) fn readable_repository_filter(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
     first_param: usize,
 ) -> (String, Vec<Value>) {
-    let Some(viewer) = viewer else {
-        return (String::new(), Vec::new());
-    };
-    let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
-    let fragment = readable_repository_sql(
-        project_column,
-        &format!("?{user}"),
-        &format!("?{workspace}"),
-        &format!("?{project}"),
-    );
-    let bound = vec![
-        Value::Blob(viewer.as_bytes().to_vec()),
-        Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
-        Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
-    ];
-    (fragment, bound)
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => (String::new(), Vec::new()),
+        crate::ScopeCaller::ProxyUser => (
+            proxy_user_readable_repository_sql(project_column),
+            Vec::new(),
+        ),
+        crate::ScopeCaller::User(viewer) => {
+            let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
+            let fragment = readable_repository_sql(
+                project_column,
+                &format!("?{user}"),
+                &format!("?{workspace}"),
+                &format!("?{project}"),
+            );
+            let bound = vec![
+                Value::Blob(viewer.as_bytes().to_vec()),
+                Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
+                Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
+            ];
+            (fragment, bound)
+        }
+    }
 }
 
 /// [`readable_repository_filter`] with its three values written into the SQL
@@ -167,8 +173,8 @@ pub(crate) fn readable_repository_filter(
 /// Nothing here comes from a caller. The user id is a 16-byte UUID the store
 /// generated, rendered as a hex blob literal, and the other two values are
 /// compile-time constants, quoted defensively all the same. Both helpers build
-/// from [`readable_repository_sql`], so they cannot disagree about who may
-/// read what.
+/// from [`readable_repository_sql`] / [`proxy_user_readable_repository_sql`],
+/// so they cannot disagree about who may read what.
 ///
 /// The cost is one distinct SQL string per user, so a `prepare_cached`
 /// statement using this caches one entry per viewer. The cache is a bounded
@@ -176,22 +182,34 @@ pub(crate) fn readable_repository_filter(
 /// query should take [`readable_repository_filter`] instead.
 pub(crate) fn readable_repository_predicate(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
 ) -> String {
-    let Some(viewer) = viewer else {
-        return String::new();
-    };
-    let hex: String = viewer
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    readable_repository_sql(
-        project_column,
-        &format!("X'{hex}'"),
-        &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
-        &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => String::new(),
+        crate::ScopeCaller::ProxyUser => proxy_user_readable_repository_sql(project_column),
+        crate::ScopeCaller::User(viewer) => {
+            let hex: String = viewer
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            readable_repository_sql(
+                project_column,
+                &format!("X'{hex}'"),
+                &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
+                &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            )
+        }
+    }
+}
+
+/// A repository a non-root trusted-proxy caller may read: any project except a
+/// private per-operator profile (`_profile.<user_id>`).
+fn proxy_user_readable_repository_sql(project_column: &str) -> String {
+    format!(
+        " AND {project_column} IN (SELECT pp.id FROM projects pp \
+                                   WHERE pp.name NOT LIKE '\\_profile.%' ESCAPE '\\')"
     )
 }
 
@@ -213,6 +231,11 @@ fn readable_repository_sql(
                                        OR op.created_by = {user}) \
                OR {project_column} IN (SELECT pg.project_id FROM project_grants pg \
                                     WHERE pg.user_id = {user}) \
+               OR {project_column} IN (SELECT wp.id FROM projects wp \
+                                       JOIN workspace_grants wg \
+                                         ON wg.workspace_id = wp.workspace_id \
+                                       WHERE wg.user_id = {user} \
+                                         AND wp.name NOT LIKE '\\_profile.%' ESCAPE '\\') \
                OR {project_column} IN (SELECT gp.id FROM projects gp \
                                        JOIN workspaces gw ON gw.id = gp.workspace_id \
                                        WHERE gw.name = {workspace} AND gp.name = {project}))"
@@ -255,11 +278,7 @@ pub const PAGE_KINDS: [&str; 10] = [
 pub(crate) fn page_kind_expr(path_column: &str, frontmatter_column: &str) -> String {
     let arms: String = PATH_KINDS
         .iter()
-        .map(|(prefix, kind)| {
-            // `_` is a LIKE wildcard; escape it so `_rules/` matches only itself.
-            let prefix = prefix.replace('_', "\\_");
-            format!("WHEN {path_column} LIKE '{prefix}%' ESCAPE '\\' THEN '{kind}' ")
-        })
+        .map(|(prefix, kind)| format!("WHEN {path_column} GLOB '{prefix}*' THEN '{kind}' "))
         .collect();
     // The cast keeps a non-string frontmatter `kind` (`kind: 5`) readable as
     // text instead of failing the row.
@@ -295,6 +314,9 @@ mod page_kind_tests {
         assert_eq!(kind("_rules/a.md", "{}"), "rule");
         assert_eq!(kind("xrules/a.md", "{}"), "fact");
         assert_eq!(kind("profile/a.md", "{}"), "preference");
+        assert_eq!(kind("_RULES/a.md", "{}"), "fact");
+        assert_eq!(kind("Decisions/a.md", "{}"), "fact");
+        assert_eq!(kind("SESSIONS/a.md", "{}"), "fact");
         assert_eq!(kind("sessions/a.md", r#"{"kind":"custom"}"#), "custom");
         assert_eq!(kind("sessions/a.md", r#"{"kind":5}"#), "5");
     }
@@ -519,6 +541,7 @@ struct PageAuthority {
     /// Kind/tier penalty this page carries *because* it is a session page
     /// (`0.0` for every other kind). A `session_recall` query gives it back.
     session_penalty: f64,
+    cap: Option<f64>,
 }
 
 impl PageAuthority {
@@ -577,21 +600,29 @@ impl PageAuthority {
         // Negative tags are explicit curator instructions. They cap the
         // result's authority instead of merely cancelling a canonical path
         // boost, but they never remove the page from search.
-        if tags
+        let cap = if tags
             .iter()
             .any(|tag| tag == "do-not-answer-from" || tag == "test-fixture")
         {
-            factor = factor.min(0.55);
+            Some(0.55)
         } else if tags.iter().any(|tag| tag == "superseded") {
-            factor = factor.min(0.65);
+            Some(0.65)
         } else if tags.iter().any(|tag| tag == "historical") {
-            factor = factor.min(0.80);
-        }
+            Some(0.80)
+        } else {
+            None
+        };
+        let factor = factor.clamp(0.55, 1.50);
 
         Self {
-            factor: factor.clamp(0.55, 1.50),
+            factor: cap.map_or(factor, |cap| factor.min(cap)),
             session_penalty,
+            cap,
         }
+    }
+
+    fn capped(&self, factor: f64) -> f64 {
+        self.cap.map_or(factor, |cap| factor.min(cap))
     }
 
     fn adjust_rank(&self, rank: f64) -> f64 {
@@ -604,7 +635,7 @@ impl PageAuthority {
     /// other page lives in. Any other query leaves the factor alone.
     fn factor_for(&self, session_recall: bool, bonus: f64) -> f64 {
         if session_recall && self.session_penalty > 0.0 {
-            (self.factor + self.session_penalty + bonus).clamp(0.55, 1.50)
+            self.capped((self.factor + self.session_penalty + bonus).clamp(0.55, 1.50))
         } else {
             self.factor
         }
@@ -1102,6 +1133,19 @@ impl PageFilter<'_> {
             || self.tag.is_some()
     }
 
+    /// Whether this filter can match any `sessions/<uuid>.md` page.
+    ///
+    /// Only `path_prefix` is checked statically: session pages always live
+    /// under `sessions/`, whereas `kind`, `tier`, and `tag` can be overridden
+    /// in a session page's frontmatter and are checked against the database.
+    #[must_use]
+    pub fn can_match_session_pages(&self) -> bool {
+        match self.path_prefix {
+            Some(prefix) => prefix.starts_with("sessions/") || "sessions/".starts_with(prefix),
+            None => true,
+        }
+    }
+
     /// An ` AND …` predicate over the pages row `alias`, taking each bound
     /// value's placeholder from `placeholder`, and those values in order.
     fn sql(&self, alias: &str, mut placeholder: impl FnMut() -> String) -> (String, Vec<Value>) {
@@ -1406,6 +1450,22 @@ pub struct PageHit {
     /// and default retrieval output is unchanged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// Origin trust class of this page version (V113, #2164).
+    pub trust_class: TrustClass,
+}
+
+/// An existing live page in the same project that lexically overlaps a newly
+/// created page (`memory_write_page` `similar_existing_pages` hint).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPageHint {
+    /// Current latest version identifier of the existing page.
+    pub page_id: PageId,
+    /// Canonical wiki path of the existing page within the project.
+    pub path: String,
+    /// Stored title of the existing page.
+    pub title: String,
+    /// Weighted BM25 lexical similarity rank (lower is better, matching [`PageHit::rank`]).
+    pub rank: f64,
 }
 
 /// Completed session selected for scheduled auto-improvement.
@@ -1539,6 +1599,29 @@ pub struct IdleOpenSession {
     /// (same read, before any write). The tick's conditional page write takes
     /// it as its precondition, so it cannot supersede a page a real
     /// `SessionEnd` delivered after the selection.
+    pub seen_page_id: Option<PageId>,
+}
+
+/// An ended session and its observed generation at backfill selection.
+#[derive(Debug, Clone)]
+pub struct SessionSummaryBackfillCandidate {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Owning workspace.
+    pub workspace_id: WorkspaceId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Harness that opened the session.
+    pub agent_kind: AgentKind,
+    /// Stored operator identity, if any.
+    pub actor_user: Option<String>,
+    /// Original end timestamp, in Unix microseconds.
+    pub ended_at: i64,
+    /// Count across all scopes, matching the retention watermark.
+    pub observation_count: i64,
+    /// Whether the session contains more than lifecycle markers.
+    pub substantive: bool,
+    /// Latest version of the canonical summary path at selection.
     pub seen_page_id: Option<PageId>,
 }
 
@@ -1856,6 +1939,8 @@ pub struct PageHitWithMeta {
     pub snippet: String,
     /// Relevance rank after the bounded authority adjustment (lower is better).
     pub rank: f64,
+    /// Origin trust class of this page version (V113, #2164).
+    pub trust_class: TrustClass,
 }
 
 /// One raw observation fallback hit returned when compiled wiki pages miss.
@@ -2919,6 +3004,34 @@ pub struct DanglingCrossLink {
     pub project_exists: bool,
 }
 
+/// A compiled latest unexpired page whose recorded `page_sources` observations
+/// have all been pruned or purged from `observations`. Surfaced by `memory_lint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UngroundedPage {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Number of recorded `page_sources` rows for this page version, none of
+    /// which still match a surviving `observations` row in the same scope.
+    pub pruned_source_count: u32,
+}
+
+/// A latest unexpired page whose frontmatter carries non-empty `source_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageWithSourceFiles {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Memory tier.
+    pub tier: ai_memory_core::Tier,
+    /// Optional explicit frontmatter `kind` (e.g. `rule`, `decision`, `gotcha`).
+    pub kind: Option<String>,
+    /// Validated repository file references `{ path, commit }` from frontmatter.
+    pub source_files: Vec<ai_memory_core::PageSource>,
+}
+
 /// A page related to another through the link graph — used by the
 /// page-view "references / referenced by" panel. Body is omitted; just
 /// enough to render a clickable row.
@@ -3241,6 +3354,18 @@ impl ReaderPool {
             .await
     }
 
+    /// Workspace grants matching `filter`, resolved to names for display.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_workspace_grants(
+        &self,
+        filter: crate::grants::WorkspaceGrantFilter,
+    ) -> StoreResult<Vec<crate::grants::WorkspaceGrantListing>> {
+        self.with_conn(move |conn| crate::grants::list_workspace_grants(conn, filter))
+            .await
+    }
+
     /// Run a synchronous closure against a pooled read-only connection.
     ///
     /// The closure runs on the tokio blocking pool so it never starves the
@@ -3377,6 +3502,27 @@ impl ReaderPool {
             .await
     }
 
+    /// Return the page of events strictly older than `before_sequence`, newest
+    /// first, without a text query.
+    pub async fn workstream_events_before(
+        &self,
+        workstream_id: WorkstreamId,
+        before_sequence: i64,
+        limit: usize,
+        sanitizer: ai_memory_core::Sanitizer,
+    ) -> StoreResult<Vec<WorkstreamEvent>> {
+        self.with_conn(move |conn| {
+            crate::workstream::events_before(
+                conn,
+                workstream_id,
+                before_sequence,
+                limit,
+                &sanitizer,
+            )
+        })
+        .await
+    }
+
     /// Search visible events in one managed workstream, or return its newest
     /// events when `query` is empty.
     pub async fn search_workstream_events(
@@ -3473,8 +3619,9 @@ impl ReaderPool {
         &self,
         query: String,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHit>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
@@ -3483,12 +3630,12 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_repository_filter("pages.project_id", caller, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible} \
@@ -3514,6 +3661,7 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(6)? != 0;
                 let frontmatter_json: String = row.get(7)?;
                 let kind: String = row.get(8)?;
+                let trust_class: String = row.get(9)?;
                 Ok((
                     id_bytes,
                     path,
@@ -3524,13 +3672,24 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, tier, pinned, frontmatter_json, kind) =
-                    row?;
+                let (
+                    id_bytes,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ) = row?;
                 let authority =
                     PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
                 candidates.push((
@@ -3542,6 +3701,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
+                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
                     },
                     authority,
                 ));
@@ -3552,7 +3712,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT pages.id, pages.path, pages.title, {descriptor}, \
                             pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      WHERE pages_cjk_fts MATCH ?1 AND pages.is_latest = 1{not_expired}{visible} \
@@ -3578,10 +3738,22 @@ impl ReaderPool {
                         row.get::<_, i64>(6)? != 0,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, path, title, descriptor, rank, tier, pinned, frontmatter, kind) = row?;
+                    let (
+                        id,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        trust_class,
+                    ) = row?;
                     let authority =
                         PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
                     cjk_candidates.push((
@@ -3593,6 +3765,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
+                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
                         },
                         authority,
                     ));
@@ -3627,16 +3800,17 @@ impl ReaderPool {
         query: String,
         limit: usize,
         expiry_cutoff_us: Option<i64>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 4);
+        let (visible, visible_params) = readable_repository_filter("pages.project_id", caller, 4);
         let (kept, kept_params) =
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
@@ -3645,7 +3819,7 @@ impl ReaderPool {
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind, pages.id \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.id, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  JOIN projects ON projects.id = pages.project_id \
@@ -3676,6 +3850,7 @@ impl ReaderPool {
                 let frontmatter_json: String = row.get(8)?;
                 let kind: String = row.get(9)?;
                 let id_bytes: Vec<u8> = row.get(10)?;
+                let trust_class: String = row.get(11)?;
                 Ok((
                     id_bytes,
                     workspace_name,
@@ -3688,6 +3863,7 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
@@ -3705,6 +3881,7 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ) = row?;
                 let authority =
                     PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
@@ -3717,6 +3894,7 @@ impl ReaderPool {
                         title,
                         snippet,
                         rank,
+                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
                     },
                     authority,
                 ));
@@ -3727,7 +3905,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                             {descriptor}, pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind, pages.id \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.id, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      JOIN projects ON projects.id = pages.project_id \
@@ -3758,10 +3936,24 @@ impl ReaderPool {
                         row.get::<_, String>(8)?,
                         row.get::<_, String>(9)?,
                         row.get::<_, Vec<u8>>(10)?,
+                        row.get::<_, String>(11)?,
                     ))
                 })?;
                 for row in rows {
-                    let (workspace_name, project_name, path, title, descriptor, rank, tier, pinned, frontmatter, kind, id) = row?;
+                    let (
+                        workspace_name,
+                        project_name,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        id,
+                        trust_class,
+                    ) = row?;
                     let authority =
                         PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
                     cjk_candidates.push((
@@ -3773,6 +3965,7 @@ impl ReaderPool {
                             snippet: page_descriptor(&descriptor, &title),
                             title,
                             rank,
+                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
                         },
                         authority,
                     ));
@@ -3807,6 +4000,30 @@ impl ReaderPool {
         limit: usize,
         expiry_cutoff_us: Option<i64>,
     ) -> StoreResult<Vec<PageHit>> {
+        self.search_pages_for_project_filtered(
+            workspace_id,
+            project_id,
+            query,
+            limit,
+            expiry_cutoff_us,
+            PageFilter::default(),
+        )
+        .await
+    }
+
+    /// [`Self::search_pages_for_project`] returning only pages `filter` keeps.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn search_pages_for_project_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        expiry_cutoff_us: Option<i64>,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -3818,10 +4035,195 @@ impl ReaderPool {
                 authority_candidate_limit(limit),
                 expiry_cutoff_us,
                 false,
-                PageFilter::default(),
+                filter,
             )
             .await?;
         Ok(rerank_page_hits(candidates, limit))
+    }
+
+    /// Find up to `limit` live, unexpired, durable concept pages in the same
+    /// `(workspace_id, project_id)` that lexically overlap `seed_query`.
+    ///
+    /// Used by `memory_write_page` on brand-new page creation to surface
+    /// same-project overlap hints (`similar_existing_pages`) so agents can
+    /// merge or patch an existing page instead of proliferating duplicates.
+    ///
+    /// Excludes `exclude_page_id` and `exclude_path` (the page just created),
+    /// superseded versions (`is_latest = 1`), expired pages, and internal or
+    /// ephemeral namespaces (`sessions/*`, `_lint/*`, `_pending/*`, `_slots/*`,
+    /// `_prompts/*`, `profile/*`), and applies `viewer`'s repository-read
+    /// authorization predicate before `LIMIT`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn similar_existing_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        exclude_page_id: PageId,
+        exclude_path: &str,
+        seed_query: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+        limit: usize,
+    ) -> StoreResult<Vec<SimilarPageHint>> {
+        let limit = limit.min(crate::MAX_RESULT_LIMIT as usize);
+        if limit == 0 || seed_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleaned = sanitize_similarity_seed(seed_query);
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = normalize_fts_query(&cleaned, &self.fts_stopwords);
+        let cjk_query = prepare_cjk_fts5_query(&cleaned);
+        if fts_query.is_empty() && cjk_query.is_none() {
+            return Ok(Vec::new());
+        }
+        let cutoff = now_us();
+        let exclude_path = exclude_path.to_owned();
+        let (readable, readable_params) = readable_repository_filter("pages.project_id", viewer, 8);
+        self.with_conn(move |conn| {
+            let not_expired = not_expired("pages", "?5");
+            let mut primary = Vec::new();
+            if !fts_query.is_empty() {
+                // `pages_fts` (V100) has 5 columns:
+                // `(title, body, path_search, title_parts, body_parts)`.
+                // Weight title (5.0) and path (2.0) ahead of body prose (1.0).
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_fts, 5.0, 1.0, 2.0, 5.0, 1.0) AS score \
+                     FROM pages_fts \
+                     JOIN pages ON pages.rowid = pages_fts.rowid \
+                     WHERE pages_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(fts_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path.clone()),
+                ];
+                bound.extend(readable_params.iter().cloned());
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    primary.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            let mut cjk_hits = Vec::new();
+            if let Some(cjk_query) = cjk_query {
+                // `pages_cjk_fts` (V87) has 3 columns: `(title, body, path_search)`.
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_cjk_fts, 5.0, 1.0, 2.0) AS score \
+                     FROM pages_cjk_fts \
+                     JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
+                     WHERE pages_cjk_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(cjk_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path),
+                ];
+                bound.extend(readable_params);
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    cjk_hits.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            if cjk_hits.is_empty() {
+                return Ok(primary);
+            }
+            if primary.is_empty() {
+                return Ok(cjk_hits);
+            }
+            let mut merged: std::collections::HashMap<PageId, SimilarPageHint> =
+                std::collections::HashMap::with_capacity(primary.len() + cjk_hits.len());
+            for hit in primary.into_iter().chain(cjk_hits) {
+                merged
+                    .entry(hit.page_id)
+                    .and_modify(|existing| {
+                        if hit.rank < existing.rank {
+                            existing.rank = hit.rank;
+                        }
+                    })
+                    .or_insert(hit);
+            }
+            let mut out: Vec<SimilarPageHint> = merged.into_values().collect();
+            out.sort_by(|a, b| {
+                a.rank
+                    .partial_cmp(&b.rank)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            out.truncate(limit);
+            Ok(out)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3907,6 +4309,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     authority,
                 ));
@@ -3963,6 +4366,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
+                            trust_class: TrustClass::ModelGenerated,
                         },
                         authority,
                     ));
@@ -4069,6 +4473,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     authority,
                 ));
@@ -4127,6 +4532,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
+                            trust_class: TrustClass::ModelGenerated,
                         },
                         authority,
                     ));
@@ -4295,6 +4701,7 @@ impl ReaderPool {
                         rank: -entry.score, // lower = better (matches FTS5 convention)
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     entry.explain,
                 )
@@ -4317,6 +4724,15 @@ impl ReaderPool {
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
         });
         out.truncate(limit);
+        let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
+        let trust_classes = self
+            .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
+            .await?;
+        for (hit, _) in &mut out {
+            if let Some(&trust_class) = trust_classes.get(&hit.id) {
+                hit.trust_class = trust_class;
+            }
+        }
         Ok(out)
     }
     /// Raw-observation FTS over one project, with no owner filter: every
@@ -4621,6 +5037,8 @@ impl ReaderPool {
         // The ranked observation window must contain only sessions whose
         // latest page survives the page filter. Otherwise a common excluded
         // kind or tag can crowd a rare eligible session out before mapping.
+        let (preflight_kept, preflight_kept_params) =
+            filter.sql("candidate_page", numbered_placeholders(4));
         let (candidate_kept, candidate_kept_params) =
             filter.sql("candidate_page", numbered_placeholders(8));
         // The session pages' lookup takes anonymous `?`s after its IN list.
@@ -4630,6 +5048,36 @@ impl ReaderPool {
             .min(OBSERVATION_STREAM_MAX_ROWS);
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
+            // Cheap indexed pre-flight on `idx_pages_latest_path`: when no
+            // latest unexpired session page survives the filter (for example
+            // `kind = "decision"`, `tier = "semantic"`, or a tag no session
+            // page carries), skip `observations_fts` and `observations_cjk_fts`
+            // altogether instead of scanning every matching observation row.
+            let has_eligible_session_page: bool = {
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT EXISTS( \
+                       SELECT 1 FROM pages AS candidate_page \
+                       WHERE candidate_page.workspace_id = ?1 \
+                         AND candidate_page.project_id = ?2 \
+                         AND candidate_page.is_latest = 1 \
+                         AND candidate_page.path GLOB 'sessions/*' \
+                         {candidate_not_expired}{preflight_kept} \
+                     )",
+                    candidate_not_expired = not_expired("candidate_page", "?3"),
+                ))?;
+                let mut preflight_params = vec![
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(cutoff),
+                ];
+                preflight_params.extend(preflight_kept_params);
+                stmt.query_row(params_from_iter(preflight_params.iter()), |row| {
+                    row.get::<_, bool>(0)
+                })?
+            };
+            if !has_eligible_session_page {
+                return Ok(Vec::new());
+            }
             // `observations_fts` spans every project, and bm25 runs for every
             // match before the scope filter can drop it. The project's rowid
             // span bounds the index scan to the stretch of the log where
@@ -4853,7 +5301,7 @@ impl ReaderPool {
             let sql = format!(
                 "SELECT id, path, title, \
                         {descriptor} AS snip, \
-                        CAST(updated_at AS REAL) AS rank \
+                        CAST(updated_at AS REAL) AS rank, trust_class \
                  FROM pages \
                  WHERE is_latest = 1{not_expired} \
                  ORDER BY updated_at DESC \
@@ -4869,11 +5317,12 @@ impl ReaderPool {
                 let title: String = row.get(2)?;
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let rank: f64 = row.get(4)?;
-                Ok((id_bytes, path, title, snippet, rank))
+                let trust_class: String = row.get(5)?;
+                Ok((id_bytes, path, title, snippet, rank, trust_class))
             })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank) = row?;
+                let (id_bytes, path, title, snippet, rank, trust_class) = row?;
                 hits.push(PageHit {
                     id: PageId::from_slice(&id_bytes)?,
                     path: PagePath::new(path)?,
@@ -4882,6 +5331,7 @@ impl ReaderPool {
                     rank,
                     superseded: false,
                     pinned: false,
+                    trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
             Ok(hits)
@@ -4931,7 +5381,7 @@ impl ReaderPool {
             let sql = format!(
                 "SELECT id, path, title, \
                         {descriptor} AS snip, \
-                        CAST(updated_at AS REAL) AS rank \
+                        CAST(updated_at AS REAL) AS rank, trust_class \
                  FROM pages \
                  WHERE workspace_id = ?1 AND project_id = ?2 \
                    AND is_latest = 1 AND pinned = 1{not_expired}{kept} \
@@ -4955,11 +5405,12 @@ impl ReaderPool {
                 let title: String = row.get(2)?;
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let rank: f64 = row.get(4)?;
-                Ok((id_bytes, path, title, snippet, rank))
+                let trust_class: String = row.get(5)?;
+                Ok((id_bytes, path, title, snippet, rank, trust_class))
             })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank) = row?;
+                let (id_bytes, path, title, snippet, rank, trust_class) = row?;
                 hits.push(PageHit {
                     id: PageId::from_slice(&id_bytes)?,
                     path: PagePath::new(path)?,
@@ -4968,6 +5419,7 @@ impl ReaderPool {
                     rank,
                     superseded: false,
                     pinned: true,
+                    trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
             Ok(hits)
@@ -4985,39 +5437,60 @@ impl ReaderPool {
         project_id: ProjectId,
         limit: usize,
     ) -> StoreResult<Vec<PageHit>> {
+        self.recent_pages_for_project_filtered(
+            workspace_id,
+            project_id,
+            limit,
+            PageFilter::default(),
+        )
+        .await
+    }
+
+    /// [`Self::recent_pages_for_project`] returning only pages `filter` keeps,
+    /// before the cut to `limit`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_pages_for_project_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHit>> {
+        let (kept, kept_params) = filter.sql("pages", numbered_placeholders(5));
         self.with_conn(move |conn| {
             let sql = format!(
                 "SELECT id, path, title, \
                         {descriptor} AS snip, \
-                        CAST(updated_at AS REAL) AS rank \
+                        CAST(updated_at AS REAL) AS rank, trust_class \
                  FROM pages \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{not_expired} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{not_expired}{kept} \
                  ORDER BY updated_at DESC \
                  LIMIT ?3",
                 descriptor = page_descriptor_expr("body", "frontmatter_json"),
                 not_expired = not_expired("pages", "?4"),
             );
             let mut stmt = conn.prepare_cached(&sql)?;
-            #[allow(clippy::cast_possible_wrap)]
-            let rows = stmt.query_map(
-                params![
-                    workspace_id.as_bytes(),
-                    project_id.as_bytes(),
-                    limit as i64,
-                    now_us()
-                ],
-                |row| {
-                    let id_bytes: Vec<u8> = row.get(0)?;
-                    let path: String = row.get(1)?;
-                    let title: String = row.get(2)?;
-                    let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
-                    let rank: f64 = row.get(4)?;
-                    Ok((id_bytes, path, title, snippet, rank))
-                },
-            )?;
+            let mut sql_params = vec![
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+                Value::Integer(now_us()),
+            ];
+            sql_params.extend(kept_params);
+            let rows = stmt.query_map(params_from_iter(sql_params), |row| {
+                let id_bytes: Vec<u8> = row.get(0)?;
+                let path: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
+                let rank: f64 = row.get(4)?;
+                let trust_class: String = row.get(5)?;
+                Ok((id_bytes, path, title, snippet, rank, trust_class))
+            })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank) = row?;
+                let (id_bytes, path, title, snippet, rank, trust_class) = row?;
                 hits.push(PageHit {
                     id: PageId::from_slice(&id_bytes)?,
                     path: PagePath::new(path)?,
@@ -5026,6 +5499,7 @@ impl ReaderPool {
                     rank,
                     superseded: false,
                     pinned: false,
+                    trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
             Ok(hits)
@@ -5051,19 +5525,36 @@ impl ReaderPool {
     pub async fn recent_pages_global(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        self.recent_pages_global_filtered(limit, viewer, PageFilter::default())
+            .await
+    }
+
+    /// [`Self::recent_pages_global`] returning only pages `filter` keeps. The
+    /// filter narrows the pages `viewer` may read and never replaces that
+    /// check; both apply before the cut to `limit`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_pages_global_filtered(
+        &self,
+        limit: usize,
+        viewer: impl Into<crate::ScopeCaller>,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 3);
+        let (kept, kept_params) =
+            filter.sql("pages", numbered_placeholders(3 + visible_params.len()));
         self.with_conn(move |conn| {
-            let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 3);
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
                         {descriptor} AS snip, \
-                        CAST(pages.updated_at AS REAL) AS rank, pages.id \
+                        CAST(pages.updated_at AS REAL) AS rank, pages.id, pages.trust_class \
                  FROM pages \
                  JOIN projects ON projects.id = pages.project_id \
                  JOIN workspaces ON workspaces.id = pages.workspace_id \
-                 WHERE pages.is_latest = 1{not_expired}{visible} \
+                 WHERE pages.is_latest = 1{not_expired}{visible}{kept} \
                  ORDER BY pages.updated_at DESC \
                  LIMIT ?1",
                 descriptor = page_descriptor_expr("pages.body", "pages.frontmatter_json"),
@@ -5073,6 +5564,7 @@ impl ReaderPool {
             #[allow(clippy::cast_possible_wrap)]
             let mut bound = vec![Value::Integer(limit as i64), Value::Integer(now_us())];
             bound.extend(visible_params);
+            bound.extend(kept_params);
             let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
                 let workspace_name: String = row.get(0)?;
                 let project_name: String = row.get(1)?;
@@ -5081,6 +5573,7 @@ impl ReaderPool {
                 let snippet = page_descriptor(&row.get::<_, String>(4)?, &title);
                 let rank: f64 = row.get(5)?;
                 let id_bytes: Vec<u8> = row.get(6)?;
+                let trust_class: String = row.get(7)?;
                 Ok((
                     id_bytes,
                     workspace_name,
@@ -5089,11 +5582,21 @@ impl ReaderPool {
                     title,
                     snippet,
                     rank,
+                    trust_class,
                 ))
             })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, workspace_name, project_name, path, title, snippet, rank) = row?;
+                let (
+                    id_bytes,
+                    workspace_name,
+                    project_name,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    trust_class,
+                ) = row?;
                 hits.push(PageHitWithMeta {
                     id: PageId::from_slice(&id_bytes)?,
                     workspace_name,
@@ -5102,6 +5605,7 @@ impl ReaderPool {
                     title,
                     snippet,
                     rank,
+                    trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
             Ok(hits)
@@ -5121,7 +5625,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
-                        title, body, importance, created_at \
+                        title, body, importance, created_at, trust_class \
                  FROM observations \
                  WHERE session_id = ?1 \
                  ORDER BY created_at ASC",
@@ -5130,6 +5634,44 @@ impl ReaderPool {
             let mut out = Vec::new();
             for r in rows {
                 out.push(r??);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Return every observation of one session that landed in the given
+    /// scope, in chronological order. The opt-in map-reduce path uses this
+    /// only after the bounded projection proves evidence would be lost; a
+    /// session that crossed repositories keeps its other-scope rows out.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn observations_for_session_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Vec<Observation>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
+                        title, body, importance, created_at, trust_class \
+                 FROM observations \
+                 WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    session_id.as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+                row_to_observation,
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row??);
             }
             Ok(out)
         })
@@ -6500,6 +7042,130 @@ impl ReaderPool {
         .await
     }
 
+    /// Whether an ordinary ingest key in this project is already complete and
+    /// unexpired for the given live, unpurged session, owner, and agent.
+    ///
+    /// A replay can acknowledge that delivery without scrubbing its body again
+    /// only when the full admission invariants also hold:
+    /// - The key is an ordinary key (`recovery_retained = 0`), is marked
+    ///   complete (`completed_at IS NOT NULL`), and has not aged past the
+    ///   30-day [`crate::ops::INGEST_KEY_TTL_MICROS`] sweep window.
+    /// - The target session row exists, is not recorded in `purged_sessions`
+    ///   for `(session_id, workspace_id, project_id)`, has a valid owner
+    ///   admitted by `owner_filter`, and matches `agent_kind`.
+    ///
+    /// In any other case this returns `false` so the request falls through to
+    /// the full `admit_hook_session_event` path (which sweeps expired keys,
+    /// rejects collisions/mismatches/purged sessions, or handles recovery keys).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn ordinary_ingest_key_completed(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        agent_kind: AgentKind,
+        owner_filter: &OwnerFilter,
+        ingest_key: &str,
+    ) -> StoreResult<bool> {
+        if crate::ops::recovery_ingest_key(ingest_key) {
+            return Ok(false);
+        }
+        let key = ingest_key.to_owned();
+        let owner_filter = owner_filter.clone();
+        let cutoff = Timestamp::now().as_microsecond() - crate::ops::INGEST_KEY_TTL_MICROS;
+        self.with_conn(move |conn| {
+            let completed: bool = conn.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM ingest_keys \
+                     WHERE project_id = ?1 \
+                       AND key = ?2 \
+                       AND recovery_retained = 0 \
+                       AND completed_at IS NOT NULL \
+                       AND seen_at >= ?3 \
+                 )",
+                params![project_id.as_bytes(), key, cutoff],
+                |row| row.get::<_, i64>(0),
+            )? == 1;
+            if !completed {
+                return Ok(false);
+            }
+            let purged: bool = conn.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM purged_sessions \
+                     WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
+                 )",
+                params![
+                    session_id.as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+                |row| row.get::<_, i64>(0),
+            )? == 1;
+            if purged {
+                return Ok(false);
+            }
+            let existing: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT agent_kind, actor_user FROM sessions WHERE id = ?1",
+                    params![session_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((agent, owner)) = existing else {
+                return Ok(false);
+            };
+            if owner
+                .as_deref()
+                .is_some_and(|value| IdentityKey::from_storage_key(value).is_none())
+                || !owner_filter.admits(owner.as_deref())
+            {
+                return Ok(false);
+            }
+            if agent != agent_kind.as_str() {
+                return Ok(false);
+            }
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Scopes other than `(workspace_id, project_id)` that hold a LATEST
+    /// `sessions/<session_id>.md` page row. These are the scopes a re-home
+    /// (`move-session` of a session already rooted in the destination)
+    /// sweeps, so the wiki uses them to plan the matching file step.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_page_latest_scopes_outside(
+        &self,
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<(WorkspaceId, ProjectId)>> {
+        self.with_conn(move |conn| {
+            let path = format!("sessions/{session_id}.md");
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT workspace_id, project_id FROM pages \
+                 WHERE path = ?1 AND is_latest = 1 \
+                   AND NOT (workspace_id = ?2 AND project_id = ?3) \
+                 ORDER BY workspace_id, project_id",
+            )?;
+            let rows = stmt.query_map(
+                params![path, workspace_id.as_bytes(), project_id.as_bytes()],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (ws, proj) = row?;
+                out.push((WorkspaceId::from_slice(&ws)?, ProjectId::from_slice(&proj)?));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// The recorded `(workspace, project)` of a session that has not ended.
     /// A mid-session checkpoint writes its artifacts there, next to where the
     /// session's eventual end writes them, whatever scope the event resolved
@@ -6653,12 +7319,11 @@ impl ReaderPool {
             if ended_at.is_none() {
                 return Ok(SessionEndDisposition::Open);
             }
-            let current_observation_count: u64 = conn.query_row(
-                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-                params![session_id.as_bytes()],
-                |row| row.get(0),
-            )?;
-            if current_observation_count > ended_observation_count {
+            if session_has_substantive_work_after_watermark(
+                conn,
+                session_id,
+                ended_observation_count,
+            )? {
                 Ok(SessionEndDisposition::ReEndWithNewWork)
             } else {
                 Ok(SessionEndDisposition::AlreadyEnded)
@@ -7013,6 +7678,82 @@ impl ReaderPool {
         .await
     }
 
+    /// Read a bounded, oldest-first batch of ended sessions missing a summary.
+    ///
+    /// The page precondition and observation count are from the same read
+    /// snapshot as selection. `after` resumes strictly beyond the given end
+    /// timestamp and session id. This method has no write effects.
+    pub async fn session_summary_backfill_candidates(
+        &self,
+        cutoff_us: i64,
+        limit: u32,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        after: Option<(i64, SessionId)>,
+    ) -> StoreResult<Vec<SessionSummaryBackfillCandidate>> {
+        self.with_conn(move |conn| {
+            let (after_ended_at, after_session_id) = after.unzip();
+            let after_session_id = after_session_id.as_ref().map(|id| &id.as_bytes()[..]);
+            let scope_filter = if scope.is_some() {
+                "AND s.workspace_id = ?5 AND s.project_id = ?6"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "WITH selected AS MATERIALIZED (
+                    SELECT s.*, lower(hex(s.id)) AS hex_id FROM sessions s
+                    WHERE s.ended_at < ?1 AND s.summary_page_id IS NULL
+                      AND EXISTS (SELECT 1 FROM observations WHERE session_id = s.id)
+                      AND NOT EXISTS (SELECT 1 FROM purged_sessions WHERE session_id = s.id)
+                      AND {BACKFILL_SCOPE_AND_JOB_AVAILABLE}
+                      AND (?3 IS NULL OR (s.ended_at, s.id) > (?3, ?4))
+                      {scope_filter}
+                    ORDER BY s.ended_at, s.id LIMIT ?2
+                )
+                SELECT s.id, s.workspace_id, s.project_id, s.agent_kind, s.actor_user, s.ended_at,
+                       (SELECT COUNT(*) FROM observations WHERE session_id = s.id),
+                       EXISTS(SELECT 1 FROM observations WHERE session_id = s.id
+                              AND {SUBSTANTIVE_OBSERVATION_KIND_SQL}),
+                       (SELECT p.id FROM pages p
+                        WHERE p.workspace_id = s.workspace_id AND p.project_id = s.project_id
+                          AND p.is_latest = 1
+                          AND p.path = 'sessions/' || substr(s.hex_id, 1, 8) || '-' ||
+                              substr(s.hex_id, 9, 4) || '-' || substr(s.hex_id, 13, 4) || '-' ||
+                              substr(s.hex_id, 17, 4) || '-' || substr(s.hex_id, 21, 12) || '.md')
+                FROM selected s ORDER BY s.ended_at, s.id",
+                BACKFILL_SCOPE_AND_JOB_AVAILABLE = crate::ops::BACKFILL_SCOPE_AND_JOB_AVAILABLE,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = match scope.as_ref() {
+                Some((ws, proj)) => stmt.query(params![
+                    cutoff_us,
+                    limit,
+                    after_ended_at,
+                    after_session_id,
+                    ws.as_bytes(),
+                    proj.as_bytes()
+                ])?,
+                None => stmt.query(params![cutoff_us, limit, after_ended_at, after_session_id])?,
+            };
+            let mut result = Vec::new();
+            while let Some(row) = rows.next()? {
+                let page: Option<Vec<u8>> = row.get(8)?;
+                result.push(SessionSummaryBackfillCandidate {
+                    session_id: SessionId::from_slice(&row.get::<_, Vec<u8>>(0)?)?,
+                    workspace_id: WorkspaceId::from_slice(&row.get::<_, Vec<u8>>(1)?)?,
+                    project_id: ProjectId::from_slice(&row.get::<_, Vec<u8>>(2)?)?,
+                    agent_kind: AgentKind::from_wire(&row.get::<_, String>(3)?),
+                    actor_user: row.get(4)?,
+                    ended_at: row.get(5)?,
+                    observation_count: row.get(6)?,
+                    substantive: row.get(7)?,
+                    seen_page_id: page.as_deref().map(PageId::from_slice).transpose()?,
+                });
+            }
+            Ok(result)
+        })
+        .await
+    }
+
     /// Native session ids bound to `managed_runs` rows still in state
     /// `active`, for the idle auto-end tick's exclusion: a live managed run
     /// (`ai-memory run`) owns its native session's lifecycle, so the tick
@@ -7101,10 +7842,13 @@ impl ReaderPool {
         dim: u32,
     ) -> StoreResult<Vec<StoredEmbedding>> {
         self.with_conn(move |conn| {
+            // CROSS JOIN pins `pages` as the outer loop so we only touch the
+            // target project's latest pages and probe `page_embeddings` by PK,
+            // instead of scanning every project's embeddings via provider index.
             let mut stmt = conn.prepare_cached(
                 "SELECT page_embeddings.page_id, page_embeddings.vector, pages.path \
-                 FROM page_embeddings \
-                 JOIN pages ON pages.id = page_embeddings.page_id \
+                 FROM pages \
+                 CROSS JOIN page_embeddings ON page_embeddings.page_id = pages.id \
                  WHERE pages.workspace_id = ?1 \
                    AND pages.project_id = ?2 \
                    AND pages.is_latest = 1 \
@@ -7435,7 +8179,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, path, tier, pinned, updated_at, access_count, last_accessed_at, \
-                        frontmatter_json, expires_at, salience, compacted_at \
+                        frontmatter_json, expires_at, salience, compacted_at, title \
                  FROM pages \
                  WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1",
             )?;
@@ -7532,6 +8276,22 @@ impl ReaderPool {
             Ok(out)
         })
         .await
+    }
+
+    /// Count tool references of old calls belonging to closed sessions in the given scope.
+    ///
+    /// # Errors
+    /// Propagates SQL errors.
+    pub async fn prunable_token_call_tool_count(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+    ) -> StoreResult<usize> {
+        self.with_conn(move |conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM sessions s JOIN token_calls c ON c.session_id=s.id JOIN token_call_tools t ON t.session_id=c.session_id AND t.call_id=c.call_id WHERE s.workspace_id=?1 AND s.project_id=?2 AND s.ended_at IS NOT NULL AND c.observed_at < ?3", params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us], |row| row.get(0))?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        }).await
     }
 
     /// Count the observations the prune pass would delete for this scope.
@@ -8048,6 +8808,7 @@ impl ReaderPool {
                         rank: 0.0,
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     weight,
                     matched,
@@ -8078,10 +8839,13 @@ impl ReaderPool {
                 "SELECT pg.path, f.kind, COUNT(*) AS signal_count, MAX(f.created_at) AS latest, \
                         (SELECT reason FROM page_feedback r \
                           WHERE r.page_id = f.page_id AND r.kind = f.kind \
+                            AND r.workspace_id = f.workspace_id \
+                            AND r.project_id = f.project_id \
                             AND r.reason IS NOT NULL \
                           ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS reason \
                  FROM page_feedback f \
                  JOIN pages pg ON pg.id = f.page_id AND pg.is_latest = 1{ttl} \
+                   AND pg.workspace_id = ?1 AND pg.project_id = ?2 \
                  WHERE f.workspace_id = ?1 AND f.project_id = ?2 \
                    AND f.kind IN ('stale', 'wrong') \
                  GROUP BY f.page_id, pg.path, f.kind \
@@ -8258,6 +9022,7 @@ impl ReaderPool {
                         rank: 0.0,
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     seed_ord,
                     incoming: stream_ord % 2 == 1,
@@ -8754,7 +9519,11 @@ impl ReaderPool {
     /// The streams [`Self::hybrid_search_scopes`] runs for a query, in the
     /// order `memory_query` reports them as `streams_active`.
     #[must_use]
-    pub fn active_streams(&self, has_query_vector: bool) -> Vec<&'static str> {
+    pub fn active_streams(
+        &self,
+        has_query_vector: bool,
+        filter: PageFilter<'_>,
+    ) -> Vec<&'static str> {
         let mut streams = vec!["fts", "entity"];
         if has_query_vector {
             streams.push("vector");
@@ -8763,7 +9532,7 @@ impl ReaderPool {
             }
         }
         streams.push("graph");
-        if self.tuning.observation_stream {
+        if self.tuning.observation_stream && filter.can_match_session_pages() {
             streams.push("observation");
         }
         streams
@@ -8817,8 +9586,9 @@ impl ReaderPool {
             )
             .await?;
         timings.entity_ms = elapsed_ms(started);
+        let run_observation_stream = tuning.observation_stream && filter.can_match_session_pages();
         // Stream-off hot path keeps moving the query without a clone.
-        let observation_query = if tuning.observation_stream {
+        let observation_query = if run_observation_stream {
             query.clone()
         } else {
             String::new()
@@ -8931,7 +9701,7 @@ impl ReaderPool {
         timings.graph_ms = elapsed_ms(started);
         // R1: the observation-evidence stream. It votes only for latest
         // session pages, so it does not seed graph expansion.
-        let observation_votes = if tuning.observation_stream {
+        let observation_votes = if run_observation_stream {
             let started = explain.then(std::time::Instant::now);
             let votes = self
                 .observation_stream_votes(
@@ -9147,6 +9917,7 @@ impl ReaderPool {
                         rank: -entry.score, // lower = better (matches FTS5 convention)
                         superseded: false,
                         pinned: false,
+                        trust_class: TrustClass::ModelGenerated,
                     },
                     entry.explain,
                 )
@@ -9271,9 +10042,11 @@ impl ReaderPool {
                 };
                 let factor = match (belief_add, feedback_pen, signal_add) {
                     (None, None, None) => base,
-                    _ => (base + belief_add.unwrap_or(0.0) - feedback_pen.unwrap_or(0.0)
-                        + signal_add.unwrap_or(0.0))
-                    .clamp(0.55, 1.50),
+                    _ => authority.capped(
+                        (base + belief_add.unwrap_or(0.0) - feedback_pen.unwrap_or(0.0)
+                            + signal_add.unwrap_or(0.0))
+                        .clamp(0.55, 1.50),
+                    ),
                 };
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
                 // `fused` stays the raw RRF sum; without the multiplier
@@ -9320,7 +10093,105 @@ impl ReaderPool {
                 hit.superseded = superseded.contains(&hit.id);
             }
         }
+        // Populate `trust_class` on the final bounded hits in one batch lookup
+        // (V113, #2164) without altering RRF ranking weights.
+        if !out.is_empty() {
+            let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
+            let trust_classes = self
+                .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
+                .await?;
+            for (hit, _) in &mut out {
+                if let Some(&trust_class) = trust_classes.get(&hit.id) {
+                    hit.trust_class = trust_class;
+                }
+            }
+        }
         Ok((out, timings, lexical_match))
+    }
+
+    /// Batch-fetch `pages.trust_class` for a bounded set of page version ids
+    /// inside `(workspace_id, project_id)` (V113, #2164).
+    async fn page_trust_classes_for_ids(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_ids: Vec<PageId>,
+    ) -> StoreResult<std::collections::HashMap<PageId, TrustClass>> {
+        if page_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.with_conn(move |conn| {
+            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
+            sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
+            sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+
+            let sql = format!(
+                "WITH requested(id) AS (VALUES {values_clause}) \
+                 SELECT pages.id, pages.trust_class \
+                 FROM requested \
+                 JOIN pages ON pages.id = requested.id \
+                 WHERE pages.workspace_id = ? \
+                   AND pages.project_id = ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = std::collections::HashMap::with_capacity(page_ids.len());
+            for row in rows {
+                let (id_bytes, trust_str) = row?;
+                out.insert(
+                    PageId::from_slice(&id_bytes)?,
+                    crate::ops::parse_trust_class_str(&trust_str),
+                );
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Read the stored `trust_class` for one page version id (V113, #2164).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_trust_class(&self, page_id: PageId) -> StoreResult<Option<TrustClass>> {
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT trust_class FROM pages WHERE id = ?1",
+                    params![page_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw.as_deref().map(crate::ops::parse_trust_class_str))
+        })
+        .await
+    }
+
+    /// Read the stored `trust_class` for the current latest version of `path`
+    /// inside `(workspace_id, project_id)` (V113, #2164).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_trust_class_by_path(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &str,
+    ) -> StoreResult<Option<TrustClass>> {
+        let path = path.to_owned();
+        self.with_conn(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT trust_class FROM pages \
+                     WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 AND is_latest = 1",
+                    params![workspace_id.as_bytes(), project_id.as_bytes(), path],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(raw.as_deref().map(crate::ops::parse_trust_class_str))
+        })
+        .await
     }
 
     /// The subset of `page_ids` that are superseded (non-latest) versions in
@@ -9599,6 +10470,27 @@ impl ReaderPool {
         mailbox: MessageBox,
         limit: usize,
     ) -> StoreResult<Vec<AgentMessage>> {
+        self.list_messages_after(workspace_id, project_id, mailbox, limit, None)
+            .await
+    }
+
+    /// Page pending messages after `after` (exclusive), ordered by
+    /// `(created_at, id)`. `None` starts at the oldest pending message. The
+    /// cursor keeps its place once its own message is popped, cancelled or
+    /// taken for editing, because the list hands out exactly the ids those
+    /// calls consume. A cursor that names no message in this mailbox yields an
+    /// empty page, so a foreign id cannot read another project's mail.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_messages_after(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mailbox: MessageBox,
+        limit: usize,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
             // Scope by the coordinate that owns this side of the mailbox: a
@@ -9607,20 +10499,46 @@ impl ReaderPool {
                 MessageBox::Inbox => "to_workspace_id = ?1 AND to_project_id = ?2",
                 MessageBox::Outbox => "from_workspace_id = ?1 AND from_project_id = ?2",
             };
-            let sql = format!(
-                "SELECT {cols} FROM agent_messages \
-                 WHERE {predicate} AND state = 'pending' \
-                 ORDER BY created_at ASC LIMIT {limit}",
-                cols = crate::ops::MESSAGE_COLUMNS,
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(
-                params![workspace_id.as_bytes(), project_id.as_bytes()],
-                crate::ops::row_to_agent_message,
-            )?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
+            match after {
+                Some(after) => {
+                    let sql = format!(
+                        "SELECT {cols} FROM agent_messages \
+                         WHERE {predicate} AND state = 'pending' \
+                           AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
+                               WHERE id = ?3 AND {predicate}) \
+                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
+                        cols = crate::ops::MESSAGE_COLUMNS,
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![
+                            workspace_id.as_bytes(),
+                            project_id.as_bytes(),
+                            &after.as_bytes()[..]
+                        ],
+                        crate::ops::row_to_agent_message,
+                    )?;
+                    for row in rows {
+                        out.push(row??);
+                    }
+                }
+                None => {
+                    let sql = format!(
+                        "SELECT {cols} FROM agent_messages \
+                         WHERE {predicate} AND state = 'pending' \
+                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
+                        cols = crate::ops::MESSAGE_COLUMNS,
+                    );
+                    let mut stmt = conn.prepare(&sql)?;
+                    let rows = stmt.query_map(
+                        params![workspace_id.as_bytes(), project_id.as_bytes()],
+                        crate::ops::row_to_agent_message,
+                    )?;
+                    for row in rows {
+                        out.push(row??);
+                    }
+                }
             }
             Ok(out)
         })
@@ -9638,10 +10556,11 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn pending_inbox_counts(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<InboxCount>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = readable_repository_predicate("p.id", viewer);
+            let visible = readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name, p.name, COUNT(*) \
                  FROM agent_messages m \
@@ -9681,12 +10600,13 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<Vec<InboxEntry>> {
+        let caller = viewer.into();
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
-            let sender_visible = readable_repository_predicate("sp.id", viewer);
+            let sender_visible = readable_repository_predicate("sp.id", caller);
             let columns = crate::ops::MESSAGE_COLUMNS;
             // The sender names follow the message columns.
             let sender_at = columns.split(',').count();
@@ -10528,7 +11448,7 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<Handoff>> {
         let visible = readable_repository_predicate("project_id", viewer);
         self.with_conn(move |conn| {
@@ -10633,7 +11553,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         self.briefing_for_workspace_with_slot_visibility(
             workspace_id,
@@ -10653,7 +11573,7 @@ impl ReaderPool {
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
         slot_visibility: &ai_memory_core::SlotVisibility,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         let recent_limit = recent_pages_limit.clamp(1, 100) as i64;
         let slot_visibility = slot_visibility.clone();
@@ -10835,9 +11755,10 @@ impl ReaderPool {
     pub async fn memory_health_for_workspace(
         &self,
         workspace_id: WorkspaceId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<(u64, u64, u64)> {
-        self.memory_health_scoped(workspace_id, None, viewer).await
+        self.memory_health_scoped(workspace_id, None, viewer.into())
+            .await
     }
 
     /// Per-project variant of [`ReaderPool::memory_health_for_workspace`]:
@@ -10851,15 +11772,19 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<(u64, u64, u64)> {
         // A single project is already authorized by whoever resolved it.
-        self.memory_health_scoped(workspace_id, Some(project_id), None)
-            .await
+        self.memory_health_scoped(
+            workspace_id,
+            Some(project_id),
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn memory_health_scoped(
         &self,
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<(u64, u64, u64)> {
         self.with_conn(move |conn| {
             let now_us = jiff::Timestamp::now().as_microsecond();
@@ -10980,9 +11905,9 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<HealthDetail> {
-        self.health_detail_scoped(workspace_id, None, limit, viewer)
+        self.health_detail_scoped(workspace_id, None, limit, viewer.into())
             .await
     }
 
@@ -10997,8 +11922,13 @@ impl ReaderPool {
         limit: usize,
     ) -> StoreResult<HealthDetail> {
         // A single project is already authorized by whoever resolved it.
-        self.health_detail_scoped(workspace_id, Some(project_id), limit, None)
-            .await
+        self.health_detail_scoped(
+            workspace_id,
+            Some(project_id),
+            limit,
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn health_detail_scoped(
@@ -11006,7 +11936,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<HealthDetail> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_conn(move |conn| {
@@ -11131,12 +12061,21 @@ impl ReaderPool {
 
     /// Look up a page's workspace and project names by page id.
     ///
+    /// `viewer` drops a page in a repository that user may not read, like
+    /// [`Self::search_pages`]; `None` resolves any workspace.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn page_meta_by_id(&self, page_id: PageId) -> StoreResult<Option<PageMeta>> {
+    pub async fn page_meta_by_id(
+        &self,
+        page_id: PageId,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11148,10 +12087,12 @@ impl ReaderPool {
                  JOIN workspaces w ON w.id = pg.workspace_id \
                  LEFT JOIN pages sp ON sp.id = pg.supersedes \
                  LEFT JOIN users au ON au.id = pg.author_id \
-                 WHERE pg.id = ?1 AND pg.is_latest = 1"
+                 WHERE pg.id = ?1 AND pg.is_latest = 1{visible}"
             );
+            let mut bound: Vec<Value> = vec![Value::Blob(page_id.as_bytes().to_vec())];
+            bound.extend(visible_params);
             let row_opt = conn
-                .query_row(&sql, params![page_id.as_bytes()], page_meta_from_row)
+                .query_row(&sql, params_from_iter(bound.iter()), page_meta_from_row)
                 .optional()?;
             row_opt.transpose()
         })
@@ -11159,18 +12100,27 @@ impl ReaderPool {
     }
 
     /// Look up a page's workspace and project names by its path (across all
-    /// workspaces and projects). Returns the first `is_latest = 1` match.
+    /// workspaces and projects). Returns the first `is_latest = 1` match,
+    /// ordered by workspace then project name so the result is deterministic.
     ///
     /// Used by the web search handler to resolve workspace/project for a hit
-    /// without a per-hit SQL join.
+    /// without a per-hit SQL join. `viewer` drops a page in a repository that
+    /// user may not read, like [`Self::search_pages`]; `None` resolves any
+    /// workspace.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn page_meta_by_path(&self, path: &str) -> StoreResult<Option<PageMeta>> {
+    pub async fn page_meta_by_path(
+        &self,
+        path: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         let path = path.to_owned();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11182,11 +12132,14 @@ impl ReaderPool {
                  JOIN workspaces w ON w.id = pg.workspace_id \
                  LEFT JOIN pages sp ON sp.id = pg.supersedes \
                  LEFT JOIN users au ON au.id = pg.author_id \
-                 WHERE pg.path = ?1 AND pg.is_latest = 1 \
+                 WHERE pg.path = ?1 AND pg.is_latest = 1{visible} \
+                 ORDER BY w.name, p.name \
                  LIMIT 1"
             );
+            let mut bound: Vec<Value> = vec![Value::Text(path)];
+            bound.extend(visible_params);
             let row_opt = conn
-                .query_row(&sql, params![path], page_meta_from_row)
+                .query_row(&sql, params_from_iter(bound.iter()), page_meta_from_row)
                 .optional()?;
             row_opt.transpose()
         })
@@ -11212,10 +12165,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<PageLinks> {
         let preview = self
-            .page_links_rows(workspace_id, project_id, path, viewer, None)
+            .page_links_rows(workspace_id, project_id, path, viewer.into(), None)
             .await?;
         Ok(PageLinks {
             links: preview.links,
@@ -11234,10 +12187,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<PageLinksPreview> {
-        self.page_links_rows(workspace_id, project_id, path, viewer, Some(limit))
+        self.page_links_rows(workspace_id, project_id, path, viewer.into(), Some(limit))
             .await
     }
 
@@ -11246,7 +12199,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
         limit: Option<usize>,
     ) -> StoreResult<PageLinksPreview> {
         self.with_conn(move |conn| {
@@ -11369,8 +12322,9 @@ impl ReaderPool {
         project_id: ProjectId,
         path: String,
         depth: u8,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RelatedNode>> {
+        let caller = viewer.into();
         let depth = depth.clamp(1, RELATED_WALK_MAX_DEPTH);
         self.with_conn(move |conn| {
             let seed: Option<Vec<u8>> = conn
@@ -11391,7 +12345,7 @@ impl ReaderPool {
             // `pg.id` so the walk can continue from each neighbour. One
             // cutoff for every hop of this walk.
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
-            let visible = readable_repository_predicate("pg.project_id", viewer);
+            let visible = readable_repository_predicate("pg.project_id", caller);
             let ttl = not_expired("pg", "?2");
             let now = now_us();
             let outgoing = format!(
@@ -11589,6 +12543,179 @@ impl ReaderPool {
         .await
     }
 
+    /// Compiled latest unexpired knowledge pages in `(workspace_id, project_id)`
+    /// whose recorded `page_sources` rows (V112) no longer match any surviving
+    /// `observations` row in the same scope.
+    ///
+    /// Pre-V112 and manually written pages have zero `page_sources` rows and
+    /// are excluded (`EXISTS` requires at least one recorded source). Session
+    /// summaries (`sessions/*`) and lint reports (`_lint/*`) are excluded.
+    ///
+    /// # Errors
+    /// Propagates SQL errors from the read pool.
+    pub async fn ungrounded_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<UngroundedPage>> {
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let sql = format!(
+                "SELECT p.path, p.title, \
+                        (SELECT COUNT(*) FROM page_sources ps_cnt \
+                          WHERE ps_cnt.page_id = p.id \
+                            AND ps_cnt.workspace_id = p.workspace_id \
+                            AND ps_cnt.project_id = p.project_id) AS pruned_source_count \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl} \
+                   AND p.path NOT GLOB 'sessions/*' \
+                   AND p.path NOT GLOB '_lint/*' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM page_sources ps \
+                       WHERE ps.page_id = p.id \
+                         AND ps.workspace_id = p.workspace_id \
+                         AND ps.project_id = p.project_id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM page_sources ps2 \
+                       JOIN observations o \
+                         ON o.id = ps2.observation_id \
+                        AND o.workspace_id = ps2.workspace_id \
+                        AND o.project_id = ps2.project_id \
+                       WHERE ps2.page_id = p.id \
+                         AND ps2.workspace_id = p.workspace_id \
+                         AND ps2.project_id = p.project_id \
+                   ) \
+                 ORDER BY p.path ASC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let now = now_us();
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), now],
+                |row| {
+                    let path: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let count: i64 = row.get(2)?;
+                    Ok(UngroundedPage {
+                        path,
+                        title,
+                        pruned_source_count: u32::try_from(count.max(0)).unwrap_or(u32::MAX),
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Latest unexpired pages in `(workspace_id, project_id)` whose frontmatter
+    /// declares at least one valid `source_files` entry, filtered by `viewer`'s
+    /// repository read access (`readable_repository_filter`).
+    ///
+    /// # Errors
+    /// Propagates SQL or tier-decoding errors from the read pool.
+    pub async fn pages_with_source_files(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Vec<PageWithSourceFiles>> {
+        let caller = viewer.into();
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let (visible, visible_params) = readable_repository_filter("p.project_id", caller, 4);
+            let sql = format!(
+                "SELECT p.path, p.title, p.tier, p.frontmatter_json \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl}{visible} \
+                   AND json_type(p.frontmatter_json, '$.source_files') = 'array' \
+                   AND json_array_length(p.frontmatter_json, '$.source_files') > 0 \
+                 ORDER BY p.path ASC"
+            );
+            let mut bound: Vec<Value> = vec![
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Integer(now_us()),
+            ];
+            bound.extend(visible_params);
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let tier_raw: String = row.get(2)?;
+                let fm_raw: String = row.get(3)?;
+                Ok((path, title, tier_raw, fm_raw))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (path, title, tier_raw, fm_raw) = row?;
+                let tier = tier_raw
+                    .parse::<ai_memory_core::Tier>()
+                    .map_err(StoreError::from)?;
+                let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_raw) else {
+                    continue;
+                };
+                let kind = fm
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let Some(arr) = fm.get("source_files").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                let mut source_files = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Ok(raw_source) =
+                        serde_json::from_value::<ai_memory_core::PageSource>(item.clone())
+                    else {
+                        continue;
+                    };
+                    let rel_path = raw_source.path.trim();
+                    let commit = raw_source.commit.trim().to_ascii_lowercase();
+                    if !rel_path.is_empty()
+                        && rel_path
+                            .chars()
+                            .take(ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN + 1)
+                            .count()
+                            <= ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN
+                        && !rel_path.chars().any(char::is_control)
+                        && !rel_path.contains('\\')
+                        && !rel_path
+                            .split('/')
+                            .any(|seg| matches!(seg, "" | "." | ".."))
+                        && (7..=64).contains(&commit.len())
+                        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        source_files.push(ai_memory_core::PageSource {
+                            path: rel_path.to_owned(),
+                            commit,
+                        });
+                    }
+                }
+                if !source_files.is_empty() {
+                    out.push(PageWithSourceFiles {
+                        path,
+                        title,
+                        tier,
+                        kind,
+                        source_files,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Resolved cross-project edges (links whose endpoints are in different
     /// projects). When `scope` is `Some((ws, proj))`, only edges that touch
     /// that project (as source or target) are returned; `None` returns the
@@ -11605,13 +12732,14 @@ impl ReaderPool {
     pub async fn cross_project_edges(
         &self,
         scope: Option<(WorkspaceId, ProjectId)>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<CrossProjectEdge>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let visible = format!(
                 "{}{}",
-                readable_repository_predicate("fp.project_id", viewer),
-                readable_repository_predicate("tp.project_id", viewer),
+                readable_repository_predicate("fp.project_id", caller),
+                readable_repository_predicate("tp.project_id", caller),
             );
             // An edge to or from an expired page is hidden like the page
             // itself (#1141); `now` is bound at the placeholder each query
@@ -11822,9 +12950,10 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_projects_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(None, viewer).await
+        self.list_projects_with_stats_filtered(None, None, viewer.into())
+            .await
     }
 
     /// Return one row per project within one workspace.
@@ -11837,16 +12966,39 @@ impl ReaderPool {
     pub async fn list_projects_with_stats_for_workspace(
         &self,
         workspace: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(Some(workspace), viewer)
+        self.list_projects_with_stats_filtered(Some(workspace), None, viewer.into())
             .await
+    }
+
+    /// Return the summary for an exact workspace and project name pair.
+    ///
+    /// The counts and viewer filter match [`Self::list_projects_with_stats`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn project_stats_by_name(
+        &self,
+        workspace: &str,
+        project: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Option<ProjectSummary>> {
+        let mut rows = self
+            .list_projects_with_stats_filtered(
+                Some(workspace.to_owned()),
+                Some(project.to_owned()),
+                viewer.into(),
+            )
+            .await?;
+        Ok(rows.pop())
     }
 
     async fn list_projects_with_stats_filtered(
         &self,
         workspace: Option<String>,
-        viewer: Option<UserId>,
+        project: Option<String>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<Vec<ProjectSummary>> {
         self.with_conn(move |conn| {
             // A repository's name is itself the leak here — client work from
@@ -11854,6 +13006,16 @@ impl ReaderPool {
             // project row, not only on the pages counted beside it.
             let visible = readable_repository_predicate("p.id", viewer);
             let ttl = not_expired("pg", "?2");
+            // Equality predicates let SQLite seek the unique project before
+            // it runs the aggregates, including on each dashboard refresh.
+            let scope = if project.is_some() {
+                "w.name = ?1 AND p.name = ?3"
+            } else {
+                "(?1 IS NULL OR w.name = ?1)"
+            };
+            // A known observation need not be the newest activity. Aggregate
+            // the three values so missing sources stay null, without a zero
+            // fallback that would overtake a pre-epoch timestamp.
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.id AS workspace_id, \
                         w.name AS workspace_name, \
@@ -11861,21 +13023,26 @@ impl ReaderPool {
                         p.name AS project_name, \
                         COUNT(pg.id) AS page_count, \
                         MAX(pg.updated_at) AS last_updated_us, \
-                        (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id), \
+                        (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id = w.id AND s.project_id = p.id), \
                         (SELECT COUNT(*) FROM observations o WHERE o.project_id = p.id), \
-                        (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.ended_at IS NULL), \
-                        COALESCE((SELECT MAX(o.created_at) FROM observations o WHERE o.project_id = p.id), \
-                            (SELECT MAX(s.started_at) FROM sessions s WHERE s.project_id = p.id), \
-                            MAX(pg.updated_at)) AS last_activity \
+                        (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id = w.id AND s.project_id = p.id AND s.ended_at IS NULL), \
+                        (SELECT MAX(column1) FROM (VALUES \
+                            ((SELECT MAX(o.created_at) FROM observations o WHERE o.workspace_id = w.id AND o.project_id = p.id)), \
+                            ((SELECT MAX(s.started_at) FROM sessions s WHERE s.workspace_id = w.id AND s.project_id = p.id)), \
+                            (MAX(pg.updated_at)))) AS last_activity \
                  FROM workspaces w \
                  JOIN projects p ON p.workspace_id = w.id \
-                 LEFT JOIN pages pg ON pg.project_id = p.id AND pg.is_latest = 1{ttl} \
-                 WHERE (?1 IS NULL OR w.name = ?1){visible} \
+                 LEFT JOIN pages pg ON pg.workspace_id = w.id AND pg.project_id = p.id AND pg.is_latest = 1{ttl} \
+                 WHERE {scope}{visible} \
                  GROUP BY w.id, p.id \
                  ORDER BY last_activity DESC NULLS LAST"
             ))?;
             let now = now_us();
-            let rows = stmt.query_map(params![workspace, now], |row| {
+            let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &now];
+            if let Some(project) = &project {
+                bound.push(project);
+            }
+            let rows = stmt.query_map(params_from_iter(bound), |row| {
                 let workspace_id: Vec<u8> = row.get(0)?;
                 let workspace_name: String = row.get(1)?;
                 let project_id: Vec<u8> = row.get(2)?;
@@ -12153,14 +13320,15 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_workspaces_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<WorkspaceSummary>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             // In the join, not the WHERE: unreadable projects drop out of the
             // counts while the LEFT JOIN still yields the workspace row, and
             // the HAVING then removes workspaces left with nothing readable.
-            let visible = readable_repository_predicate("p.id", viewer);
-            let only_readable = if viewer.is_some() {
+            let visible = readable_repository_predicate("p.id", caller);
+            let only_readable = if caller != crate::ScopeCaller::Unrestricted {
                 " HAVING COUNT(DISTINCT p.id) > 0"
             } else {
                 ""
@@ -12267,6 +13435,49 @@ impl ReaderPool {
             }
             let rows = stmt.query_map(params_from_iter(bound.iter()), PageSummary::from_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Whether `(workspace, project)` holds a live page whose path starts with
+    /// `prefix`.
+    ///
+    /// The `/web` namespace route answers a directory-shaped path with a
+    /// listing and everything else with a 404. Deciding which by loading the
+    /// project's whole page table made any unmatched path, including a stale
+    /// link or a probe, cost a full read of every page in the project. The
+    /// question is asked on its own here, with `LIMIT 1`.
+    ///
+    /// `prefix` is a literal path prefix, normally `"<namespace>/"`. The
+    /// pattern escapes `%`, `_` and `\`, so a namespace like `notes_2026`
+    /// matches its own name and not `notesX2026`. Expired pages do not count,
+    /// the same way [`Self::list_unexpired_pages`] hides them.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn has_unexpired_page_under_prefix(
+        &self,
+        workspace: &str,
+        project: &str,
+        prefix: &str,
+    ) -> StoreResult<bool> {
+        let workspace = workspace.to_owned();
+        let project = project.to_owned();
+        let pattern = format!("{}%", like_escape(prefix));
+        self.with_conn(move |conn| {
+            let ttl = not_expired("pg", "?4");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT 1 FROM pages pg \
+                 JOIN projects p ON p.id = pg.project_id \
+                 JOIN workspaces w ON w.id = pg.workspace_id \
+                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
+                   AND pg.path LIKE ?3 ESCAPE '\\' \
+                 LIMIT 1"
+            ))?;
+            let now = now_us();
+            let bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &project, &pattern, &now];
+            let found = stmt.exists(params_from_iter(bound.iter()))?;
+            Ok(found)
         })
         .await
     }
@@ -13272,6 +14483,12 @@ impl ReaderPool {
                     since_created_at,
                     top_limit,
                 )?,
+                eval_gate_rejections: auto_improve_eval_gate_rejection_count(
+                    conn,
+                    workspace_id,
+                    project_id,
+                    since_created_at,
+                )?,
                 repeated_rejection_fingerprints: auto_improve_repeated_rejection_fingerprints(
                     conn,
                     workspace_id,
@@ -14066,6 +15283,10 @@ impl ReaderPool {
 
     /// Server-wide [`SessionConsolidationQueue`] state.
     ///
+    /// `failed` counts only the failures no newer generation of the same
+    /// session has completed since (see
+    /// [`UNRECOVERED_FAILED_CONSOLIDATION_JOB`]).
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn session_consolidation_queue(&self) -> StoreResult<SessionConsolidationQueue> {
@@ -14083,10 +15304,18 @@ impl ReaderPool {
                     "pending" => queue.pending = n,
                     "running" => queue.running = n,
                     "completed" => queue.completed = n,
-                    "failed" => queue.failed = n,
                     _ => {}
                 }
             }
+            let failed: i64 = conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM session_consolidation_jobs job \
+                     WHERE {UNRECOVERED_FAILED_CONSOLIDATION_JOB}"
+                ),
+                [],
+                |row| row.get(0),
+            )?;
+            queue.failed = u64::try_from(failed).unwrap_or(0);
             queue.last_completed_at_us = conn.query_row(
                 "SELECT MAX(completed_at) FROM session_consolidation_jobs \
                  WHERE state = 'completed'",
@@ -14105,7 +15334,9 @@ impl ReaderPool {
     }
 
     /// The most recent consolidation jobs that gave up, newest first,
-    /// bounded to `limit`.
+    /// bounded to `limit`. A failure a newer generation of the same session
+    /// has since completed is left out (see
+    /// [`UNRECOVERED_FAILED_CONSOLIDATION_JOB`]).
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -14115,12 +15346,13 @@ impl ReaderPool {
     ) -> StoreResult<Vec<FailedConsolidationJob>> {
         let limit = i64::from(limit.clamp(1, 100));
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT session_id, attempts, COALESCE(completed_at, 0), \
-                        COALESCE(last_error, '') \
-                 FROM session_consolidation_jobs WHERE state = 'failed' \
-                 ORDER BY COALESCE(completed_at, 0) DESC LIMIT ?1",
-            )?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT job.session_id, job.attempts, COALESCE(job.completed_at, 0), \
+                        COALESCE(job.last_error, '') \
+                 FROM session_consolidation_jobs job \
+                 WHERE {UNRECOVERED_FAILED_CONSOLIDATION_JOB} \
+                 ORDER BY COALESCE(job.completed_at, 0) DESC LIMIT ?1"
+            ))?;
             let rows = stmt.query_map([limit], |row| {
                 Ok((
                     row.get::<_, Vec<u8>>(0)?,
@@ -14683,6 +15915,51 @@ impl ReaderPool {
         .await
     }
 
+    /// The `[retrieval]` criteria stored on a project (all-inherit when it has
+    /// none). The query path layers this over the global default and the call
+    /// argument; see [`crate::RetrievalCriteria`].
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn project_retrieval_criteria(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<crate::RetrievalCriteria> {
+        self.with_conn(move |conn| {
+            crate::retrieval_criteria::project_retrieval_criteria(conn, workspace_id, project_id)
+        })
+        .await
+    }
+
+    /// One page of a session's opt-in retrieval history (#2038), newest first,
+    /// strictly scoped to `(workspace_id, project_id, session_id)`. The caller
+    /// must have already passed the session-visibility (owner) gate the session
+    /// timeline uses; this read enforces only the project/session isolation.
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn retrieval_history_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        offset: i64,
+        limit: i64,
+    ) -> StoreResult<crate::RetrievalHistoryPage> {
+        self.with_conn(move |conn| {
+            crate::retrieval_history::retrieval_history_page(
+                conn,
+                workspace_id,
+                project_id,
+                session_id,
+                offset,
+                limit,
+            )
+        })
+        .await
+    }
+
     /// Projects whose marker keeps them out of the profile.
     ///
     /// # Errors
@@ -14717,7 +15994,8 @@ impl ReaderPool {
     }
 
     /// What the harvester reads next from one project: user prompts and
-    /// curated pages past its marks, at most `limit` of each.
+    /// curated pages past its marks, at most `limit` of each plus the rest of
+    /// the last row's timestamp group.
     ///
     /// # Errors
     /// Propagates SQL or pool errors.
@@ -14727,6 +16005,7 @@ impl ReaderPool {
         project_id: ProjectId,
         mark: crate::ProfileHarvestMark,
         limit: usize,
+        skip_automation: bool,
     ) -> StoreResult<(
         Vec<crate::ProfilePromptRow>,
         Vec<crate::ProfilePageRow>,
@@ -14740,6 +16019,7 @@ impl ReaderPool {
                     project_id,
                     mark.observations_until,
                     limit,
+                    skip_automation,
                 )?,
                 crate::profile::profile_pages_since(
                     conn,
@@ -14880,6 +16160,92 @@ impl ReaderPool {
             .await?;
         Ok(ctx.authorize(need))
     }
+
+    /// Load all persisted wiki file fingerprints for watcher reconcile seeding.
+    pub async fn load_wiki_file_fingerprints(&self) -> StoreResult<Vec<WikiFileFingerprintRow>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT workspace_id, project_id, path, file_len, mtime_secs, mtime_nanos, \
+                        inode, ctime_secs, ctime_nanos \
+                 FROM wiki_file_fingerprints",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let ws_bytes: Vec<u8> = row.get(0)?;
+                let proj_bytes: Vec<u8> = row.get(1)?;
+                let path: String = row.get(2)?;
+                let file_len: i64 = row.get(3)?;
+                let mtime_secs: i64 = row.get(4)?;
+                let mtime_nanos: i64 = row.get(5)?;
+                let inode: i64 = row.get(6)?;
+                let ctime_secs: i64 = row.get(7)?;
+                let ctime_nanos: i64 = row.get(8)?;
+                Ok((
+                    ws_bytes,
+                    proj_bytes,
+                    path,
+                    file_len,
+                    mtime_secs,
+                    mtime_nanos,
+                    inode,
+                    ctime_secs,
+                    ctime_nanos,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (
+                    ws_bytes,
+                    proj_bytes,
+                    path,
+                    file_len,
+                    mtime_secs,
+                    mtime_nanos,
+                    inode,
+                    ctime_secs,
+                    ctime_nanos,
+                ) = r?;
+                let workspace_id = WorkspaceId::from_slice(&ws_bytes)?;
+                let project_id = ProjectId::from_slice(&proj_bytes)?;
+                let path = PagePath::new(path)?;
+                out.push(WikiFileFingerprintRow {
+                    workspace_id,
+                    project_id,
+                    path,
+                    file_len: u64::try_from(file_len).unwrap_or(0),
+                    mtime_secs,
+                    mtime_nanos: u32::try_from(mtime_nanos).unwrap_or(0),
+                    inode: u64::try_from(inode).unwrap_or(0),
+                    ctime_secs,
+                    ctime_nanos,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+/// Persisted filesystem fingerprint for one wiki page file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WikiFileFingerprintRow {
+    /// Owning workspace.
+    pub workspace_id: WorkspaceId,
+    /// Owning project.
+    pub project_id: ProjectId,
+    /// Project-relative page path.
+    pub path: PagePath,
+    /// File length in bytes.
+    pub file_len: u64,
+    /// Modification time seconds relative to `UNIX_EPOCH`.
+    pub mtime_secs: i64,
+    /// Modification time subsecond nanoseconds.
+    pub mtime_nanos: u32,
+    /// Unix inode (0 on non-Unix).
+    pub inode: u64,
+    /// Unix ctime seconds (0 on non-Unix).
+    pub ctime_secs: i64,
+    /// Unix ctime nanoseconds (0 on non-Unix).
+    pub ctime_nanos: i64,
 }
 
 /// Build the per-agent session count query for one scope.
@@ -15129,6 +16495,22 @@ fn health_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HealthPage>
     })
 }
 
+/// SQL predicate over a `session_consolidation_jobs` row aliased `job`: a
+/// failed job that still needs an operator.
+///
+/// A failed generation stops mattering once a newer generation of the same
+/// session completes: consolidation reads the session's current observations,
+/// so the newer page already covers everything the failed run would have
+/// written. Counting it anyway kept `/admin/status`, `status --json` and the
+/// health panel reporting sessions that were consolidated, and sent a #1692
+/// watchdog to re-run them. A failure newer than the last completed
+/// generation is still listed. Generation is the primary key's second column,
+/// so the probe is an index lookup.
+const UNRECOVERED_FAILED_CONSOLIDATION_JOB: &str = "job.state = 'failed' \
+     AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
+     WHERE newer.session_id = job.session_id AND newer.state = 'completed' \
+     AND newer.generation > job.generation)";
+
 /// SQL for [`PageMeta::created_at`]: when the page itself first appeared.
 ///
 /// `pages.created_at` is per version, so the latest row alone would report the
@@ -15238,9 +16620,11 @@ pub struct SessionObservationSnapshot<'c> {
 }
 
 /// Counts and "last of a kind" markers for one session, from one aggregate
-/// pass. A `*_at` field is the newest `created_at` of that kind (microseconds
-/// since the epoch), which is enough to seek straight to the row with an
-/// indexed `created_at <= ?` range instead of walking the session.
+/// pass. Most `*_at` fields are the newest `created_at` of that kind
+/// (microseconds since the epoch), which is enough to seek straight to the row
+/// with an indexed `created_at <= ?` range instead of walking the session;
+/// `first_session_start_at` is the earliest `session-start` so compactions and
+/// resumes do not shift a session's start time forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionKindSummary {
     /// Every row of the session.
@@ -15250,8 +16634,8 @@ pub struct SessionKindSummary {
     /// At least one prompt or tool use: the positive "real work" predicate
     /// [`SUBSTANTIVE_OBSERVATION_KIND_SQL`] also gives the writer.
     pub substantive: bool,
-    /// Newest `session-start`.
-    pub last_session_start_at: Option<i64>,
+    /// Earliest `session-start`.
+    pub first_session_start_at: Option<i64>,
     /// Newest `session-end`.
     pub last_session_end_at: Option<i64>,
     /// Newest `stop`.
@@ -15350,6 +16734,44 @@ pub const SESSION_LINE_TITLE_CHARS: usize = 80;
 pub const SUBSTANTIVE_OBSERVATION_KIND_SQL: &str =
     "kind IN ('user-prompt', 'pre-tool-use', 'post-tool-use')";
 
+/// Whether `session_id` has recorded any substantive observation (user prompt
+/// or tool call) *after* the first `ended_observation_count` rows in insertion
+/// (`rowid ASC`) order.
+///
+/// Both [`ReaderPool::session_end_disposition`] and
+/// [`crate::ops::admit_hook_session`] share this predicate so an empty resume
+/// (`SessionStart` + `SessionEnd` with no prompt or tool call) stays
+/// `AlreadyEnded` instead of rewriting the session page, refreshing the
+/// auto-handoff, and enqueueing another LLM consolidation pass (#2504).
+/// Ordering by `rowid ASC` stays aligned after observation pruning lowers
+/// `ended_observation_count` to the surviving row count.
+pub(crate) fn session_has_substantive_work_after_watermark(
+    conn: &Connection,
+    session_id: SessionId,
+    ended_observation_count: u64,
+) -> StoreResult<bool> {
+    let sql = format!(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM ( \
+                 SELECT kind FROM observations \
+                 WHERE session_id = ?1 \
+                 ORDER BY rowid ASC \
+                 LIMIT -1 OFFSET ?2 \
+             ) \
+             WHERE {SUBSTANTIVE_OBSERVATION_KIND_SQL} \
+         )"
+    );
+    let has_work: i64 = conn.query_row(
+        &sql,
+        params![
+            session_id.as_bytes(),
+            i64::try_from(ended_observation_count).unwrap_or(i64::MAX),
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(has_work != 0)
+}
+
 impl SessionObservationSnapshot<'_> {
     /// Rows this snapshot has deserialized into an [`Observation`] or a
     /// [`SessionLine`] so far. Aggregates and the prompt-title queries (the
@@ -15370,7 +16792,7 @@ impl SessionObservationSnapshot<'_> {
             "SELECT COUNT(*), \
                     COALESCE(SUM(kind = ?2), 0), \
                     COALESCE(MAX({SUBSTANTIVE_OBSERVATION_KIND_SQL}), 0), \
-                    MAX(CASE WHEN kind = ?3 THEN created_at END), \
+                    MIN(CASE WHEN kind = ?3 THEN created_at END), \
                     MAX(CASE WHEN kind = ?4 THEN created_at END), \
                     MAX(CASE WHEN kind = ?5 THEN created_at END), \
                     MAX(CASE WHEN kind = ?5 AND body <> '' THEN created_at END), \
@@ -15400,7 +16822,7 @@ impl SessionObservationSnapshot<'_> {
                     total: usize::try_from(row.get::<_, i64>(0)?).unwrap_or(usize::MAX),
                     prompts: usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX),
                     substantive: row.get::<_, i64>(2)? != 0,
-                    last_session_start_at: row.get(3)?,
+                    first_session_start_at: row.get(3)?,
                     last_session_end_at: row.get(4)?,
                     last_stop_at: row.get(5)?,
                     last_stop_with_body_at: row.get(6)?,
@@ -15503,70 +16925,53 @@ impl SessionObservationSnapshot<'_> {
     /// # Errors
     /// Propagates any SQL error.
     pub fn prompt_titles(&self, head: usize, tail: usize) -> StoreResult<SessionPromptTitles> {
-        let total = self.conn.query_row(
-            "SELECT COUNT(*) FROM observations \
-             WHERE session_id = ?1 AND kind = ?2 \
-               AND workspace_id = ?3 AND project_id = ?4",
-            params![
-                self.session_id,
-                ObservationKind::UserPrompt.as_str(),
-                self.workspace_id,
-                self.project_id,
-            ],
-            |row| row.get::<_, i64>(0),
-        )?;
-        let total = usize::try_from(total).unwrap_or(usize::MAX);
-        if total <= head + tail {
-            return Ok(SessionPromptTitles {
-                total,
-                first: self.prompt_title_window(total, ObservationOrder::Asc)?,
-                last: Vec::new(),
-            });
-        }
-        let mut last = self.prompt_title_window(tail, ObservationOrder::Desc)?;
-        last.reverse();
-        Ok(SessionPromptTitles {
-            total,
-            first: self.prompt_title_window(head, ObservationOrder::Asc)?,
-            last,
-        })
-    }
-
-    /// The first `limit` user-prompt titles of the session in `order`.
-    ///
-    /// # Errors
-    /// Propagates any SQL error.
-    fn prompt_title_window(
-        &self,
-        limit: usize,
-        order: ObservationOrder,
-    ) -> StoreResult<Vec<String>> {
-        let direction = match order {
-            ObservationOrder::Asc => "ASC",
-            ObservationOrder::Desc => "DESC",
-        };
-        let sql = format!(
+        // Read every user-prompt title for the session, then drop the machine
+        // turns Claude Code routes through the prompt channel (`<task-notification>`,
+        // `<teammate-message …>`, the cross-session envelope, the post-compaction
+        // summary): they are not what the user asked, so they belong in neither
+        // the `## Prompts` list nor its count (#2149). Other scaffolding — an IDE
+        // context block, a shell prompt echoed into a paste — is still real
+        // session history and stays listed, as it always has. The filter is a
+        // leading-shape test, not SQL-expressible, and a session's titles are
+        // bounded and small, so windowing happens in Rust over the kept set.
+        let mut stmt = self.conn.prepare_cached(
             "SELECT title FROM observations \
              WHERE session_id = ?1 AND kind = ?2 \
-               AND workspace_id = ?4 AND project_id = ?5 \
-             ORDER BY created_at {direction}, rowid {direction} LIMIT ?3"
-        );
-        let mut stmt = self.conn.prepare_cached(&sql)?;
+               AND workspace_id = ?3 AND project_id = ?4 \
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
         let rows = stmt.query_map(
             params![
                 self.session_id,
                 ObservationKind::UserPrompt.as_str(),
-                i64::try_from(limit).unwrap_or(i64::MAX),
                 self.workspace_id,
                 self.project_id,
             ],
-            |row| row.get(0),
+            |row| row.get::<_, String>(0),
         )?;
-        let mut out = Vec::with_capacity(limit);
+        let mut titles = Vec::new();
         for title in rows {
-            out.push(title?);
+            let title = title?;
+            if !ai_memory_core::looks_like_machine_turn(&title) {
+                titles.push(title);
+            }
         }
-        Ok(out)
+
+        let total = titles.len();
+        if total <= head + tail {
+            return Ok(SessionPromptTitles {
+                total,
+                first: titles,
+                last: Vec::new(),
+            });
+        }
+        let last = titles.split_off(total - tail);
+        titles.truncate(head);
+        Ok(SessionPromptTitles {
+            total,
+            first: titles,
+            last,
+        })
     }
 
     /// Walk the session's user prompts in capture order, one resident at a
@@ -15692,7 +17097,7 @@ impl SessionObservationSnapshot<'_> {
         };
         let mut sql = String::from(
             "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
-                    title, body, importance, created_at \
+                    title, body, importance, created_at, trust_class \
              FROM observations \
              WHERE session_id = ? AND workspace_id = ? AND project_id = ?",
         );
@@ -15748,7 +17153,7 @@ impl SessionObservationSnapshot<'_> {
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT rowid, id, session_id, workspace_id, project_id, kind, extension, \
-                    source_event, title, body, importance, created_at \
+                    source_event, title, body, importance, created_at, trust_class \
              FROM observations \
              WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
              ORDER BY created_at ASC, rowid ASC",
@@ -15774,7 +17179,7 @@ impl SessionObservationSnapshot<'_> {
     pub fn row_by_rowid(&self, rowid: i64) -> StoreResult<Option<Observation>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
-                    title, body, importance, created_at \
+                    title, body, importance, created_at, trust_class \
              FROM observations \
              WHERE session_id = ?1 AND rowid = ?2 \
                AND workspace_id = ?3 AND project_id = ?4",
@@ -15793,6 +17198,72 @@ impl SessionObservationSnapshot<'_> {
             }
             None => Ok(None),
         }
+    }
+
+    /// Least-trusted `observations.trust_class` across this session's rows
+    /// inside the bound `(workspace_id, project_id)` scope (#2164), or `None`
+    /// when the session has no observations in that scope.
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn least_trusted_class(&self) -> StoreResult<Option<TrustClass>> {
+        let rank: Option<i64> = self.conn.query_row(
+            "SELECT MIN(CASE trust_class \
+                 WHEN 'tool_result' THEN 0 \
+                 WHEN 'model_generated' THEN 1 \
+                 ELSE 2 \
+             END) \
+             FROM observations \
+             WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+            params![self.session_id, self.workspace_id, self.project_id],
+            |row| row.get(0),
+        )?;
+        Ok(rank.map(crate::ops::trust_class_from_rank))
+    }
+
+    /// Whether `source_ids` (scoped to this snapshot's session, workspace, and
+    /// project) contain at least one `tool_result` observation and NO
+    /// substantive non-tool-result rule backing (`user-prompt` or `stop` with
+    /// `trust_class != 'tool_result'`) (#2164).
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn sources_are_tool_result_only(&self, source_ids: &[ObservationId]) -> StoreResult<bool> {
+        if source_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut has_tool_result = false;
+        let mut has_rule_backing = false;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT kind, trust_class FROM observations \
+             WHERE id = ?1 AND session_id = ?2 AND workspace_id = ?3 AND project_id = ?4",
+        )?;
+        for id in source_ids {
+            let row: Option<(String, String)> = stmt
+                .query_row(
+                    params![
+                        id.as_bytes(),
+                        self.session_id,
+                        self.workspace_id,
+                        self.project_id
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((kind_str, trust_str)) = row {
+                let kind = kind_str
+                    .parse::<ObservationKind>()
+                    .unwrap_or(ObservationKind::Other);
+                let trust = crate::ops::parse_trust_class_str(&trust_str);
+                if trust == TrustClass::ToolResult {
+                    has_tool_result = true;
+                } else if kind.can_back_rule() {
+                    has_rule_backing = true;
+                    break;
+                }
+            }
+        }
+        Ok(has_tool_result && !has_rule_backing)
     }
 }
 
@@ -15817,6 +17288,7 @@ fn row_to_observation_at(
     let body: String = row.get(base + 8)?;
     let importance: i64 = row.get(base + 9)?;
     let created_us: i64 = row.get(base + 10)?;
+    let trust_str: String = row.get(base + 11)?;
     Ok(materialise_observation(
         id_bytes,
         session_bytes,
@@ -15829,6 +17301,7 @@ fn row_to_observation_at(
         body,
         importance,
         created_us,
+        trust_str,
     ))
 }
 
@@ -15876,6 +17349,7 @@ fn materialise_observation(
     body: String,
     importance: i64,
     created_us: i64,
+    trust_str: String,
 ) -> StoreResult<Observation> {
     Ok(Observation {
         id: ObservationId::from_slice(&id_bytes)?,
@@ -15895,6 +17369,7 @@ fn materialise_observation(
                 "bad timestamp: {e}"
             )))
         })?,
+        trust_class: crate::ops::parse_trust_class_str(&trust_str),
     })
 }
 
@@ -15977,6 +17452,8 @@ pub struct DecayCandidate {
     pub id: PageId,
     /// Relative wiki path.
     pub path: PagePath,
+    /// The indexed page title, including a heading or path-stem fallback.
+    pub title: String,
     /// Tier (the sweep only considers `episodic`).
     pub tier: ai_memory_core::Tier,
     /// Pinned flag — true means "never decay".
@@ -16027,6 +17504,7 @@ fn row_to_decay_candidate(
     let expires_at_us: Option<i64> = row.get(8)?;
     let salience: Option<f64> = row.get(9)?;
     let compacted_at_us: Option<i64> = row.get(10)?;
+    let title: String = row.get(11)?;
     Ok(materialise_decay_candidate(
         id_bytes,
         path,
@@ -16039,6 +17517,7 @@ fn row_to_decay_candidate(
         expires_at_us,
         salience,
         compacted_at_us,
+        title,
     ))
 }
 
@@ -16055,10 +17534,12 @@ fn materialise_decay_candidate(
     expires_at_us: Option<i64>,
     salience: Option<f64>,
     compacted_at_us: Option<i64>,
+    title: String,
 ) -> StoreResult<DecayCandidate> {
     Ok(DecayCandidate {
         id: PageId::from_slice(&id_bytes)?,
         path: PagePath::new(path)?,
+        title,
         tier: tier_str
             .parse::<ai_memory_core::Tier>()
             .map_err(StoreError::from)?,
@@ -16103,6 +17584,37 @@ fn auto_improve_group_counts(
         out.push(row?);
     }
     Ok(out)
+}
+
+fn auto_improve_eval_gate_rejection_count(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    since_created_at: i64,
+) -> rusqlite::Result<usize> {
+    let reasons = crate::auto_improve::EVAL_GATE_REJECTION_REASONS
+        .iter()
+        .map(|reason| format!("'{reason}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT COUNT(*)
+         FROM auto_improve_rejections r
+         LEFT JOIN auto_improve_proposals p ON p.id = r.source_proposal_id
+         WHERE r.workspace_id = ?1 AND r.project_id = ?2 AND r.created_at >= ?3
+           AND (r.source_proposal_id IS NULL OR COALESCE(p.kind, '') NOT IN ('curator_report', 'auto_improve_report'))
+           AND r.reason IN ({reasons})"
+    );
+    let count: i64 = conn.query_row(
+        &sql,
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            since_created_at
+        ],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
 }
 
 fn auto_improve_rejection_group_counts(
@@ -16417,7 +17929,7 @@ fn select_open_handoff(candidates: Vec<Handoff>, cwd_filter: Option<&str>) -> Op
 /// Reading the row here (instead of destructuring it into a long positional
 /// argument list) keeps the column order defined in exactly one place next to
 /// the `SELECT`s that produce it.
-fn row_to_handoff(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<Handoff>> {
+pub(crate) fn row_to_handoff(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<Handoff>> {
     let id_bytes: Vec<u8> = row.get(0)?;
     let ws_bytes: Vec<u8> = row.get(1)?;
     let pj_bytes: Vec<u8> = row.get(2)?;
@@ -16611,6 +18123,50 @@ fn count_workspace(conn: &Connection, sql: &str, workspace_id: WorkspaceId) -> S
         .query_row(sql, params![workspace_id.as_bytes()], |row| row.get(0))
         .optional()?;
     Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
+}
+
+const SIMILARITY_SEED_MAX_TOKENS: usize = 16;
+const SIMILARITY_SEED_MAX_BYTES: usize = 512;
+
+/// Sanitize a similarity seed into bounded bare words so [`prepare_fts5_query`]
+/// always takes the safe stopword-filtered `OR` + BM25 path rather than
+/// interpreting prose punctuation (`"`, `(`, `)`, `:`, `*`) or uppercase `OR` /
+/// `AND` / `NOT` / `NEAR` as explicit FTS5 query syntax.
+fn sanitize_similarity_seed(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '"' | '(' | ')' | ':' | '*' | '\0' => ' ',
+            other => other,
+        })
+        .collect();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for token in cleaned.split_whitespace() {
+        if matches!(token, "OR" | "AND" | "NOT" | "NEAR") {
+            continue;
+        }
+        if !token.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if count >= SIMILARITY_SEED_MAX_TOKENS {
+            break;
+        }
+        if out.is_empty() && token.len() > SIMILARITY_SEED_MAX_BYTES {
+            out.push_str(&token[..token.floor_char_boundary(SIMILARITY_SEED_MAX_BYTES)]);
+            break;
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + token.len() > SIMILARITY_SEED_MAX_BYTES {
+            break;
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(token);
+        count += 1;
+    }
+    out
 }
 
 fn normalize_fts_query(query: &str, stopwords: &FtsStopwords) -> String {
@@ -16839,12 +18395,153 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
-    conn.pragma_update(None, "busy_timeout", 5_000)?;
+    crate::apply_connection_pragmas(&conn)?;
     Ok(conn)
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn reader_connections_configure_cache_mmap_and_temp_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (cache_size, temp_store, mmap_size): (i64, i64, i64) = store
+            .reader
+            .with_conn(|conn| {
+                let cache_size: i64 = conn.pragma_query_value(None, "cache_size", |r| r.get(0))?;
+                let temp_store: i64 = conn.pragma_query_value(None, "temp_store", |r| r.get(0))?;
+                let mmap_size: i64 = conn.pragma_query_value(None, "mmap_size", |r| r.get(0))?;
+                Ok((cache_size, temp_store, mmap_size))
+            })
+            .await
+            .unwrap();
+        assert_eq!(cache_size, -65_536);
+        assert_eq!(temp_store, 2);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(mmap_size, 1_073_741_824);
+        #[cfg(not(target_pointer_width = "64"))]
+        assert_eq!(mmap_size, 268_435_456);
+    }
+
+    #[tokio::test]
+    async fn v102_indexes_and_stat1_are_used_by_interrupted_session_query() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("local").await.unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "app", None)
+            .await
+            .unwrap();
+        let sql = crate::reader::latest_interrupted_session_candidate_sql(
+            &ai_memory_core::OwnerFilter::Any,
+            false,
+        );
+        let plan: (Vec<String>, Vec<String>) = store
+            .reader
+            .with_conn(move |conn| {
+                let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                let mut stmt = conn.prepare(&explain)?;
+                let rows = stmt.query_map(
+                    rusqlite::named_params! {
+                        ":ws": ws.as_bytes(),
+                        ":proj": project.as_bytes(),
+                    },
+                    |r| r.get::<_, String>(3),
+                )?;
+                let open_plan: Vec<String> = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1 AND project_id = ?2 AND ended_at IS NULL",
+                    )?
+                    .query_map([ws.as_bytes(), project.as_bytes()], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((rows.collect::<Result<Vec<_>, _>>()?, open_plan))
+            })
+            .await
+            .unwrap();
+        let joined = plan.0.join("\n");
+        let open_joined = plan.1.join("\n");
+        assert!(
+            open_joined.contains("idx_sessions_open_started"),
+            "expected idx_sessions_open_started in plan:\n{open_joined}"
+        );
+        assert!(
+            joined.contains("idx_handoffs_from_session"),
+            "expected idx_handoffs_from_session in plan:\n{joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn project_stats_and_load_embeddings_use_scoped_indexes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("local").await.unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "app", None)
+            .await
+            .unwrap();
+        let (stats_plan, emb_plan): (Vec<String>, Vec<String>) = store
+            .reader
+            .with_conn(move |conn| {
+                let stats = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT w.id, p.id, COUNT(pg.id), MAX(pg.updated_at), \
+                         (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id = w.id AND s.project_id = p.id AND s.ended_at IS NULL), \
+                         (SELECT MAX(o.created_at) FROM observations o WHERE o.workspace_id = w.id AND o.project_id = p.id), \
+                         (SELECT MAX(s.started_at) FROM sessions s WHERE s.workspace_id = w.id AND s.project_id = p.id) \
+                         FROM workspaces w JOIN projects p ON p.workspace_id = w.id \
+                         LEFT JOIN pages pg ON pg.workspace_id = w.id AND pg.project_id = p.id AND pg.is_latest = 1 \
+                         GROUP BY w.id, p.id",
+                    )?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let emb = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT page_embeddings.page_id, page_embeddings.vector, pages.path \
+                         FROM pages CROSS JOIN page_embeddings ON page_embeddings.page_id = pages.id \
+                         WHERE pages.workspace_id = ?1 AND pages.project_id = ?2 AND pages.is_latest = 1 \
+                           AND page_embeddings.provider = ?3 AND page_embeddings.model = ?4 AND page_embeddings.dim = ?5",
+                    )?
+                    .query_map(
+                        rusqlite::params![
+                            ws.as_bytes(),
+                            project.as_bytes(),
+                            "local",
+                            "all-MiniLM-L6-v2",
+                            384i64
+                        ],
+                        |r| r.get::<_, String>(3),
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((stats, emb))
+            })
+            .await
+            .unwrap();
+        let stats_joined = stats_plan.join("\n");
+        let emb_joined = emb_plan.join("\n");
+        assert!(
+            stats_joined.contains("idx_observations_project_created"),
+            "expected idx_observations_project_created in stats plan:\n{stats_joined}"
+        );
+        assert!(
+            stats_joined.contains("idx_sessions_recent"),
+            "expected idx_sessions_recent in stats plan:\n{stats_joined}"
+        );
+        assert!(
+            stats_joined.contains("idx_sessions_open_started"),
+            "expected idx_sessions_open_started in stats plan:\n{stats_joined}"
+        );
+        assert!(
+            emb_joined.contains("sqlite_autoindex_page_embeddings_1"),
+            "expected PK probe on page_embeddings in emb plan:\n{emb_joined}"
+        );
+        assert!(
+            !emb_joined.contains("idx_page_embeddings_provider"),
+            "must not scan idx_page_embeddings_provider across all projects:\n{emb_joined}"
+        );
+    }
 
     #[tokio::test]
     async fn answer_evidence_metadata_uses_session_time_only_in_the_same_scope() {
@@ -17432,6 +19129,38 @@ mod tests {
         assert_eq!(authority_candidate_limit(usize::MAX), usize::MAX);
     }
 
+    #[test]
+    fn negative_tags_cap_authority_under_session_recall() {
+        use super::PageAuthority;
+
+        let bonus = crate::RetrievalTuning::default().session_recall_bonus;
+        for (tag, cap) in [
+            ("do-not-answer-from", 0.55),
+            ("test-fixture", 0.55),
+            ("superseded", 0.65),
+            ("historical", 0.80),
+        ] {
+            let frontmatter = format!(r#"{{"tags":["{tag}"]}}"#);
+            let tagged = PageAuthority::from_stored(
+                "sessions/a.md",
+                "session",
+                "episodic",
+                false,
+                &frontmatter,
+            );
+            assert!(
+                tagged.factor_for(true, bonus) <= cap,
+                "{tag}: session recall lifted the factor to {} above its {cap} cap",
+                tagged.factor_for(true, bonus)
+            );
+        }
+
+        let untagged =
+            PageAuthority::from_stored("sessions/a.md", "session", "episodic", false, "{}");
+        assert!(untagged.factor_for(true, bonus) > untagged.factor_for(false, bonus));
+        assert_eq!(untagged.factor_for(false, bonus), untagged.factor);
+    }
+
     /// Build an open handoff for the pure-selection tests. `manual` toggles
     /// the manual (`from_session_id == None`) vs auto distinction; `t` is the
     /// creation time in microseconds; `summary` doubles as a label to assert
@@ -17764,6 +19493,7 @@ mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: Some(cwd.into()),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -18238,6 +19968,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -18268,6 +19999,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -18282,6 +20014,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -18292,11 +20025,13 @@ mod tests {
         page.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: codex_session.to_string(),
+            observations: Default::default(),
         }];
         store.writer.upsert_page(page.clone()).await.unwrap();
         page.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: claude_session.to_string(),
+            observations: Default::default(),
         }];
         store.writer.upsert_page(page).await.unwrap();
 

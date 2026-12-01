@@ -6,7 +6,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::Html;
+use axum::response::Response;
 
 use crate::state::WebState;
 use crate::templates::{
@@ -36,7 +36,7 @@ pub(crate) async fn handler(
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Query(query): Query<IndexQuery>,
-) -> Result<Html<String>, StatusCode> {
+) -> Result<Response, StatusCode> {
     if !matches!(
         query.sort.as_str(),
         "" | "sessions" | "events" | "pages" | "open"
@@ -44,12 +44,12 @@ pub(crate) async fn handler(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let viewer_id = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let caller = super::caller_from_auth(level, viewer);
     let (mut summaries, counts, registered) = tokio::try_join!(
-        state.reader.list_projects_with_stats(viewer_id),
+        state.reader.list_projects_with_stats(caller),
         // One grouped query for every card; the badge shows only where mail waits.
-        state.reader.pending_inbox_counts(viewer_id),
-        state.reader.registered_agents(viewer_id),
+        state.reader.pending_inbox_counts(caller),
+        state.reader.registered_agents(caller),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut agent_names: HashMap<(String, String), Vec<&'static str>> = HashMap::new();
@@ -175,7 +175,7 @@ pub(crate) async fn handler(
     }
     .render()
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Html(html))
+    Ok(super::private_page(html))
 }
 
 /// The one-time migration explainer: rendered whenever a receipt

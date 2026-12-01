@@ -110,6 +110,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 ai-memory-test-support.workspace = true
+git2.workspace = true
 ruzstd.workspace = true
 tempfile.workspace = true
 rstest.workspace = true
@@ -122,3 +123,7 @@ workspace = true
 
 [target."cfg(windows)".dependencies]
 windows-registry = "0.100.0"
+# Stable, safe process creation with an explicit inherited-handle list. std's
+# corresponding Windows APIs are still unstable at our minimum Rust version.
+# Pinned exact: a new 0.1.x is vetted before it ships in a release.
+win-custody = "=0.1.2"

@@ -230,6 +230,82 @@ impl SessionAgents {
     }
 }
 
+/// How long [`ProjectBriefs`] remembers what a session was briefed with.
+const PROJECT_BRIEF_TTL: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+/// Most `(session, caller)` pairs [`ProjectBriefs`] tracks at once.
+const PROJECT_BRIEF_MAX_SESSIONS: usize = 4096;
+/// Most projects one session is briefed into. A session that wanders past this
+/// stops receiving mid-session briefs rather than growing the set.
+const PROJECT_BRIEF_MAX_PER_SESSION: usize = 64;
+
+/// The projects one `(session, caller)` has already been briefed into, and
+/// when the set was last touched (for the [`PROJECT_BRIEF_TTL`] lapse).
+type BriefedProjects = (
+    std::collections::HashSet<(WorkspaceId, ProjectId)>,
+    std::time::Instant,
+);
+
+/// `[routing] brief_on_project_change` (#2103): the projects each session was
+/// already briefed into mid-session, so a project is briefed once per session.
+///
+/// In memory and bounded on purpose. Losing an entry (restart, TTL, eviction)
+/// can only repeat a brief, never skip a first one, and a full table fails
+/// toward no brief. Keys carry the caller's identity like [`SessionAgents`].
+/// [`Default`] is the disabled tracker: [`Self::claim`] always refuses.
+#[derive(Clone, Default)]
+pub struct ProjectBriefs {
+    enabled: bool,
+    entries: Arc<std::sync::Mutex<HashMap<SessionAgentKey, BriefedProjects>>>,
+}
+
+impl ProjectBriefs {
+    /// A tracker that briefs when `enabled`.
+    #[must_use]
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            entries: Arc::default(),
+        }
+    }
+
+    /// Record `scope` as briefed for `session` and report whether this is the
+    /// first time. `false` when the feature is off, the project was already
+    /// briefed, or the bounds are hit.
+    fn claim(
+        &self,
+        session: SessionId,
+        caller: Option<&str>,
+        scope: (WorkspaceId, ProjectId),
+        now: std::time::Instant,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session, caller.map(str::to_owned));
+        if !entries.contains_key(&key) && entries.len() >= PROJECT_BRIEF_MAX_SESSIONS {
+            entries.retain(|_, (_, seen)| now.saturating_duration_since(*seen) < PROJECT_BRIEF_TTL);
+            if entries.len() >= PROJECT_BRIEF_MAX_SESSIONS {
+                return false;
+            }
+        }
+        let (briefed, seen) = entries
+            .entry(key)
+            .or_insert_with(|| (std::collections::HashSet::new(), now));
+        if now.saturating_duration_since(*seen) >= PROJECT_BRIEF_TTL {
+            briefed.clear();
+        }
+        *seen = now;
+        briefed.len() < PROJECT_BRIEF_MAX_PER_SESSION && briefed.insert(scope)
+    }
+}
+
+type CwdProbeGate = tokio::sync::Mutex<()>;
+type CwdProbeGateMap = HashMap<String, Weak<CwdProbeGate>>;
+
 /// Runs the hook resolver's filesystem probes of a caller-supplied cwd (git
 /// discovery, canonicalization) off the async workers (#1514).
 ///
@@ -241,9 +317,16 @@ impl SessionAgents {
 /// probe runs on the blocking pool, holding one of a fixed number of permits
 /// until the syscall really returns, so probes that never return pin at most
 /// that many threads, and the caller gives up after a deadline.
+///
+/// One cwd's probes take turns (#2434). Each event from a directory that
+/// blocks used to pin a permit of its own, so a handful of events from one
+/// such directory left no permit for any other cwd and every hook event on
+/// the server failed. Queued behind the stuck probe they hold nothing, and
+/// the directory pins one thread however many events name it.
 #[derive(Clone)]
 pub struct CwdProbes {
     permits: Arc<tokio::sync::Semaphore>,
+    gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
     timeout: std::time::Duration,
 }
 
@@ -257,13 +340,15 @@ impl CwdProbes {
     fn new(max_in_flight: usize, timeout: std::time::Duration) -> Self {
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
+            gates: Arc::default(),
             timeout,
         }
     }
 
-    /// Run `probe` on the blocking pool. Fails when no permit frees up or
-    /// the probe does not finish before the deadline; the event then fails
-    /// rather than routing on a guess, and nothing is cached.
+    /// Run `probe` on the blocking pool once no earlier probe of the same
+    /// cwd is still running. Fails when that turn or a permit does not come,
+    /// or the probe does not finish, before the deadline; the event then
+    /// fails rather than routing on a guess, and nothing is cached.
     async fn run<T: Send + 'static>(
         &self,
         cwd: &str,
@@ -271,9 +356,12 @@ impl CwdProbes {
     ) -> anyhow::Result<T> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         let finished = async {
+            // The cwd's turn before a permit: an event waiting behind a stuck
+            // probe of its own directory holds no permit while it waits.
+            let turn = self.gate(cwd).await.lock_owned().await;
             let permit = self.permits.clone().acquire_owned().await.ok()?;
             tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _held = (permit, turn);
                 probe()
             })
             .await
@@ -289,6 +377,21 @@ impl CwdProbes {
                 self.timeout
             )),
         }
+    }
+
+    /// The gate `cwd`'s probes queue on, keyed like the project cache so
+    /// every spelling of one directory shares it. Entries are weak, and dead
+    /// ones are dropped when a new cwd arrives, so only gates in use stay.
+    async fn gate(&self, cwd: &str) -> Arc<CwdProbeGate> {
+        let key = normalize_project_path_key(cwd);
+        let mut gates = self.gates.lock().await;
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(CwdProbeGate::new(()));
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
     }
 }
 
@@ -647,6 +750,9 @@ pub struct HookState {
     /// Agent each recently admitted session is bound to, so `POST /hook` can
     /// answer a mismatched agent with `409` (#2023).
     pub session_agents: SessionAgents,
+    /// `[routing] brief_on_project_change` (#2103): enabled flag plus the
+    /// per-session record of projects already briefed mid-session.
+    pub project_briefs: ProjectBriefs,
     /// Bounded blocking path for the resolver's filesystem probes of a
     /// caller's cwd, so a stuck `open()` cannot stall the async workers.
     pub cwd_probes: CwdProbes,
@@ -683,6 +789,17 @@ pub struct HookState {
     /// handoff; it renders a non-consuming notice instead and leaves the
     /// claim to an explicit `memory_handoff_accept` (design: #959).
     pub claim_handoff_on_session_start: bool,
+    /// `[handoff].deliver_on_session_start` (default `true` — unchanged
+    /// behavior). When `false`, a session start that names no `handoff` flag
+    /// reads no baton, posts no continuity notice, and claims nothing; the
+    /// handoff stays open for `memory_handoff_accept`. A request's explicit
+    /// `handoff=1` still overrides it.
+    pub deliver_handoff_on_session_start: bool,
+    /// `[recovery].deliver_on_session_start` (default `true` — unchanged
+    /// behavior). When `false`, a session start that names no `recovery` flag
+    /// skips the unfinished-session recovery snapshot and its backfill marker.
+    /// A request's explicit `recovery=1` still overrides it.
+    pub deliver_recovery_on_session_start: bool,
     /// `[handoff].create_on_session_end` (default `true` — unchanged
     /// behavior). When `false`, `SessionEnd` writes the summary page and
     /// consolidates as usual, but skips automatic handoff creation (#1043).
@@ -984,6 +1101,13 @@ async fn admit_hook(
             StatusCode::ACCEPTED,
             "harness self-maintenance session dropped",
         );
+    }
+    // A Code Mode result is not a prompt the person typed (#2366). Dropped
+    // here, ahead of the semaphore and the rate limiter, because a Code Mode
+    // session sends one for every piece of code it runs.
+    if is_code_mode_poll_event(&env) {
+        HookProcessingOutcome::DroppedPolicy.record(&state.ingest_metrics);
+        return (StatusCode::ACCEPTED, "code mode poll event dropped");
     }
     // Capture request extensions before the spawned processor owns the event.
     let actor = actor_identity(actor_ext);
@@ -1296,6 +1420,17 @@ async fn handle_hook_batch(
         // A harness's own background run is accepted and stored nowhere, the
         // same contract as the subagent drop above (#1674).
         if is_harness_self_maintenance(&env) {
+            HookProcessingOutcome::DroppedPolicy.record(&state.ingest_metrics);
+            results.push(HookBatchResult {
+                index: idx,
+                outcome: HookProcessingOutcome::DroppedPolicy,
+            });
+            accepted_indices.push(idx);
+            continue;
+        }
+        // So is a Code Mode result (#2366). The native hook spools every
+        // prompt and delivers it through this route, not the single one.
+        if is_code_mode_poll_event(&env) {
             HookProcessingOutcome::DroppedPolicy.record(&state.ingest_metrics);
             results.push(HookBatchResult {
                 index: idx,
@@ -1715,17 +1850,6 @@ fn is_cursor_draft_placeholder(env: &HookEnvelope) -> bool {
     env.agent == AgentKind::Cursor && env.session_id.as_deref() == Some(CURSOR_DRAFT_SESSION_ID)
 }
 
-/// Decide whether to accept-but-drop this event under `drop_subagent_captures`,
-/// maintaining the subagent-session set. Returns `true` to drop. Seeds the
-/// session on `SubagentStart` and on any marker-bearing event; keeps it through
-/// `SubagentStop`; and drops the **unmarked tail** (`user_prompt_submit` /
-/// `stop` / `session_end`) of a session already known to be a subagent. No-op
-/// (returns `false`) unless this event's project opted in via the per-event
-/// `drop_subagent` flag (sourced from its `.ai-memory.toml`).
-///
-/// Claude Code is the exception to seeding: its subagent events carry the
-/// parent's `session_id` and differ only by `agent_id`, so seeding would drop
-/// the main session's own tail. Its marked events still drop one by one.
 /// Whether the event belongs to a harness's own background work rather than
 /// the person: today, Codex's memory-writing agent (#1674).
 ///
@@ -1749,6 +1873,33 @@ fn is_harness_self_maintenance(env: &HookEnvelope) -> bool {
         .is_some_and(|prompt| ai_memory_core::looks_like_codex_memory_agent_prompt(&prompt))
 }
 
+/// Whether the event is a Claude Code Code Mode result rather than a prompt
+/// (#2366).
+///
+/// When code can run in the background, as in auto mode, Claude Code hands every
+/// result of its `REPL` tool back to the model as a `UserPromptSubmit` with
+/// `source: "poll_event"`, the text an `<event kind="repl-eval" …>` envelope.
+/// Stored, it became the session's latest "request": the handoff told the next
+/// session to continue from a code result. Nobody typed it, and the calls the
+/// code made arrive as their own tool events, so it is accepted (202) and
+/// stored nowhere. A typed prompt carries no `source`.
+fn is_code_mode_poll_event(env: &HookEnvelope) -> bool {
+    env.agent == AgentKind::ClaudeCode
+        && env.event == HookEvent::UserPrompt
+        && env.raw.get("source").and_then(serde_json::Value::as_str) == Some("poll_event")
+}
+
+/// Decide whether to accept-but-drop this event under `drop_subagent_captures`,
+/// maintaining the subagent-session set. Returns `true` to drop. Seeds the
+/// session on `SubagentStart` and on any marker-bearing event; keeps it through
+/// `SubagentStop`; and drops the **unmarked tail** (`user_prompt_submit` /
+/// `stop` / `session_end`) of a session already known to be a subagent. No-op
+/// (returns `false`) unless this event's project opted in via the per-event
+/// `drop_subagent` flag (sourced from its `.ai-memory.toml`).
+///
+/// A harness that reports a subagent under its parent's `session_id` is the
+/// exception to seeding ([`subagent_event_seeds_session`]): seeding would drop
+/// the main session's own tail, so its marked events drop one by one.
 async fn should_drop_subagent(
     state: &HookState,
     env: &HookEnvelope,
@@ -1785,10 +1936,10 @@ async fn should_drop_subagent(
     let marked = matches!(
         env.event,
         HookEvent::SubagentStart | HookEvent::SubagentStop
-    ) || body_is_subagent(&env.raw);
+    ) || body_is_subagent(env.agent, &env.raw);
 
     if marked {
-        if env.agent != AgentKind::ClaudeCode {
+        if subagent_event_seeds_session(env.agent) {
             state.subagent_sessions.lock().await.insert(key);
         }
         return true;
@@ -1799,6 +1950,47 @@ async fn should_drop_subagent(
         state.subagent_sessions.lock().await.remove(&key);
     }
     tracked
+}
+
+/// Whether a marked event from `agent` seeds the subagent-session set, so the
+/// rest of its session drops with it ([`should_drop_subagent`]). That is right
+/// for a harness that runs a subagent in a session of its own (Grok, DSH, the
+/// OMP extension, OpenCode) and wrong for the harnesses below. Their marked
+/// events still drop one by one, and the session they share keeps the rest:
+///
+/// - Claude Code reports a Task subagent under the parent's `session_id` and
+///   tells it apart only by `agent_id`.
+/// - Codex sends a spawned agent's hooks with the root thread's `session_id`,
+///   "the identity shared by the root thread and all descendant threads"
+///   (<https://github.com/openai/codex/blob/0a94398fa60c4fac0e7659e4213a0a36e613dd46/codex-rs/core/src/session/session.rs#L701-L704>),
+///   and adds the child thread's `agent_id`
+///   (<https://github.com/openai/codex/blob/0a94398fa60c4fac0e7659e4213a0a36e613dd46/codex-rs/core/src/hook_runtime.rs#L1083-L1102>).
+/// - Qwen Code stamps a subagent's hooks with the invoking session's
+///   `session_id` and adds the subagent's `agent_id`
+///   (<https://github.com/QwenLM/qwen-code/blob/f42fe0f3251172c1174d00382ece522eafb3c6c2/packages/core/src/hooks/hookEventHandler.ts#L1232-L1252>).
+/// - Kimi Code fires `SubagentStart` and `SubagentStop` with the main
+///   session's `sessionId`
+///   (<https://github.com/MoonshotAI/kimi-code/blob/5af9942e9fb789b6a1530830575b3768499932e9/packages/agent-core-v2/src/features/externalHooks/session/sessionExternalHooksService.ts#L156-L183>).
+/// - CodeBuddy Code reports a subagent session's hooks under its parent's id
+///   and adds the subagent's `agent_id` (`resolveHookSessionId` returns
+///   `meta.parentSessionId`, `buildAgentTrigger` sets `agent_id`;
+///   `@tencent-ai/codebuddy-code` 2.183.0, `dist/codebuddy.js`).
+/// - Cline marks every event of a subagent with its `parent_agent_id`
+///   ([`body_is_subagent`]), so there is no unmarked tail for the set to
+///   catch, and it builds a delegated agent with its parent runtime's
+///   `sessionId`
+///   (<https://github.com/cline/cline/blob/071e1b25b48f9ef5dff7fc32085e6a16f02bf02e/sdk/packages/core/src/extensions/tools/team/delegated-agent.ts#L120-L146>),
+///   so tracking it could only reach the root agent's events.
+fn subagent_event_seeds_session(agent: AgentKind) -> bool {
+    !matches!(
+        agent,
+        AgentKind::ClaudeCode
+            | AgentKind::Codex
+            | AgentKind::QwenCode
+            | AgentKind::KimiCode
+            | AgentKind::CodeBuddy
+            | AgentKind::Cline
+    )
 }
 
 /// Parse the `?event=…&agent=…` query of a spooled hook URL into [`HookQuery`],
@@ -1851,6 +2043,10 @@ pub struct HandoffQuery {
     pub managed_run: Option<String>,
     /// Native session identifier observed in the SessionStart payload.
     pub session_id: Option<String>,
+    /// Optional SessionStart `source` (`startup`, `clear`, `resume`, `compact`)
+    /// forwarded from the hook payload so pinned managed runs can apply the
+    /// same SessionStart relink boundary on `GET /handoff` as on `POST /hook`.
+    pub source: Option<String>,
     /// Repository identity the client resolved (#708). Same contract as
     /// [`crate::payload::HookQuery::identity`].
     pub identity: Option<String>,
@@ -1869,20 +2065,43 @@ pub struct HandoffQuery {
     /// profile digest out of this session and the profile out of the
     /// project's query union.
     pub profile_consume: Option<String>,
+    /// The marker's `[retrieval] default_result_limit`, forwarded at session
+    /// start (#2038). A valid `1..=100` integer becomes the project's default
+    /// `memory_query` hit count; an empty value (marker resolved, key absent)
+    /// clears it back to the global default; anything else is ignored.
+    pub default_result_limit: Option<String>,
+    /// The marker's `[retrieval] min_relevance`, forwarded at session start
+    /// (#2038). A valid `0.0..=1.0` number becomes the project's default
+    /// relevance floor; an empty value (marker resolved, key absent) clears it
+    /// back to the global default; anything else is ignored.
+    pub min_relevance: Option<String>,
     /// Set falsy by a client that re-fetches on every prompt (Kimi Code) once
     /// the session already received the digest, so it is delivered once.
     pub profile_digest: Option<String>,
-    /// The marker's `[handoff] deliver_on_session_start`, sent as `0` only
-    /// when the project opted out. An explicit falsy value keeps this
-    /// project's handoff and continuity notice out of its session starts: the
-    /// handoff stays open and unclaimed, and the rest of the on-start context
-    /// is delivered as usual. Absent or anything else delivers as before.
+    /// The marker's `[handoff] deliver_on_session_start`, forwarded as `0`
+    /// when falsy and `1` for any other declared value. An explicit falsy
+    /// value keeps this project's handoff and continuity notice out of its
+    /// session starts: the handoff stays open and unclaimed, and the rest of
+    /// the on-start context is delivered as usual. An explicit truthy value
+    /// delivers even when the server's `[handoff] deliver_on_session_start`
+    /// is `false`; absent or unrecognized follows that server default.
     pub handoff: Option<String>,
-    /// The marker's `[recovery] deliver_on_session_start`, sent as `0` only
-    /// when the project opted out. An explicit falsy value suppresses only the
-    /// unfinished-session recovery snapshot and its backfill marker. Absent or
-    /// anything else delivers recovery as before.
+    /// The marker's `[recovery] deliver_on_session_start`, forwarded as `0`
+    /// when falsy and `1` for any other declared value. An explicit falsy
+    /// value suppresses only the unfinished-session recovery snapshot and its
+    /// backfill marker; an explicit truthy value delivers even when the
+    /// server's `[recovery] deliver_on_session_start` is `false`, and absent
+    /// or unrecognized follows that server default.
     pub recovery: Option<String>,
+    /// Per-request claim suppression, sent falsy (`claim=0`) by an execution
+    /// that must not consume the pending baton — an external-capture run
+    /// (`AI_MEMORY_CAPTURE_OWNER`), whose orchestrator owns capture and can
+    /// claim explicitly with `memory_handoff_accept` (#2148). It forces the
+    /// same no-claim/offer path `[handoff] claim_on_session_start = false`
+    /// takes (design: #959): the handoff is read, announced as an offer and
+    /// left open, whatever the server's `claim_handoff_on_session_start` says.
+    /// Absent or anything else claims per the server config, as before.
+    pub claim: Option<String>,
     /// Truthy from the mid-session inbox notice clients (the Claude Code
     /// `UserPromptSubmit` notice and `mcp-bridge --channel inbox`, #1942).
     /// The response is then only the count-only inbox notice, whatever the
@@ -1893,6 +2112,13 @@ pub struct HandoffQuery {
     /// ignores it; the clients also send `handoff=0&recovery=0&profile_digest=0`
     /// so that server still returns only the notice.
     pub inbox_only: Option<String>,
+    /// Truthy from a Claude Code `UserPromptSubmit` whose marker routes to a
+    /// project other than the one the session started in (#2103). `GET /brief`
+    /// then answers with that project's core brief only when
+    /// `[routing] brief_on_project_change` is on, the override came from a
+    /// marker, the project differs from the session's own and this session was
+    /// not already briefed in it.
+    pub project_change: Option<String>,
     /// `[workstream] attach_direct_launches` opt-in (#2113): a truthy value on
     /// a SessionStart with no `managed_run` id lets a directly launched session
     /// join a managed workstream using only its hooks. Paired with `ws_select`,
@@ -1915,9 +2141,12 @@ impl HandoffQuery {
     /// The hook-driven attach request on this SessionStart, with the host-side
     /// repository fingerprints, or `None` when the project did not opt in or the
     /// fingerprints are missing/malformed (fail closed — the server never
-    /// derives them). Never returns a request for a non-Claude agent.
+    /// derives them). Never returns a request for a non-Claude agent or when
+    /// `claim=0` suppresses destructive session-start claims.
     fn workstream_attach(&self, agent: AgentKind) -> Option<HookAttachRequest> {
-        if agent != AgentKind::ClaudeCode {
+        if agent != AgentKind::ClaudeCode
+            || crate::payload::query_flag_falsy(self.claim.as_deref())
+        {
             return None;
         }
         let params = crate::payload::AttachParams::parse(
@@ -1948,7 +2177,7 @@ struct HookAttachRequest {
 /// hex sha256 (64 hex chars) — the exact shape `inspect_repository_fingerprints`
 /// produces. Anything else is a malformed or hostile value and attach fails
 /// closed rather than keying a workstream off attacker-chosen bytes.
-fn accept_fingerprint(value: Option<&str>) -> Option<String> {
+pub(crate) fn accept_fingerprint(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
     (value.len() == 64
         && value
@@ -1996,13 +2225,30 @@ async fn handle_handoff(
 ) -> impl IntoResponse {
     let actor = actor_identity(actor_ext);
     let skip_webhooks = admission_skips(level_ext, &headers);
-    let viewer = viewer_ext.map(|axum::Extension(viewer)| viewer.user());
-    match fetch_and_accept_handoff(&state, query, actor, skip_webhooks, viewer).await {
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match fetch_and_accept_handoff_at_for_caller(
+        &state,
+        query,
+        actor,
+        skip_webhooks,
+        caller,
+        jiff::Timestamp::now(),
+    )
+    .await
+    {
         Ok(Some(markdown)) => (StatusCode::OK, markdown),
         Ok(None) => (StatusCode::OK, String::new()),
         // A refusal is the one failure that must not look like "no handoff":
         // it is a 403 carrying the reason, which the hook client reports on
-        // stderr and never injects as context (#708).
+        // stderr and never injects as context (#708). An ambiguous or
+        // boundary-mismatched managed startup takes the same channel so it
+        // cannot consume an unrelated task's handoff (#2194).
+        Err(e) if e.downcast_ref::<ManagedStartupRefused>().is_some() => {
+            (StatusCode::FORBIDDEN, e.to_string())
+        }
         Err(e) => match e.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
             Some(refusal) if refusal.is_forbidden() => (StatusCode::FORBIDDEN, refusal.to_string()),
             _ => {
@@ -2013,6 +2259,7 @@ async fn handle_handoff(
     }
 }
 
+#[cfg(test)]
 async fn fetch_and_accept_handoff(
     state: &HookState,
     query: HandoffQuery,
@@ -2020,17 +2267,28 @@ async fn fetch_and_accept_handoff(
     skip_webhooks: Vec<String>,
     viewer: Option<ai_memory_core::UserId>,
 ) -> anyhow::Result<Option<String>> {
-    fetch_and_accept_handoff_at(
+    fetch_and_accept_handoff_at_for_caller(
         state,
         query,
         actor,
         skip_webhooks,
-        viewer,
+        ai_memory_store::ScopeCaller::from(viewer),
         jiff::Timestamp::now(),
     )
     .await
 }
 
+fn delivery_flag_enabled(value: Option<&str>, default: bool) -> bool {
+    if crate::payload::query_flag_falsy(value) {
+        false
+    } else if crate::payload::query_flag_truthy(value) {
+        true
+    } else {
+        default
+    }
+}
+
+#[cfg(test)]
 async fn fetch_and_accept_handoff_at(
     state: &HookState,
     query: HandoffQuery,
@@ -2039,6 +2297,26 @@ async fn fetch_and_accept_handoff_at(
     viewer: Option<ai_memory_core::UserId>,
     now: jiff::Timestamp,
 ) -> anyhow::Result<Option<String>> {
+    fetch_and_accept_handoff_at_for_caller(
+        state,
+        query,
+        actor,
+        skip_webhooks,
+        ai_memory_store::ScopeCaller::from(viewer),
+        now,
+    )
+    .await
+}
+
+async fn fetch_and_accept_handoff_at_for_caller(
+    state: &HookState,
+    query: HandoffQuery,
+    actor: Option<IdentityKey>,
+    skip_webhooks: Vec<String>,
+    caller: ai_memory_store::ScopeCaller,
+    now: jiff::Timestamp,
+) -> anyhow::Result<Option<String>> {
+    let viewer = caller.user_id();
     let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
     // Keep the active-project key compatible with MCP transports: the native
     // session id is carried separately below to bind a destructive handoff
@@ -2050,7 +2328,7 @@ async fn fetch_and_accept_handoff_at(
     // Authorized before the active-project pointer is published, so a refused
     // repository does not become the caller's default for later calls.
     let (ws, proj) =
-        resolve_authorized_startup_scope(state, &query, actor.as_ref(), viewer).await?;
+        resolve_authorized_startup_scope_for_caller(state, &query, actor.as_ref(), caller).await?;
     // Mid-session notice poll (#1942): authorized like a session start, then
     // read-only. Returning here skips every claim, write and pointer publish
     // below.
@@ -2061,7 +2339,26 @@ async fn fetch_and_accept_handoff_at(
     // authorize the request's repository before interpreting the run id: a
     // shared Codex daemon may carry a terminal id from another checkout, and
     // recovery must select only inside the current, authorized boundary.
-    let managed = fetch_managed_context(state, &query, agent, ws, proj, actor.as_ref()).await?;
+    let managed = match fetch_managed_context(
+        state,
+        &query,
+        agent,
+        ws,
+        proj,
+        actor.as_ref(),
+        caller,
+    )
+    .await?
+    {
+            // A managed startup we cannot bind to a single eligible run must not
+            // fall through to the legacy project-wide handoff/recovery path and
+            // consume an unrelated task's baton. Refuse the whole start before any
+            // read, claim or pointer publish; the handoff stays open for an
+            // explicit `memory_handoff_accept` (#2194).
+            ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
+            ManagedStartup::Resolved(context) => Some(context),
+            ManagedStartup::Absent => None,
+        };
     // Session-start handoff delivery is a foreground action. Publish it so
     // static MCP callers resolve to the directory that is opening now. The
     // query carries no recall preference; the main capture path publishes
@@ -2091,7 +2388,10 @@ async fn fetch_and_accept_handoff_at(
     // `[handoff] deliver_on_session_start = false` never reads the baton, so
     // there is nothing to claim, announce or render; it stays open for a
     // project that has not opted out (or for `memory_handoff_accept`).
-    let deliver_handoff = !crate::payload::query_flag_falsy(query.handoff.as_deref());
+    let deliver_handoff = delivery_flag_enabled(
+        query.handoff.as_deref(),
+        state.deliver_handoff_on_session_start,
+    );
     let handoff = if deliver_handoff {
         state
             .reader
@@ -2107,9 +2407,6 @@ async fn fetch_and_accept_handoff_at(
         None
     };
     let claude_capped = agent == AgentKind::ClaudeCode;
-    let handoff_md = handoff.as_ref().map(|handoff| {
-        render_handoff_markdown_with_budget(handoff, claude_capped.then_some(CLAUDE_HANDOFF_CHARS))
-    });
     // A harness can disappear at a quota boundary, process kill, or machine
     // restart without ever emitting SessionEnd. Its observations are durable,
     // but no handoff row exists. Build a bounded, read-only recovery packet on
@@ -2117,7 +2414,10 @@ async fn fetch_and_accept_handoff_at(
     // The source row stays open because it may belong to a legitimate parallel
     // agent; the packet says so explicitly and is never claimed/consumed.
     // `[recovery] deliver_on_session_start = false` skips only this packet.
-    let interrupted_md = if crate::payload::query_flag_falsy(query.recovery.as_deref()) {
+    let interrupted_md = if !delivery_flag_enabled(
+        query.recovery.as_deref(),
+        state.deliver_recovery_on_session_start,
+    ) {
         None
     } else {
         render_interrupted_session_context(state, ws, proj, owner_filter.clone(), accepting_session)
@@ -2134,7 +2434,7 @@ async fn fetch_and_accept_handoff_at(
     let may_write_profile = match crate::grants::authorize_resolved(
         &state.reader,
         Some((ws, proj)),
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Write,
     )
     .await
@@ -2147,6 +2447,9 @@ async fn fetch_and_accept_handoff_at(
         }
     };
     let profile_flags = persist_profile_flags(state, &query, ws, proj, may_write_profile).await;
+    // The `[retrieval]` criteria are project-wide too, so the same Write
+    // authorization gates recording them (#2038).
+    persist_retrieval_criteria(state, &query, ws, proj, may_write_profile).await;
     let profile_md = render_requested_profile_digest(
         state,
         &query,
@@ -2160,7 +2463,7 @@ async fn fetch_and_accept_handoff_at(
     // Handoff right after the profile digest: it is a short curated pointer
     // and must not be buried under a ledger that can run tens of KB. The
     // existing ledger-then-brief order is preserved. Claim both single-use inputs only after every
-    // fallible read and render has succeeded, and in one transaction so a
+    // fallible read has succeeded, and in one transaction so a
     // failed or racing managed claim cannot consume the handoff by itself.
     // Same reasoning as the SessionEnd insert: the session-start claim is how
     // most handoffs are consumed, so a webhook must be able to see it. Two
@@ -2197,14 +2500,19 @@ async fn fetch_and_accept_handoff_at(
     } else {
         None
     };
-    let handoff_notice = if state.claim_handoff_on_session_start {
+    // The server config decides claiming unless this request opts out
+    // (`claim=0`): an external-capture run must announce the baton, not consume
+    // it (#2148). Both take the same offer path #959 built for the config.
+    let claim_on_start = state.claim_handoff_on_session_start
+        && !crate::payload::query_flag_falsy(query.claim.as_deref());
+    let handoff_notice = if claim_on_start {
         None
     } else {
         handoff
             .as_ref()
             .map(|pending| render_handoff_notice(pending, now))
     };
-    let (handoff, admission_ctx) = if !state.claim_handoff_on_session_start {
+    let (handoff, admission_ctx) = if !claim_on_start {
         (None, None)
     } else {
         match handoff {
@@ -2251,6 +2559,7 @@ async fn fetch_and_accept_handoff_at(
                 agent_kind: agent,
                 cwd: query.cwd.as_deref().map(std::path::PathBuf::from),
                 actor_user: owner_stamp_for_event(state, actor.as_ref()).await,
+                origin: None,
             }),
             None => None,
         }
@@ -2293,7 +2602,7 @@ async fn fetch_and_accept_handoff_at(
     } else {
         ai_memory_store::StartupContextAcceptance::default()
     };
-    let handoff_md = if acceptance.handoff_accepted {
+    let handoff_md = if let Some(claimed) = acceptance.handoff.as_ref() {
         // The claim is durable now, so the observers can be told about it. A
         // racing session that won the row leaves `handoff_accepted` false, and
         // then nothing is dispatched: a mirror is only ever told about a baton
@@ -2301,7 +2610,10 @@ async fn fetch_and_accept_handoff_at(
         if let Some(ctx) = &admission_ctx {
             state.wiki.notify_operation_observers(ctx);
         }
-        handoff_md
+        Some(render_handoff_markdown_with_budget(
+            claimed,
+            claude_capped.then_some(CLAUDE_HANDOFF_CHARS),
+        ))
     } else {
         None
     };
@@ -2350,7 +2662,7 @@ struct ManagedHookHint<'a> {
     cwd: Option<&'a str>,
     native_session: Option<&'a str>,
     session_start: bool,
-    claude_boundary: ai_memory_store::ClaudeSessionBoundary,
+    session_boundary: ai_memory_store::ManagedSessionBoundary,
 }
 
 /// Only a run prepared through the ID selector may supply its stored scope.
@@ -2360,7 +2672,7 @@ async fn pinned_managed_hook_scope(
     state: &HookState,
     hint: ManagedHookHint<'_>,
     actor: Option<&IdentityKey>,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<Option<(WorkspaceId, ProjectId)>> {
     let Some(run_id) = hint.run.and_then(|raw| ManagedRunId::from_str(raw).ok()) else {
         return Ok(None);
@@ -2380,7 +2692,7 @@ async fn pinned_managed_hook_scope(
             native_session_id: hint.native_session.unwrap_or_default().to_owned(),
             owner_user: owner_user.clone(),
             session_start: hint.session_start,
-            claude_boundary: hint.claude_boundary,
+            session_boundary: hint.session_boundary,
         })
         .await?;
     let Some((workspace_id, project_id)) = scope else {
@@ -2390,21 +2702,21 @@ async fn pinned_managed_hook_scope(
         hint.native_session.unwrap_or_default(),
         &state.sanitizer,
     )?;
-    ai_memory_store::authorize_scope_for(
+    ai_memory_store::authorize_scope_for_caller(
         &state.reader,
         None,
         ai_memory_store::ResolvedScope {
             workspace_id,
             project_id,
         },
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Write,
     )
     .await?;
-    let linked = if hint.claude_boundary != ai_memory_store::ClaudeSessionBoundary::Other {
+    let linked = if hint.session_boundary != ai_memory_store::ManagedSessionBoundary::Other {
         state
             .writer
-            .relink_managed_claude_session(
+            .relink_managed_session(
                 ai_memory_store::LinkOrAdoptManagedRunSession {
                     supplied_run_id: run_id,
                     workspace_id,
@@ -2414,7 +2726,7 @@ async fn pinned_managed_hook_scope(
                     native_session_id: native.into_string(),
                     owner_user,
                 },
-                hint.claude_boundary,
+                hint.session_boundary,
             )
             .await?
     } else {
@@ -2440,24 +2752,45 @@ async fn pinned_managed_hook_scope(
 
 /// Resolve startup scope from a validated pinned run or the normal marker/name
 /// route, then apply the corresponding current project authorization.
+#[cfg(test)]
 async fn resolve_authorized_startup_scope(
     state: &HookState,
     query: &HandoffQuery,
     actor: Option<&IdentityKey>,
     viewer: Option<ai_memory_core::UserId>,
 ) -> anyhow::Result<(WorkspaceId, ProjectId)> {
+    resolve_authorized_startup_scope_for_caller(
+        state,
+        query,
+        actor,
+        ai_memory_store::ScopeCaller::from(viewer),
+    )
+    .await
+}
+
+async fn resolve_authorized_startup_scope_for_caller(
+    state: &HookState,
+    query: &HandoffQuery,
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<(WorkspaceId, ProjectId)> {
+    let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
     if let Some(scope) = pinned_managed_hook_scope(
         state,
         ManagedHookHint {
             run: query.managed_run.as_deref(),
-            agent: query.agent.as_deref().map_or(AgentKind::Other, parse_agent),
+            agent,
             cwd: query.cwd.as_deref(),
             native_session: query.session_id.as_deref(),
             session_start: true,
-            claude_boundary: ai_memory_store::ClaudeSessionBoundary::Other,
+            session_boundary: ai_memory_store::ManagedSessionBoundary::from_session_start(
+                agent,
+                true,
+                query.source.as_deref(),
+            ),
         },
         actor,
-        viewer,
+        caller,
     )
     .await?
     {
@@ -2482,13 +2815,13 @@ async fn resolve_authorized_startup_scope(
         &aliases,
         ProjectSource::parse(query.project_src.as_deref()),
         false,
-        viewer,
+        caller.user_id(),
     )
     .await?;
     crate::grants::authorize_resolved(
         &state.reader,
         Some((ws, proj)),
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await?;
@@ -2506,11 +2839,15 @@ async fn handle_brief(
     State(state): State<Arc<HookState>>,
     Query(query): Query<HandoffQuery>,
     actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> impl IntoResponse {
     let actor = actor_identity(actor_ext);
-    let viewer = viewer_ext.map(|axum::Extension(viewer)| viewer.user());
-    match fetch_brief(&state, &query, actor.as_ref(), viewer).await {
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match fetch_brief(&state, &query, actor.as_ref(), caller).await {
         Ok(brief) => (StatusCode::OK, brief.unwrap_or_default()),
         Err(e) => match e.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
             Some(refusal) if refusal.is_forbidden() => (StatusCode::FORBIDDEN, refusal.to_string()),
@@ -2526,9 +2863,56 @@ async fn fetch_brief(
     state: &HookState,
     query: &HandoffQuery,
     actor: Option<&IdentityKey>,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<Option<String>> {
-    let (ws, proj) = resolve_authorized_startup_scope(state, query, actor, viewer).await?;
+    let project_change = crate::payload::query_flag_truthy(query.project_change.as_deref());
+    if project_change && !state.project_briefs.enabled {
+        return Ok(None);
+    }
+    // A marker-declared project only: a bare cwd never re-briefs, the same
+    // rule `[routing] mid_session` applies to rescoping.
+    if project_change && ProjectSource::parse(query.project_src.as_deref()) != ProjectSource::Marker
+    {
+        return Ok(None);
+    }
+    let (ws, proj) =
+        resolve_authorized_startup_scope_for_caller(state, query, actor, caller).await?;
+    let forced;
+    let query = if project_change {
+        let Some(session) = query
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(SessionId::from_native)
+        else {
+            return Ok(None);
+        };
+        let Some((session_ws, session_proj, _)) = state.reader.find_session_scope(session).await?
+        else {
+            return Ok(None);
+        };
+        let caller = actor.map(IdentityKey::storage_key);
+        if (session_ws, session_proj) == (ws, proj)
+            || !state.project_briefs.claim(
+                session,
+                caller.as_deref(),
+                (ws, proj),
+                std::time::Instant::now(),
+            )
+        {
+            return Ok(None);
+        }
+        // The same renderer and budget a session start uses; this route is the
+        // opt-in, so the marker's session-start flag is not consulted.
+        forced = HandoffQuery {
+            briefing: Some("true".to_owned()),
+            ..query.clone()
+        };
+        &forced
+    } else {
+        query
+    };
     let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
     // An `additionalContext` over that agent's limit is swapped for a file
     // path and a short preview, which would cut the brief's closing fence;
@@ -2945,7 +3329,8 @@ fn render_interrupted_session_markdown(
         }
     }
 
-    let activity: Vec<&ObservationRecord> = records
+    const MAX_ACTIVITY_ITEMS: usize = 8;
+    let (mut activity, stubs): (Vec<&ObservationRecord>, Vec<&ObservationRecord>) = records
         .iter()
         .filter(|record| {
             record.kind != ObservationKind::SessionStart.as_str()
@@ -2953,8 +3338,11 @@ fn render_interrupted_session_markdown(
                 && record.kind != ObservationKind::Stop.as_str()
                 && (!record.title.trim().is_empty() || !record.body.trim().is_empty())
         })
-        .take(8)
-        .collect();
+        .partition(|record| !is_opaque_unknown_tool_stub(record));
+    activity.truncate(MAX_ACTIVITY_ITEMS);
+    if activity.len() < MAX_ACTIVITY_ITEMS {
+        activity.extend(stubs.into_iter().take(MAX_ACTIVITY_ITEMS - activity.len()));
+    }
     if !activity.is_empty() {
         buf.push_str("\n**Most recent recorded activity** (newest first)\n");
         for record in activity {
@@ -2999,6 +3387,23 @@ fn render_interrupted_session_markdown(
     Some(buf)
 }
 
+fn is_opaque_unknown_tool_stub(record: &ObservationRecord) -> bool {
+    if record.kind != ObservationKind::PreToolUse.as_str()
+        && record.kind != ObservationKind::PostToolUse.as_str()
+    {
+        return false;
+    }
+    let body = record.body.trim();
+    if body.is_empty() || body.contains(ai_memory_core::TOOL_BODY_SEPARATOR) {
+        return false;
+    }
+    let mut lines = body.lines().map(str::trim).filter(|line| !line.is_empty());
+    if lines.next() != Some("tool_family: unknown") {
+        return false;
+    }
+    lines.all(|line| line.starts_with("tool_call_id: ") || line == "outcome: unknown")
+}
+
 fn cap_recovery_item(value: &str) -> String {
     const MAX_CHARS: usize = 500;
     if value.chars().count() <= MAX_CHARS {
@@ -3016,12 +3421,52 @@ struct PendingManagedContext {
     markdown: Option<String>,
 }
 
+/// Outcome of resolving a managed SessionStart's run for `/handoff`.
+enum ManagedStartup {
+    /// No managed run id, or a benign non-binding condition (bad id, no live
+    /// run for this scope, already delivered, agent mismatch). The caller
+    /// proceeds with the legacy pending-handoff path exactly as a plain
+    /// session start would.
+    Absent,
+    /// A managed run bound safely; deliver its ledger. The legacy handoff stays
+    /// additive alongside it, unchanged.
+    Resolved(PendingManagedContext),
+    /// A managed startup whose run could not be bound to a single eligible run
+    /// safely: more than one candidate (`Ambiguous`), or a boundary mismatch
+    /// (`Refused`). The whole start is refused so it cannot fall through and
+    /// consume another task's project-wide handoff or deliver its recovery
+    /// packet (#2194).
+    Unresolved,
+}
+
+/// A managed SessionStart whose run could not be bound to a single eligible
+/// run. Surfaced as a `403` so the native hook reports it on stderr and never
+/// injects or consumes unrelated context, the same channel a forbidden scope
+/// resolution uses (#2194).
+#[derive(Debug)]
+struct ManagedStartupRefused;
+
+impl std::fmt::Display for ManagedStartupRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "managed session start could not be bound to a single eligible run; \
+             refusing to deliver or consume another task's context. Re-run \
+             without a stale run id, or accept a handoff explicitly.",
+        )
+    }
+}
+
+impl std::error::Error for ManagedStartupRefused {}
+
 /// Render the managed-run ledger for this SessionStart, if there is one.
 ///
-/// Returns `None` — never an early exit for the caller — when the run is
-/// unusable (bad id, no active run, agent mismatch) or its context was
-/// already delivered. The pending handoff still has to reach the agent in
-/// every one of those cases.
+/// Returns [`ManagedStartup::Absent`] — never an early exit for the caller —
+/// when the run is unusable (bad id, no active run, agent mismatch) or its
+/// context was already delivered: the pending handoff still has to reach the
+/// agent in every one of those cases. Returns [`ManagedStartup::Unresolved`]
+/// only when a run id was supplied but could not be bound to a single eligible
+/// run safely, which the caller turns into a refusal rather than letting the
+/// start consume an unrelated handoff (#2194).
 async fn fetch_managed_context(
     state: &HookState,
     query: &HandoffQuery,
@@ -3029,7 +3474,8 @@ async fn fetch_managed_context(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     actor: Option<&IdentityKey>,
-) -> anyhow::Result<Option<PendingManagedContext>> {
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<ManagedStartup> {
     let Some(raw_run_id) = query.managed_run.as_deref() else {
         // No wrapper run id. A directly launched session may still opt into a
         // managed workstream through its hooks (#2113); the attach path derives
@@ -3042,15 +3488,16 @@ async fn fetch_managed_context(
                 workspace_id,
                 project_id,
                 actor,
+                caller,
                 attach,
             )
             .await;
         }
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let Ok(run_id) = ManagedRunId::from_str(raw_run_id) else {
         warn!(managed_run = %raw_run_id, "invalid managed run id on SessionStart");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let Some(native_session_id) = query
         .session_id
@@ -3058,7 +3505,7 @@ async fn fetch_managed_context(
         .filter(|value| !value.trim().is_empty())
     else {
         warn!(managed_run = %run_id, "managed SessionStart has no native session id");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let native_identity = match ai_memory_core::NativeSessionIdentity::parse(
         native_session_id,
@@ -3067,7 +3514,7 @@ async fn fetch_managed_context(
         Ok(id) => id,
         Err(_) => {
             warn!(managed_run = %run_id, "managed SessionStart native identity is UNKNOWN; binding refused");
-            return Ok(None);
+            return Ok(ManagedStartup::Absent);
         }
     };
     let Some(cwd) = query
@@ -3076,7 +3523,7 @@ async fn fetch_managed_context(
         .filter(|value| !value.trim().is_empty())
     else {
         warn!(managed_run = %run_id, "managed SessionStart has no checkout cwd");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let owner_user = crate::workstream::managed_run_owner_stamp(
         &state.reader,
@@ -3107,17 +3554,24 @@ async fn fetch_managed_context(
             );
             adopted
         }
+        // Both mean the run could not be bound to a single eligible run: more
+        // than one candidate, or a boundary the supplied id disagreed with.
+        // Refuse the whole start so it cannot fall through to the legacy
+        // project-wide handoff and consume another task's baton (#2194).
         ai_memory_store::ManagedRunSessionLink::Ambiguous => {
             warn!(managed_run = %run_id, "managed SessionStart recovery is ambiguous");
-            return Ok(None);
-        }
-        ai_memory_store::ManagedRunSessionLink::NoMatch => {
-            warn!(managed_run = %run_id, "managed SessionStart has no live scoped run");
-            return Ok(None);
+            return Ok(ManagedStartup::Unresolved);
         }
         ai_memory_store::ManagedRunSessionLink::Refused => {
             warn!(managed_run = %run_id, "managed SessionStart run boundary mismatch");
-            return Ok(None);
+            return Ok(ManagedStartup::Unresolved);
+        }
+        // No run matched this scope at all, so there is nothing to bind and no
+        // ambiguity: a stale env id on an otherwise plain session start. The
+        // legacy pending handoff still has to reach the agent.
+        ai_memory_store::ManagedRunSessionLink::NoMatch => {
+            warn!(managed_run = %run_id, "managed SessionStart has no live scoped run");
+            return Ok(ManagedStartup::Absent);
         }
     };
     let Some(context) = state
@@ -3126,7 +3580,7 @@ async fn fetch_managed_context(
         .await?
     else {
         warn!(managed_run = %selected_run_id, "managed SessionStart has no active run");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     if context.agent != agent {
         warn!(
@@ -3135,10 +3589,10 @@ async fn fetch_managed_context(
             actual = %agent.as_str(),
             "managed SessionStart agent mismatch"
         );
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     }
     if context.context_delivered {
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     }
     let rendered = render_managed_context(
         &context.events,
@@ -3147,7 +3601,7 @@ async fn fetch_managed_context(
         context.sync_after,
         context.previous_native_session.as_ref(),
     );
-    Ok(Some(PendingManagedContext {
+    Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id: selected_run_id,
         markdown: rendered,
     }))
@@ -3169,22 +3623,34 @@ async fn fetch_attached_context(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
     attach: HookAttachRequest,
-) -> anyhow::Result<Option<PendingManagedContext>> {
+) -> anyhow::Result<ManagedStartup> {
+    if let Err(error) = crate::grants::authorize_resolved(
+        &state.reader,
+        Some((workspace_id, project_id)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await
+    {
+        warn!(error = %error, "hook attach refused without project write authorization");
+        return Ok(ManagedStartup::Absent);
+    }
     let Some(native_session_id) = query
         .session_id
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     else {
         warn!("hook attach SessionStart has no native session id");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let native_identity =
         match ai_memory_core::NativeSessionIdentity::parse(native_session_id, &state.sanitizer) {
             Ok(id) => id.into_string(),
             Err(_) => {
                 warn!("hook attach SessionStart native identity is UNKNOWN; attach refused");
-                return Ok(None);
+                return Ok(ManagedStartup::Absent);
             }
         };
     let Some(cwd) = query
@@ -3193,7 +3659,7 @@ async fn fetch_attached_context(
         .filter(|value| !value.trim().is_empty())
     else {
         warn!("hook attach SessionStart has no checkout cwd");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     let owner_user = crate::workstream::managed_run_owner_stamp(
         &state.reader,
@@ -3218,7 +3684,7 @@ async fn fetch_attached_context(
         )
         .await?
     {
-        return attached_run_packet(state, renewed.run_id, agent).await;
+        return attached_run_packet(state, renewed.run_id, agent, false).await;
     }
 
     // Fresh attach. The run is created with the wrapper's 90s bootstrap lease,
@@ -3248,6 +3714,7 @@ async fn fetch_attached_context(
         selection,
         lease_owner: lease_owner.clone(),
     };
+    let mut busy_fallback = false;
     let prepared = match state
         .writer
         .prepare_workstream_run_owned(make_input(selection), owner_user.clone())
@@ -3259,6 +3726,7 @@ async fn fetch_attached_context(
         Err(ai_memory_store::StoreError::WorkstreamBusy(_))
             if matches!(attach.params.select, crate::payload::AttachSelect::Newest) =>
         {
+            busy_fallback = true;
             open_fresh_attach_workstream(state, make_input, &generated_name, owner_user.clone())
                 .await?
         }
@@ -3282,13 +3750,13 @@ async fn fetch_attached_context(
                 Ok(prepared) => prepared,
                 Err(error) => {
                     warn!(error = %error, "hook attach could not create named workstream");
-                    return Ok(None);
+                    return Ok(ManagedStartup::Absent);
                 }
             }
         }
         Err(error) => {
             warn!(error = %error, "hook attach could not open a run");
-            return Ok(None);
+            return Ok(ManagedStartup::Absent);
         }
     };
 
@@ -3306,7 +3774,7 @@ async fn fetch_attached_context(
         .await?;
     if !matches!(linked, ai_memory_store::ManagedRunSessionLink::Exact(_)) {
         warn!(run = %prepared.run_id, link = ?linked, "hook attach could not link its native session");
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     }
     // Extend the bootstrap lease to the project's idle budget.
     state
@@ -3320,7 +3788,7 @@ async fn fetch_attached_context(
             idle_micros,
         )
         .await?;
-    attached_run_packet(state, prepared.run_id, agent).await
+    attached_run_packet(state, prepared.run_id, agent, busy_fallback).await
 }
 
 /// Create a fresh attach workstream when `newest` found the current one busy.
@@ -3372,18 +3840,19 @@ fn attach_workstream_name(native_session_id: &str) -> String {
     }
 }
 
-/// Render the start packet for an attached run, or `None` when its context was
-/// already delivered or the run is no longer active.
+/// Render the start packet for an attached run, or [`ManagedStartup::Absent`]
+/// when its context was already delivered or the run is no longer active.
 async fn attached_run_packet(
     state: &HookState,
     run_id: ManagedRunId,
     agent: AgentKind,
-) -> anyhow::Result<Option<PendingManagedContext>> {
+    busy_fallback: bool,
+) -> anyhow::Result<ManagedStartup> {
     let Some(context) = state.reader.managed_run_context(run_id, 256).await? else {
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     };
     if context.agent != agent || context.context_delivered {
-        return Ok(None);
+        return Ok(ManagedStartup::Absent);
     }
     let rendered = render_managed_context(
         &context.events,
@@ -3392,9 +3861,20 @@ async fn attached_run_packet(
         context.sync_after,
         context.previous_native_session.as_ref(),
     );
-    Ok(Some(PendingManagedContext {
+    let notice = busy_fallback.then(|| {
+        format!(
+            "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
+            context.workstream_name,
+        )
+    });
+    let markdown = match (notice, rendered) {
+        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
+        (Some(notice), None) => Some(notice),
+        (None, body) => body,
+    };
+    Ok(ManagedStartup::Resolved(PendingManagedContext {
         run_id,
-        markdown: rendered,
+        markdown,
     }))
 }
 
@@ -3503,6 +3983,89 @@ async fn persist_profile_flags(
         warn!(error = %e, "could not record the project's [profile] flags");
     }
     wanted
+}
+
+/// Interpret the forwarded `[retrieval] default_result_limit` marker value
+/// (#2038). `None` (no param) means no directive — leave the stored value
+/// alone. `Some(None)` is an explicit clear (marker resolved, key absent),
+/// restoring the global default. `Some(Some(n))` sets a valid `1..=100` limit.
+/// A non-empty but invalid or out-of-range value yields `None`: a fire-and-
+/// forget session start cannot reject it loudly, so it is ignored rather than
+/// clamped into a count the operator did not write.
+fn forwarded_result_limit(raw: Option<&str>) -> Option<Option<u32>> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    match trimmed.parse::<u32>() {
+        Ok(n) if (1..=100).contains(&n) => Some(Some(n)),
+        _ => None,
+    }
+}
+
+/// Interpret the forwarded `[retrieval] min_relevance` marker value (#2038),
+/// with the same three-state contract as [`forwarded_result_limit`]: `None` is
+/// no directive, `Some(None)` is an explicit clear, and `Some(Some(v))` sets a
+/// valid finite `0.0..=1.0` floor. A non-empty but invalid value is ignored
+/// rather than applied, since a fire-and-forget session start cannot reject it.
+fn forwarded_min_relevance(raw: Option<&str>) -> Option<Option<f32>> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    match trimmed.parse::<f32>() {
+        Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => Some(Some(v)),
+        _ => None,
+    }
+}
+
+/// Record the project's forwarded `[retrieval]` criteria at session start,
+/// mirroring [`persist_profile_flags`]: it is a project-wide setting, so it
+/// writes only with Write access and only when an explicit value changes what
+/// is stored. Each field is applied independently — a directive-less field
+/// keeps its stored value. Never fails the session start — an unreadable or
+/// unwritable value is logged and skipped.
+async fn persist_retrieval_criteria(
+    state: &HookState,
+    query: &HandoffQuery,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    may_write: bool,
+) {
+    let limit_directive = forwarded_result_limit(query.default_result_limit.as_deref());
+    let relevance_directive = forwarded_min_relevance(query.min_relevance.as_deref());
+    if limit_directive.is_none() && relevance_directive.is_none() {
+        return;
+    }
+    if !may_write {
+        return;
+    }
+    let stored = match state
+        .reader
+        .project_retrieval_criteria(workspace_id, project_id)
+        .await
+    {
+        Ok(stored) => stored,
+        Err(e) => {
+            warn!(error = %e, "could not read the project's [retrieval] criteria");
+            return;
+        }
+    };
+    let mut wanted = stored;
+    if let Some(limit) = limit_directive {
+        wanted.default_result_limit = limit;
+    }
+    if let Some(relevance) = relevance_directive {
+        wanted.min_relevance = relevance;
+    }
+    if wanted != stored
+        && let Err(e) = state
+            .writer
+            .set_project_retrieval_criteria(project_id, wanted)
+            .await
+    {
+        warn!(error = %e, "could not record the project's [retrieval] criteria");
+    }
 }
 
 /// Render the cross-project profile digest for a session in `(workspace_id,
@@ -5233,19 +5796,58 @@ async fn process(
     }
 }
 
-/// Durable body for a hook observation: scrub the **full** excerpt first,
-/// then apply the per-event ceiling to the redacted text.
+/// Whether a compaction event is a subagent's own rather than the session's.
+/// Claude Code reports a subagent's `PreCompact` under the parent's
+/// `session_id` and, since v2.1.323, with the subagent's `agent_id`
+/// (changelog: "Fixed `PreCompact`, `PostCompact` and post-compaction
+/// `SessionStart` hooks not receiving `agent_id` and `agent_type` when a
+/// subagent compacts"). The session's own context was not compacted, so such
+/// an event must not checkpoint the session page the way its own compaction
+/// does, nor mark where that compaction cut the session for the recap.
+fn is_subagent_compaction(env: &HookEnvelope) -> bool {
+    matches!(env.event, HookEvent::PreCompact | HookEvent::PostCompaction)
+        && body_is_subagent(env.agent, &env.raw)
+}
+
+/// Extra bytes past `durable_body_cap(event)` included in the prefix passed to
+/// [`Sanitizer::scrub`] when `[sanitize].extra_patterns` is empty (#2452).
+///
+/// Any built-in secret straddling the durable-body cap (API keys, JWTs, bearer
+/// tokens, env-var assignments, complete PEM/PGP private-key blocks, and
+/// unterminated PEM blocks) completes well inside 64 KiB past the cut, while
+/// multi-MiB tool outputs no longer run every built-in sanitizer regex and
+/// shadow-view pass over megabytes that `truncate_utf8_bytes` would
+/// immediately discard. When `[sanitize].extra_patterns` is non-empty,
+/// `durable_body` bypasses this pre-slice and scrubs the full excerpt so
+/// custom patterns depending on context past `cap + 64 KiB` still match.
+const DURABLE_BODY_SCRUB_OVERLAP_BYTES: usize = 64 * 1024;
+
+/// Durable body for a hook observation: scrub first, then apply the per-event
+/// ceiling to the redacted text.
 ///
 /// The cap used to run inside excerpt extraction in `payload`, before the
 /// sanitizer ever saw the text — a secret straddling the cutoff was cut in
 /// half, leaving a prefix too short to match a pattern, stored in clear text
-/// (#1114). This is the body-side twin of the #980 title-hint fix: scrub and
-/// cap together, in that order, at the persistence boundary.
+/// (#1114). When `[sanitize].extra_patterns` is empty, scrubbing a bounded
+/// UTF-8 prefix (`cap + DURABLE_BODY_SCRUB_OVERLAP_BYTES`) preserves full
+/// straddling-secret redaction for all built-in rules (including PEM private
+/// keys) without spending seconds scanning multi-MiB tool responses that are
+/// immediately truncated to `cap` (#2452). When operator `extra_patterns` are
+/// configured (`sanitizer.has_extra_patterns()`), the bounded pre-slice is
+/// bypassed and the full excerpt is scrubbed so multi-line delimited blocks or
+/// end-anchored (`$`) custom rules cannot miss context past `cap + 64 KiB`.
 fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) -> String {
     let Some(excerpt) = excerpt else {
         return String::new();
     };
-    truncate_utf8_bytes(&sanitizer.scrub(excerpt), durable_body_cap(event))
+    let cap = durable_body_cap(event);
+    let window_limit = cap.saturating_add(DURABLE_BODY_SCRUB_OVERLAP_BYTES);
+    let window = if excerpt.len() <= window_limit || sanitizer.has_extra_patterns() {
+        excerpt
+    } else {
+        &excerpt[..excerpt.floor_char_boundary(window_limit)]
+    };
+    truncate_utf8_bytes(&sanitizer.scrub(window), cap)
 }
 
 async fn process_authorized(
@@ -5299,10 +5901,19 @@ async fn process_authorized(
         HookProcessingOutcome::DroppedPolicy.record(&state.ingest_metrics);
         return Ok(HookProcessingOutcome::DroppedPolicy);
     }
+    // Likewise a Code Mode result: no caller stores it as a prompt (#2366).
+    if is_code_mode_poll_event(&env) {
+        HookProcessingOutcome::DroppedPolicy.record(&state.ingest_metrics);
+        return Ok(HookProcessingOutcome::DroppedPolicy);
+    }
     let actor_key = ai_memory_core::ActorKey {
         user: actor.as_ref().map(IdentityKey::storage_key),
         session_id: env.session_id.clone(),
     };
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        Some(level),
+        viewer.map(ai_memory_core::AuthorizedViewer),
+    );
     let pinned_scope = pinned_managed_hook_scope(
         state,
         ManagedHookHint {
@@ -5311,16 +5922,19 @@ async fn process_authorized(
             cwd: env.cwd.as_deref(),
             native_session: env.session_id.as_deref(),
             session_start: env.event == HookEvent::SessionStart,
-            // Claude documents `clear` and `resume` separately from startup
-            // and compact: https://code.claude.com/docs/en/hooks#sessionstart-input
-            claude_boundary: ai_memory_store::ClaudeSessionBoundary::from_session_start(
+            // Claude Code documents `clear` and `resume` separately from
+            // startup and compact
+            // (https://code.claude.com/docs/en/hooks#sessionstart-input);
+            // Codex emits `startup`/`clear` for a new thread and `resume` when
+            // resuming/switching threads.
+            session_boundary: ai_memory_store::ManagedSessionBoundary::from_session_start(
                 env.agent,
                 env.event == HookEvent::SessionStart,
                 env.raw.get("source").and_then(serde_json::Value::as_str),
             ),
         },
         actor.as_ref(),
-        viewer,
+        caller,
     )
     .await?;
     // Session-sticky attribution: for an event whose session already
@@ -5423,14 +6037,14 @@ async fn process_authorized(
     // Decided on the read pool, not the writer actor: this runs for every
     // captured event, and a round trip through the single writer per event is
     // the contention the hook path is built to avoid.
-    match ai_memory_store::authorize_scope_for(
+    match ai_memory_store::authorize_scope_for_caller(
         &state.reader,
         None,
         ai_memory_store::ResolvedScope {
             workspace_id: ws,
             project_id: proj,
         },
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Write,
     )
     .await
@@ -5440,22 +6054,6 @@ async fn process_authorized(
         Err(err) => return Err(err.into()),
     }
 
-    // Hooks are fire-and-forget and may arrive out of order. Begin the
-    // session idempotently before every observation so a resumed agent
-    // session, or a prompt racing ahead of SessionStart, cannot trip the
-    // observations.session_id foreign key.
-    // Stamp the authenticated operator so anything that later picks "the open
-    // session for this scope" can tell whose it is — but only where operators
-    // are actually told apart. On an unauthenticated server, and on one that
-    // authenticates a single operator, this stays None and the session is
-    // shared, as before. The same value owns the SessionEnd handoff below, so
-    // the session and its baton can never disagree about who they belong to.
-    let owner_stamp = owner_stamp_for_event(state, actor.as_ref()).await;
-    // A keyed event claims its project-scoped key in the same transaction as
-    // the observation. A pending replay resumes the downstream wiki/handoff
-    // effects without duplicating the observation; only a delivery whose
-    // effects were marked complete is skipped.
-    let ingest_key = env.ingest_key.clone();
     let owner_filter = if env.all_owners_requested {
         if !matches!(env.event, HookEvent::SessionEnd) {
             return Err(StoreError::SessionCollision.into());
@@ -5478,6 +6076,45 @@ async fn process_authorized(
                 ai_memory_core::OwnerFilter::User(id.storage_key())
             })
     };
+
+    // A completed ordinary key has already stored its observation and finished
+    // its downstream effects. Rebuilding the body here scrubs the whole excerpt
+    // again, which for a multi-megabyte tool result outlives the spool drain
+    // timeout and the entry is retried forever (#2452). Recovery keys stay on
+    // the full path: a mismatched identity is a collision, not an ack.
+    // SessionEnd stays there too. A replay of an ended session is
+    // `AlreadyEnded`, which can still repair the wiki commit, and that
+    // decision is made inside admission rather than from the key alone.
+    // The reader check also verifies the 30-day key TTL and live session
+    // invariants (unpurged, owner-admitted, matching agent) so expired keys,
+    // purged sessions, and owner/agent collisions still fall through to full
+    // admission.
+    if env.event != HookEvent::SessionEnd
+        && let Some(key) = env.ingest_key.as_deref()
+        && state
+            .reader
+            .ordinary_ingest_key_completed(ws, proj, session_id, env.agent, &owner_filter, key)
+            .await?
+    {
+        return Ok(HookProcessingOutcome::Replayed);
+    }
+
+    // Hooks are fire-and-forget and may arrive out of order. Begin the
+    // session idempotently before every observation so a resumed agent
+    // session, or a prompt racing ahead of SessionStart, cannot trip the
+    // observations.session_id foreign key.
+    // Stamp the authenticated operator so anything that later picks "the open
+    // session for this scope" can tell whose it is — but only where operators
+    // are actually told apart. On an unauthenticated server, and on one that
+    // authenticates a single operator, this stays None and the session is
+    // shared, as before. The same value owns the SessionEnd handoff below, so
+    // the session and its baton can never disagree about who they belong to.
+    let owner_stamp = owner_stamp_for_event(state, actor.as_ref()).await;
+    // A keyed event claims its project-scoped key in the same transaction as
+    // the observation. A pending replay resumes the downstream wiki/handoff
+    // effects without duplicating the observation; only a delivery whose
+    // effects were marked complete is skipped.
+    let ingest_key = env.ingest_key.clone();
     let cwd_norm = env
         .cwd
         .as_deref()
@@ -5504,6 +6141,10 @@ async fn process_authorized(
     // Keep the successful keyed-ingest gate until every downstream effect has
     // completed. A replay that observes `ResumePending` must not race the first
     // delivery's page, handoff, consolidation, or key-completion tail.
+    // A subagent's compaction is stored like its other lifecycle events, as
+    // `other` (see `HookEvent::to_observation_kind`), so the recap never takes
+    // it for a boundary of the session's own compaction.
+    let subagent_compaction = is_subagent_compaction(&env);
     let (admission, log_title, _ingest_guard) = loop {
         // Rebuild both records on retry: the store validates and persists this
         // exact scope pair atomically with the keyed observation claim.
@@ -5515,8 +6156,21 @@ async fn process_authorized(
             cwd: env.cwd.as_ref().map(std::path::PathBuf::from),
             actor_user: owner_stamp.clone(),
             occurred_at: env.occurred_at_micros(),
+            origin: env.session_origin,
         };
-        let kind = env.event.to_observation_kind();
+        let kind = if subagent_compaction {
+            ObservationKind::Other
+        } else {
+            env.event.to_observation_kind()
+        };
+        let title = if subagent_compaction {
+            format!("subagent {}", env.event.to_observation_kind().as_str())
+        } else {
+            env.title_hint
+                .clone()
+                .unwrap_or_else(|| kind.as_str().to_string())
+        };
+        let trust_class = ai_memory_core::TrustClass::from_observation_kind(kind);
         let raw_obs = NewObservation {
             session_id,
             workspace_id: ws,
@@ -5524,14 +6178,12 @@ async fn process_authorized(
             kind,
             extension: env.extension.clone(),
             source_event: env.source_event.clone(),
-            title: env
-                .title_hint
-                .clone()
-                .unwrap_or_else(|| kind.as_str().to_string()),
+            title,
             body: durable_body(env.event, env.body_excerpt.as_deref(), &state.sanitizer),
             importance: importance_for(env.event),
             occurred_at: env.occurred_at_micros(),
             file_path: env.file_path.clone(),
+            trust_class: Some(trust_class),
         };
         let sanitized = Sanitized::new(raw_obs, &state.sanitizer);
         let log_title = sanitized.inner().title.clone();
@@ -5772,7 +6424,11 @@ async fn process_authorized(
     // that captures the state after compaction. Does NOT end the session
     // and does NOT create a handoff. The eventual SessionEnd supersedes
     // this page.
+    //
+    // A subagent's compaction left the session's context alone, so it writes
+    // no checkpoint, as a subagent's Stop writes no turn checkpoint below.
     let checkpoint_label = match env.event {
+        _ if is_subagent_compaction(&env) => None,
         HookEvent::PreCompact => Some("pre-compact"),
         HookEvent::PostCompaction => Some("post-compaction"),
         _ => None,
@@ -5910,15 +6566,21 @@ async fn process_authorized(
             _ => false,
         }
         && !managed
-        && !body_is_subagent(&env.raw);
+        && !body_is_subagent(env.agent, &env.raw);
     if matches!(env.event, HookEvent::SessionEnd)
         || turn_checkpoint
-        || (env.agent == AgentKind::Pi && env.event == HookEvent::Stop)
+        || (env.event == HookEvent::Stop
+            && matches!(
+                env.agent,
+                AgentKind::Pi | AgentKind::OpenCode | AgentKind::AntigravityCli
+            ))
     {
         // Cumulative snapshots are independent of summary/handoff creation.
-        // Pi reports at agent_end too, while the session is still open.
-        // Admission above already pins the session identity and scope; maxima
-        // in the writer make repeated or out-of-order reports idempotent.
+        // Pi, OpenCode and Antigravity CLI report at Stop too, while the
+        // session is still open (including managed runs and non-checkpoint
+        // stops). Admission above already pins the session identity and scope;
+        // maxima in the writer make repeated or out-of-order reports
+        // idempotent.
         if let Some(usage) = parse_reported_session_usage(&env.raw, session_id)
             && let Err(e) = state.writer.upsert_session_usage(usage).await
         {
@@ -6008,13 +6670,22 @@ async fn process_authorized(
         // The writer observed substantive work when it answered `Substantive`,
         // so the digest cannot still satisfy the lifecycle-only predicate.
         debug_assert!(substantive || digest.is_substantive());
-        let new_page = synthesize_session_page(
+        let mut new_page = synthesize_session_page(
             page_ws,
             page_proj,
             session_id,
             admitted.agent_kind(),
             &digest,
         );
+        // Zero-LLM session pages get the same title-collision backstop the LLM
+        // and `memory_write_page` paths already apply (#2300).
+        crate::synth::disambiguate_session_page_title(
+            &state.reader,
+            &session_actor,
+            session_id,
+            &mut new_page,
+        )
+        .await;
         let track_page_write = turn_checkpoint && outcome == HookProcessingOutcome::Resumed;
         let previous_page_id = if track_page_write {
             state
@@ -6057,6 +6728,7 @@ async fn process_authorized(
                         // predate owner recording.
                         actor: session_actor.clone(),
                         evidence: Vec::new(),
+                        trust_class: new_page.trust_class,
                     })
                     .await?
             }
@@ -6082,7 +6754,7 @@ async fn process_authorized(
         let child_session = matches!(
             env.agent,
             AgentKind::OpenCode | AgentKind::Omp | AgentKind::Grok
-        ) && body_is_subagent(&env.raw);
+        ) && body_is_subagent(env.agent, &env.raw);
         // The opt-out covers both automatic batons: a session's end and a
         // turn checkpoint, which is OpenCode's only baton since a plugin
         // unload no longer ends its sessions, and Antigravity's since it has
@@ -6324,10 +6996,11 @@ const MAX_REPORTED_SESSION_TOKENS: u64 = 1_000_000_000;
 const MAX_REPORTED_MODEL_BYTES: usize = 64;
 
 /// Parse the optional `_ai_memory_usage` snapshot from a native session-end
-/// hook or a Pi stop/session-end (see `ai-memory-cli`). Every field is
-/// optional and defaults to 0/`None` — a malformed number, an object with no
-/// usable fields at all, or the key's absence all read as "nothing to
-/// record" (`None`), never as a zeroed report that would clobber a real one.
+/// hook or a Pi/OpenCode/Antigravity CLI stop/session-end (see `ai-memory-cli`).
+/// Every field is optional and defaults to 0/`None` — a malformed number, an
+/// object with no usable fields at all, or the key's absence all read as
+/// "nothing to record" (`None`), never as a zeroed report that would clobber a
+/// real one.
 fn parse_reported_session_usage(
     raw: &serde_json::Value,
     session_id: SessionId,
@@ -6534,7 +7207,7 @@ fn derive_open_questions(facts: &HandoffFacts, last_prompt: &Option<String>) -> 
     // Heuristic 1: last prompt is a question → it is the open question.
     if let Some(p) = last_prompt_obs {
         let body = p.body.trim();
-        if body.ends_with('?') || body.ends_with('？') {
+        if body.ends_with('?') || body.ends_with('？') || body.ends_with('؟') {
             return vec![format!("Unresolved question: {}", cap_handoff_text(body))];
         }
     }
@@ -6627,6 +7300,17 @@ fn is_acknowledgment(text: &str) -> bool {
         "明白",
         "了解",
         "可以的",
+        // Arabic acknowledgments.
+        "تمام",
+        "شكرا",
+        "شكراً",
+        "حسنا",
+        "حسناً",
+        "ممتاز",
+        "واضح",
+        "مفهوم",
+        "تم",
+        "طيب",
     ];
     if trimmed.chars().count() <= 20 && ACK_PHRASES.contains(&trimmed) {
         return true;
@@ -6644,7 +7328,7 @@ fn is_acknowledgment(text: &str) -> bool {
         // Any whitespace separates phrases: a multi-line "ok\nthanks" is
         // the same acknowledgment as "ok thanks".
         rest = rest.trim_start_matches(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '，' | '。' | '！')
+            c.is_whitespace() || matches!(c, ',' | '.' | '!' | '，' | '。' | '！' | '،' | '؛')
         });
         if rest.is_empty() {
             return true;
@@ -6653,11 +7337,10 @@ fn is_acknowledgment(text: &str) -> bool {
             .iter()
             .filter(|phrase| {
                 rest.strip_prefix(**phrase).is_some_and(|after| {
-                    !phrase.is_ascii()
-                        || !after
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphanumeric())
+                    phrase
+                        .chars()
+                        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                        || !after.chars().next().is_some_and(char::is_alphanumeric)
                 })
             })
             .max_by_key(|phrase| phrase.len());
@@ -6740,8 +7423,12 @@ async fn write_checkpoint_page(
     if !digest.is_substantive() {
         return Ok(false);
     }
-    let new_page =
+    let mut new_page =
         synthesize_session_page(workspace_id, project_id, session_id, agent_kind, &digest);
+    // Same title-collision backstop as the SessionEnd write (#2300): the
+    // checkpoint page carries the session's rule-based title too.
+    crate::synth::disambiguate_session_page_title(&state.reader, &actor, session_id, &mut new_page)
+        .await;
     // With a provider this page is the first half of a consolidation, so it
     // carries the `consolidate` admission operation the inline LLM write
     // used to: a policy refusing consolidation for this actor or scope fails
@@ -6766,6 +7453,7 @@ async fn write_checkpoint_page(
             author_id: None,
             actor,
             evidence: Vec::new(),
+            trust_class: new_page.trust_class,
         })
         .await?;
     if checkpoint.track_page_write && previous_page_id != Some(page_id) {
@@ -7044,11 +7732,15 @@ pub(crate) mod tests {
 
     fn session_start_query(cwd: &str) -> HandoffQuery {
         HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.to_string()),
@@ -7059,6 +7751,7 @@ pub(crate) mod tests {
             briefing: None,
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -7185,6 +7878,7 @@ pub(crate) mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -8264,6 +8958,8 @@ pub(crate) mod tests {
         let query = |identity: &str, source: &str| HandoffQuery {
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
@@ -8714,6 +9410,81 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(ordinary, HookProcessingOutcome::Stored);
+    }
+
+    /// A Code Mode result as Claude Code hands it to `UserPromptSubmit` (#2366).
+    const CODE_MODE_RESULT: &str =
+        "<event kind=\"repl-eval\" eval=\"1\" status=\"settled\">\n<result>ok</result>\n</event>";
+
+    /// Claude Code's Code Mode hands each code result back to the model as a
+    /// `UserPromptSubmit` with `source: "poll_event"` (#2366). It is accepted
+    /// and stored nowhere, so it never becomes the session's latest request,
+    /// while the typed prompt of the same session is still captured. The field
+    /// is Claude Code's: another agent's prompt carrying it is kept.
+    #[tokio::test]
+    async fn claude_code_mode_results_are_accepted_and_stored_nowhere() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let capture = |agent: &'static str, body: serde_json::Value| {
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "user-prompt-submit".into(),
+                    agent: Some(agent.into()),
+                    ..Default::default()
+                },
+                body,
+            );
+            let state = state.clone();
+            async move {
+                process_authorized(
+                    &state,
+                    env,
+                    None,
+                    ai_memory_core::AuthLevel::User,
+                    Vec::new(),
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let session = SessionId::new().to_string();
+        let cwd = tmp.path().join("repo");
+        let typed = serde_json::json!({
+            "session_id": session,
+            "cwd": cwd.to_string_lossy(),
+            "prompt": "run the tests",
+        });
+        let result = serde_json::json!({
+            "session_id": session,
+            "cwd": cwd.to_string_lossy(),
+            "prompt": CODE_MODE_RESULT,
+            "source": "poll_event",
+        });
+
+        assert_eq!(
+            capture("claude-code", typed).await,
+            HookProcessingOutcome::Stored
+        );
+        assert_eq!(
+            capture("claude-code", result.clone()).await,
+            HookProcessingOutcome::DroppedPolicy,
+            "a Code Mode result is not captured as a prompt"
+        );
+        let prompts: Vec<String> = state
+            .reader
+            .observations_for_session(session.parse().unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|obs| obs.kind == ObservationKind::UserPrompt)
+            .map(|obs| obs.body)
+            .collect();
+        assert_eq!(prompts, ["run the tests"]);
+
+        let mut other = result;
+        other["session_id"] = serde_json::json!(SessionId::new().to_string());
+        assert_eq!(capture("codex", other).await, HookProcessingOutcome::Stored);
     }
 
     /// A git-remote capture whose marker asked for `identity_style`.
@@ -9189,6 +9960,156 @@ pub(crate) mod tests {
         id
     }
 
+    #[test]
+    fn forwarded_result_limit_interprets_the_marker_value() {
+        // No param at all: no directive, leave the stored value alone.
+        assert_eq!(forwarded_result_limit(None), None);
+        // A resolved marker without the key sends empty: explicit clear.
+        assert_eq!(forwarded_result_limit(Some("")), Some(None));
+        assert_eq!(forwarded_result_limit(Some("   ")), Some(None));
+        // Valid `1..=100` values set, edges included.
+        assert_eq!(forwarded_result_limit(Some("25")), Some(Some(25)));
+        assert_eq!(forwarded_result_limit(Some("1")), Some(Some(1)));
+        assert_eq!(forwarded_result_limit(Some("100")), Some(Some(100)));
+        // Out of range or non-numeric: ignored (left stored), never clamped.
+        assert_eq!(forwarded_result_limit(Some("0")), None);
+        assert_eq!(forwarded_result_limit(Some("101")), None);
+        assert_eq!(forwarded_result_limit(Some("-1")), None);
+        assert_eq!(forwarded_result_limit(Some("abc")), None);
+    }
+
+    #[test]
+    fn forwarded_min_relevance_interprets_the_marker_value() {
+        // No param: no directive. Resolved-but-absent (empty): explicit clear.
+        assert_eq!(forwarded_min_relevance(None), None);
+        assert_eq!(forwarded_min_relevance(Some("")), Some(None));
+        assert_eq!(forwarded_min_relevance(Some("  ")), Some(None));
+        // Valid `0.0..=1.0` values set, edges included.
+        assert_eq!(forwarded_min_relevance(Some("0")), Some(Some(0.0)));
+        assert_eq!(forwarded_min_relevance(Some("0.35")), Some(Some(0.35)));
+        assert_eq!(forwarded_min_relevance(Some("1")), Some(Some(1.0)));
+        // Out of range, non-finite, or non-numeric: ignored, never clamped.
+        assert_eq!(forwarded_min_relevance(Some("-0.1")), None);
+        assert_eq!(forwarded_min_relevance(Some("1.1")), None);
+        assert_eq!(forwarded_min_relevance(Some("nan")), None);
+        assert_eq!(forwarded_min_relevance(Some("inf")), None);
+        assert_eq!(forwarded_min_relevance(Some("abc")), None);
+    }
+
+    /// Session start records the forwarded `[retrieval]` default only with Write
+    /// access (it is a project-wide setting), an empty value clears it, and an
+    /// absent param leaves the stored value untouched (#2038).
+    #[tokio::test]
+    async fn persist_retrieval_criteria_round_trips_and_gates_on_write() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let ws = state.workspace_id;
+        let proj = state.project_id;
+        let limit = |value: &str| HandoffQuery {
+            default_result_limit: Some(value.to_owned()),
+            ..Default::default()
+        };
+        let stored = |state: &HookState| {
+            let (reader, ws, proj) = (state.reader.clone(), ws, proj);
+            async move {
+                reader
+                    .project_retrieval_criteria(ws, proj)
+                    .await
+                    .unwrap()
+                    .default_result_limit
+            }
+        };
+
+        // Explicit valid value persists under Write.
+        persist_retrieval_criteria(&state, &limit("25"), ws, proj, true).await;
+        assert_eq!(stored(&state).await, Some(25));
+
+        // Without Write access, an explicit value is refused — the guard that
+        // keeps a read-only viewer from changing a project-wide default.
+        persist_retrieval_criteria(&state, &limit("7"), ws, proj, false).await;
+        assert_eq!(
+            stored(&state).await,
+            Some(25),
+            "a read-only viewer must not change the project retrieval default"
+        );
+
+        // An empty value clears back to inherit.
+        persist_retrieval_criteria(&state, &limit(""), ws, proj, true).await;
+        assert_eq!(stored(&state).await, None);
+
+        // An absent param is no directive, so it leaves a stored value alone.
+        persist_retrieval_criteria(&state, &limit("50"), ws, proj, true).await;
+        persist_retrieval_criteria(&state, &HandoffQuery::default(), ws, proj, true).await;
+        assert_eq!(stored(&state).await, Some(50));
+
+        // An out-of-range forwarded value is ignored, not clamped.
+        persist_retrieval_criteria(&state, &limit("500"), ws, proj, true).await;
+        assert_eq!(stored(&state).await, Some(50));
+    }
+
+    /// The two `[retrieval]` fields forward independently: a marker that carries
+    /// one and leaves the other's param absent updates only the field it names,
+    /// and each field gates on Write and clears on empty like the limit (#2038).
+    #[tokio::test]
+    async fn persist_retrieval_criteria_records_min_relevance_independently() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let ws = state.workspace_id;
+        let proj = state.project_id;
+        let criteria = |state: &HookState| {
+            let (reader, ws, proj) = (state.reader.clone(), ws, proj);
+            async move { reader.project_retrieval_criteria(ws, proj).await.unwrap() }
+        };
+
+        // A marker carrying only min_relevance (limit param absent) sets just
+        // the threshold, leaving the limit at inherit.
+        let relevance = |value: &str| HandoffQuery {
+            min_relevance: Some(value.to_owned()),
+            ..Default::default()
+        };
+        persist_retrieval_criteria(&state, &relevance("0.4"), ws, proj, true).await;
+        assert_eq!(
+            criteria(&state).await,
+            ai_memory_store::RetrievalCriteria {
+                default_result_limit: None,
+                min_relevance: Some(0.4),
+            }
+        );
+
+        // A later marker carrying only the limit leaves the stored threshold in
+        // place — an absent param is no directive.
+        persist_retrieval_criteria(
+            &state,
+            &HandoffQuery {
+                default_result_limit: Some("12".to_owned()),
+                ..Default::default()
+            },
+            ws,
+            proj,
+            true,
+        )
+        .await;
+        assert_eq!(
+            criteria(&state).await,
+            ai_memory_store::RetrievalCriteria {
+                default_result_limit: Some(12),
+                min_relevance: Some(0.4),
+            }
+        );
+
+        // Write gate: a read-only viewer cannot change the threshold.
+        persist_retrieval_criteria(&state, &relevance("0.9"), ws, proj, false).await;
+        assert_eq!(criteria(&state).await.min_relevance, Some(0.4));
+
+        // An empty value clears the threshold back to inherit.
+        persist_retrieval_criteria(&state, &relevance(""), ws, proj, true).await;
+        assert_eq!(criteria(&state).await.min_relevance, None);
+
+        // An out-of-range forwarded threshold is ignored, not clamped.
+        persist_retrieval_criteria(&state, &relevance("5.0"), ws, proj, true).await;
+        assert_eq!(criteria(&state).await.min_relevance, None);
+    }
+
     pub(crate) async fn make_state(tmp: &TempDir) -> HookState {
         let store = Store::open(tmp.path()).unwrap();
         let ws = store
@@ -9220,6 +10141,8 @@ pub(crate) mod tests {
             capture_assistant_enabled: false,
             assistant_excerpt_max_bytes: crate::assistant_capture::ASSISTANT_EXCERPT_MAX_BYTES,
             claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
             create_handoff_on_session_end: true,
             subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
             ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::disabled())),
@@ -9230,6 +10153,7 @@ pub(crate) mod tests {
             )),
             ingest_gates: IngestGates::default(),
             session_agents: SessionAgents::default(),
+            project_briefs: ProjectBriefs::default(),
             cwd_probes: CwdProbes::default(),
             per_user_slots: false,
             mid_session_routing: MidSessionRouting::default(),
@@ -9567,6 +10491,7 @@ pub(crate) mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -10045,6 +10970,58 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_eq!(healthy, 7);
+    }
+
+    /// A directory whose probe never returns holds one permit however many
+    /// events name it (#2434). A later probe of the same directory, here
+    /// spelled with a trailing slash, waits behind the stuck one and never
+    /// starts, so the second permit still serves another directory. Without
+    /// the per-cwd gate that probe takes the second permit and blocks too,
+    /// and no other directory resolves.
+    #[tokio::test]
+    async fn cwd_probes_give_a_stuck_directory_one_permit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let probes = CwdProbes::new(2, std::time::Duration::from_millis(200));
+        // The stuck probes return when these senders drop, at the end of the
+        // test or on a failed assertion, and after ten seconds at most, so a
+        // regression fails the test instead of hanging it.
+        let (_release_first, first_released) = std::sync::mpsc::channel::<()>();
+        let (_release_second, second_released) = std::sync::mpsc::channel::<()>();
+        let stuck = std::time::Duration::from_secs(10);
+
+        let first = probes
+            .run("/Volumes/stuck", move || {
+                let _ = first_released.recv_timeout(stuck);
+            })
+            .await;
+        assert!(first.is_err(), "the caller gives up at the deadline");
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let second = probes
+            .run("/Volumes/stuck/", {
+                let ran = ran.clone();
+                move || {
+                    ran.store(true, Ordering::SeqCst);
+                    let _ = second_released.recv_timeout(stuck);
+                }
+            })
+            .await;
+        assert!(second.is_err(), "the directory is still blocked");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a second thread blocked on the stuck directory"
+        );
+
+        let other = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(value) = probes.run("/w/other", || 7).await {
+                    break value;
+                }
+            }
+        })
+        .await
+        .expect("another directory still gets a permit");
+        assert_eq!(other, 7);
     }
 
     /// The resolver's filesystem rungs go through the bounded probe path: with
@@ -11445,6 +12422,7 @@ pub(crate) mod tests {
                     body: "hello".into(),
                     importance: 8,
                     file_path: None,
+                    trust_class: None,
                 },
                 &state.sanitizer,
             )
@@ -11523,6 +12501,295 @@ pub(crate) mod tests {
             6,
             "session-start + resumed pending + first keyed + fresh key + 2 keyless"
         );
+    }
+
+    #[tokio::test]
+    async fn completed_key_fast_path_enforces_ttl_and_session_invariants() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.trusted_proxy_identity = true;
+        let alice = Some(IdentityKey::User("alice".into()));
+        let bob = Some(IdentityKey::User("bob".into()));
+        let sid = "77777777-7777-7777-7777-777777777777";
+        let cwd = tmp.path().join("fast-path-invariants");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let make_env = |event: &str, agent: &str, key: Option<&str>, prompt: &str| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some(agent.into()),
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    ingest_key: key.map(str::to_string),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": sid,
+                    "cwd": cwd.to_string_lossy(),
+                    "prompt": prompt,
+                }),
+            )
+        };
+
+        // 1. Store an ordinary keyed event for Alice (claude-code).
+        let stored = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some("entry-1"),
+                "hello",
+            ),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored, HookProcessingOutcome::Stored);
+
+        let session_id: SessionId = sid.parse().unwrap();
+        let (ws, proj, _) = state
+            .reader
+            .find_session_scope(session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            state
+                .reader
+                .observations_for_session(session_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 2. Completed ordinary ingest key replay returns Replayed and does not re-insert.
+        let replayed = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some("entry-1"),
+                "hello",
+            ),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replayed, HookProcessingOutcome::Replayed);
+        assert_eq!(
+            state
+                .reader
+                .observations_for_session(session_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 3. `all_owners_requested` on non-SessionEnd still rejects with SessionCollision.
+        let mut all_owners_env = make_env(
+            "user-prompt-submit",
+            "claude-code",
+            Some("entry-1"),
+            "hello",
+        );
+        all_owners_env.all_owners_requested = true;
+        let all_owners_err = process_authorized(
+            &state,
+            all_owners_env,
+            alice.clone(),
+            ai_memory_core::AuthLevel::Root,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            all_owners_err.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionCollision)
+        ));
+
+        // 4. Cross-owner replay on a completed ordinary key still rejects with SessionCollision.
+        let cross_owner_err = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some("entry-1"),
+                "hello",
+            ),
+            bob.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            cross_owner_err.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionCollision)
+        ));
+
+        // 5. Wrong-agent replay on a completed ordinary key still rejects with SessionAgentMismatch.
+        let wrong_agent_err = process_authorized(
+            &state,
+            make_env("user-prompt-submit", "codex", Some("entry-1"), "hello"),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            wrong_agent_err.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionAgentMismatch {
+                bound: AgentKind::ClaudeCode
+            })
+        ));
+
+        // 6. Expired completed ordinary key (>30d seen_at) falls through and is swept/accepted.
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute(
+            "UPDATE ingest_keys SET seen_at = 1 WHERE project_id = ?1 AND key = 'entry-1'",
+            rusqlite::params![proj.as_bytes()],
+        )
+        .unwrap();
+        drop(db);
+        let expired_reused = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some("entry-1"),
+                "reused",
+            ),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired_reused, HookProcessingOutcome::Stored);
+        assert_eq!(
+            state
+                .reader
+                .observations_for_session(session_id)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // 7. Recovery keys stay on the full path: mismatched identity is a SessionCollision.
+        let recovery_key = format!("recovery_{}", "b".repeat(55));
+        let recovery_stored = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some(&recovery_key),
+                "original recovery body",
+            ),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovery_stored, HookProcessingOutcome::Stored);
+        let recovery_collision = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some(&recovery_key),
+                "tampered recovery body",
+            ),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            recovery_collision.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionCollision)
+        ));
+
+        // 8. SessionEnd stays on the full admission path even with a completed ordinary key.
+        let ended = process_authorized(
+            &state,
+            make_env("session-end", "claude-code", Some("entry-end"), "done"),
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended, HookProcessingOutcome::Stored);
+        let mut non_admin_all_owners_end =
+            make_env("session-end", "claude-code", Some("entry-end"), "done");
+        non_admin_all_owners_end.all_owners_requested = true;
+        let end_collision = process_authorized(
+            &state,
+            non_admin_all_owners_end,
+            alice.clone(),
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            end_collision.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionCollision)
+        ));
+
+        // 9. Purged session replay on a completed ordinary key falls through to SessionPurged.
+        state
+            .writer
+            .purge_session(
+                ws,
+                proj,
+                session_id,
+                None,
+                ai_memory_store::Compaction::Skip,
+                ai_memory_store::PurgeMode::Commit,
+            )
+            .await
+            .unwrap();
+        let purged_err = process_authorized(
+            &state,
+            make_env(
+                "user-prompt-submit",
+                "claude-code",
+                Some("entry-1"),
+                "hello",
+            ),
+            alice,
+            ai_memory_core::AuthLevel::User,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            purged_err.downcast_ref::<StoreError>(),
+            Some(StoreError::SessionPurged(_))
+        ));
     }
 
     #[tokio::test]
@@ -11800,6 +13067,70 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"queued");
+    }
+
+    /// A Code Mode session sends a result for every piece of code it runs
+    /// (#2366), so the drop comes before any ingest capacity is spent: with the
+    /// semaphore exhausted, the single route still answers 202 with the drop
+    /// reason and a batch still clears the result from the spool, while a
+    /// typed prompt is shed with 429.
+    #[tokio::test]
+    async fn code_mode_results_are_dropped_before_any_capacity_is_spent() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.ingest_semaphore = Arc::new(tokio::sync::Semaphore::new(0));
+        let state = Arc::new(state);
+        let result = serde_json::json!({
+            "session_id": "code-mode",
+            "prompt": CODE_MODE_RESULT,
+            "source": "poll_event",
+        });
+        let single = |body: serde_json::Value| {
+            handle_hook(
+                State(state.clone()),
+                Query(HookQuery {
+                    event: "user-prompt-submit".into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+                Json(body),
+            )
+        };
+
+        let response = single(result.clone()).await.into_response();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"code mode poll event dropped");
+        // Control: a typed prompt reaches the exhausted semaphore.
+        let prompt = serde_json::json!({ "session_id": "code-mode", "prompt": "hello" });
+        let typed = single(prompt).await.into_response();
+        assert_eq!(typed.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(vec![HookBatchItem {
+                url: "http://h/hook?event=user-prompt-submit&agent=claude-code".into(),
+                body: result,
+            }]),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ack["accepted"], 1, "a Code Mode result clears the spool");
     }
 
     #[tokio::test]
@@ -13255,6 +14586,251 @@ pub(crate) mod tests {
             open_handoff_exists(&state).await,
             "the parent session keeps its baton"
         );
+    }
+
+    /// One batch of a parent session with a subagent's events in the middle,
+    /// under `drop_subagent_captures`: only the subagent's events may drop. The
+    /// parent keeps its prompt, tool call, Stop and SessionEnd, its summary
+    /// page and its baton.
+    async fn assert_subagent_drop_keeps_the_parent(
+        agent: &str,
+        session: SessionId,
+        parent: serde_json::Value,
+        subagent: serde_json::Value,
+        subagent_events: &[&str],
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let item = |event: &str, body: &serde_json::Value| HookBatchItem {
+            url: format!("http://h/hook?event={event}&agent={agent}&drop_subagent=1"),
+            body: body.clone(),
+        };
+        let mut items = vec![
+            item("session-start", &parent),
+            item("user-prompt-submit", &parent),
+        ];
+        items.extend(subagent_events.iter().map(|event| item(event, &subagent)));
+        for event in ["post-tool-use", "stop", "session-end"] {
+            items.push(item(event, &parent));
+        }
+        let total = items.len();
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(items),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK, "{agent}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            ack["accepted"], total,
+            "{agent}: stored and dropped events are acked"
+        );
+
+        let metrics = state.ingest_metrics.snapshot();
+        assert_eq!(
+            metrics.dropped_by_policy,
+            subagent_events.len() as u64,
+            "{agent}: only the subagent's events drop"
+        );
+        assert_eq!(
+            metrics.accepted, 5,
+            "{agent}: the parent's events, tail included"
+        );
+        assert_eq!(
+            state
+                .reader
+                .observations_for_session(session)
+                .await
+                .unwrap()
+                .len(),
+            5,
+            "{agent}"
+        );
+        assert_eq!(
+            session_pages(&state).await.len(),
+            1,
+            "{agent}: the parent session keeps its summary"
+        );
+        assert!(
+            open_handoff_exists(&state).await,
+            "{agent}: the parent session keeps its baton"
+        );
+    }
+
+    /// Codex sends a spawned agent's hooks with the root thread's `session_id`
+    /// and the child's `agent_id`. The child's events drop, but they must not
+    /// mark the shared session as a subagent's and take the root tail with it.
+    #[tokio::test]
+    async fn codex_subagent_events_drop_without_dropping_the_root_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "codex",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "turn_id": "turn-root",
+                "prompt": "Fix the parser",
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": "ok",
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "turn_id": "turn-child",
+                "agent_id": "019a0000-0000-7000-8000-0000000000c1",
+                "agent_type": "worker",
+                "prompt": "child: do work",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls"},
+                "tool_response": "child output",
+            }),
+            &[
+                "user-prompt-submit",
+                "pre-tool-use",
+                "post-tool-use",
+                "stop",
+            ],
+        )
+        .await;
+    }
+
+    /// Qwen Code stamps a subagent's hooks, `SubagentStart` and `SubagentStop`
+    /// included, with the invoking session's `session_id` and the subagent's
+    /// `agent_id`. The main session keeps its tail.
+    #[tokio::test]
+    async fn qwen_code_subagent_events_drop_without_dropping_the_main_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "qwen-code",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "prompt": "Refactor the cache",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"llmContent": "ok"},
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "agent_id": "subagent-explorer-1",
+                "agent_type": "Explorer",
+                "tool_name": "grep_search",
+                "tool_input": {"pattern": "cache"},
+                "tool_response": {"llmContent": "subagent output"},
+            }),
+            &[
+                "subagent-start",
+                "pre-tool-use",
+                "post-tool-use",
+                "subagent-stop",
+            ],
+        )
+        .await;
+    }
+
+    /// Kimi Code fires `SubagentStart` and `SubagentStop` with the main
+    /// session's `sessionId` and no subagent id of their own. They drop; the
+    /// main session keeps its tail.
+    #[tokio::test]
+    async fn kimi_code_subagent_events_drop_without_dropping_the_main_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "kimi-code",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "prompt": "Add the retry",
+                "tool_name": "Bash",
+                "tool_input": {"command": "npm test"},
+                "tool_call_id": "call_1",
+                "tool_output": "ok",
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "agent_name": "coder",
+                "prompt": "Write the retry helper",
+                "session_title": "Add the retry",
+            }),
+            &["subagent-start", "subagent-stop"],
+        )
+        .await;
+    }
+
+    /// CodeBuddy Code reports a subagent's tool calls under the parent's
+    /// `session_id` with the subagent's `agent_id`. They drop; the main
+    /// session keeps its tail.
+    #[tokio::test]
+    async fn codebuddy_subagent_events_drop_without_dropping_the_main_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "codebuddy",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "prompt": "Bump the dependency",
+                "tool_name": "Bash",
+                "tool_input": {"command": "npm install"},
+                "tool_use_id": "call_main",
+                "tool_response": "ok",
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "agent_id": "store-subagent-1",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "package.json"},
+                "tool_use_id": "call_sub",
+                "tool_response": "subagent output",
+            }),
+            &["pre-tool-use", "post-tool-use"],
+        )
+        .await;
+    }
+
+    /// Cline puts the firing agent's `agent_id` on every event, the root
+    /// agent's included, so only a `parent_agent_id` marks a subagent. The root
+    /// agent's events are stored and a subagent under the same task drops
+    /// without taking the root tail with it.
+    #[tokio::test]
+    async fn cline_subagent_events_drop_without_dropping_the_root_agent() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "cline",
+            session,
+            serde_json::json!({
+                "clineVersion": "3.0.74",
+                "taskId": session.to_string(),
+                "agent_id": "agent_root_1",
+                "parent_agent_id": null,
+                "tool_result": {
+                    "id": "toolu_root",
+                    "name": "run_commands",
+                    "input": {"commands": ["cargo test"]},
+                    "output": "ok"
+                },
+            }),
+            serde_json::json!({
+                "clineVersion": "3.0.74",
+                "taskId": session.to_string(),
+                "agent_id": "agent_sub_1",
+                "parent_agent_id": "agent_root_1",
+                "tool_result": {
+                    "id": "toolu_sub",
+                    "name": "read_files",
+                    "input": {"paths": ["README.md"]},
+                    "output": "subagent output"
+                },
+            }),
+            &["pre-tool-use", "post-tool-use"],
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -16131,6 +17707,325 @@ pub(crate) mod tests {
         );
     }
 
+    /// A `scope_by_id = 1` Codex run pre-linked to `N` relinks on `SessionStart`
+    /// (`startup`/`clear` to fresh `F`, `resume` to existing `S`) and keeps
+    /// capturing `/hook/batch` `PreToolUse`/`PostToolUse` events, while refusing
+    /// non-`SessionStart` switches and delayed events for abandoned `N`.
+    #[tokio::test]
+    async fn managed_codex_pinned_run_relinks_on_session_start_and_captures_batch() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let run = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "codex-repo".into(),
+                worktree_fingerprint: "codex-tree".into(),
+                cwd: "/tmp/scratch".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "codex-test".into(),
+            })
+            .await
+            .unwrap();
+        // Pre-link to prior thread `N` as `ai-memory run` does (#1993).
+        assert!(
+            state
+                .writer
+                .link_managed_run_session(run.run_id, AgentKind::Codex, "thread-n")
+                .await
+                .unwrap()
+        );
+
+        // Switch to fresh thread `F` via `SessionStart` (`source: "startup"`)
+        // followed by `PreToolUse` and `PostToolUse` in `/hook/batch`.
+        let batch_fresh = vec![
+            HookBatchItem {
+                url: format!(
+                    "http://h/hook?event=session-start&agent=codex&managed_run={}",
+                    run.run_id
+                ),
+                body: serde_json::json!({
+                    "session_id": "thread-f",
+                    "cwd": "/tmp/scratch",
+                    "source": "startup"
+                }),
+            },
+            HookBatchItem {
+                url: format!(
+                    "http://h/hook?event=pre-tool-use&agent=codex&managed_run={}",
+                    run.run_id
+                ),
+                body: serde_json::json!({
+                    "session_id": "thread-f",
+                    "cwd": "/tmp/scratch",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cargo test"}
+                }),
+            },
+            HookBatchItem {
+                url: format!(
+                    "http://h/hook?event=post-tool-use&agent=codex&managed_run={}",
+                    run.run_id
+                ),
+                body: serde_json::json!({
+                    "session_id": "thread-f",
+                    "cwd": "/tmp/scratch",
+                    "tool_name": "Bash",
+                    "tool_response": "ok"
+                }),
+            },
+        ];
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(batch_fresh),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ack["accepted"], 3);
+        assert_eq!(state.ingest_metrics.snapshot().dropped_invalid, 0);
+        assert_eq!(
+            run_native_session(&state, run.run_id).await.as_deref(),
+            Some("thread-f")
+        );
+        let fresh_sid = ai_memory_core::SessionId::from_native("thread-f");
+        assert!(
+            state
+                .reader
+                .observations_for_session(fresh_sid)
+                .await
+                .unwrap()
+                .len()
+                >= 2
+        );
+
+        // Non-SessionStart for abandoned `thread-n` is refused, and `startup`
+        // cannot rewind to already-bound `thread-n`.
+        let mut stale_tool = session_envelope("pre-tool-use", "thread-n", "/tmp/scratch");
+        stale_tool.agent = AgentKind::Codex;
+        stale_tool.managed_run = Some(run.run_id.to_string());
+        assert!(process(&state, stale_tool, None, Vec::new()).await.is_err());
+
+        let mut rewind = session_envelope("session-start", "thread-n", "/tmp/scratch");
+        rewind.agent = AgentKind::Codex;
+        rewind.managed_run = Some(run.run_id.to_string());
+        rewind.raw["source"] = serde_json::json!("startup");
+        assert!(process(&state, rewind, None, Vec::new()).await.is_err());
+
+        // `GET /handoff` with `source=resume` relinks to resumed thread `S`.
+        let handoff_resp = handle_handoff(
+            State(state.clone()),
+            Query(HandoffQuery {
+                agent: Some("codex".into()),
+                cwd: Some("/tmp/scratch".into()),
+                managed_run: Some(run.run_id.to_string()),
+                session_id: Some("thread-s".into()),
+                source: Some("resume".into()),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(handoff_resp.status(), StatusCode::OK);
+        assert_eq!(
+            run_native_session(&state, run.run_id).await.as_deref(),
+            Some("thread-s")
+        );
+
+        // Subsequent `/hook/batch` `PreToolUse`/`PostToolUse` on `thread-s` capture.
+        let batch_resume = vec![
+            HookBatchItem {
+                url: format!(
+                    "http://h/hook?event=pre-tool-use&agent=codex&managed_run={}",
+                    run.run_id
+                ),
+                body: serde_json::json!({
+                    "session_id": "thread-s",
+                    "cwd": "/tmp/scratch",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git status"}
+                }),
+            },
+            HookBatchItem {
+                url: format!(
+                    "http://h/hook?event=post-tool-use&agent=codex&managed_run={}",
+                    run.run_id
+                ),
+                body: serde_json::json!({
+                    "session_id": "thread-s",
+                    "cwd": "/tmp/scratch",
+                    "tool_name": "Bash",
+                    "tool_response": "clean"
+                }),
+            },
+        ];
+        let response = handle_hook_batch(
+            State(state.clone()),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+            Json(batch_resume),
+        )
+        .await
+        .into_response();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let ack: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ack["accepted"], 2);
+        let resumed_sid = ai_memory_core::SessionId::from_native("thread-s");
+        assert!(
+            !state
+                .reader
+                .observations_for_session(resumed_sid)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A shared Codex daemon carrying a terminal `scope_by_id = 1` run id
+    /// falls through `pinned_hook_scope` on `SessionStart` and adopts the sole
+    /// live, undelivered, unlinked Codex run in the same scope/cwd/owner.
+    /// Non-Codex and non-`SessionStart` terminal pins remain refused.
+    #[tokio::test]
+    async fn managed_codex_stale_terminal_pinned_run_adopts_sole_live_unlinked_run() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let old_codex = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "codex-adopt-repo".into(),
+                worktree_fingerprint: "codex-adopt-tree".into(),
+                cwd: "/tmp/scratch".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "codex-old".into(),
+            })
+            .await
+            .unwrap();
+        state
+            .writer
+            .cancel_managed_run(old_codex.run_id)
+            .await
+            .unwrap();
+
+        let live_codex = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "codex-adopt-repo".into(),
+                worktree_fingerprint: "codex-adopt-tree".into(),
+                cwd: "/tmp/scratch".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "codex-live".into(),
+            })
+            .await
+            .unwrap();
+
+        // Non-SessionStart on the terminal Codex pin stays refused.
+        let mut stale_tool = session_envelope("pre-tool-use", "adopted-thread", "/tmp/scratch");
+        stale_tool.agent = AgentKind::Codex;
+        stale_tool.managed_run = Some(old_codex.run_id.to_string());
+        assert!(process(&state, stale_tool, None, Vec::new()).await.is_err());
+
+        // Non-Codex (ClaudeCode) terminal pin stays refused even on SessionStart.
+        let old_claude = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: "claude-term-repo".into(),
+                worktree_fingerprint: "claude-term-tree".into(),
+                cwd: "/tmp/scratch".into(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "claude-old".into(),
+            })
+            .await
+            .unwrap();
+        state
+            .writer
+            .cancel_managed_run(old_claude.run_id)
+            .await
+            .unwrap();
+        let mut claude_start = session_envelope("session-start", "claude-fresh", "/tmp/scratch");
+        claude_start.agent = AgentKind::ClaudeCode;
+        claude_start.managed_run = Some(old_claude.run_id.to_string());
+        assert!(
+            process(&state, claude_start, None, Vec::new())
+                .await
+                .is_err()
+        );
+
+        // Codex SessionStart (`POST /hook` + `GET /handoff`) carrying the stale
+        // terminal `scope_by_id = 1` run id falls through and adopts `live_codex`.
+        let mut codex_start = session_envelope("session-start", "adopted-thread", "/tmp/scratch");
+        codex_start.agent = AgentKind::Codex;
+        codex_start.managed_run = Some(old_codex.run_id.to_string());
+        codex_start.workspace_override = Some("default".into());
+        codex_start.project_override = Some("scratch".into());
+        process(&state, codex_start, None, Vec::new())
+            .await
+            .unwrap();
+
+        let handoff_resp = handle_handoff(
+            State(state.clone()),
+            Query(HandoffQuery {
+                agent: Some("codex".into()),
+                cwd: Some("/tmp/scratch".into()),
+                workspace: Some("default".into()),
+                project: Some("scratch".into()),
+                managed_run: Some(old_codex.run_id.to_string()),
+                session_id: Some("adopted-thread".into()),
+                ..Default::default()
+            }),
+            None,
+            None,
+            None,
+            HeaderMap::new(),
+        )
+        .await
+        .into_response();
+        assert_eq!(handoff_resp.status(), StatusCode::OK);
+        assert_eq!(
+            run_native_session(&state, live_codex.run_id)
+                .await
+                .as_deref(),
+            Some("adopted-thread")
+        );
+    }
+
     /// `/clear` then an in-session `/resume` back to the pre-clear
     /// conversation: Claude sends SessionStart `resume` with the old id, the
     /// run follows it and capture continues there. A `resume` to an id the
@@ -16788,6 +18683,7 @@ pub(crate) mod tests {
                                 body: String::new(),
                                 importance: 1,
                                 file_path: None,
+                                trust_class: None,
                             },
                             &state.sanitizer
                         ),
@@ -17395,6 +19291,7 @@ pub(crate) mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -17434,6 +19331,83 @@ pub(crate) mod tests {
         assert!(
             !body.contains("Compiled by the agent's own model"),
             "{body}"
+        );
+    }
+
+    /// Zero-LLM SessionEnd pages whose titles collide get the session short id
+    /// suffixed, the same backstop (#926) the LLM consolidation and
+    /// `memory_write_page` paths already apply, so a resume habit that opens
+    /// every session with one phrase ("where were we?") no longer gives every
+    /// page one title and trips ai-memory's own `duplicate_title` curator
+    /// finding (#2300). The first page keeps the bare title; the second,
+    /// written while the first is the project's latest, is disambiguated.
+    /// With the backstop removed both titles are identical and the second
+    /// assertion fails.
+    #[tokio::test]
+    async fn zero_llm_session_pages_disambiguate_a_colliding_title() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sids = [
+            "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        ];
+        for sid in sids {
+            let fire = |event: &str, body: serde_json::Value| {
+                let mut full = serde_json::json!({ "session_id": sid });
+                full.as_object_mut()
+                    .unwrap()
+                    .extend(body.as_object().unwrap().clone());
+                HookEnvelope::from_query_and_body(
+                    HookQuery {
+                        event: event.into(),
+                        agent: Some("claude-code".into()),
+                        ..Default::default()
+                    },
+                    full,
+                )
+            };
+            for env in [
+                fire("session-start", serde_json::json!({})),
+                fire(
+                    "user-prompt-submit",
+                    serde_json::json!({ "prompt": "where were we?" }),
+                ),
+                fire(
+                    "post-tool-use",
+                    serde_json::json!({
+                        "tool_name": "Read",
+                        "tool_input": { "file_path": "notes.md" },
+                        "tool_response": "dummy"
+                    }),
+                ),
+                fire("session-end", serde_json::json!({ "reason": "other" })),
+            ] {
+                process(&state, env, None, Vec::new()).await.unwrap();
+            }
+        }
+        let title_of = async |sid: &str| {
+            let path = format!("sessions/{sid}.md");
+            state
+                .reader
+                .page_body_by_ids(state.workspace_id, state.project_id, &path)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("session page {path} must exist"))
+                .title
+        };
+        let first = title_of(sids[0]).await;
+        let second = title_of(sids[1]).await;
+        assert_eq!(
+            first, "where were we?",
+            "the first page keeps the bare title"
+        );
+        assert_ne!(
+            second, first,
+            "the colliding second title must be disambiguated"
+        );
+        assert!(
+            second.starts_with("where were we?") && second.contains("(session "),
+            "unexpected disambiguated title: {second:?}"
         );
     }
 
@@ -17523,6 +19497,57 @@ pub(crate) mod tests {
 
     /// Zero-LLM PreCompact still writes the synth page and must not insert a
     /// consolidation job.
+    /// A Claude Code `StopFailure`, posted by the stop hook as `event=stop`,
+    /// is stored as the turn's `stop` row naming the error, and the rendered
+    /// error text in `last_assistant_message` is not stored at all.
+    #[tokio::test]
+    async fn a_stop_failure_is_stored_as_a_stop_naming_the_error() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0f1";
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "stop".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid,
+                "hook_event_name": "StopFailure",
+                "error": "rate_limit",
+                "error_details": "429 Too Many Requests",
+                "last_assistant_message": "API Error: Rate limit reached",
+            }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+
+        let session_id: SessionId = sid.parse().unwrap();
+        let rows = state
+            .reader
+            .session_observations_scoped(
+                state.workspace_id,
+                state.project_id,
+                session_id,
+                ai_memory_store::ObservationPage {
+                    limit: 10,
+                    offset: 0,
+                    order: ai_memory_store::ObservationOrder::Asc,
+                    kinds: Some(vec![ObservationKind::Stop]),
+                    query: None,
+                },
+            )
+            .await
+            .unwrap()
+            .records;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].title, "stop failure: rate_limit");
+        assert_eq!(
+            rows[0].body,
+            "error: rate_limit\ndetails: 429 Too Many Requests"
+        );
+        assert!(!format!("{rows:?}").contains("API Error"), "{rows:?}");
+    }
+
     #[tokio::test]
     async fn compaction_checkpoint_writes_synth_without_a_job_when_no_provider() {
         let tmp = TempDir::new().unwrap();
@@ -17571,6 +19596,189 @@ pub(crate) mod tests {
                 .is_none(),
             "zero-LLM PreCompact must not insert a consolidation job"
         );
+    }
+
+    /// Claude Code 2.1.323 reports a subagent's `PreCompact` under the parent's
+    /// session id with the subagent's `agent_id`. The session's own context
+    /// was not compacted, so no checkpoint page is written; the session's own
+    /// `PreCompact` afterwards still writes it (control).
+    #[tokio::test]
+    async fn a_subagent_compaction_writes_no_session_checkpoint() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0a7";
+        let fire = |name: &str, extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "session_id": sid,
+                "prompt": "keep this working state"
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: name.into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+        process(
+            &state,
+            fire("user-prompt-submit", serde_json::json!({})),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            fire(
+                "pre-compact",
+                serde_json::json!({ "agent_id": "a7", "agent_type": "Explore" }),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+
+        let session_id: SessionId = sid.parse().unwrap();
+        let path = format!("sessions/{session_id}.md");
+        let page = || async {
+            state
+                .reader
+                .page_body_by_ids(state.workspace_id, state.project_id, &path)
+                .await
+                .unwrap()
+        };
+        assert!(
+            page().await.is_none(),
+            "a subagent's PreCompact must not checkpoint the session page"
+        );
+
+        process(
+            &state,
+            fire("pre-compact", serde_json::json!({})),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            page().await.is_some(),
+            "the session's own PreCompact still writes the checkpoint"
+        );
+    }
+
+    /// A subagent's compaction between the session's own two compactions is
+    /// stored as a subagent event, so the recap still covers everything since
+    /// the session's previous compaction instead of starting at the subagent's.
+    #[tokio::test]
+    async fn a_subagent_compaction_is_no_recap_boundary() {
+        use axum::response::IntoResponse as _;
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(make_state(&tmp).await);
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0b8";
+        let fire = |name: &str, extra: serde_json::Value| {
+            let mut body = serde_json::json!({ "session_id": sid });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: name.into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+        let subagent = serde_json::json!({ "agent_id": "a7", "agent_type": "Explore" });
+        for (event, extra) in [
+            (
+                "user-prompt-submit",
+                serde_json::json!({ "prompt": "BEFORE-WINDOW" }),
+            ),
+            ("pre-compact", serde_json::json!({})),
+            (
+                "user-prompt-submit",
+                serde_json::json!({ "prompt": "WINDOW-PROMPT" }),
+            ),
+            ("pre-compact", subagent),
+            (
+                "user-prompt-submit",
+                serde_json::json!({ "prompt": "STILL-IN-WINDOW" }),
+            ),
+            ("pre-compact", serde_json::json!({})),
+            (
+                "user-prompt-submit",
+                serde_json::json!({ "prompt": "AFTER-WINDOW" }),
+            ),
+        ] {
+            process(&state, fire(event, extra), None, Vec::new())
+                .await
+                .unwrap();
+        }
+
+        let session_id: SessionId = sid.parse().unwrap();
+        let rows = state
+            .reader
+            .session_observations_scoped(
+                state.workspace_id,
+                state.project_id,
+                session_id,
+                ai_memory_store::ObservationPage {
+                    limit: 50,
+                    offset: 0,
+                    order: ai_memory_store::ObservationOrder::Asc,
+                    kinds: None,
+                    query: None,
+                },
+            )
+            .await
+            .unwrap()
+            .records;
+        let compactions: Vec<(&str, &str)> = rows
+            .iter()
+            .filter(|r| r.title.contains("pre-compact"))
+            .map(|r| (r.kind.as_str(), r.title.as_str()))
+            .collect();
+        assert_eq!(
+            compactions,
+            [
+                ("pre-compact", "pre-compact"),
+                ("other", "subagent pre-compact"),
+                ("pre-compact", "pre-compact"),
+            ],
+            "{rows:?}"
+        );
+
+        let response = crate::recap::handle_recap(
+            axum::extract::State(state.clone()),
+            axum::extract::Query(crate::recap::RecapQuery {
+                agent: Some("claude-code".into()),
+                session_id: Some(sid.into()),
+                budget: None,
+                mode: None,
+            }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        for inside in ["WINDOW-PROMPT", "STILL-IN-WINDOW"] {
+            assert!(body.contains(inside), "{inside}: {body}");
+        }
+        for outside in ["BEFORE-WINDOW", "AFTER-WINDOW"] {
+            assert!(!body.contains(outside), "{outside}: {body}");
+        }
     }
 
     /// A compaction checkpoint keeps the agent's page as SessionEnd does,
@@ -17646,6 +19854,7 @@ pub(crate) mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -18453,6 +20662,8 @@ pub(crate) mod tests {
             let query = HandoffQuery {
                 profile_contribute: None,
                 profile_consume: None,
+                default_result_limit: None,
+                min_relevance: None,
                 profile_digest: None,
                 handoff: None,
                 recovery: None,
@@ -18478,6 +20689,166 @@ pub(crate) mod tests {
                 "a consumed or superseded baton must not reappear"
             );
         }
+    }
+
+    async fn startup_checkpoint_snapshot_race(source_busy: bool, allow_claim: bool) {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let seen = arrived.clone();
+        let proceed = release.clone();
+        let app = axum::Router::new().route(
+            "/admission",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                let proceed = proceed.clone();
+                async move {
+                    seen.notify_one();
+                    proceed.notified().await;
+                    if allow_claim {
+                        StatusCode::NO_CONTENT
+                    } else {
+                        StatusCode::FORBIDDEN
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let chain = ai_memory_wiki::AdmissionChain::new(vec![ai_memory_wiki::WebhookConfig {
+            name: "checkpoint-barrier".into(),
+            url: format!("http://{addr}/admission"),
+            timeout_ms: 700,
+            failure_policy: ai_memory_wiki::FailurePolicy::Reject,
+            events: vec![ai_memory_wiki::AdmissionOp::HandoffAccept],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state_with_admission(&tmp, chain).await;
+        state.skip_wiki_checkpoints = true;
+        let source = "startup-checkpoint-snapshot-source";
+        let timestamped_event = |event: &str, text: &str, at: &str| {
+            let mut env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some("opencode2".into()),
+                    capture_assistant: Some("1".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": source,
+                    "prompt": text,
+                    "turn_checkpoint": true,
+                    "occurred_at": at,
+                    "_ai_memory_assistant": { "version": 1, "excerpt": text },
+                }),
+            );
+            crate::assistant_capture::apply_assistant_backstop(
+                &mut env,
+                true,
+                crate::assistant_capture::ASSISTANT_EXCERPT_MAX_BYTES,
+            );
+            env
+        };
+        for (event, text, at) in [
+            ("user-prompt", "Complete the work", "2020-01-01T00:00:00Z"),
+            ("stop", "STALE-ASSISTANT-CHECKPOINT", "2020-01-01T00:01:00Z"),
+        ] {
+            process(&state, timestamped_event(event, text, at), None, Vec::new())
+                .await
+                .unwrap();
+        }
+        let before = state
+            .reader
+            .latest_open_handoff(
+                state.workspace_id,
+                state.project_id,
+                None,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            before
+                .content
+                .summary
+                .contains("STALE-ASSISTANT-CHECKPOINT")
+        );
+        let now = Timestamp::now();
+        let query = HandoffQuery {
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            agent: Some("codex".into()),
+            session_id: Some("startup-checkpoint-snapshot-receiver".into()),
+            recovery: Some("0".into()),
+            profile_digest: Some("0".into()),
+            ..Default::default()
+        };
+        let (rendered, ()) = tokio::join!(
+            fetch_and_accept_handoff_at(&state, query, None, Vec::new(), None, now),
+            async {
+                tokio::time::timeout(Duration::from_secs(2), arrived.notified())
+                    .await
+                    .expect("startup must reach the admission barrier");
+                // The hook supports original event timestamps. A delayed turn
+                // can refresh a checkpoint while its source remains quiet.
+                let at = if source_busy {
+                    now.to_string()
+                } else {
+                    "2020-01-01T00:02:00Z".into()
+                };
+                process(
+                    &state,
+                    timestamped_event("stop", "FRESH-ASSISTANT-CHECKPOINT", &at),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+                release.notify_one();
+            }
+        );
+        server.abort();
+        let body = rendered.unwrap().unwrap_or_default();
+        let after = state
+            .reader
+            .handoff_by_id(before.scope.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.content.summary.contains("FRESH-ASSISTANT-CHECKPOINT"));
+        if allow_claim && !source_busy {
+            assert_eq!(
+                after.lifecycle.state,
+                ai_memory_core::HandoffState::Accepted
+            );
+            assert!(
+                body.contains("FRESH-ASSISTANT-CHECKPOINT"),
+                "the claimed row's newest checkpoint must be delivered: {body}"
+            );
+            assert!(!body.contains("STALE-ASSISTANT-CHECKPOINT"), "{body}");
+        } else {
+            assert_eq!(after.lifecycle.state, ai_memory_core::HandoffState::Open);
+            assert!(
+                body.is_empty(),
+                "a refused claim must deliver no snapshot: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_delivers_the_checkpoint_snapshot_it_actually_claimed() {
+        startup_checkpoint_snapshot_race(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn startup_checkpoint_snapshot_still_respects_busy_source_and_admission() {
+        startup_checkpoint_snapshot_race(true, true).await;
+        startup_checkpoint_snapshot_race(false, false).await;
     }
 
     // Live incident: parallel OpenCode sessions in one directory. Every
@@ -18538,6 +20909,8 @@ pub(crate) mod tests {
         let receiver = || HandoffQuery {
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
@@ -18774,6 +21147,8 @@ pub(crate) mod tests {
         let receiver = |agent: &str, session_id: String| HandoffQuery {
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
@@ -18967,6 +21342,8 @@ pub(crate) mod tests {
         let receiver = || HandoffQuery {
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
@@ -19494,6 +21871,96 @@ pub(crate) mod tests {
         assert!(!project_b.contains("RECOVERY-SOURCE-A"));
     }
 
+    /// A server with `[recovery] deliver_on_session_start = false` skips the
+    /// snapshot for a start that names no `recovery` flag (or an unrecognized
+    /// value) while the brief, profile digest and inbox notice still arrive; a
+    /// project marker's explicit `recovery=1` opts back in.
+    #[tokio::test]
+    async fn server_recovery_default_off_is_overridden_by_marker_opt_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.deliver_recovery_on_session_start = false;
+        process(
+            &state,
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "user-prompt".into(),
+                    agent: Some("claude-code".into()),
+                    cwd: Some("/tmp/project-a".into()),
+                    workspace: Some("default".into()),
+                    project: Some("scratch".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": "56565656-5656-5656-5656-565656565656",
+                    "cwd": "/tmp/project-a",
+                    "prompt": "RECOVERY-DEFAULT-OFF-SOURCE",
+                    "occurred_at": "2020-01-01T00:00:00Z"
+                }),
+            ),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        state
+            .writer
+            .upsert_page(brief_page(
+                state.workspace_id,
+                state.project_id,
+                "_rules/recovery-default.md",
+                "RECOVERY-DEFAULT-OFF-BRIEF",
+                true,
+            ))
+            .await
+            .unwrap();
+        seed_global_profile(&state).await;
+        seed_inbox(&state, 1).await;
+
+        let query = |recovery: Option<&str>| HandoffQuery {
+            agent: Some("codex".into()),
+            cwd: Some("/tmp/project-a".into()),
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            briefing: Some("true".into()),
+            recovery: recovery.map(str::to_string),
+            ..Default::default()
+        };
+        for absent in [None, Some("banana")] {
+            let body = fetch_and_accept_handoff(&state, query(absent), None, Vec::new(), None)
+                .await
+                .unwrap()
+                .expect("the other startup context must survive the server default");
+            for unwanted in [
+                "unfinished-session recovery snapshot",
+                BACKFILL_MARKER_PREFIX,
+                "RECOVERY-DEFAULT-OFF-SOURCE",
+            ] {
+                assert!(!body.contains(unwanted), "{absent:?}: {unwanted}: {body}");
+            }
+            for retained in [
+                "RECOVERY-DEFAULT-OFF-BRIEF",
+                "Use pnpm, not npm.",
+                "1 cross-project message waiting",
+            ] {
+                assert!(
+                    body.contains(retained),
+                    "{absent:?}: missing {retained}: {body}"
+                );
+            }
+        }
+
+        let body = fetch_and_accept_handoff(&state, query(Some("1")), None, Vec::new(), None)
+            .await
+            .unwrap()
+            .expect("the other startup context must survive the server default");
+        assert!(
+            body.contains("unfinished-session recovery snapshot"),
+            "{body}"
+        );
+        assert!(body.contains("RECOVERY-DEFAULT-OFF-SOURCE"), "{body}");
+    }
+
     #[tokio::test]
     async fn unfinished_session_recovery_is_owner_scoped_and_excludes_receiver() {
         let tmp = TempDir::new().unwrap();
@@ -19655,6 +22122,80 @@ pub(crate) mod tests {
         assert!(rendered.ends_with(INTERRUPTED_SESSION_FOOTER));
     }
 
+    #[test]
+    fn interrupted_session_renderer_prefers_substantive_over_opaque_unknown_stubs() {
+        let candidate = InterruptedSessionCandidate {
+            session_id: SessionId::new(),
+            agent_kind: AgentKind::AntigravityCli,
+            last_activity_at: "2026-11-23T12:00:00Z".into(),
+            cwd: None,
+        };
+        let make_obs = |kind: ObservationKind, title: &str, body: &str| ObservationRecord {
+            id: ai_memory_core::ObservationId::new(),
+            session_id: candidate.session_id,
+            kind: kind.as_str().into(),
+            title: title.into(),
+            body: body.into(),
+            importance: 3,
+            created_at: candidate.last_activity_at.clone(),
+            extension: None,
+            source_event: None,
+        };
+
+        // 10 newest observations are opaque metadata-only unknown stubs (e.g., parallel
+        // `call_mcp_tool` PreToolUse/PostToolUse pairs); real file and command work sits
+        // beneath them.
+        let mut records = Vec::new();
+        for idx in 0..5 {
+            records.push(make_obs(
+                ObservationKind::PostToolUse,
+                "post_tool_use: unknown",
+                &format!("tool_family: unknown\ntool_call_id: call-{idx}\noutcome: unknown"),
+            ));
+            records.push(make_obs(
+                ObservationKind::PreToolUse,
+                "pre_tool_use: unknown",
+                "tool_family: unknown",
+            ));
+        }
+        records.push(make_obs(
+            ObservationKind::PostToolUse,
+            "post_tool_use: file",
+            "tool_family: file\noutcome: unknown\n\npub fn edited_code() {}",
+        ));
+        records.push(make_obs(
+            ObservationKind::PostToolUse,
+            "post_tool_use: non-file",
+            "tool_family: non-file\noutcome: unknown\n\ncargo test passed",
+        ));
+        records.push(make_obs(
+            ObservationKind::PostToolUse,
+            "post_tool_use: unknown",
+            "tool_family: unknown\noutcome: error",
+        ));
+
+        let rendered = render_interrupted_session_markdown(&candidate, &records, 13, 0)
+            .expect("recovery snapshot renders");
+
+        // All 3 substantive observations must appear (not crowded out by the 10 stubs).
+        assert!(rendered.contains("pub fn edited_code() {}"));
+        assert!(rendered.contains("cargo test passed"));
+        assert!(rendered.contains("outcome: error"));
+        // Remaining 5 of 8 slots fall back to the newest opaque stubs.
+        let activity_section = rendered
+            .split("**Most recent recorded activity** (newest first)\n")
+            .nth(1)
+            .expect("activity section present")
+            .split("\n**Bounds**")
+            .next()
+            .unwrap();
+        let item_count = activity_section
+            .lines()
+            .filter(|line| line.starts_with("- `"))
+            .count();
+        assert_eq!(item_count, 8);
+    }
+
     /// Backfill-close must be strictly stricter than the
     /// informational recovery packet: a candidate idle for mere seconds is a
     /// live parallel agent mid-turn, not evidence of abandonment
@@ -19791,6 +22332,7 @@ pub(crate) mod tests {
                     agent_kind: agent,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -19892,6 +22434,7 @@ pub(crate) mod tests {
                     agent_kind: agent,
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -20193,6 +22736,107 @@ pub(crate) mod tests {
         );
     }
 
+    /// #2194: a managed SessionStart whose run cannot be bound to a single
+    /// eligible run — two live, undelivered Codex runs in the same checkout and
+    /// a stale daemon run id matching neither — must refuse the whole start, not
+    /// fall through to the legacy project-wide handoff and consume another
+    /// task's baton. The foreign handoff stays open; a later plain session start
+    /// still claims it, proving the baton was consumable and that plain delivery
+    /// is unchanged (control).
+    #[tokio::test]
+    async fn ambiguous_managed_start_refuses_and_never_consumes_a_foreign_handoff() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+
+        // A third task's project-wide baton, open in the same checkout.
+        state
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                from_session_id: None,
+                from_agent: AgentKind::Codex,
+                to_agent: None,
+                cwd: None,
+                summary: "FOREIGN-HANDOFF-734".into(),
+                open_questions: Vec::new(),
+                next_steps: Vec::new(),
+                files_touched: Vec::new(),
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+
+        // Two live, undelivered, never-linked Codex runs in the same checkout.
+        // A stale daemon run id binds to neither, so recovery is ambiguous.
+        for fp in ["pink", "blue"] {
+            state
+                .writer
+                .prepare_workstream_run(PrepareWorkstreamRun {
+                    scope_by_id: false,
+                    workspace_id: state.workspace_id,
+                    project_id: state.project_id,
+                    repo_fingerprint: format!("ambiguous-repo-{fp}"),
+                    worktree_fingerprint: format!("ambiguous-worktree-{fp}"),
+                    cwd: "/tmp/scratch".into(),
+                    agent: AgentKind::Codex,
+                    automatic_harness: false,
+                    available_agents: Vec::new(),
+                    selection: WorkstreamSelection::Current,
+                    lease_owner: format!("test:{fp}"),
+                })
+                .await
+                .unwrap();
+        }
+
+        let ambiguous = HandoffQuery {
+            managed_run: Some(ManagedRunId::new().to_string()),
+            agent: Some("codex".into()),
+            session_id: Some("blue-native".into()),
+            ..session_start_query("/tmp/scratch")
+        };
+        let refused = fetch_and_accept_handoff_at(
+            &state,
+            ambiguous,
+            None,
+            Vec::new(),
+            None,
+            Timestamp::now(),
+        )
+        .await
+        .expect_err("an ambiguous managed start must refuse, not deliver foreign context");
+        assert!(
+            refused.downcast_ref::<ManagedStartupRefused>().is_some(),
+            "the refusal must be the typed managed-startup refusal (a 403), got: {refused:?}"
+        );
+        assert!(
+            open_handoff_exists(&state).await,
+            "the ambiguous managed start must leave the foreign handoff open"
+        );
+
+        // Control: the baton was genuinely consumable, and a plain session start
+        // (no managed run) still claims it — the refusal is specific to the
+        // unresolvable managed startup, not a blanket suppression.
+        let plain = HandoffQuery {
+            session_id: Some("plain-native".into()),
+            ..session_start_query("/tmp/scratch")
+        };
+        let delivered =
+            fetch_and_accept_handoff_at(&state, plain, None, Vec::new(), None, Timestamp::now())
+                .await
+                .expect("a plain session start resolves normally");
+        assert!(
+            delivered
+                .as_deref()
+                .is_some_and(|md| md.contains("FOREIGN-HANDOFF-734")),
+            "a plain start still receives the project handoff: {delivered:?}"
+        );
+        assert!(
+            !open_handoff_exists(&state).await,
+            "the plain start consumed the handoff, proving it was consumable all along"
+        );
+    }
+
     async fn end_direct_codex_session(
         state: &HookState,
         tmp: &TempDir,
@@ -20453,11 +23097,15 @@ pub(crate) mod tests {
             handle_handoff(
                 State(state.clone()),
                 Query(HandoffQuery {
+                    project_change: None,
                     profile_contribute: None,
                     profile_consume: None,
+                    default_result_limit: None,
+                    min_relevance: None,
                     profile_digest: None,
                     handoff: None,
                     recovery: None,
+                    claim: None,
                     inbox_only: None,
                     agent: Some("claude-code".into()),
                     cwd: Some(tmp.path().to_string_lossy().into_owned()),
@@ -20468,6 +23116,7 @@ pub(crate) mod tests {
                     briefing: None,
                     briefing_budget: None,
                     managed_run: None,
+                    source: None,
                     session_id: None,
                     identity: None,
                     identity_src: None,
@@ -21083,11 +23732,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let query = || HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.clone()),
@@ -21098,6 +23751,7 @@ pub(crate) mod tests {
             briefing: Some("1".into()),
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -21176,11 +23830,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let query = || HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.clone()),
@@ -21191,6 +23849,7 @@ pub(crate) mod tests {
             briefing: None,
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -21288,11 +23947,15 @@ pub(crate) mod tests {
             .id;
         let state = Arc::new(state);
         let query = HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd),
@@ -21303,6 +23966,7 @@ pub(crate) mod tests {
             briefing: None,
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -21487,11 +24151,15 @@ pub(crate) mod tests {
             handle_handoff(
                 State(state.clone()),
                 Query(HandoffQuery {
+                    project_change: None,
                     profile_contribute: None,
                     profile_consume: None,
+                    default_result_limit: None,
+                    min_relevance: None,
                     profile_digest: None,
                     handoff: handoff.map(str::to_string),
                     recovery: None,
+                    claim: None,
                     inbox_only: None,
                     agent: Some("claude-code".into()),
                     cwd: Some(cwd.to_string()),
@@ -21502,6 +24170,7 @@ pub(crate) mod tests {
                     briefing: None,
                     briefing_budget: None,
                     managed_run: None,
+                    source: None,
                     session_id: None,
                     identity: None,
                     identity_src: None,
@@ -21550,6 +24219,126 @@ pub(crate) mod tests {
         let (body, _) = session_start_handoff_for(&state, &cwd, "scratch", Some("1")).await;
         assert!(body.contains("HANDOFF-MARKER"), "{body}");
         assert!(!open_handoff_exists(&state).await);
+    }
+
+    /// A server with `[handoff] deliver_on_session_start = false` delivers no
+    /// baton or continuity notice for a start that sends no `handoff` flag (or
+    /// an unrecognized value) and leaves the handoff open; a project marker's
+    /// explicit `handoff=1` delivers and claims it.
+    #[tokio::test]
+    async fn server_handoff_default_off_is_overridden_by_marker_opt_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state_with_admission(
+            &tmp,
+            ai_memory_wiki::AdmissionChain::new(Vec::new()).unwrap(),
+        )
+        .await;
+        state.deliver_handoff_on_session_start = false;
+        state
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "HANDOFF-MARKER".to_string(),
+                open_questions: Vec::new(),
+                next_steps: Vec::new(),
+                files_touched: Vec::new(),
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+        let state = Arc::new(state);
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        for absent in [None, Some("banana")] {
+            let (body, _) = session_start_handoff_for(&state, &cwd, "scratch", absent).await;
+            assert!(
+                !body.contains("HANDOFF-MARKER") && !body.to_lowercase().contains("handoff"),
+                "{absent:?}: a server default off must deliver no handoff or notice: {body}",
+            );
+            assert!(
+                open_handoff_exists(&state).await,
+                "{absent:?}: the server default must leave the baton open",
+            );
+        }
+
+        let (body, _) = session_start_handoff_for(&state, &cwd, "scratch", Some("1")).await;
+        assert!(body.contains("HANDOFF-MARKER"), "{body}");
+        assert!(!open_handoff_exists(&state).await);
+    }
+
+    /// #2148: an external-capture run sends `claim=0` so its SessionStart
+    /// announces the pending baton as an offer and leaves it open — even though
+    /// the server claims by default — instead of consuming the user's handoff.
+    /// The same start without the flag still delivers and claims (bite control).
+    #[tokio::test]
+    async fn claim_zero_offers_the_baton_without_consuming_it() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_with_pending_handoff(
+            &tmp,
+            ai_memory_wiki::AdmissionChain::new(Vec::new()).unwrap(),
+        )
+        .await;
+        assert!(
+            state.claim_handoff_on_session_start,
+            "the default config claims; the flag must override it"
+        );
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        let mut query = session_start_query(&cwd);
+        query.claim = Some("0".into());
+        let (status, body) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(query),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.contains("HANDOFF-MARKER"),
+            "the offer must omit the stored summary: {body}"
+        );
+        assert!(
+            body.contains("memory_handoff_accept"),
+            "the offer must tell the orchestrator how to claim it explicitly: {body}"
+        );
+        assert!(
+            open_handoff_exists(&state).await,
+            "claim=0 must leave the baton open for the user's session"
+        );
+
+        // Bite control: the same start without `claim=0` claims it.
+        let query = session_start_query(&cwd);
+        let (_, body) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(query),
+                None,
+                None,
+                None,
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            body.contains("HANDOFF-MARKER"),
+            "a start without the flag still delivers and claims: {body}"
+        );
+        assert!(
+            !open_handoff_exists(&state).await,
+            "the control claim consumed the baton"
+        );
     }
 
     /// Adversarial: one project's opt-out must not hide or consume another
@@ -21822,6 +24611,7 @@ pub(crate) mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: Some(std::path::PathBuf::from("/tmp/target")),
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -22127,6 +24917,7 @@ pub(crate) mod tests {
                     body: "finish".into(),
                     importance: 7,
                     file_path: None,
+                    trust_class: None,
                 },
                 &state.sanitizer,
             )
@@ -22170,6 +24961,7 @@ pub(crate) mod tests {
                 author_id: None,
                 actor: ai_memory_core::ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -22410,6 +25202,286 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn empty_resume_does_not_re_end_session_or_enqueue_duplicate_consolidation() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        with_hook_consolidator(&mut state);
+        state.consolidate_on_session_end = true;
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c02504";
+        let session_id = SessionId::from_native(sid);
+
+        let fire = |event: &str, prompt: Option<&str>, tool: Option<&str>| {
+            let mut body = serde_json::json!({ "session_id": sid });
+            if let Some(prompt) = prompt {
+                body["prompt"] = serde_json::Value::String(prompt.into());
+            }
+            if let Some(tool) = tool {
+                body["tool_name"] = serde_json::Value::String(tool.into());
+            }
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                },
+                body,
+            )
+        };
+
+        // First life: substantive work, then SessionEnd.
+        process(&state, fire("session-start", None, None), None, Vec::new())
+            .await
+            .unwrap();
+        process(
+            &state,
+            fire("user-prompt-submit", Some("implement fix"), None),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(
+            &state,
+            fire("post-tool-use", None, Some("Bash")),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        process(&state, fire("session-end", None, None), None, Vec::new())
+            .await
+            .unwrap();
+
+        let page_after_first_end = state
+            .reader
+            .recent_pages_for_project(state.workspace_id, state.project_id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.path.as_str().starts_with("sessions/"))
+            .expect("first SessionEnd writes the session page");
+        let handoff_after_first_end = state
+            .reader
+            .latest_open_handoff(
+                state.workspace_id,
+                state.project_id,
+                None,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .expect("first SessionEnd writes an auto-handoff");
+
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let ended_count_first: u64 = db
+            .query_row(
+                "SELECT ended_observation_count FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended_count_first, 4);
+        let jobs_after_first: Vec<(u64, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT generation, state FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 ORDER BY generation ASC",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![session_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(jobs_after_first, vec![(4, "pending".to_string())]);
+
+        // Empty resume: SessionStart + SessionEnd with no prompt or tool call.
+        process(&state, fire("session-start", None, None), None, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .reader
+                .session_end_disposition(
+                    session_id,
+                    state.workspace_id,
+                    state.project_id,
+                    AgentKind::ClaudeCode,
+                )
+                .await
+                .unwrap(),
+            ai_memory_store::SessionEndDisposition::AlreadyEnded,
+            "empty resume must classify as AlreadyEnded"
+        );
+        process(&state, fire("session-end", None, None), None, Vec::new())
+            .await
+            .unwrap();
+
+        // Verify page, handoff, watermark, SessionEnd count, and consolidation jobs are untouched.
+        let page_after_empty_resume = state
+            .reader
+            .recent_pages_for_project(state.workspace_id, state.project_id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.path.as_str().starts_with("sessions/"))
+            .unwrap();
+        assert_eq!(
+            page_after_empty_resume.id, page_after_first_end.id,
+            "empty resume must not rewrite the session page"
+        );
+        let handoff_after_empty_resume = state
+            .reader
+            .latest_open_handoff(
+                state.workspace_id,
+                state.project_id,
+                None,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            handoff_after_empty_resume.scope.id, handoff_after_first_end.scope.id,
+            "empty resume must not refresh the auto-handoff"
+        );
+        let ended_count_after_empty: u64 = db
+            .query_row(
+                "SELECT ended_observation_count FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended_count_after_empty, ended_count_first);
+        let session_end_obs_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1 AND kind = 'session-end'",
+                rusqlite::params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            session_end_obs_count, 1,
+            "empty resume must not insert a duplicate SessionEnd observation"
+        );
+        let jobs_after_empty: Vec<(u64, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT generation, state FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 ORDER BY generation ASC",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![session_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            jobs_after_empty,
+            vec![(4, "pending".to_string())],
+            "empty resume must not enqueue a duplicate job or supersede the pending one"
+        );
+
+        // Crash-recovery control: if the consolidation job was lost before enqueue,
+        // AlreadyEnded recovery still enqueues generation = ended_observation_count (4).
+        db.execute(
+            "DELETE FROM session_consolidation_jobs WHERE session_id = ?1",
+            rusqlite::params![session_id.as_bytes()],
+        )
+        .unwrap();
+        process(&state, fire("session-end", None, None), None, Vec::new())
+            .await
+            .unwrap();
+        let recovered_jobs: Vec<(u64, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT generation, state FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 ORDER BY generation ASC",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![session_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(recovered_jobs, vec![(4, "pending".to_string())]);
+
+        // Later real work: UserPrompt + SessionEnd must re-end, rewrite page, bump watermark,
+        // and enqueue a new consolidation generation.
+        process(
+            &state,
+            fire("user-prompt-submit", Some("follow-up prompt"), None),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .reader
+                .session_end_disposition(
+                    session_id,
+                    state.workspace_id,
+                    state.project_id,
+                    AgentKind::ClaudeCode,
+                )
+                .await
+                .unwrap(),
+            ai_memory_store::SessionEndDisposition::ReEndWithNewWork
+        );
+        process(&state, fire("session-end", None, None), None, Vec::new())
+            .await
+            .unwrap();
+
+        let page_after_real_re_end = state
+            .reader
+            .recent_pages_for_project(state.workspace_id, state.project_id, 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.path.as_str().starts_with("sessions/"))
+            .unwrap();
+        assert_ne!(
+            page_after_real_re_end.id, page_after_first_end.id,
+            "real resumed work must rewrite the session page"
+        );
+        let ended_count_after_real: u64 = db
+            .query_row(
+                "SELECT ended_observation_count FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ended_count_after_real, 7);
+        let jobs_after_real: Vec<(u64, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT generation, state FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 ORDER BY generation ASC",
+                )
+                .unwrap();
+            stmt.query_map(rusqlite::params![session_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            jobs_after_real,
+            vec![(4, "superseded".to_string()), (7, "pending".to_string())],
+            "real re-end must enqueue generation 7 and supersede generation 4"
+        );
+    }
+
+    #[tokio::test]
     async fn process_accepts_prompt_before_session_start() {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
@@ -22594,11 +25666,15 @@ pub(crate) mod tests {
         let rendered = fetch_and_accept_handoff(
             &state,
             HandoffQuery {
+                project_change: None,
                 profile_contribute: None,
                 profile_consume: None,
+                default_result_limit: None,
+                min_relevance: None,
                 profile_digest: None,
                 handoff: None,
                 recovery: None,
+                claim: None,
                 inbox_only: None,
                 agent: Some("codex".into()),
                 cwd: Some(cwd.into()),
@@ -22609,6 +25685,7 @@ pub(crate) mod tests {
                 briefing: None,
                 briefing_budget: None,
                 managed_run: None,
+                source: None,
                 session_id: None,
                 identity: None,
                 identity_src: None,
@@ -22650,6 +25727,7 @@ pub(crate) mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: Some(cwd.into()),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -22681,11 +25759,15 @@ pub(crate) mod tests {
         let rendered = fetch_and_accept_handoff(
             &state,
             HandoffQuery {
+                project_change: None,
                 profile_contribute: None,
                 profile_consume: None,
+                default_result_limit: None,
+                min_relevance: None,
                 profile_digest: None,
                 handoff: None,
                 recovery: None,
+                claim: None,
                 inbox_only: None,
                 agent: Some("codex".into()),
                 cwd: Some("/repo/api/src".into()),
@@ -22696,6 +25778,7 @@ pub(crate) mod tests {
                 briefing: None,
                 briefing_budget: None,
                 managed_run: None,
+                source: None,
                 session_id: None,
                 identity: None,
                 identity_src: None,
@@ -22760,11 +25843,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let query = |session_id: &str| HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("codex".into()),
             cwd: Some(cwd.clone()),
@@ -22775,6 +25862,7 @@ pub(crate) mod tests {
             briefing: None,
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: Some(session_id.into()),
             identity: None,
             identity_src: None,
@@ -22920,11 +26008,15 @@ pub(crate) mod tests {
             .unwrap();
 
         let query = HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("codex".into()),
             cwd: Some(cwd),
@@ -22937,6 +26029,7 @@ pub(crate) mod tests {
             // Codex's shared app-server may retain the previous finished run
             // id even though this launcher opened `run` (#987).
             managed_run: Some(first.run_id.to_string()),
+            source: None,
             session_id: Some("native-2".into()),
             identity: None,
             identity_src: None,
@@ -23213,6 +26306,7 @@ pub(crate) mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -23251,11 +26345,15 @@ pub(crate) mod tests {
             .unwrap();
 
         let query = HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.into()),
@@ -23266,6 +26364,7 @@ pub(crate) mod tests {
             briefing: Some("true".into()),
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -23339,11 +26438,15 @@ pub(crate) mod tests {
         }
 
         let query = HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.into()),
@@ -23354,6 +26457,7 @@ pub(crate) mod tests {
             briefing: Some("true".into()),
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -23389,8 +26493,10 @@ pub(crate) mod tests {
     }
 
     async fn subagent_brief(state: &Arc<HookState>, query: HandoffQuery) -> (StatusCode, String) {
-        read_handoff_response(handle_brief(State(state.clone()), Query(query), None, None).await)
-            .await
+        read_handoff_response(
+            handle_brief(State(state.clone()), Query(query), None, None, None).await,
+        )
+        .await
     }
 
     async fn upsert_brief_page(state: &HookState, cwd: &str, path: &str, body: &str) {
@@ -23614,6 +26720,7 @@ pub(crate) mod tests {
                 Query(subagent_brief_query(cwd, Some("true"))),
                 Some(axum::Extension(carol)),
                 None,
+                None,
             )
             .await,
         )
@@ -23697,6 +26804,7 @@ pub(crate) mod tests {
                         State(state),
                         Query(query),
                         None,
+                        None,
                         Some(axum::Extension(AuthorizedViewer(viewer))),
                     )
                     .await,
@@ -23713,6 +26821,277 @@ pub(crate) mod tests {
         let (status, body) = brief(alice).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("SLOT-SECRET"), "{body}");
+    }
+
+    /// `ProjectBriefs::claim` briefs a `(session, caller)` into each project at
+    /// most once, lapses after the TTL, and never grows past the per-session
+    /// cap. The disabled tracker never briefs.
+    #[test]
+    fn project_briefs_claim_briefs_each_project_once_and_stays_bounded() {
+        use ai_memory_core::{ProjectId, WorkspaceId};
+        let session = SessionId::new();
+        let ws = WorkspaceId::new();
+        let a = (ws, ProjectId::new());
+        let b = (ws, ProjectId::new());
+        let now = std::time::Instant::now();
+
+        assert!(
+            !ProjectBriefs::default().claim(session, None, a, now),
+            "the disabled tracker never briefs"
+        );
+
+        let briefs = ProjectBriefs::new(true);
+        assert!(
+            briefs.claim(session, None, a, now),
+            "the first entry into a project briefs"
+        );
+        assert!(
+            !briefs.claim(session, None, a, now),
+            "the same project never briefs twice"
+        );
+        assert!(
+            briefs.claim(session, None, b, now),
+            "a different project briefs"
+        );
+        assert!(
+            briefs.claim(session, Some("user:bob"), a, now),
+            "the caller is part of the key: another operator's turn briefs"
+        );
+        let later = now + PROJECT_BRIEF_TTL + std::time::Duration::from_secs(1);
+        assert!(
+            briefs.claim(session, None, a, later),
+            "after the TTL the memory lapses and the project briefs again"
+        );
+
+        let capped = ProjectBriefs::new(true);
+        let wanderer = SessionId::new();
+        for _ in 0..PROJECT_BRIEF_MAX_PER_SESSION {
+            assert!(capped.claim(wanderer, None, (ws, ProjectId::new()), now));
+        }
+        assert!(
+            !capped.claim(wanderer, None, (ws, ProjectId::new()), now),
+            "a session past the per-session cap stops briefing"
+        );
+    }
+
+    /// A brief page in this project, a session recorded in a *different*
+    /// project (`origin`) so entering this one is a change, and a session
+    /// already in this project. Returns the moved-in and the staying session.
+    async fn seed_mid_session(state: &HookState, cwd: &str) -> (SessionId, SessionId) {
+        // Write into `state.project_id` directly: `mid_session_query` pins the
+        // marker project (`scratch` → `state.project_id`), which is not the cwd
+        // basename `upsert_brief_page` would resolve to.
+        state
+            .writer
+            .upsert_page(brief_page(
+                state.workspace_id,
+                state.project_id,
+                "_slots/focus.md",
+                "MID-BRIEF",
+                true,
+            ))
+            .await
+            .unwrap();
+        let origin = state
+            .writer
+            .get_or_create_project(state.workspace_id, "origin", None)
+            .await
+            .unwrap();
+        let moved = SessionId::new();
+        let staying = SessionId::new();
+        for (id, project_id) in [(moved, origin), (staying, state.project_id)] {
+            state
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id,
+                    workspace_id: state.workspace_id,
+                    project_id,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: Some(std::path::PathBuf::from(cwd)),
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+        }
+        (moved, staying)
+    }
+
+    fn mid_session_query(cwd: &str, session: SessionId) -> HandoffQuery {
+        HandoffQuery {
+            project_src: Some("marker".into()),
+            project_change: Some("1".into()),
+            session_id: Some(session.to_string()),
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            ..subagent_brief_query(cwd, Some("true"))
+        }
+    }
+
+    /// With `[routing] brief_on_project_change` on, a session that moves into a
+    /// marker-declared project is briefed into it once; the same project stays
+    /// quiet after, and a session already in this project never briefs.
+    #[tokio::test]
+    async fn mid_session_brief_fires_once_on_a_different_project_and_not_on_the_same() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.project_briefs = ProjectBriefs::new(true);
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let (moved, staying) = seed_mid_session(&state, &cwd).await;
+        let state = Arc::new(state);
+
+        let (status, body) = subagent_brief(&state, mid_session_query(&cwd, moved)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("MID-BRIEF"),
+            "entering a new project must brief: {body}"
+        );
+        let (_, body) = subagent_brief(&state, mid_session_query(&cwd, moved)).await;
+        assert!(
+            body.is_empty(),
+            "the same project must brief only once: {body}"
+        );
+        let (_, body) = subagent_brief(&state, mid_session_query(&cwd, staying)).await;
+        assert!(
+            body.is_empty(),
+            "a session already in this project has not changed project: {body}"
+        );
+    }
+
+    /// The feature off: a project change delivers nothing even with a session
+    /// that was elsewhere.
+    #[tokio::test]
+    async fn mid_session_brief_is_empty_when_the_feature_is_off() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let (moved, _) = seed_mid_session(&state, &cwd).await;
+        let state = Arc::new(state);
+        let (status, body) = subagent_brief(&state, mid_session_query(&cwd, moved)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty(), "the feature is off: {body}");
+    }
+
+    /// A re-brief needs a marker-declared project and a known session: a bare
+    /// cwd, a missing session id, and an unknown session each stay quiet. The
+    /// control proves the same fixture does brief with the full valid query.
+    #[tokio::test]
+    async fn mid_session_brief_requires_a_marker_project_and_a_known_session() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.project_briefs = ProjectBriefs::new(true);
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let (moved, _) = seed_mid_session(&state, &cwd).await;
+        let state = Arc::new(state);
+
+        let not_marker = HandoffQuery {
+            project_src: None,
+            ..mid_session_query(&cwd, moved)
+        };
+        let (_, body) = subagent_brief(&state, not_marker).await;
+        assert!(body.is_empty(), "a bare cwd must not re-brief: {body}");
+
+        let no_session = HandoffQuery {
+            session_id: None,
+            ..mid_session_query(&cwd, moved)
+        };
+        let (_, body) = subagent_brief(&state, no_session).await;
+        assert!(
+            body.is_empty(),
+            "a change with no session must stay quiet: {body}"
+        );
+
+        let unknown = mid_session_query(&cwd, SessionId::new());
+        let (_, body) = subagent_brief(&state, unknown).await;
+        assert!(
+            body.is_empty(),
+            "an unknown session has no recorded project: {body}"
+        );
+
+        // None of the refusals above claimed `moved`, so the valid query is its
+        // first brief.
+        let (_, body) = subagent_brief(&state, mid_session_query(&cwd, moved)).await;
+        assert!(
+            body.contains("MID-BRIEF"),
+            "the valid mid-session query must brief: {body}"
+        );
+    }
+
+    /// The mid-session re-brief resolves its project through the same Read gate
+    /// as the subagent brief (security-boundaries row 4n): a viewer who cannot
+    /// read the marker's project gets the 403 and none of the brief, even with
+    /// a project change and a session that was elsewhere. Control: a Read grant
+    /// briefs.
+    #[tokio::test]
+    async fn mid_session_brief_is_refused_for_a_repository_the_viewer_cannot_read() {
+        use ai_memory_core::{AuthorizedViewer, NewUser, UserRole};
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.project_briefs = ProjectBriefs::new(true);
+        state
+            .writer
+            .set_access_mode(state.project_id, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let (moved, _) = seed_mid_session(&state, &cwd).await;
+        let human = |name: &'static str| {
+            let writer = state.writer.clone();
+            async move {
+                writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice = human("alice").await;
+        let bob = human("bob").await;
+        state
+            .writer
+            .grant_memory(
+                alice,
+                state.project_id,
+                ai_memory_store::GrantLevel::Read,
+                None,
+            )
+            .await
+            .unwrap();
+        let state = Arc::new(state);
+        let brief = |viewer: ai_memory_core::UserId| {
+            let state = state.clone();
+            let cwd = cwd.clone();
+            async move {
+                read_handoff_response(
+                    handle_brief(
+                        State(state),
+                        Query(mid_session_query(&cwd, moved)),
+                        None,
+                        None,
+                        Some(axum::Extension(AuthorizedViewer(viewer))),
+                    )
+                    .await,
+                )
+                .await
+            }
+        };
+
+        let (status, body) = brief(bob).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(!body.contains("MID-BRIEF"), "leaked the brief: {body}");
+
+        let (status, body) = brief(alice).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("MID-BRIEF"), "{body}");
     }
 
     /// The route is mounted: a hook reaches `/brief` through the router.
@@ -23773,11 +27152,15 @@ pub(crate) mod tests {
             .unwrap();
 
         let query = |briefing: Option<&str>| HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("claude-code".into()),
             cwd: Some(cwd.into()),
@@ -23788,6 +27171,7 @@ pub(crate) mod tests {
             briefing: briefing.map(str::to_owned),
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -23943,11 +27327,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         let query = |briefing: Option<&str>| HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some("kimi-code".into()),
             cwd: Some("/repo".into()),
@@ -23958,6 +27346,7 @@ pub(crate) mod tests {
             briefing: briefing.map(str::to_owned),
             briefing_budget: None,
             managed_run: Some(kimi.run_id.to_string()),
+            source: None,
             session_id: Some("kimi-session".into()),
             identity: None,
             identity_src: None,
@@ -24802,11 +28191,15 @@ pub(crate) mod tests {
         let rendered = fetch_and_accept_handoff(
             &state,
             HandoffQuery {
+                project_change: None,
                 profile_contribute: None,
                 profile_consume: None,
+                default_result_limit: None,
+                min_relevance: None,
                 profile_digest: None,
                 handoff: None,
                 recovery: None,
+                claim: None,
                 inbox_only: None,
                 agent: Some("codex".into()),
                 cwd: Some(cwd.into()),
@@ -24817,6 +28210,7 @@ pub(crate) mod tests {
                 briefing: None,
                 briefing_budget: None,
                 managed_run: None,
+                source: None,
                 session_id: None,
                 identity: None,
                 identity_src: None,
@@ -25890,52 +29284,54 @@ pub(crate) mod tests {
     /// (much shorter) redacted title is what gets capped at 80 chars.
     #[tokio::test]
     async fn issue_980_user_prompt_title_is_sanitized_before_truncated() {
-        let tmp = TempDir::new().unwrap();
-        let mut state = make_state(&tmp).await;
-        state.sanitizer = Sanitizer::new(&SanitizeConfig {
-            extra_patterns: vec![r"SECRET[0-9A-Za-z]{20,}".into()],
-            allowlist: Vec::new(),
-        })
-        .unwrap();
-        let secret = format!("SECRET{}", "Z".repeat(30));
-        let prompt = format!("{} {secret}", "x".repeat(70));
-        let sid = SessionId::new();
-        let env = HookEnvelope::from_query_and_body(
-            HookQuery {
-                event: "user-prompt".into(),
-                agent: Some("claude-code".into()),
-                ..Default::default()
-            },
-            serde_json::json!({
-                "session_id": sid.to_string(),
-                "cwd": "/repo",
-                "prompt": prompt,
-            }),
-        );
-        process(&state, env, None, Vec::new()).await.unwrap();
+        for prefix in ["", "\n \t\r\n"] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            state.sanitizer = Sanitizer::new(&SanitizeConfig {
+                extra_patterns: vec![r"SECRET[0-9A-Za-z]{20,}".into()],
+                allowlist: Vec::new(),
+            })
+            .unwrap();
+            let secret = format!("SECRET{}", "Z".repeat(30));
+            let prompt = format!("{prefix}{} {secret}", "x".repeat(70));
+            let sid = SessionId::new();
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "user-prompt".into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": sid.to_string(),
+                    "cwd": "/repo",
+                    "prompt": prompt,
+                }),
+            );
+            process(&state, env, None, Vec::new()).await.unwrap();
 
-        let observations = state.reader.observations_for_session(sid).await.unwrap();
-        let obs = observations
-            .iter()
-            .find(|o| o.kind == ObservationKind::UserPrompt)
-            .expect("user prompt observation was recorded");
+            let observations = state.reader.observations_for_session(sid).await.unwrap();
+            let obs = observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::UserPrompt)
+                .expect("user prompt observation was recorded");
 
-        assert!(
-            !obs.title.contains(&secret),
-            "full raw secret leaked into title: {:?}",
-            obs.title
-        );
-        assert!(
-            obs.title.contains("REDACT"),
-            "title carries no trace of redaction \u{2014} the sanitizer never \
-             saw enough of the secret to match it: {:?}",
-            obs.title
-        );
-        assert!(
-            obs.title.chars().count() <= 80,
-            "title exceeded the 80-char display cap: {:?}",
-            obs.title
-        );
+            assert!(
+                !obs.title.contains(&secret),
+                "full raw secret leaked into title: {:?}",
+                obs.title
+            );
+            assert!(
+                obs.title.contains("REDACT"),
+                "title carries no trace of redaction \u{2014} the sanitizer never \
+                 saw enough of the secret to match it: {:?}",
+                obs.title
+            );
+            assert!(
+                obs.title.chars().count() <= 80,
+                "title exceeded the 80-char display cap: {:?}",
+                obs.title
+            );
+        }
     }
 
     /// End to end through `/hook`: a credential with an invisible formatting
@@ -26156,6 +29552,268 @@ pub(crate) mod tests {
             "body exceeded the 2 KB cap: {body:?}"
         );
         assert!(body.ends_with('…'));
+    }
+
+    /// Regression for #2452: a multi-MiB `PostToolUse` `tool_response` must
+    /// finish `durable_body` and ingest well under 1s instead of running every
+    /// sanitizer regex and shadow-view pass over megabytes that are immediately
+    /// discarded at `TOOL_EXCERPT_MAX_BYTES`.
+    #[tokio::test]
+    async fn durable_body_bounds_scrub_window_for_multi_mb_tool_response() {
+        let sanitizer = Sanitizer::builtin();
+        // Include backslashes so `Sanitizer::scrub` builds the Shadow view too.
+        let huge = format!("line\\n{}", "a\\b".repeat(2 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        let body = durable_body(HookEvent::PostToolUse, Some(&huge), &sanitizer);
+        let elapsed = start.elapsed();
+        assert!(
+            body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "body exceeded 2 KB cap: len={}",
+            body.len()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "durable_body took {elapsed:?} on a multi-MiB tool_response"
+        );
+
+        // End-to-end through `process` with a 4 MiB PostToolUse payload.
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = SessionId::new();
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "PostToolUse".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid.to_string(),
+                "cwd": "/repo",
+                "tool_name": "Read",
+                "tool_use_id": "call-2452-huge",
+                "tool_response": "x".repeat(4 * 1024 * 1024),
+            }),
+        );
+        let start = std::time::Instant::now();
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "PostToolUse ingest took {elapsed:?} on a 4 MiB tool_response"
+        );
+    }
+
+    /// Security control for #1114 + #2452: bounding `durable_body`'s scrub
+    /// window to `cap + DURABLE_BODY_SCRUB_OVERLAP_BYTES` must still completely
+    /// redact both an API key and a PEM private-key block (complete and
+    /// unterminated) starting just before `TOOL_EXCERPT_MAX_BYTES` in a
+    /// multi-MiB `tool_response`.
+    #[tokio::test]
+    async fn issue_1114_straddling_api_key_and_pem_redacted_in_large_tool_response() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+
+        let api_key = "sk-ant-leak-0123456789abcdef0123456789abcdef";
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+        let pem_line = format!("MIIE{}", "A".repeat(60));
+        let complete_pem = format!("{pem_begin}\n{pem_line}\n{pem_line}\n{pem_line}\n{pem_end}");
+        let unterminated_pem = format!(
+            "{pem_begin}\n{}",
+            format!("{pem_line}\n").repeat(1_200) // > 64 KiB so the window cuts mid-PEM
+        );
+        let trailing_mb = "z".repeat(4 * 1024 * 1024);
+
+        for (label, secret, needle) in [
+            ("api_key", api_key.to_string(), "sk-ant-leak"),
+            ("complete_pem", complete_pem, pem_begin),
+            ("unterminated_pem", unterminated_pem, pem_begin),
+        ] {
+            let sid = SessionId::new();
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "PostToolUse".into(),
+                    agent: Some("claude-code".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "session_id": sid.to_string(),
+                    "cwd": "/repo",
+                    "tool_name": "Read",
+                    "tool_use_id": format!("call-2452-{label}"),
+                    "tool_response": format!("{} {secret}\n{trailing_mb}", "x".repeat(1_890)),
+                }),
+            );
+            process(&state, env, None, Vec::new()).await.unwrap();
+
+            let observations = state.reader.observations_for_session(sid).await.unwrap();
+            let body = observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::PostToolUse)
+                .unwrap_or_else(|| panic!("{label}: post-tool-use observation recorded"))
+                .body
+                .clone();
+            assert!(
+                !body.contains(needle) && !body.contains(&pem_line),
+                "{label}: unredacted secret fragment survived the cap: {body:?}"
+            );
+            assert!(
+                body.contains("REDACT"),
+                "{label}: body carries no redaction marker: {body:?}"
+            );
+            assert!(
+                body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+                "{label}: body exceeded 2 KB cap: len={}",
+                body.len()
+            );
+        }
+    }
+
+    /// Regression for GHSA-qxwf-7hw8-qw28: when `[sanitize].extra_patterns` is
+    /// configured, `durable_body` must bypass the `cap + 64 KiB` pre-slice so a
+    /// delimited custom pattern whose closing token sits past the overlap
+    /// window still redacts the secret inside the stored body.
+    #[tokio::test]
+    async fn extra_pattern_spanning_beyond_scrub_overlap_window_redacts_durable_body() {
+        let sanitizer = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"(?s)BEGIN_CUSTOM_SECRET.*?END_CUSTOM_SECRET".to_string()],
+            allowlist: vec![],
+        })
+        .unwrap();
+        let padding = "p".repeat(DURABLE_BODY_SCRUB_OVERLAP_BYTES + 8 * 1024);
+        let payload = format!(
+            "prefix BEGIN_CUSTOM_SECRET\nSENSITIVE_CUSTOM_PAYLOAD_MARKER\n{padding}\nEND_CUSTOM_SECRET\ntrailing"
+        );
+
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        assert!(
+            !direct.contains("BEGIN_CUSTOM_SECRET")
+                && !direct.contains("SENSITIVE_CUSTOM_PAYLOAD_MARKER"),
+            "direct durable_body leaked custom secret: {direct:?}"
+        );
+        assert!(
+            direct.contains("[REDACTED:custom]"),
+            "direct durable_body missing custom redaction marker: {direct:?}"
+        );
+        assert!(
+            direct.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "direct durable_body exceeded 2 KB cap: len={}",
+            direct.len()
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.sanitizer = sanitizer;
+        let sid = SessionId::new();
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "PostToolUse".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid.to_string(),
+                "cwd": "/repo",
+                "tool_name": "Read",
+                "tool_use_id": "call-ghsa-qxwf-delimited",
+                "tool_response": payload,
+            }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let body = observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::PostToolUse)
+            .expect("post-tool-use observation recorded")
+            .body
+            .clone();
+        assert!(
+            !body.contains("BEGIN_CUSTOM_SECRET")
+                && !body.contains("SENSITIVE_CUSTOM_PAYLOAD_MARKER"),
+            "stored body leaked custom secret: {body:?}"
+        );
+        assert!(
+            body.contains("[REDACTED:custom]"),
+            "stored body missing custom redaction marker: {body:?}"
+        );
+        assert!(
+            body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "stored body exceeded 2 KB cap: len={}",
+            body.len()
+        );
+    }
+
+    /// Regression for GHSA-qxwf-7hw8-qw28: an end-anchored (`$`) operator
+    /// pattern whose match ends past `cap + 64 KiB` must still redact the
+    /// sensitive prefix stored in `durable_body`.
+    #[tokio::test]
+    async fn extra_pattern_end_anchored_rule_redacts_beyond_scrub_overlap_window() {
+        let sanitizer = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"(?s)ANCHORED_SECRET_START.*END_MARKER$".to_string()],
+            allowlist: vec![],
+        })
+        .unwrap();
+        let padding = "q".repeat(DURABLE_BODY_SCRUB_OVERLAP_BYTES + 8 * 1024);
+        let payload =
+            format!("prefix ANCHORED_SECRET_START SENSITIVE_ANCHORED_TOKEN {padding} END_MARKER");
+
+        let direct = durable_body(HookEvent::PostToolUse, Some(&payload), &sanitizer);
+        assert!(
+            !direct.contains("ANCHORED_SECRET_START")
+                && !direct.contains("SENSITIVE_ANCHORED_TOKEN"),
+            "direct durable_body leaked end-anchored secret: {direct:?}"
+        );
+        assert!(
+            direct.contains("[REDACTED:custom]"),
+            "direct durable_body missing custom redaction marker: {direct:?}"
+        );
+        assert!(
+            direct.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "direct durable_body exceeded 2 KB cap: len={}",
+            direct.len()
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.sanitizer = sanitizer;
+        let sid = SessionId::new();
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "PostToolUse".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid.to_string(),
+                "cwd": "/repo",
+                "tool_name": "Read",
+                "tool_use_id": "call-ghsa-qxwf-anchored",
+                "tool_response": payload,
+            }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let body = observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::PostToolUse)
+            .expect("post-tool-use observation recorded")
+            .body
+            .clone();
+        assert!(
+            !body.contains("ANCHORED_SECRET_START") && !body.contains("SENSITIVE_ANCHORED_TOKEN"),
+            "stored body leaked end-anchored secret: {body:?}"
+        );
+        assert!(
+            body.contains("[REDACTED:custom]"),
+            "stored body missing custom redaction marker: {body:?}"
+        );
+        assert!(
+            body.len() <= crate::payload::TOOL_EXCERPT_MAX_BYTES,
+            "stored body exceeded 2 KB cap: len={}",
+            body.len()
+        );
     }
 
     #[test]
@@ -27691,6 +31349,7 @@ pub(crate) mod tests {
             body: body.into(),
             importance: 5,
             created_at: jiff::Timestamp::now(),
+            trust_class: ai_memory_core::TrustClass::from_observation_kind(kind),
         }
     }
 
@@ -28443,6 +32102,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn open_questions_arabic_question_mark_and_ack_detected() {
+        let obs = vec![mk_obs(
+            ObservationKind::UserPrompt,
+            "q",
+            "هل يمكننا ترحيل قاعدة البيانات؟",
+        )];
+        let last = Some("هل يمكننا ترحيل قاعدة البيانات؟".to_string());
+        let qs = derive_open_questions(&obs, &last);
+        assert_eq!(
+            qs,
+            vec!["Unresolved question: هل يمكننا ترحيل قاعدة البيانات؟"]
+        );
+        assert!(is_acknowledgment("تم، شكراً!"));
+        assert!(is_acknowledgment("تمام"));
+        assert!(!is_acknowledgment("تمكين المصادقة الثنائية"));
+    }
+
+    #[test]
     fn open_questions_chinese_question_mark_detected() {
         let obs = vec![mk_obs(
             ObservationKind::UserPrompt,
@@ -28735,6 +32412,212 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn opencode_and_antigravity_stop_and_session_end_persist_usage_idempotently() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let read_usage = |sid: SessionId| {
+            let state = state.clone();
+            async move {
+                state
+                    .reader
+                    .session_summary_scoped(
+                        state.workspace_id,
+                        state.project_id,
+                        sid,
+                        ai_memory_core::OwnerFilter::Any,
+                    )
+                    .await
+                    .unwrap()
+                    .and_then(|summary| summary.usage)
+            }
+        };
+
+        // 1. OpenCode non-checkpoint Stop (managed run + subagent) persists
+        //    cumulative `_ai_memory_usage` idempotently without ending session.
+        let opencode_stop = |session: &str, input: u64, output: u64, managed: bool| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    managed_run: managed.then(|| ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": session,
+                    "turn_checkpoint": false,
+                    "agent_id": "parent-session",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_tokens": 25,
+                        "cache_write_tokens": 10,
+                        "model": "claude-sonnet-4"
+                    }
+                }),
+            )
+        };
+        process(
+            &state,
+            opencode_stop("oc-managed", 120, 40, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        // Replay with identical or smaller values must not inflate or lower totals.
+        process(
+            &state,
+            opencode_stop("oc-managed", 80, 10, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let oc_sid = SessionId::from_native("oc-managed");
+        let oc_usage = read_usage(oc_sid)
+            .await
+            .expect("OpenCode managed Stop must persist usage");
+        assert_eq!(oc_usage.input_tokens, 120);
+        assert_eq!(oc_usage.output_tokens, 40);
+        assert_eq!(oc_usage.cache_read_tokens, 25);
+        assert_eq!(oc_usage.cache_write_tokens, 10);
+        assert_eq!(oc_usage.model.as_deref(), Some("claude-sonnet-4"));
+        let oc_session = state
+            .reader
+            .session_summary_scoped(
+                state.workspace_id,
+                state.project_id,
+                oc_sid,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            oc_session.ended_at.is_none(),
+            "an OpenCode Stop must not end the session"
+        );
+
+        // SessionEnd with higher counters updates monotonically.
+        let oc_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("opencode2".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "sessionID": "oc-managed",
+                "agent_id": "parent-session",
+                "_ai_memory_usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 75,
+                    "cache_read_tokens": 25,
+                    "cache_write_tokens": 10,
+                    "model": "claude-sonnet-4"
+                }
+            }),
+        );
+        process(&state, oc_end, None, Vec::new()).await.unwrap();
+        let oc_usage_after = read_usage(oc_sid).await.unwrap();
+        assert_eq!(oc_usage_after.input_tokens, 200);
+        assert_eq!(oc_usage_after.output_tokens, 75);
+
+        // 2. OpenCode `_ai_memory_usage_calls` deduplicates by call_id on Stop.
+        let oc_calls_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": "oc-calls",
+                    "turn_checkpoint": true,
+                    "_ai_memory_usage_calls": [{
+                        "call_id": "msg_001",
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 5,
+                        "cache_read_tokens": 30,
+                        "model": "claude-sonnet-4"
+                    }]
+                }),
+            )
+        };
+        process(&state, oc_calls_stop(100, 20), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, oc_calls_stop(100, 50), None, Vec::new())
+            .await
+            .unwrap();
+        let oc_calls_usage = read_usage(SessionId::from_native("oc-calls"))
+            .await
+            .expect("OpenCode usage calls must roll up into session_usage");
+        assert_eq!(oc_calls_usage.input_tokens, 100);
+        assert_eq!(oc_calls_usage.output_tokens, 50);
+        assert_eq!(oc_calls_usage.cache_read_tokens, 30);
+        assert_eq!(oc_calls_usage.cache_write_tokens, 5);
+
+        // 3. Antigravity CLI non-checkpoint Stop (e.g. fullyIdle=false or
+        //    managed run) and SessionEnd persist `_ai_memory_usage` idempotently.
+        let agy_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("antigravity-cli".into()),
+                    managed_run: Some(ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "conversationId": "agy-conv-1",
+                    "fullyIdle": false,
+                    "terminationReason": "CANCELLED",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "model": "Gemini 3.8 Flash"
+                    }
+                }),
+            )
+        };
+        process(&state, agy_stop(500, 150), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, agy_stop(400, 100), None, Vec::new())
+            .await
+            .unwrap();
+        let agy_sid = SessionId::from_native("agy-conv-1");
+        let agy_usage = read_usage(agy_sid)
+            .await
+            .expect("Antigravity non-checkpoint Stop must persist usage");
+        assert_eq!(agy_usage.input_tokens, 500);
+        assert_eq!(agy_usage.output_tokens, 150);
+        assert_eq!(agy_usage.model.as_deref(), Some("Gemini 3.8 Flash"));
+
+        let agy_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("antigravity-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "conversationId": "agy-conv-1",
+                "_ai_memory_usage": {
+                    "input_tokens": 750,
+                    "output_tokens": 225,
+                    "model": "Gemini 3.8 Flash"
+                }
+            }),
+        );
+        process(&state, agy_end, None, Vec::new()).await.unwrap();
+        let agy_usage_after = read_usage(agy_sid).await.unwrap();
+        assert_eq!(agy_usage_after.input_tokens, 750);
+        assert_eq!(agy_usage_after.output_tokens, 225);
+    }
+
     /// Token-cost visibility: the native hook splices this object
     /// into a session-end body (see `ai-memory-cli`'s `hook.rs`). Every
     /// field is optional and untrusted client input, so parsing must be
@@ -29015,6 +32898,8 @@ pub(crate) mod tests {
                 let query = HandoffQuery {
                     profile_contribute: None,
                     profile_consume: None,
+                    default_result_limit: None,
+                    min_relevance: None,
                     profile_digest: None,
                     handoff: None,
                     recovery: None,
@@ -29025,18 +32910,22 @@ pub(crate) mod tests {
                     ..Default::default()
                 };
                 assert!(
-                    fetch_managed_context(
-                        &state,
-                        &query,
-                        AgentKind::ClaudeCode,
-                        state.workspace_id,
-                        state.project_id,
-                        None
-                    )
-                    .await
-                    .unwrap()
-                    .is_none(),
-                    "dirty original must not bind SessionStart"
+                    matches!(
+                        fetch_managed_context(
+                            &state,
+                            &query,
+                            AgentKind::ClaudeCode,
+                            state.workspace_id,
+                            state.project_id,
+                            None,
+                            ai_memory_store::ScopeCaller::from(None),
+                        )
+                        .await
+                        .unwrap(),
+                        ManagedStartup::Absent
+                    ),
+                    "an UNKNOWN native identity must not bind SessionStart, and must \
+                     keep the legacy capture path rather than refuse the start"
                 );
             } else {
                 let mut env = session_envelope("user-prompt", "private-vendor", &cwd);
@@ -29086,11 +32975,15 @@ pub(crate) mod tests {
 
     fn profile_query(cwd: &str, agent: &str) -> HandoffQuery {
         HandoffQuery {
+            project_change: None,
             profile_contribute: None,
             profile_consume: None,
+            default_result_limit: None,
+            min_relevance: None,
             profile_digest: None,
             handoff: None,
             recovery: None,
+            claim: None,
             inbox_only: None,
             agent: Some(agent.into()),
             cwd: Some(cwd.into()),
@@ -29101,6 +32994,7 @@ pub(crate) mod tests {
             briefing: None,
             briefing_budget: None,
             managed_run: None,
+            source: None,
             session_id: None,
             identity: None,
             identity_src: None,
@@ -29492,6 +33386,7 @@ pub(crate) mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -29510,6 +33405,7 @@ pub(crate) mod tests {
                         body: habit.into(),
                         importance: 5,
                         file_path: None,
+                        trust_class: None,
                     },
                     &ai_memory_core::Sanitizer::builtin(),
                 ))

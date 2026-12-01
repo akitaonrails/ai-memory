@@ -20,9 +20,12 @@ use crate::codex_responses::{CodexResponsesAuth, post_codex_responses};
 use crate::error::{LlmError, LlmResult};
 use crate::openai::{STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas};
 use crate::provider::LlmProvider;
+use crate::response::scrubbed_body;
 use crate::stored_token::{StoredOAuthToken, credential_endpoint, refresh_grant};
-use crate::text::truncate_with_ellipsis;
-use crate::types::{ChatRequest, ChatResponse, ExtraHeaders, ReasoningEffort, Usage};
+use crate::types::ResponsesUsage;
+use crate::types::{
+    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
+};
 
 /// OpenAI OAuth issuer used by Codex/OpenCode.
 pub const OPENAI_OAUTH_ISSUER: &str = "https://auth.openai.com";
@@ -247,8 +250,20 @@ impl LlmProvider for OpenAiOAuthProvider {
     async fn complete_structured_raw(
         &self,
         request: ChatRequest,
-        mut schema: serde_json::Value,
+        schema: serde_json::Value,
     ) -> LlmResult<serde_json::Value> {
+        Ok(self
+            .complete_structured_with_usage(request, schema, None)
+            .await?
+            .value)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        mut schema: serde_json::Value,
+        _operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
         enforce_strict_object_schemas(&mut schema);
         let response_format = CodexText {
             format: CodexTextFormat::JsonSchema {
@@ -269,8 +284,7 @@ impl LlmProvider for OpenAiOAuthProvider {
         // error, as the OpenAI path already treats it: `unwrap_or_default()` fed
         // an empty string to serde, so the caller saw "EOF while parsing a value
         // at line 1 column 0", which names neither the model nor the cause.
-        let text = require_output_text(&response, &self.model)?;
-        serde_json::from_str::<serde_json::Value>(&text).map_err(LlmError::from)
+        into_structured_response(response, &self.model)
     }
 }
 
@@ -365,7 +379,7 @@ pub(crate) fn parse_sse_response(body: &str, model: &str) -> LlmResult<CodexResp
         if value.get("error").is_some() {
             return Err(LlmError::Provider {
                 status: SSE_TERMINAL_ERROR_STATUS,
-                body: truncate_with_ellipsis(trimmed, SSE_ERROR_BODY_TRIM),
+                body: scrubbed_body(trimmed, SSE_ERROR_BODY_TRIM),
                 retry_after: None,
             });
         }
@@ -408,7 +422,7 @@ pub(crate) fn parse_sse_response(body: &str, model: &str) -> LlmResult<CodexResp
             "response.failed" | "response.incomplete" | "response.cancelled" | "error" => {
                 return Err(LlmError::Provider {
                     status: SSE_TERMINAL_ERROR_STATUS,
-                    body: truncate_with_ellipsis(trimmed, SSE_ERROR_BODY_TRIM),
+                    body: scrubbed_body(trimmed, SSE_ERROR_BODY_TRIM),
                     retry_after: None,
                 });
             }
@@ -527,7 +541,7 @@ pub(crate) struct CodexResponsesResponse {
     #[serde(default)]
     output: Vec<CodexOutputItem>,
     #[serde(default)]
-    usage: Option<CodexUsage>,
+    usage: Option<ResponsesUsage>,
     #[serde(default)]
     model: Option<String>,
 }
@@ -544,12 +558,15 @@ struct CodexOutputContent {
     text: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct CodexUsage {
-    #[serde(default)]
-    input_tokens: u32,
-    #[serde(default)]
-    output_tokens: u32,
+pub(crate) fn into_structured_response(
+    response: CodexResponsesResponse,
+    model: &str,
+) -> LlmResult<StructuredResponse> {
+    let text = require_output_text(&response, model)?;
+    Ok(StructuredResponse {
+        value: serde_json::from_str(&text)?,
+        usage: response.usage.and_then(ResponsesUsage::reported),
+    })
 }
 
 pub(crate) fn into_chat_response(response: CodexResponsesResponse) -> ChatResponse {
@@ -559,10 +576,7 @@ pub(crate) fn into_chat_response(response: CodexResponsesResponse) -> ChatRespon
         .unwrap_or_else(|| "openai-oauth".into());
     ChatResponse {
         text: extract_output_text(&response).unwrap_or_default(),
-        usage: response.usage.map(|u| Usage {
-            input_tokens: u.input_tokens,
-            output_tokens: u.output_tokens,
-        }),
+        usage: response.usage.and_then(ResponsesUsage::reported),
         model,
     }
 }
@@ -584,10 +598,7 @@ pub(crate) fn extract_output_text(response: &CodexResponsesResponse) -> Option<S
         .map(ToOwned::to_owned)
 }
 
-pub(crate) fn require_output_text(
-    response: &CodexResponsesResponse,
-    model: &str,
-) -> LlmResult<String> {
+fn require_output_text(response: &CodexResponsesResponse, model: &str) -> LlmResult<String> {
     extract_output_text(response)
         .filter(|text| !text.trim().is_empty())
         .ok_or_else(|| LlmError::EmptyContent {
@@ -816,8 +827,8 @@ mod tests {
         assert_eq!(response.model.as_deref(), Some("gpt-5.5"));
         assert_eq!(response.output_text.as_deref(), Some("hello"));
         let usage = response.usage.expect("usage from completed event");
-        assert_eq!(usage.input_tokens, 12);
-        assert_eq!(usage.output_tokens, 3);
+        assert_eq!(usage.input_tokens, Some(12));
+        assert_eq!(usage.output_tokens, Some(3));
     }
 
     #[test]
@@ -839,6 +850,36 @@ mod tests {
                     );
                 }
                 other => panic!("expected provider error for {event}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_sse_response_scrubs_a_secret_in_a_terminal_error_frame() {
+        let secret = format!("ghp_{}", "FAKEfake0123".repeat(3));
+        // The top-level `error` arm and the `response.failed` arm build their
+        // own body from the raw frame, without `provider_error`.
+        for body in [
+            format!(
+                "event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"{secret}\"}}}}\n\n"
+            ),
+            format!(
+                "event: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"message\":\"{secret}\"}}}}}}\n\n"
+            ),
+        ] {
+            let err = parse_sse_response(&body, "gpt-5.5").expect_err("terminal event must fail");
+            match err {
+                LlmError::Provider { body, .. } => {
+                    assert!(
+                        !body.contains(&secret),
+                        "secret leaked into the error body: {body}"
+                    );
+                    assert!(
+                        body.contains("[REDACTED"),
+                        "expected a redaction marker: {body}"
+                    );
+                }
+                other => panic!("expected provider error, got {other:?}"),
             }
         }
     }

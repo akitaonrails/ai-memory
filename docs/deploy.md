@@ -179,24 +179,17 @@ homelab, and restarts. The compose file + env file on the homelab are
 unchanged between deploys; if you ever need to change them, scp the
 new copy + re-run `bin/deploy`.
 
-The restart step stops the running container with SIGTERM. The server
-handles SIGINT and SIGTERM on both transports and bounds each wait in
-its shutdown path at five seconds, so a restart (or a plain `docker
-stop` or `docker compose down`) drains and exits in a few seconds
-instead of waiting out the supervisor's grace period and ending in
-SIGKILL. Before those handlers existed the two deployment shapes failed
-differently. In the container the server is PID 1, and for PID 1 the
-kernel discards a signal whose handler is not installed, so `docker
-stop` burned its full grace period and `docker kill` was the only way
-out. Under the native systemd unit the server is not PID 1, so
-`systemctl stop` fell through to the kernel's default disposition and
-killed it instantly instead: fast, but with no drain and the durable
-SessionEnd consolidation worker cut off mid-flight. There the stop is
-now slower and clean. The five-second bound is fixed and not
-configurable. `docker kill` remains the way to stop the server without
-waiting for the drain. No container init shim is required: the binary
-installs its own signal handlers, so it stops correctly as PID 1 and you
-do not need `tini` or `docker run --init`.
+The restart step stops the running container with SIGTERM. The image uses
+`tini` as PID 1 to forward SIGTERM and SIGINT to the server and reap orphaned
+helper processes. The server handles those signals on both transports and
+bounds each wait in its shutdown path at five seconds, so a restart (or a
+plain `docker stop` or `docker compose down`) drains and exits in a few
+seconds instead of waiting out the supervisor's grace period and ending in
+SIGKILL. Under the native systemd unit the server handles the same signals,
+so `systemctl stop` drains instead of cutting off the durable SessionEnd
+consolidation worker. The five-second bound is fixed and not configurable.
+`docker kill` remains the way to stop the server without waiting for the
+drain. No additional `docker run --init` is needed for the published image.
 
 ## Updating API keys
 
@@ -371,6 +364,22 @@ ssh "$SERVER" "docker exec ai-memory /usr/local/bin/ai-memory compact --confirm"
 ```
 
 Compaction deletes nothing. It rebuilds the FTS indexes and `VACUUM`s.
+
+On a large store the `VACUUM` can outlast a reverse proxy's timeout (Cloudflare
+returns `524` after 120 s while the server keeps compacting). Start it in the
+background and follow it instead, with the root bearer token from
+[bearer-token auth](#security---bearer-token-auth--encrypted-transport):
+
+```bash
+curl -X POST http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"confirm": true, "background": true}'          # → 202, state: running
+curl http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN"                   # state: running | succeeded | failed
+```
+
+The status lives in the server's memory: a restart reports `idle` again. The
+routes are root-only once the server has users, like every `/admin/*` route.
 
 ### Do not schedule an unconditional nightly VACUUM
 

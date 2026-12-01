@@ -13,10 +13,12 @@
 //! opt-in path that re-introduces a sanitized, capped excerpt: the client-side
 //! [`transform_for_client`] and the server-side [`apply_assistant_backstop`].
 
-use ai_memory_core::{AgentKind, OBSERVATION_BODY_MAX_BYTES, Sanitizer, truncate_utf8_bytes};
+use ai_memory_core::{
+    AgentKind, OBSERVATION_BODY_MAX_BYTES, Sanitizer, truncate_utf8_bytes_head_tail,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::payload::{HookEnvelope, HookEvent};
+use crate::payload::{HookEnvelope, HookEvent, abnormal_turn_end};
 
 /// Synthetic body key carrying the opt-in, sanitized assistant excerpt from the
 /// client to the server. Distinct from the raw `last_assistant_message` field,
@@ -44,12 +46,16 @@ pub const ASSISTANT_EXCERPT_MAX_BYTES: usize = 2_000;
 /// supported agents. The unconditional strip removes each of these; the closed
 /// per-agent table below decides which is a *candidate* for opt-in capture. The
 /// union is kept tiny on purpose — one entry per distinct wire spelling.
-const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message"];
+///
+/// Gemini CLI's `AfterAgent` names the model's final reply `prompt_response`
+/// (<https://github.com/google-gemini/gemini-cli/blob/5a5c7180ff3f0a02511f54b54db7f228d4982a30/docs/hooks/reference.md#L163-L175>).
+/// It is stripped like the rest and is no capture candidate.
+const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_response"];
 
 /// The raw field that carries the assistant's final message for `(agent, event)`,
 /// or `None` when the pair has no verified assistant-message field.
 ///
-/// Closed table: Claude Code, Codex, and OpenCode support `Stop` capture.
+/// Closed table: Claude Code, Codex, OpenCode, and Pi support `Stop` capture.
 /// Extend deliberately — a new entry opts an agent/event into capture and MUST
 /// have its field name present in [`ASSISTANT_MESSAGE_FIELDS`] so the strip
 /// covers it (enforced by `closed_table_fields_are_all_stripped`).
@@ -58,12 +64,20 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message"];
 /// codex-cli 0.154.0, #743) — the same spelling Claude Code uses, so no new
 /// entry in [`ASSISTANT_MESSAGE_FIELDS`] is needed. Codex has no `SubagentStop`
 /// in its supported event vocabulary, so only `(Codex, Stop)` is added.
+///
+/// Pi has no raw assistant field on its `agent_end` (→ `Stop`) payload; its
+/// extension reads the final `role: "assistant"` message from the session
+/// (`ctx.sessionManager.getEntries()`, Pi's `session-format.md`) and funnels it
+/// through the native `ai-memory hook --agent pi --capture-assistant` under the
+/// same `last_assistant_message` spelling, so the Rust sanitizer boundary runs
+/// before the text reaches the wire (#2240). No new strip field is needed.
 #[must_use]
 pub fn assistant_message_field(agent: AgentKind, event: HookEvent) -> Option<&'static str> {
     match (agent, event) {
-        (AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode, HookEvent::Stop) => {
-            Some("last_assistant_message")
-        }
+        (
+            AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode | AgentKind::Pi,
+            HookEvent::Stop,
+        ) => Some("last_assistant_message"),
         _ => None,
     }
 }
@@ -107,8 +121,8 @@ pub struct ClientAssistantTransform {
 ///
 /// Reads the candidate assistant message for `(agent, event)`, unconditionally
 /// strips the raw field, and — when the value is a non-empty, in-bounds string —
-/// sanitizes it with the built-in `Sanitizer`, truncates it to
-/// [`OBSERVATION_BODY_MAX_BYTES`] on a UTF-8 boundary, and splices the versioned
+/// sanitizes it with the built-in `Sanitizer`, retains its beginning and ending
+/// within [`OBSERVATION_BODY_MAX_BYTES`] on UTF-8 boundaries, and splices the versioned
 /// [`AssistantCaptureProtocol`] into the body under [`ASSISTANT_MARKER_KEY`].
 ///
 /// The client cuts at the largest cap the server can be configured with, not
@@ -124,8 +138,13 @@ pub fn transform_for_client(
     agent: AgentKind,
     event: HookEvent,
 ) -> ClientAssistantTransform {
-    // Read the eligible value BEFORE stripping removes the field.
-    let candidate = assistant_message_field(agent, event).and_then(|field| {
+    // Read the eligible value BEFORE stripping removes the field. A failed
+    // turn's `last_assistant_message` is the harness's rendered error text,
+    // not a reply (Claude Code and Qwen Code `StopFailure`), and an
+    // interrupted turn has no reply, so neither is a candidate.
+    let reply_field =
+        assistant_message_field(agent, event).filter(|_| abnormal_turn_end(agent, raw).is_none());
+    let candidate = reply_field.and_then(|field| {
         raw.as_object()
             .and_then(|object| object.get(field))
             .and_then(serde_json::Value::as_str)
@@ -142,7 +161,7 @@ pub fn transform_for_client(
         };
     };
     let scrubbed = Sanitizer::builtin().scrub(&value);
-    let excerpt = truncate_utf8_bytes(&scrubbed, OBSERVATION_BODY_MAX_BYTES);
+    let excerpt = truncate_utf8_bytes_head_tail(&scrubbed, OBSERVATION_BODY_MAX_BYTES);
     if excerpt.is_empty() {
         return ClientAssistantTransform {
             changed,
@@ -188,7 +207,8 @@ pub fn apply_assistant_backstop(env: &mut HookEnvelope, server_enabled: bool, ma
 
     let eligible = server_enabled
         && env.capture_assistant_requested
-        && assistant_message_field(env.agent, env.event).is_some();
+        && assistant_message_field(env.agent, env.event).is_some()
+        && abnormal_turn_end(env.agent, &env.raw).is_none();
     if !eligible {
         return;
     }
@@ -200,10 +220,14 @@ pub fn apply_assistant_backstop(env: &mut HookEnvelope, server_enabled: bool, ma
         // the client's length. Symmetric to the server re-scrub in `process()`:
         // a forged or buggy client that satisfies the gates cannot inject an
         // oversized Stop body (the request body limit alone is 10 MiB). The
-        // client sends up to the 16 KiB ceiling, so this is where the
-        // configured cap (#2118) is applied.
-        let excerpt =
-            truncate_utf8_bytes(&protocol.excerpt, max_bytes.min(OBSERVATION_BODY_MAX_BYTES));
+        // client sends up to the 16 KiB ceiling, so this is the authoritative
+        // cut where the configured cap (#2118) is applied. Head-and-tail, so the
+        // stored excerpt keeps the reply's beginning and its final result rather
+        // than only the tail.
+        let excerpt = truncate_utf8_bytes_head_tail(
+            &protocol.excerpt,
+            max_bytes.min(OBSERVATION_BODY_MAX_BYTES),
+        );
         if !excerpt.is_empty() {
             env.body_excerpt = Some(excerpt);
         }
@@ -236,8 +260,9 @@ pub fn strip_assistant_message_raw(raw: &mut serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
-    /// Only Claude Code, Codex, and OpenCode Stop are capture candidates; every
-    /// other agent/event pair across the full agent surface must return `None`.
+    /// Only Claude Code, Codex, OpenCode, and Pi Stop are capture candidates;
+    /// every other agent/event pair across the full agent surface must return
+    /// `None`.
     #[test]
     fn only_supported_stop_events_are_capture_candidates() {
         let events = [
@@ -258,7 +283,7 @@ mod tests {
             for event in events {
                 let expected = matches!(
                     agent,
-                    AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode
+                    AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode | AgentKind::Pi
                 ) && event == HookEvent::Stop;
                 assert_eq!(
                     assistant_message_field(agent, event).is_some(),
@@ -311,6 +336,22 @@ mod tests {
         assert!(strip_assistant_message_raw(&mut raw));
         assert!(raw.get("last_assistant_message").is_none());
         assert_eq!(raw.get("session_id").and_then(|v| v.as_str()), Some("s1"));
+    }
+
+    /// Gemini CLI's `AfterAgent` reply goes the same way as Claude Code's.
+    #[test]
+    fn strip_removes_geminis_prompt_response() {
+        let mut raw = serde_json::json!({
+            "session_id": "g1",
+            "hook_event_name": "AfterAgent",
+            "prompt": "explain the parser",
+            "prompt_response": "SENTINEL_ASSISTANT_MESSAGE",
+            "stop_hook_active": false,
+        });
+        assert!(strip_assistant_message_raw(&mut raw));
+        assert!(raw.get("prompt_response").is_none());
+        assert_eq!(raw["prompt"], "explain the parser");
+        assert_eq!(raw["stop_hook_active"], false);
     }
 
     #[test]
@@ -367,6 +408,58 @@ mod tests {
     }
 
     #[test]
+    fn client_selection_preserves_both_ends_and_omits_middle() {
+        let beginning = "INITIAL_DECISION: inspect the parser.\n";
+        let ending = "\nFINAL_RESULT: fixed the parser. PRIVATE_PROSE_LIMITATION";
+        // Each filler run is ~9 KB, so the message clears the 16 KiB client
+        // ceiling and the head-and-tail cut actually fires.
+        let message = format!(
+            "{beginning}{}OMITTED_MIDDLE_DECISION{}{ending}",
+            "é🧪".repeat(1500),
+            "é🧪".repeat(1500),
+        );
+        for agent in [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::OpenCode] {
+            let mut raw = serde_json::json!({
+                "session_id": "same-session",
+                "last_assistant_message": message,
+            });
+            assert!(transform_for_client(&mut raw, agent, HookEvent::Stop).captured);
+            let excerpt = raw[ASSISTANT_MARKER_KEY]["excerpt"].as_str().unwrap();
+            assert!(excerpt.starts_with(beginning), "{agent:?}");
+            assert!(excerpt.ends_with(ending), "{agent:?}: final result lost");
+            assert!(excerpt.contains("...[truncated "));
+            assert!(!excerpt.contains("OMITTED_MIDDLE_DECISION"));
+            assert!(excerpt.len() <= OBSERVATION_BODY_MAX_BYTES);
+            assert!(std::str::from_utf8(excerpt.as_bytes()).is_ok());
+            assert!(raw.get("last_assistant_message").is_none());
+            assert_eq!(raw["session_id"], "same-session");
+        }
+    }
+
+    #[test]
+    fn client_selection_scrubs_secrets_across_both_cuts() {
+        let secret = format!("AKIA{}", "Z".repeat(16));
+        // The client cuts head-and-tail at the 16 KiB ceiling (the helper
+        // reserves 48 bytes, leaving ~8168 at each end). A secret straddling
+        // either cut must be gone, because scrubbing runs on the whole reply
+        // before truncation; slicing first would leak a fragment.
+        let total = 20_000;
+        let half = (OBSERVATION_BODY_MAX_BYTES - 48) / 2;
+        for start in [half - 10, total - half - 10] {
+            let mut message = "x".repeat(total);
+            message.replace_range(start - 1..start, " ");
+            message.replace_range(start..start + secret.len(), &secret);
+            message.replace_range(start + secret.len()..start + secret.len() + 1, " ");
+            let mut raw = serde_json::json!({"last_assistant_message": message});
+            assert!(transform_for_client(&mut raw, AgentKind::Codex, HookEvent::Stop).captured);
+            let excerpt = raw[ASSISTANT_MARKER_KEY]["excerpt"].as_str().unwrap();
+            assert!(!excerpt.contains("AKIA"), "secret prefix at {start}");
+            assert!(!excerpt.contains('Z'), "secret suffix at {start}");
+            assert!(excerpt.len() <= OBSERVATION_BODY_MAX_BYTES);
+        }
+    }
+
+    #[test]
     fn client_transform_truncates_multibyte_within_cap() {
         let big = "é".repeat(OBSERVATION_BODY_MAX_BYTES); // 2 bytes each → 2x the cap
         let mut raw = serde_json::json!({ "last_assistant_message": big });
@@ -374,7 +467,11 @@ mod tests {
         assert!(out.captured);
         let excerpt = raw[ASSISTANT_MARKER_KEY]["excerpt"].as_str().unwrap();
         assert!(excerpt.len() <= OBSERVATION_BODY_MAX_BYTES, "over cap");
-        assert!(excerpt.ends_with('…'), "truncation marker missing");
+        assert!(
+            excerpt.contains("...[truncated "),
+            "truncation marker missing"
+        );
+        assert!(excerpt.starts_with('é') && excerpt.ends_with('é'));
         // Valid UTF-8 (no split codepoint): re-parsing as str succeeds by construction.
         assert!(std::str::from_utf8(excerpt.as_bytes()).is_ok());
     }
@@ -435,6 +532,58 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("Completed work")
+        );
+    }
+
+    /// Claude Code and Qwen Code put the rendered API error in
+    /// `last_assistant_message` on `StopFailure`, which parses as a Stop. The
+    /// client never takes it as the reply, and still strips it; an interrupted
+    /// turn is no candidate either. A normal Stop still captures (control).
+    #[test]
+    fn client_transform_never_captures_a_failed_or_interrupted_turn() {
+        for (agent, hook_event_name) in [
+            (AgentKind::ClaudeCode, "StopFailure"),
+            (AgentKind::Codex, "Interrupt"),
+        ] {
+            let mut raw = serde_json::json!({
+                "hook_event_name": hook_event_name,
+                "error": "rate_limit",
+                "last_assistant_message": "API Error: Rate limit reached",
+            });
+            let out = transform_for_client(&mut raw, agent, HookEvent::Stop);
+            assert!(!out.captured, "{hook_event_name}");
+            assert!(raw.get("last_assistant_message").is_none(), "{raw}");
+            assert!(raw.get(ASSISTANT_MARKER_KEY).is_none(), "{raw}");
+        }
+        let mut raw = serde_json::json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": "fixed the bug",
+        });
+        assert!(transform_for_client(&mut raw, AgentKind::ClaudeCode, HookEvent::Stop).captured);
+    }
+
+    /// A forged or stale marker on a `StopFailure` (a client that predates the
+    /// check above) is consumed and refused: the failure body stays, and the
+    /// error text is never stored as the reply.
+    #[test]
+    fn backstop_refuses_a_failed_turns_marker() {
+        let protocol = serde_json::json!({
+            "version": ASSISTANT_PROTOCOL_VERSION,
+            "excerpt": "API Error: Rate limit reached",
+        });
+        let mut env = stop_env(
+            serde_json::json!({
+                "hook_event_name": "StopFailure",
+                "error": "rate_limit",
+                ASSISTANT_MARKER_KEY: protocol,
+            }),
+            true,
+        );
+        apply_assistant_backstop(&mut env, true, ASSISTANT_EXCERPT_MAX_BYTES);
+        assert_eq!(env.body_excerpt.as_deref(), Some("error: rate_limit"));
+        assert!(
+            env.raw.get(ASSISTANT_MARKER_KEY).is_none(),
+            "marker persisted"
         );
     }
 

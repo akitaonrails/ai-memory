@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use ai_memory_core::{AuthLevel, IngestMetrics};
-use ai_memory_llm::{ProviderHealthSnapshot, ProviderRoleHealthSnapshot};
+use ai_memory_llm::{LlmRunOutcome, ProviderHealthSnapshot, ProviderRoleHealthSnapshot};
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
@@ -59,8 +59,16 @@ pub(crate) async fn handler(
         Ok(derived) => derived,
         Err(error) => return internal(error),
     };
-    // Pragma reads; a failure must not take the whole page down.
-    let storage = state.reader.storage_status().await.unwrap_or_default();
+    // Pragma reads; a failure must not take the whole page down. It must not
+    // be rendered as a measurement either: `None` keeps the page up and the
+    // figures unknown.
+    let storage = match state.reader.storage_status().await {
+        Ok(storage) => Some(storage),
+        Err(error) => {
+            tracing::warn!(%error, "web health storage status read failed");
+            None
+        }
+    };
     let consolidation = match state.reader.session_consolidation_queue().await {
         Ok(queue) => queue,
         Err(error) => return internal(error),
@@ -432,6 +440,7 @@ fn sections(
         title: i18n.text("web-health-label-embedder-and-models"),
         rows: models,
     };
+    let llm_activity = llm_activity_section(i18n, &s.providers);
     let index = HealthSection {
         title: i18n.text("web-health-label-index-and-storage"),
         rows: vec![
@@ -451,15 +460,184 @@ fn sections(
             row(
                 i18n,
                 "web-health-label-database",
-                i18n.format(
-                    "web-health-detail-bytes-reclaimable",
-                    &[
-                        ("value0", format!("{}", s.storage.database_bytes)),
-                        ("value1", format!("{}", s.storage.reclaimable_bytes)),
-                    ],
+                s.storage.map_or_else(
+                    || i18n.text("web-health-detail-unknown"),
+                    |storage| {
+                        i18n.format(
+                            "web-health-detail-bytes-reclaimable",
+                            &[
+                                ("value0", format!("{}", storage.database_bytes)),
+                                ("value1", format!("{}", storage.reclaimable_bytes)),
+                            ],
+                        )
+                    },
                 ),
             ),
         ],
     };
-    vec![hooks, local, consolidation, models, index]
+    let mut out = vec![hooks, local, consolidation, models];
+    if let Some(llm_section) = llm_activity {
+        out.push(llm_section);
+    }
+    out.push(index);
+    out
+}
+
+fn llm_activity_section(
+    i18n: &ai_memory_core::i18n::Localizer,
+    providers: &ProviderHealthSnapshot,
+) -> Option<HealthSection> {
+    if providers.llm_scheduler.is_none() && providers.recent_runs.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    if let Some(sched) = &providers.llm_scheduler {
+        let max_concurrent = if sched.max_concurrent == 0 {
+            i18n.text("web-health-detail-unlimited")
+        } else {
+            sched.max_concurrent.to_string()
+        };
+        rows.push(row(
+            i18n,
+            "web-health-label-llm-slots",
+            i18n.format(
+                "web-health-detail-llm-slots",
+                &[
+                    ("value0", sched.in_flight_foreground.to_string()),
+                    ("value1", sched.waiting_foreground.to_string()),
+                    ("value2", sched.in_flight_background.to_string()),
+                    ("value3", sched.waiting_background.to_string()),
+                    ("value4", max_concurrent),
+                    ("value5", sched.max_background_per_project.to_string()),
+                ],
+            ),
+        ));
+    }
+    if !providers.recent_runs.is_empty() {
+        let mut succeeded = 0usize;
+        let mut rate_limited = 0usize;
+        let mut quota_exhausted = 0usize;
+        let mut failed = 0usize;
+        for run in &providers.recent_runs {
+            match run.outcome {
+                LlmRunOutcome::Succeeded => succeeded += 1,
+                LlmRunOutcome::RateLimited => rate_limited += 1,
+                LlmRunOutcome::QuotaExhausted => quota_exhausted += 1,
+                LlmRunOutcome::Failed => failed += 1,
+            }
+        }
+        rows.push(row(
+            i18n,
+            "web-health-label-recent-llm-outcomes",
+            i18n.format(
+                "web-health-detail-recent-llm-outcomes",
+                &[
+                    ("value0", succeeded.to_string()),
+                    ("value1", rate_limited.to_string()),
+                    ("value2", quota_exhausted.to_string()),
+                    ("value3", failed.to_string()),
+                ],
+            ),
+        ));
+        let latest = providers
+            .recent_runs
+            .iter()
+            .take(5)
+            .map(|run| {
+                let outcome_key = match run.outcome {
+                    LlmRunOutcome::Succeeded => "web-health-detail-llm-outcome-succeeded",
+                    LlmRunOutcome::RateLimited => "web-health-detail-llm-outcome-rate-limited",
+                    LlmRunOutcome::QuotaExhausted => {
+                        "web-health-detail-llm-outcome-quota-exhausted"
+                    }
+                    LlmRunOutcome::Failed => "web-health-detail-llm-outcome-failed",
+                };
+                i18n.format(
+                    "web-health-detail-llm-run-entry",
+                    &[
+                        ("value0", run.workload.clone()),
+                        ("value1", i18n.text(outcome_key)),
+                        ("value2", run.duration_ms.to_string()),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        rows.push(row(i18n, "web-health-label-latest-llm-runs", latest));
+    }
+    Some(HealthSection {
+        title: i18n.text("web-health-label-llm-scheduler-and-recent-runs"),
+        rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ai_memory_store::StorageStatus;
+
+    /// The handler's own view assembly, so a test exercises the same
+    /// `sections` + `localized_checks` + template composition a request does
+    /// rather than either half alone.
+    fn render(storage: Option<StorageStatus>) -> String {
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        let snapshot = HealthSnapshot {
+            ingest: IngestMetrics::default().snapshot(),
+            providers: ProviderHealthSnapshot::default(),
+            process: ProcessState::default(),
+            derived: ai_memory_store::DerivedIndexStatus::default(),
+            storage,
+            consolidation: ai_memory_store::SessionConsolidationQueue::default(),
+            embedder: None,
+        };
+        HealthView {
+            i18n: i18n.clone(),
+            wired: true,
+            checks: localized_checks(&i18n, &snapshot)
+                .into_iter()
+                .map(|check| HealthCheckRow {
+                    id: check.id,
+                    status: check.status.label(),
+                    detail: check.detail,
+                    fix: check.fix,
+                })
+                .collect(),
+            sections: sections(&i18n, &snapshot, false),
+        }
+        .render()
+        .expect("the health page renders")
+    }
+
+    /// An unreadable pragma read used to reach the page as a zeroed
+    /// `StorageStatus`, which the database row printed as a real measurement
+    /// of an empty store and the reclaim check read as "nothing to compact".
+    /// Both consumers must tell the two apart.
+    #[test]
+    fn unreadable_storage_is_not_rendered_as_an_empty_database() {
+        let unknown = render(None);
+        assert!(
+            !unknown.contains("0 bytes, 0 reclaimable"),
+            "an unreadable read must not claim a measurement: {unknown}"
+        );
+        assert!(
+            unknown.contains("unknown"),
+            "the database row must say the figures are unknown: {unknown}"
+        );
+        assert!(
+            unknown.contains("could not be read"),
+            "the reclaim advice must not be silently suppressed: {unknown}"
+        );
+
+        // The same page for a database that really is empty: the zeroes are a
+        // measurement there, and there is nothing to warn about.
+        let empty = render(Some(StorageStatus::default()));
+        assert!(
+            empty.contains("0 bytes, 0 reclaimable"),
+            "a real empty measurement still renders its figures: {empty}"
+        );
+        assert!(
+            !empty.contains("could not be read"),
+            "an empty database is not an unreadable one: {empty}"
+        );
+    }
 }

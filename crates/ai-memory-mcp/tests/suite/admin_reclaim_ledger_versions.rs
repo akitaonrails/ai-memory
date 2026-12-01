@@ -24,6 +24,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
     let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
     let db_path = store.db_path().to_path_buf();
     let state = AdminState {
+        compact_jobs: Default::default(),
         ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
         mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
         writer: store.writer.clone(),
@@ -34,6 +35,7 @@ async fn make_state(tmp: &TempDir) -> (AdminState, Store) {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ai_memory_llm::ProviderHealth::default(),
@@ -96,6 +98,7 @@ async fn seed_ledger(store: &Store) -> ai_memory_core::ProjectId {
                 expires_at: None,
                 entities: Vec::new(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();

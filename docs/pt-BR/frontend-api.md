@@ -143,7 +143,7 @@ com um destes status:
 
 | Status | Quando |
 |---|---|
-| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), `q` vazio, id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
+| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
 | `401 Unauthorized` | sessão humana ou Bearer de máquina ausente, expirado, revogado ou inválido. |
 | `403 Forbidden` | cabeçalho Host fora da lista permitida; mutação via cookie sem CSRF válido; mudança de senha pendente; ou a autoridade autenticada não possui a capacidade solicitada. |
 | `404 Not Found` | espaço de trabalho, projeto ou página não existe; arquivo da página ausente no disco; ou um id de sessão que não é visível naquele projeto para o chamador. |
@@ -309,12 +309,19 @@ Content-Type: application/json
 
 Regras:
 
-- `q` é obrigatório e não vazio (400 caso contrário).
+- Um `q` em branco ou omitido valida e autoriza o escopo solicitado primeiro e então retorna `200 []`.
 - `limit` é limitado a `1..=100`. Padrão `10`.
 - Escopo parcial é **rejeitado** com `400` (passar apenas `workspace` ou
   apenas `project` para manter o escopo inequívoco).
 - `scopes` (POST) tem limite máximo de `25` entradas; não pode ser combinado com
   `workspace`/`project` no nível superior.
+- Filtros opcionais de metadados de página `kind`, `tier`, `path_prefix` e `tag`
+  restringem o conjunto de candidatos **antes** do ranqueamento, em ambas as
+  formas. Eles exigem um projeto ou escopo explícito: uma requisição global que
+  defina um deles retorna `400`. `tier` deve ser `working`, `episodic`,
+  `semantic` ou `procedural` (sem distinção entre maiúsculas e minúsculas;
+  qualquer outro valor retorna `400`). `kind`, `path_prefix` e `tag` têm
+  espaços nas extremidades removidos, e um valor vazio significa sem filtro.
 - `snippet` contém marcadores HTML do FTS5 (`<mark>…</mark>`) ao redor dos
   termos correspondidos.
 - Uma busca **global** (sem escopo) é FTS5 sobre cada projeto que o chamador pode

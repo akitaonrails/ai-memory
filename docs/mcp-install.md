@@ -150,8 +150,9 @@ ai-memory's canonical events when possible:
 ### Hermes Agent
 
 ai-memory ships a first-party Hermes integration: lifecycle hooks and an MCP
-entry, both printed for you to merge into `~/.hermes/config.yaml`
-(`$HERMES_HOME/config.yaml`), which ai-memory never writes.
+entry, both printed for you to merge into the Hermes home's `config.yaml`
+(`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes`
+elsewhere), which ai-memory never writes.
 
 ```bash
 ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
@@ -179,8 +180,8 @@ install's own, which matters because Hermes passes MCP servers a filtered
 environment without `AI_MEMORY_AUTH_TOKEN`. Hermes is a static client, so the
 model passes `workspace` and `project` on project-scoped calls. `--apply` is
 refused. Hermes does not read MCP server instructions, so the routing rules
-reach the model only through the skills in `~/.hermes/skills` and the handoff
-in the next primary-session turn.
+reach the model only through the skills in the Hermes home's `skills/` and the
+handoff in the next primary-session turn.
 
 The community-maintained
 [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
@@ -371,7 +372,11 @@ there. The Codex plugin likewise registers `ai-memory mcp-bridge
   instead of `postToolUse` when a tool fails, times out or is denied. A
   failed or timed-out call is stored as `outcome: error` with Cursor's
   `error_message`, so the session page counts it and the handoff names it;
-  a denied call keeps its message but stays `outcome: unknown`.
+  a denied call keeps its message but stays `outcome: unknown`. Cursor's
+  `stop` reports how the turn ended in `status`: an `aborted` turn is stored
+  as an interrupted turn end (`interrupt`) and an `error` one as a failed
+  turn end (`stop failure`), as Claude Code's `StopFailure` is; `completed`
+  stays a normal turn end.
 - When the default data dir's path needs quoting, `install-hooks --agent
   cursor` leaves `--data-dir` out of each hook command and the hook finds that
   directory itself. This covers the macOS default
@@ -743,10 +748,21 @@ dsh` refuses to write it):
         configPath: '<data-dir>/hooks/dsh/hooks.json'
 ```
 
-Install the bridge package into the profile first (`dsh plugin --profile
-<profile> add @deepseek-ai/dsh-hooks-claude-code`), then reload or restart
-the profile. Without `--apply`, `install-hooks --agent dsh` prints the same
-`hooks.json` and patch fragment for a manual merge.
+Install the bridge package together with its required `@deepseek-ai/dsh-hook-protocol`
+peer into the profile first (DSH profiles disable automatic peer installation,
+and npm's `latest` tag can trail the running DSH prerelease, so pin both
+packages to your installed DSH version or `@next`), for example:
+
+```bash
+dsh plugin --profile <profile> add \
+  @deepseek-ai/dsh-hooks-claude-code@<dsh-version> \
+  @deepseek-ai/dsh-hook-protocol@<dsh-version>
+```
+
+(If you also install `@deepseek-ai/dsh-mcp-client` manually into a profile, pin
+it to the same DSH version or `@next`.) Then reload or restart the profile.
+Without `--apply`, `install-hooks --agent dsh` prints the same `hooks.json` and
+patch fragment for a manual merge.
 
 Two bridge constraints shape DSH capture:
 
@@ -918,10 +934,12 @@ stdio shim. Requires Node.js installed on the same machine.
 ## Gemini CLI
 
 **Status:** ✅ MCP supported. ✅ Lifecycle hooks supported via
-`ai-memory install-hooks --agent gemini-cli --apply`.
+`ai-memory install-hooks --agent gemini-cli --apply`. ✅ Managed workstreams
+supported via `ai-memory run gemini` (alias `gemini-cli`; see
+[`docs/managed-workstreams.md`](managed-workstreams.md)).
 
 **Config file:**
-- User: `~/.gemini/settings.json`
+- User: `~/.gemini/settings.json` (or `$GEMINI_CLI_HOME/.gemini/settings.json`)
 - Project: `.gemini/settings.json`
 
 Gemini CLI uses `httpUrl` (not `url`) for streamable-HTTP MCP
@@ -947,8 +965,15 @@ ai-memory install-hooks --agent gemini-cli --apply
 Gemini CLI's lifecycle event names differ from Claude Code's, so use
 `install-hooks --agent gemini-cli` rather than copying another agent's
 settings. ai-memory maps Gemini's `SessionStart`, `SessionEnd`,
-`BeforeTool`, `AfterTool`, and `PreCompress` events to the shared hook
-capture path; `SessionStart` also fetches pending handoffs.
+`BeforeAgent`, `AfterAgent`, `BeforeTool`, `AfterTool`, and `PreCompress`
+events to the shared hook capture path; `SessionStart` also fetches pending
+handoffs. `BeforeAgent` stores each user prompt and `AfterAgent` marks the
+end of each turn. Gemini hands both the prompt with the contents of every
+`@`-referenced file appended; ai-memory keeps only your words, and never
+stores the model's reply that `AfterAgent` carries. The script hooks of the
+Docker wrapper cannot cut the file contents out, so they skip a prompt that
+carries them. Re-run `install-hooks --agent gemini-cli --apply` to add the
+two events to an existing install.
 
 **Gotchas:**
 - Gemini supports stdio too via `command`/`args`, plus SSE via `url`.
@@ -986,9 +1011,12 @@ install (every fresh `init`) writes a stdio `ai-memory mcp-bridge
 --no-session-id` entry instead of embedding the bearer, so Qwen is a static
 client: project-scoped calls still need `workspace` and `project`.
 
-The hook installer registers ten events: `SessionStart`, `UserPromptSubmit`,
+The hook installer registers eleven events: `SessionStart`, `UserPromptSubmit`,
 `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`,
-`SessionEnd`, `SubagentStart` and `SubagentStop`. Definitions use an empty
+`StopFailure`, `SessionEnd`, `SubagentStart` and `SubagentStop`. `StopFailure`
+fires instead of `Stop` when an API error or loop detection ends the turn and
+runs the stop event; the turn end is stored as `stop failure: <error>`.
+Definitions use an empty
 `matcher`, which Qwen treats as match-all. Each command receives Qwen's
 Claude-shaped JSON on stdin (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_use_id`) and enforces capture exclusions over Qwen's Gemini-like
@@ -1053,6 +1081,56 @@ native transcript-store contract is documented.
 
 Sources: [Qoder hooks](https://docs.qoder.com/cli/hooks) and
 [Qoder MCP](https://docs.qoder.com/cli/mcp-reference).
+
+---
+
+## WorkBuddy
+
+**Status:** MCP and lifecycle hooks are supported. Managed workstreams and
+transcript backfill are not claimed.
+
+**Config file (MCP):** `~/.workbuddy/mcp.json`, servers under the root
+`mcpServers` map. **Config file (hooks):** `~/.workbuddy/settings.json`, under
+`hooks`. **Skills:** `~/.workbuddy/skills` (global) or `.workbuddy/skills`
+(project).
+
+```bash
+ai-memory install-mcp --client workbuddy --apply \
+    --server-url "https://memory.example/mcp" --auth-token "$TOKEN"
+ai-memory install-hooks --agent workbuddy --apply \
+    --server-url "https://memory.example" --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent workbuddy
+```
+
+The MCP entry uses Claude Code's shape: `type: "http"`, `url`, and an
+`Authorization: Bearer …` header when an explicit token is given. When the
+install's token lives in `[auth].bearer_token_file`, `install-mcp` writes the
+session-less `mcp-bridge` stdio entry instead, so the token never enters
+`mcp.json`; the bridge forwards no session id, so pass explicit `workspace`
+and `project` on project-scoped calls.
+
+**Trust the new server before using it.** WorkBuddy does not activate a
+newly written MCP entry on its own: open its **custom connector** settings
+(自定义连接器) and approve the added `ai-memory` server. The entry is present
+in `mcp.json` either way, but its tools stay unavailable until that approval.
+
+The hook installer writes CodeBuddy's native commands (no script bundle) for
+six Claude Code-shaped events: `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PreCompact`, and `Stop`. Capture exclusions are
+enforced by the same closed parser that handles Claude Code, and
+`SessionStart` delivers a pending handoff through
+`hookSpecificOutput.additionalContext`.
+
+**WorkBuddy fires no `SessionEnd` event.** `Stop` marks the end of a turn, not
+of the session, so an idle session stays open until you close it:
+
+```bash
+ai-memory finalize-session --agent workbuddy
+```
+
+`ai-memory setup` detects WorkBuddy when `~/.workbuddy` exists, and
+`ai-memory uninstall` removes the hook entries. There is no `ai-memory run
+workbuddy` adapter and no native transcript backfill.
 
 ---
 
@@ -1405,7 +1483,8 @@ the supported path for uninstall isolation and hooks URL inference.
 
 ## Devin CLI
 
-Devin manages MCP servers in `~/.devin/config.json` under `mcpServers`:
+Devin manages user-level MCP servers in `~/.config/devin/mcp_config.json`
+(`%APPDATA%\devin\mcp_config.json` on Windows) under `mcpServers`:
 
 ```bash
 ai-memory install-mcp --client devin --apply \
@@ -1433,10 +1512,10 @@ ai-memory install-hooks --agent devin --apply \
     --server-url "http://homelab:49374" --auth-token "$TOKEN"
 ```
 
-By default this writes `~/.devin/hooks.v1.json`, whose root object is the
-event map. If you want the hook entries inside `~/.devin/config.json` instead,
-pass that path with `--config-file`; ai-memory then merges them under the
-`hooks` key.
+By default this merges the hook entries under the `hooks` key of
+`~/.config/devin/config.json` (`%APPDATA%\devin\config.json` on Windows). For
+project-level hooks in `.devin/hooks.v1.json` (whose root object is the flat
+event map), pass `--config-file .devin/hooks.v1.json`.
 
 Devin's supported lifecycle events are `SessionStart`, `UserPromptSubmit`,
 `PreToolUse`, `PostToolUse`, `PostCompaction`, `Stop`, and `SessionEnd`.
@@ -1458,9 +1537,11 @@ fill both in:
   `SessionStart`, stores it in a single per-host slot
   (`<data-dir>/hook-state/devin-session-id`), reuses it for every later
   event, and clears it at `SessionEnd`. Set `AI_MEMORY_SESSION_ID` in the
-  hook environment to pin an externally managed run id instead. Because the
-  slot is per host+agent, two Devin sessions running *concurrently* on the
-  same machine share it: the newest `SessionStart` wins and earlier
+  hook environment to pin an externally managed run id instead. The native,
+  POSIX shell, and PowerShell hooks use that pin without changing the fallback
+  slot, and a pinned `SessionEnd` leaves the slot intact. Because the slot is per host+agent,
+  two unpinned Devin sessions running *concurrently* on the same machine
+  share it: the newest `SessionStart` wins and earlier
   sessions' remaining events are attributed to it (same graceful-degradation
   stance as the single-slot `/handoff` fallback). A payload that does carry
   its own `session_id` always wins over both.
@@ -1544,9 +1625,11 @@ ai-memory install-hooks --agent kimi-code --apply \
     --server-url "http://homelab:49374" --auth-token "$TOKEN"
 ```
 
-The installed entries cover 10 events (`SessionStart`, `SessionEnd`,
+The installed entries cover 12 events (`SessionStart`, `SessionEnd`,
 `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`
 (Kimi Code fires `PostToolUse` on successful calls only), `Stop`,
+`StopFailure` and `Interrupt` (fired in place of `Stop` when an error ends the
+turn or the user interrupts it, stored as failed or interrupted turn ends),
 `SubagentStart`, `SubagentStop`, and `PreCompact`) with a Kimi Code-specific
 script bundle /
 native `ai-memory hook --event … --agent kimi-code` commands (native is the
@@ -1969,6 +2052,25 @@ curl -s 'http://127.0.0.1:49374/mcp?flavor=gemini' \
 
 ---
 
+## Compact 8-tool MCP profile (`core`)
+
+Clients that load every MCP tool schema into the prompt up front (without
+deferred tool search) can opt into an 8-tool daily coding surface while leaving
+default `/mcp` at all 27 tools:
+
+- **Per client at install time:** `ai-memory install-mcp --client <client> --tool-profile core --apply` (appends `?profile=core` on HTTP URLs, composes after `?flavor=`, and passes `--profile core` on `mcp-bridge` entries; `ai-memory uninstall` removes every combination).
+- **Direct HTTP query marker:** `/mcp?profile=core` (or `/mcp?flavor=gemini&profile=core`).
+- **Stdio bridge:** `ai-memory mcp-bridge --profile core` (alias `--tool-profile core`), which sends `profile=core` upstream and enforces the same allowlist locally.
+- **Server-wide floor:** `ai-memory serve --mcp-tool-profile core`, which restricts stdio and `/mcp` so `?profile=full` cannot widen the server back to 27 tools.
+
+`core` enables `memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, and `memory_feedback`. Non-core `tools/call` requests
+and unknown or blank `?profile=` values fail closed with JSON-RPC `-32602`
+(`invalid_params`).
+
+---
+
 ## After registering MCP - verify it works
 
 Regardless of which client you used, the first sanity check is the
@@ -2040,7 +2142,10 @@ still-active sessions from `dispose` during normal plugin teardown; abrupt
 process exits can still lose that fallback, so `session.deleted` remains the
 primary close path.
 
-Codex and Antigravity `Stop` events are not session ends. Codex's hook install
+Codex and Antigravity `Stop` events are not session ends, and neither is the
+`Interrupt` Codex fires instead of `Stop` when the user interrupts the turn:
+the hook install wires it to the same stop hook and it is stored as an
+`interrupt` turn end. Codex's hook install
 registers native `SessionEnd` for CLI 0.145.0 and later; Antigravity still needs
 explicit finalization. `ai-memory finalize-session` defaults to Codex for older
 clients or a missed native end, while `--agent antigravity-cli` selects

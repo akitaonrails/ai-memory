@@ -35,7 +35,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "3.4.4"
+version = "3.6.6"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -45,16 +45,16 @@ authors = ["Fabio Akita <boss@akitaonrails.com>"]
 
 [workspace.dependencies]
 # Inter-crate dependencies.
-ai-memory-core = { path = "crates/ai-memory-core", version = "3.4.4" }
-ai-memory-store = { path = "crates/ai-memory-store", version = "3.4.4" }
-ai-memory-wiki = { path = "crates/ai-memory-wiki", version = "3.4.4" }
-ai-memory-mcp = { path = "crates/ai-memory-mcp", version = "3.4.4" }
-ai-memory-hooks = { path = "crates/ai-memory-hooks", version = "3.4.4" }
-ai-memory-llm = { path = "crates/ai-memory-llm", version = "3.4.4" }
-ai-memory-consolidate = { path = "crates/ai-memory-consolidate", version = "3.4.4" }
-ai-memory-web = { path = "crates/ai-memory-web", version = "3.4.4" }
-ai-memory-workstream = { path = "crates/ai-memory-workstream", version = "3.4.4" }
-ai-memory-test-support = { path = "crates/ai-memory-test-support", version = "3.4.4" }
+ai-memory-core = { path = "crates/ai-memory-core", version = "3.6.6" }
+ai-memory-store = { path = "crates/ai-memory-store", version = "3.6.6" }
+ai-memory-wiki = { path = "crates/ai-memory-wiki", version = "3.6.6" }
+ai-memory-mcp = { path = "crates/ai-memory-mcp", version = "3.6.6" }
+ai-memory-hooks = { path = "crates/ai-memory-hooks", version = "3.6.6" }
+ai-memory-llm = { path = "crates/ai-memory-llm", version = "3.6.6" }
+ai-memory-consolidate = { path = "crates/ai-memory-consolidate", version = "3.6.6" }
+ai-memory-web = { path = "crates/ai-memory-web", version = "3.6.6" }
+ai-memory-workstream = { path = "crates/ai-memory-workstream", version = "3.6.6" }
+ai-memory-test-support = { path = "crates/ai-memory-test-support", version = "3.6.6" }
 
 # (Workspace shared deps follow below)
 
@@ -134,7 +134,6 @@ parking_lot = "0.12"
 
 # Filesystem watcher + process inspection.
 notify = "8"
-notify-debouncer-full = "0.6"
 sysinfo = "0.32"
 fs2 = "0.4"
 libc = "0.2"
@@ -148,6 +147,9 @@ winapi-util = "0.1"
 # `aws_lc_rs`, which is exactly the C/JNI toolchain the bridge avoids by using
 # rmcp's `reqwest-tls-no-provider`. `ring` is already in the lockfile via reqwest 0.12.
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+# Signs the RS256 assertion a Google service-account key trades for a Vertex AI
+# token; already in the tree through rustls.
+ring = "0.17"
 # rmcp 3.x speaks the MCP 2026-07-28 revision (stateless `server/discover`,
 # per-request `_meta` negotiation) while keeping the legacy `initialize`
 # handshake, so both-era clients connect without a shim (#1924).
@@ -168,7 +170,7 @@ flate2 = "1"
 # Already in the lockfile via candle-core. Keep default-features off so we
 # do not pull bzip2/`libbz2-rs-sys` (license not in deny allowlist); Deflate
 # covers PowerShell Compress-Archive release zips and Stored test fixtures.
-zip = { version = "8.6", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 # Native transcript reading: Codex keeps a rollout it has not written for a
 # week as `.jsonl.zst`, so the workstream adapter needs a zstd decoder to find
@@ -198,24 +200,16 @@ git2 = { version = "0.21", default-features = false, features = ["vendored-libgi
 # path keeps a populated store.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
 # Local (in-process, pure-Rust) embeddings — 2.0 item 5.
-candle-core = "0.11"
-candle-nn = "0.11"
-candle-transformers = "0.11"
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+candle-core = "0.11.1"
+candle-nn = "0.11.1"
+candle-transformers = "0.11.1"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 futures-util = "0.3"
 async-trait = "0.1"
 
 # Testing.
 tempfile = "3"
 rstest = "0.26"
-
-# Candle 0.11 requires `zip ^8.6`, but crates.io yanked every compatible 8.x
-# release after publishing zip 9. Pin upstream's official 8.x security
-# backport for GHSA-m665-v7pm-7grj so fresh source resolution stays possible
-# without retaining the vulnerable v8.6.0 release. Remove this patch when
-# Candle publishes a release compatible with zip 9.
-[patch.crates-io]
-zip = { git = "https://github.com/zip-rs/zip2", rev = "507c5c76ddd4cde767e64832fc6f848c51a99e44" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

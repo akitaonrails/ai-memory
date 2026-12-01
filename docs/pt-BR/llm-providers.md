@@ -58,7 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -312,6 +312,51 @@ não redireciona os embeddings; defina `AI_MEMORY_EMBEDDING_BASE_URL` também.
 > apenas quando todo endpoint `openai-compat` que você configurar puder ver os nomes do seu
 > espaço de trabalho, projeto e usuário.
 
+### Gateways com token rotativo
+
+O `LLM_API_KEY` é lido uma única vez na inicialização, então um gateway cujo
+bearer token é reescrito num arquivo (por uma CLI de login ou um agente de
+segredos) exige reiniciar o servidor a cada rotação. Aponte `llm_api_key_file`
+(`AI_MEMORY_LLM_API_KEY_FILE`) para o arquivo:
+
+```toml
+llm_provider = "openai-compat"
+llm_base_url = "https://gateway.example.com/v1"
+llm_model = "your-model"
+llm_api_key_file = "/path/to/api-key"
+```
+
+A chave fica em cache após a primeira leitura. Num `401` o arquivo é lido de
+novo, e a requisição é repetida uma vez só se a chave mudou; um arquivo que
+ainda tem a chave recusada devolve o `401` sem segunda requisição.
+
+### Contingência quando o crédito ou a cota se esgota
+
+Uma cadeia `[[llm_fallbacks]]` ordenada passa para o próximo provedor diante de
+uma falha transitória e também quando um provedor informa que a conta está sem
+crédito, cota ou faturamento: o `400` "credit balance is too low" da Anthropic,
+o `429 insufficient_quota` da OpenAI, um `402` do OpenRouter, um
+`RESOURCE_EXHAUSTED` diário do Gemini, um `usage_limit_reached` do Codex ou um
+`quota_exceeded` do Copilot. Um `401` de chave inválida comum não aciona a
+contingência. O provedor esgotado fica de fora por `llm_quota_cooldown_secs`
+(padrão 900). A próxima chamada depois disso o tenta de novo, então ele volta a
+assumir assim que for recarregado.
+
+```toml
+llm_provider = "anthropic"
+llm_model = "claude-sonnet-4-6"
+
+[[llm_fallbacks]]
+provider = "openai"
+model = "gpt-5.4-mini"
+api_key_env = "OPENAI_API_KEY"
+```
+
+`ai-memory status` então mostra `primary anthropic/claude-sonnet-4-6 exhausted
+(credit/quota); using fallback openai/gpt-5.4-mini`. A regra completa, com os
+sinais por provedor, está em
+[`llm-provider-fallback.md`](llm-provider-fallback.md#exaustão-de-crédito-e-cota).
+
 ### Sondando o próprio provedor do servidor
 
 `ai-memory llm-test` compila um provedor a partir da shell em que é executado. Esse é o
@@ -508,6 +553,8 @@ quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para r
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas ao provedor são limitadas
 a quatro; consultas saturadas mantêm sua classificação local sem aguardar.
 
+`reranker = "local"` (apelido `"hs-rerank-1"` ou `AI_MEMORY_RERANKER=local`) executa no processo em CPU, via Candle seguro, o cross-encoder multilíngue `hindsight-ai/hs-rerank-1` (MIT, 114M parâmetros, ModernBERT em oito idiomas, fixado por SHA-256 em `<data_dir>/models/hs-rerank-1/`, cerca de 250 MB baixados uma única vez), produzindo pontuações sigmoide calibradas em `[0, 1]` compatíveis com `min_relevance` sem chave de API nem saída de dados. Para OpenAI Decisions direto sem provedor generativo, use `reranker = "decisions-choice"` com `OPENAI_API_KEY` e `llm_model` explícito (deixando `min_relevance` indefinido).
+
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)
@@ -528,9 +575,10 @@ fecha um segmento, e uma janela que abrange reinicializações soma seus segment
 grosseira de quatro caracteres por token para que chamadas estruturadas e normais permaneçam
 comparáveis. `reported_input_tokens` e `reported_output_tokens` contam apenas
 respostas para as quais o provedor forneceu o consumo (usage); `usage_reported_calls` exibe
-essa cobertura. Adaptadores de provedores de saída estruturada atualmente retornam JSON
-decodificado sem dados de consumo, portanto seus contadores informados podem permanecer zerados mesmo quando a
-estimativa não for zero.
+essa cobertura. Para saídas estruturadas, os contadores usam o consumo informado
+na resposta que forneceu o JSON decodificado. Um zero explícito conta como consumo
+informado. Provedores que retornam apenas texto, como o Cursor Agent, contribuem
+somente para as estimativas.
 
 A telemetria não armazena prompt, conclusão, escopo, projeto ou rótulo fornecido pelo
 chamador. Uma cadeia de fallback é medida como uma invocação de interface de provedor, não
@@ -624,7 +672,7 @@ embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2
 checksums fixos; consulte [`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra,
+para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,
 e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

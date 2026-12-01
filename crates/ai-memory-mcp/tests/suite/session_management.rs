@@ -146,6 +146,7 @@ async fn session(h: &Harness, owner: Option<&str>) -> SessionId {
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: owner.map(|name| format!("user:{name}")),
+            origin: None,
         })
         .await
         .unwrap();
@@ -326,6 +327,7 @@ async fn management_refuses_foreign_ids_shared_deletion_and_missing_csrf_with_ad
                 author_id: Some(h.alice.user),
                 actor: ActorContext::default(),
                 evidence: vec![],
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -530,6 +532,7 @@ async fn management_purge_admission_rejection_preserves_rows_and_files() {
             author_id: Some(h.alice.user),
             actor: ActorContext::default(),
             evidence: vec![],
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -655,6 +658,7 @@ async fn management_pagination_reports_its_limit_and_keeps_pages_disjoint() {
                     importance: 5,
                     occurred_at: None,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::default(),
             ))

@@ -74,6 +74,9 @@ reach another project's inbox (send a report, notify, leave a message for
 that project's agent). A wiki page written into the target project is NOT a
 message and is never surfaced as one.
 
+The installed retrieval skill documents the literal `path_prefix` filter for
+recent-page listings. The filter applies before the result limit.
+
 For ranking diagnosis, opt-in query explanations add bounded score provenance
 to project/scopes hits. Cross-project search uses a distinct FTS-only ranker
 and reports that active stream without per-hit RRF details. The installed
@@ -189,7 +192,7 @@ Core design:
   raw-observation fallback.
 - **LLM is opt-in.** Zero-LLM mode still captures, searches (FTS5), and
   writes rule-based summaries. Providers (Anthropic, Anthropic OAuth,
-  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, OpenCode,
+  OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, OpenCode,
   OpenAI-compatible endpoints, Cursor Agent CLI) enable consolidation, lint,
   and the auto-improvement loop.
 - **Per-project isolation by construction**: every row and page is keyed
@@ -208,13 +211,13 @@ or prompt routing for learning review.
   workspace resolver 3. The authoritative workspace version is
   `workspace.package.version` in `Cargo.toml`.
 - **Async runtime:** `tokio` (full features).
-- **MCP/HTTP:** `rmcp` 3.8 (server SDK; MCP 2026-07-28 plus the legacy
+- **MCP/HTTP:** `rmcp` 3.9 (server SDK; MCP 2026-07-28 plus the legacy
   initialize handshake) + `axum` 0.8 for MCP HTTP, hooks,
   admin, `/api/v1`, and the built-in `/web` UI; `tower` / `tower-http`.
 - **Store:** `rusqlite` (bundled SQLite, backup API), `refinery`
   migrations, FTS5, `parking_lot`.
 - **Wiki:** atomic markdown writes (tmp + rename + fsync),
-  `notify-debouncer-full` watcher, `git2` with vendored libgit2
+  event-driven `notify` watcher, `git2` with vendored libgit2
   checkpoints.
 - **LLM:** typed providers in `ai-memory-llm` behind `LlmProvider` /
   `Embedder` traits; `reqwest` (rustls) for provider HTTP.
@@ -498,6 +501,14 @@ prior-art bug (see `docs/ARCHITECTURE.md` and `docs/issues-*.md`):
    at ≤200 ms; the server returns 202 immediately or 429 when saturated
    (and 409 for a session it already knows is bound to another agent,
    decided in memory without a database round trip, #2023).
+   The Windows PowerShell bundle is a documented exception to the 200 ms
+   figure: cold start can exceed it before the request is opened at all
+   (`docs/design-windows-ci.md`), so `hooks/lib/ai-memory-hook.ps1` keeps
+   3 s for the capture POST and the spool drain and 2 s for the briefing
+   and handoff fetches, spooling whatever it cannot deliver. Lowering them
+   under the cold-start cost would drop every capture instead of delivering
+   it, so the deadlines stand and row 11c of
+   `docs/security-boundaries.md` records them.
    No unbounded `tokio::spawn` fan-out or queues on hook paths.
 6. **Privacy strip is a typed boundary.** `Sanitized<NewObservation>` has
    no constructor other than `sanitize()`; the hook router's sanitizer is
@@ -842,15 +853,14 @@ Additional boundary rules:
 - **Branch model.** `main` is the patch line: it takes fixes and docs only
   (`[Unreleased]` holds only `### Fixed`), and patch tags are cut from it.
   Additive work targets the standing `release/X.Y` branch for the next
-  minor or major (currently `release/3.5`; 3.4.0 shipped from `main`). Keep `main` an
+  minor or major (currently `release/3.7`). Keep `main` an
   ancestor of it by forward-merging
   `main` into it after every fix lands, never the reverse; when a patch
   release ships, rebuild the branch's `[Unreleased]` as only its own entries
   so released sections stay identical to `main`'s. A fix lands on `main`
   first. To ship the minor, merge `release/X.Y` into `main`, run the release
   gates on that SHA and tag from `main`; the old `release/X.Y` then goes
-  dormant. A PR's base branch follows its semver bucket: fixes → `main`,
-  features → `release/X.Y`.
+  dormant. Fixes to code that exists only on `release/X.Y` target that branch.
 - Keep `CLAUDE.md` as a pointer to this file.
 - **A new config key is documented in the same change, in two places.** Any key ai-memory accepts from `config.toml` (a `Config` field or a settings struct, whichever crate owns it) lands with (1) a commented entry in `crates/ai-memory-cli/templates/config.default.toml`, following the template's grammar (top-level keys above the first table, indented examples for credential or Option-typed keys, `[auth]` last; the two `the_shipped_default_config*` tests must pass), and (2) a row in `docs/config-properties.md`: key, default, env equivalent, one-line purpose. Env-only settings stay out of both; the `[auth]` keys `ai-memory init` appends itself stay out of the template and appear in `docs/config-properties.md` marked as init-managed. A config change that skips either file is incomplete.
 

@@ -208,7 +208,7 @@ instruções instaladas, como os harnesses na última linha abaixo.
 | Codex | Automático (hook nativo): `SessionStart` com origem `compact`, como contexto de desenvolvedor antes da próxima solicitação ao modelo |
 | Factory Droid | Automático (hook nativo): `SessionStart` com origem `compact`, anexado ao novo contexto de sessão |
 | OpenCode V1 | Automático: o hook `experimental.session.compacting` adiciona uma linha a `output.context` solicitando ao resumo que mantenha o id da sessão e aponte para o ai-memory, e `session.compacted` arma a âncora para a transformação de sistema até a próxima compactação |
-| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma parte `system`, e `session.compaction.ended` arma a âncora para o hook `context` até a próxima compactação |
+| OpenCode V2 | Automático: o hook `compaction` adiciona a mesma linha como uma parte `system`, e o hook `context` arma a âncora pela mensagem `<conversation-checkpoint>` que abre o histórico, de modo que ela vai em toda chamada ao modelo desde a primeira até a próxima compactação |
 | Gemini CLI, Cursor, GitHub Copilot CLI, Kimi Code, Grok Build, Kiro CLI, Cline, Muse Code e os demais | Apenas instruções: esses harnesses não possuem hook que possa adicionar contexto após uma compactação (o Muse relata uma origem `compact`, mas seu contrato de saída não foi publicado, de modo que seu início por compactação apenas ignora a reivindicação de handoff), portanto o agente segue as instruções instaladas e lê os prompts de sua própria sessão |
 
 Quando nenhuma âncora chega, o agente chama `memory_read_session_observations`
@@ -279,6 +279,7 @@ pacote de roteamento gerenciado uma vez: um trecho compacto sempre carregado dir
 |---|---|---|
 | "Já discutimos X?" / "busque na memória por Y" | `memory_query` | RRF de FTS5 + entidade/grafo/vetor sobre páginas wiki compiladas, além de um stream de observações (ativo por padrão) que eleva a página de uma sessão quando apenas seus turnos capturados coincidem, seguido por classificação delimitada por autoridade de fonte e fallback para observações brutas em caso de falha de página. |
 | Antes de propor uma arquitetura | `memory_query` | Verifica decisões anteriores e gotchas antes de sugerir designs. |
+| "Liste as cinco decisões mais recentes" | `memory_recent` com `path_prefix: "decisions/"` e `limit: 5` | Filtra pelo prefixo literal e retorna as cinco páginas mais recentes que correspondem ao filtro. |
 | "Atualize-me" / "estive fora" | `memory_explore` | Digest em prosa cuja verbosidade escala com o tempo desde a última atividade. |
 | "Onde paramos?" | Bloco de handoff existente, ou `memory_handoff_list` depois `memory_handoff_accept` com esse `handoff_id` se nenhum bloco existir | Inspeciona handoffs pendentes sem reivindicar, depois reivindica o id escolhido uma vez. |
 | "Salve o contexto para a próxima sessão" | `memory_handoff_begin` | Grava um handoff conciso de término de sessão com perguntas abertas e próximas etapas. Não use para solicitações de status ou briefing. |
@@ -388,6 +389,27 @@ cada resultado. `--global` não pode ser combinado com `--workspace` ou `--proje
 O comando chama `GET /admin/recent`, portanto, em um servidor multiusuário, apenas o operador
 root pode executá-lo. `[recall] default_global` não altera este comando;
 ele permanece com escopo de projeto a menos que você passe `--global`.
+
+## Chamar qualquer ferramenta MCP a partir do terminal
+
+`ai-memory call` é um caminho via shell para todas as ferramentas MCP, para um
+agente que não pode ou não deve carregar MCP. Ele cobre as ferramentas que os
+comandos dedicados acima não cobrem, como as híbridas `memory_query`,
+`memory_briefing`, `memory_patch_page` e `memory_handoff_begin`.
+
+```bash
+ai-memory call                                        # list the tools and their input schemas
+ai-memory call memory_query '{"query":"wal mode"}'
+ai-memory call memory_query '{"query":"wal mode","global":true}'
+```
+
+A chamada vai para o endpoint `/mcp` do servidor, resolvido e autenticado como
+os demais comandos de cliente. Uma chamada que não nomeia nenhum de `workspace`,
+`project`, `project_id` ou `global` recebe o projeto do diretório atual quando a
+ferramenta aceita um, pela mesma regra do `mcp-bridge --no-session-id`. O
+resultado em texto da ferramenta vai para o stdout. O código de saída é 1 quando
+a ferramenta relata um erro (seu texto vai para o stderr) ou o servidor responde
+com um erro JSON-RPC, e 2 quando os argumentos não são um único objeto JSON.
 
 ## Memória histórica e inteligência de código em tempo real
 
@@ -537,7 +559,10 @@ anexação em `end_of_page` a segue e novas seções vêm por último. Assim,
 lote adicione; o texto que deve vir depois de um novo título vai no `content` desse
 `add_section`. Um novo título recebe uma linha em branco antes e depois. Substituir uma
 seção também substitui as seções aninhadas nela, portanto, outra edição em uma
-delas é um destino sobreposto. Títulos duplicados, tokens de página ou seção
+delas é um destino sobreposto. `replace_section` recusa o título de nível 1
+com `title_section`, porque a seção do título é a página inteira; use
+`memory_write_page` para alterar o texto sob o título. Títulos duplicados,
+tokens de página ou seção
 desatualizados, destinos sobrepostos, falha na admissão ou um gravador simultâneo rejeitam
 o lote inteiro. O frontmatter existente é preservado; o corpo final ainda passa
 pelo sanitizador normal, admissão, atribuição, versionamento, índice e
@@ -639,7 +664,7 @@ ai-memory install-skills --target-dir .custom/skills --force
 ```
 
 Para o Devin, habilidades locais do projeto são instaladas em `.devin/skills`. Instalações
-globais do Devin usam `%APPDATA%\devin\skills` no Windows e `~/.devin/skills`
+globais do Devin usam `%APPDATA%\devin\skills` no Windows e `~/.config/devin/skills`
 em sistemas não Windows. Para a Grok Build CLI, habilidades locais do projeto ficam sob
 `.grok/skills` e globais sob `$GROK_HOME/skills` (padrão
 `~/.grok/skills`). Uma instalação global de habilidades do Grok também grava a regra de handoff do

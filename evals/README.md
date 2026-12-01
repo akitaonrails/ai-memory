@@ -573,13 +573,41 @@ table (markdown + JSON). A/B mode turns on with `--candidate` or any
 
 Baseline knobs: `--embeddings none|local` (also = vectors off/on),
 `--reranker` (sets `AI_MEMORY_RERANKER=llm`; needs a provider via
-`--server-env`), `--server-env KEY=VALUE` (any server env, repeatable),
+`--server-env`), `--local-reranker` (sets `AI_MEMORY_RERANKER=local`, seeding
+the pinned `hindsight-ai/hs-rerank-1` cross-encoder from `evals/models/`),
+`--server-env KEY=VALUE` (any server env, repeatable),
 `--query-arg KEY=JSON` (extra `memory_query` args, repeatable — so future
 knobs like `pin_first` / `include_superseded` can be A/B'd;
 `query`/`workspace`/`project`/`limit` are reserved). Each has a
 `--candidate-*` twin (`--candidate-embeddings`, `--candidate-reranker`,
-`--candidate-server-env`, `--candidate-query-arg`); a candidate knob left
-unset mirrors the baseline.
+`--candidate-local-reranker`, `--candidate-server-env`,
+`--candidate-query-arg`). Without
+`--candidate-embeddings`, the candidate inherits the baseline embedding mode.
+Set the reranker, server environment, and query arguments independently for
+each side. The report's config line names every `--server-env` variable and
+prints `<redacted>` for the value of any variable
+with a `KEY`, `APIKEY`, `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`,
+`CREDENTIALS` or `HEADERS` word
+(`OPENAI_API_KEY`, `AI_MEMORY_LLM_HEADERS`), so a provider key passed for
+`--reranker` never reaches a published report. The values it keeps, and
+every `--query-arg` value, also pass through the built-in sanitizer patterns
+that hook capture applies, so a password inside a URL shows as
+`[REDACTED:<kind>]`.
+
+The spawned servers do not inherit `AI_MEMORY_*` settings from the evaluator's
+environment. Pass intended server settings through `--server-env` or
+`--candidate-server-env` so the report records them. System settings such as
+`PATH`, home directories and certificate configuration remain inherited.
+
+To investigate local-embedding run variance, pass `--query-arg explain=true`
+for the baseline and `--candidate-query-arg explain=true` for the candidate
+in an A/B run. When the server returns `streams_active`, each question's JSON
+record contains `vector_stream_active` and the Markdown report counts active,
+inactive, and unreported queries. The vector stream can be active with zero
+hits. Capacity limits, provider errors, and FTS-only query modes can all leave
+it inactive. Missing diagnostics from an older server are unreported. Keep the
+explain setting the same when comparing latency because the explanation adds
+work to the query.
 
 ```bash
 # Determinism check — baseline == candidate ⇒ accuracy/context delta = 0:
@@ -607,12 +635,24 @@ averages say how much moved, not which questions moved or how.
 `retrieval-compare` reads the `report.json` of two single-config runs (the
 run directory or the file), pairs questions by id, and prints:
 
-- hit@k and recall@k over the questions both runs scored, with the
+- hit@k and recall@k over the questions both runs scored, plus strict
+  recall-all@k (`base recall-all`, `cand recall-all`, `Δ recall-all`,
+  `all +/−`) when both saved reports include `recall_all_at`, with the
   questions gained and lost at each k;
 - every question whose first hit moved: the cutoffs it crossed, its recall
   at the largest k and its latency on each side, widest moves and losses
   first;
+- multi-session completion flips (`recall-all@5`, or at the largest k when 5 is
+  not measured) for paired questions whose `recall_all_at` flipped between
+  `0.0` and `1.0` even when their first hit did not move;
 - per question type, how many moved earlier and how many later.
+
+Runs that share questions must use the same `--ks` cutoffs. Paired questions
+used for optional `--fts` marking must use these cutoffs too. Every question in a
+report must carry the same complete hit/recall cutoff grid; incompatible or
+incomplete grids are refused before a comparison table is printed. Configs
+and question sets may differ, and older reports without later optional fields
+still load. Empty runs and runs with no shared questions remain supported.
 
 ```bash
 cargo run --release -p ai-memory-eval -- retrieval-compare \
@@ -624,11 +664,14 @@ cargo run --release -p ai-memory-eval -- retrieval-compare \
 Moves of one cutoff in both directions, spread across types, are what
 questions near a cutoff trading places look like. Moves that skip cutoffs,
 all go one way, or cluster in one type point at a ranking change (#1854).
-`--fts` takes the candidate build's FTS run and marks moved questions whose
-candidate row equals the FTS row in every hit, recall, retrieved-session
-and context-token value. With a latency at or above the 250 ms query
-embedding wait, that is a local query that ran without its vector. An A/B
-`report.json` is refused; compare the single-config runs instead.
+`--fts` takes the candidate build's FTS run. The comparison marks a moved
+question `yes` if its row matches the FTS row's hit, recall,
+retrieved-session, and context-token values, or `no` if those values differ.
+A question missing from the FTS run is marked `unavailable`. A match near
+the 250 ms query embedding wait can suggest fallback. To confirm whether
+the vector stream ran, check `vector_stream_active` in retrieval reports
+generated with `--query-arg explain=true`. Compare single-config reports
+when starting from an A/B run.
 
 Strict `recall-all@k` scores each question as 1 only when every evidence
 session appears in the top k distinct retrieved sessions, otherwise 0.

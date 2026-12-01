@@ -206,21 +206,22 @@ max_chars = 4000
 # every subagent pays for the brief in tokens, so opt in per repo.
 inject_on_subagent_start = "true"
 
-# Optional. Stop delivering this project's handoff at session start. Only an
-# explicit false / "no" / "off" / "0" turns it off; the default is to deliver.
-# Handoffs are still created when a session ends, and stay open (an agent can
-# still take one with `memory_handoff_accept`), so only the automatic delivery
-# stops. The brief, the profile digest and everything else on start are
-# unchanged.
+# Optional. Override this project's handoff delivery at session start. Only an
+# explicit false / "no" / "off" / "0" turns it off; `true` turns it back on even
+# when the server's `[handoff] deliver_on_session_start` is false. Handoffs are
+# still created when a session ends, and stay open (an agent can still take one
+# with `memory_handoff_accept`), so only the automatic delivery stops. The
+# brief, the profile digest and everything else on start are unchanged.
 [handoff]
 deliver_on_session_start = false
 
-# Optional. Stop delivering the unfinished-session recovery snapshot at
+# Optional. Override delivery of the unfinished-session recovery snapshot at
 # session start. Only an explicit false / "no" / "off" / "0" turns it off;
-# the default is to deliver. This also suppresses the snapshot's backfill
-# marker. The source session remains open and its lifecycle is unchanged.
-# Independent of [handoff]: handoffs, managed context, the brief, the profile
-# digest and the inbox notice are unchanged.
+# `true` turns it back on even when the server's `[recovery]
+# deliver_on_session_start` is false. This also suppresses the snapshot's
+# backfill marker. The source session remains open and its lifecycle is
+# unchanged. Independent of [handoff]: handoffs, managed context, the brief,
+# the profile digest and the inbox notice are unchanged.
 [recovery]
 deliver_on_session_start = false
 
@@ -335,21 +336,33 @@ desconhecidos são ignorados e se comportam como a estratégia padrão `basename
 falso (`false` / `0` / `no` / `off`, entre aspas ou puro). Um marcador que define apenas
 chaves de `[profile]` é um limite de configurações, como um com chaves de `[briefing]`.
 
-`[handoff] deliver_on_session_start` fica ativado a menos que o valor seja explicitamente falso
-(`false` / `0` / `no` / `off`, entre aspas ou puro). Clientes enviam `handoff=0` na
-busca de início de sessão apenas quando o marcador o desativa, de modo que o servidor não lê
-nada, não reivindica nada e não adiciona aviso de handoff ou continuidade para aquele
-projeto. Um marcador que define apenas `[handoff]` é um limite de configurações, como um
+`[handoff] deliver_on_session_start` sobrescreve o padrão do servidor
+`[handoff] deliver_on_session_start` em qualquer direção e fica ativado quando nenhum
+dos dois é definido. Clientes enviam o valor declarado na busca de início de sessão
+(`handoff=0` quando falso, `handoff=1` caso contrário, entre aspas ou puro). Um
+valor entre aspas exatamente vazio é ausente e não envia nada; um valor só com
+espaços conta como declarado. `false` faz o servidor não ler nada, não
+reivindicar nada e não adicionar aviso de handoff ou continuidade para aquele
+projeto, enquanto `true` restaura a entrega sob um padrão de servidor `false`.
+Um marcador que define apenas `[handoff]` é um limite de configurações, como um
 com chaves de `[briefing]` ou `[profile]`. Use-o para projetos cujos handoffs
-automáticos sejam em sua maioria ruído, como uma frota de bots orientada por rotinas e webhooks.
+automáticos sejam em sua maioria ruído, como uma frota de bots orientada por
+rotinas e webhooks. Arquivos de hook antigos enviam apenas `0`, então um projeto que reativa a
+entrega precisa da atualização de hooks descrita em
+[install.md](install.md#arquivos-de-hook-após-uma-atualização).
 
-`[recovery] deliver_on_session_start` também fica ativado a menos que seja explicitamente falso.
-Clientes então enviam `recovery=0`, o que suprime apenas o snapshot de recuperação
-de sessão inacabada e seu marcador de preenchimento retroativo (backfill). A sessão de origem permanece aberta, e
-handoffs, contexto gerenciado, o briefing, o digest de perfil e o aviso da caixa de entrada
-ainda são entregues. Um marcador que define apenas `[recovery]` é um limite de
-configurações. Use isso em projetos com sessões paralelas de longa duração, onde o snapshot
-de recuperação de outra sessão geralmente é ruído para essa disposição.
+`[recovery] deliver_on_session_start` sobrescreve o padrão do servidor
+`[recovery] deliver_on_session_start` da mesma forma. Clientes enviam `recovery=0`
+quando falso e `recovery=1` caso contrário; a regra de valor vazio é a mesma.
+`0` suprime apenas o snapshot de recuperação de sessão inacabada e seu marcador
+de preenchimento retroativo (backfill), e `1` o restaura sob um padrão de
+servidor `false`. A sessão de origem permanece aberta, e handoffs, contexto
+gerenciado, o briefing, o digest de perfil e o aviso da caixa de entrada ainda
+são entregues. Um marcador que define apenas `[recovery]` é um limite de
+configurações. Use isso em projetos com sessões paralelas de longa duração,
+onde o snapshot de recuperação de outra sessão geralmente é ruído para essa
+disposição. A mesma ressalva
+sobre hooks desatualizados de `[handoff]` vale ao reativar esta entrega.
 
 `[recall] default_global` se aplica às chamadas sem escopo `memory_query` e
 `memory_recent` de um agente. Em `memory_query`, um `global: false` explícito mantém
@@ -535,8 +548,14 @@ nomeia o perfil; nenhuma URL, caminho ou token é exibido.
 
 **Integrações compatíveis.** Comandos nativos `ai-memory hook` roteiam perfis,
 incluindo a busca de handoff de início de sessão, os eventos em spool escoados posteriormente
-e o preenchimento retroativo único de inicialização. As integrações geradas em TypeScript
-(`opencode`, `opencode2`, `omp`, `pi`, `openclaw`) ainda não realizam esse roteamento: um
+e o preenchimento retroativo único de inicialização. Os plugins gerados do OpenCode
+(`opencode` e `opencode2`) roteiam um repositório com perfil através desse hook nativo:
+seus eventos e seu handoff de início de sessão são capturados no servidor do perfil, com o
+token do próprio perfil, nunca o padrão de instalação. O plugin passa o nome do perfil que
+leu do marcador como `ai-memory hook --expected-profile`, e o binário nativo reresolve a rota
+a partir do diretório e não captura nada a menos que seja exatamente aquele perfil, de modo
+que uma caminhada divergente ou um binário ausente descartam em vez de recorrer ao padrão. As
+outras integrações geradas (`omp`, `pi`, `openclaw`) ainda não realizam esse roteamento: um
 repositório cujo marcador selecione um perfil não emite nada a partir delas e não busca
 handoff. Os hooks por script (os pacotes `.sh` e `.ps1` usados pela sobreposição
 `AI_MEMORY_HOOK_PLATFORM`, o wrapper de host do Docker e trechos de `setup-agent`)
@@ -559,6 +578,13 @@ marcador compartilhado.
   roteado eles alcançam o padrão da instalação. Aponte o cliente MCP daquele repositório
   para seu próprio servidor com um `.mcp.json` por repositório e evite
   `ai-memory run` lá até que ele suporte perfis.
+- **Handoff roteado do OpenCode.** O hook nativo reivindica um handoff exatamente
+  uma vez, então uma falha após ele reivindicar o handoff do repositório com perfil, mas
+  antes de o plugin do OpenCode injetá-lo, perde aquele handoff (a mesma janela que o
+  caminho nativo de início de sessão já tem). O plugin também deixa um `session.moved`
+  roteado no mesmo perfil sem captura: seu início de sessão pertence ao caminho do handoff,
+  que não é executado em uma mudança no meio da sessão. Uma mudança entre perfis permanece
+  sem suporte, como antes.
 
 Perfis usam apenas tokens estáticos. O `auth.json` do OIDC permanece com o padrão
 da instalação e nunca é apresentado ao servidor de um perfil.
@@ -1328,6 +1354,45 @@ temporários do agente, `/tmp`, pastas de dados) já herda o projeto da sessão
 em vez de criar um projeto fantasma chamado `scratchpad` ou `data`.
 O hook do host resolve repo-root por conta própria, portanto uma sobreposição ausente já comprova
 que o cwd resolveu para nada.
+
+### Reinformar em uma mudança de projeto: `[routing] brief_on_project_change`
+
+`mid_session` decide onde as observações de uma sessão errante são *registradas*,
+mas o resumo da sessão — páginas fixadas, `_rules/`, `_slots/` — é injetado apenas
+uma vez, no início da sessão, para o projeto ao qual o cwd inicial resolveu. Uma
+sessão que começa um nível acima (digamos `~/projects`, que não tem marcador) e
+depois trabalha dentro de `~/projects/acme/site` (que tem seu próprio marcador)
+nunca vê as regras desse projeto.
+
+`[routing] brief_on_project_change = true` (padrão `false`) fecha essa lacuna para
+o Claude Code. Quando o cwd de um prompt resolve **através de um marcador** para um
+projeto diferente do da própria sessão, e esse projeto ainda não recebeu resumo
+nesta sessão, o servidor retorna seu resumo central — as mesmas páginas fixadas,
+`_rules/` e `_slots/` que um início de sessão injeta, dentro do mesmo orçamento —
+como contexto adicional naquele prompt.
+
+```toml
+[routing]
+brief_on_project_change = false   # padrão; true para optar por ativar
+```
+
+É deliberadamente restrito:
+
+- **Somente marcador.** Um cwd simples que resolve por raiz git ou nome de pasta
+  nunca reinforma, a mesma regra que `mid_session` aplica para reescopar. Apenas
+  um `.ai-memory.toml` que nomeia um projeto conta (`project_src=marker`).
+- **Somente um projeto diferente.** Um prompt que permanece no próprio projeto da
+  sessão não pede nada.
+- **Uma vez por projeto por sessão.** O servidor registra quais projetos uma
+  sessão já recebeu resumo (limitado e em memória, com um TTL de 12 horas);
+  perder esse registro só pode repetir um resumo, nunca pular o primeiro.
+- **Somente Claude Code.** Ele acompanha o `UserPromptSubmit` do Claude Code; um
+  payload do Cursor, que executa as mesmas configurações de hook, é excluído.
+
+A opção de ativação, o teste de diferença em relação à sessão e o registro de uma
+vez por projeto vivem todos no servidor. O hook só pergunta quando o roteamento
+por marcador de um prompt mudou desde o último sobre o qual perguntou, de modo que
+uma sessão que fica parada não envia requisição extra.
 
 ## Quem lê o marcador
 

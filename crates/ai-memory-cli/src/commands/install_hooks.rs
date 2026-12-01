@@ -28,7 +28,7 @@ use crate::commands::apply_shared::{
 };
 use crate::commands::install_mcp;
 use crate::commands::openclaw_plugin;
-use crate::commands::path_util::{home_dir, strip_windows_verbatim_prefix};
+use crate::commands::path_util::{devin_user_config_dir, home_dir, strip_windows_verbatim_prefix};
 use crate::commands::render_shared::{
     ANTIGRAVITY_LIFECYCLE_EVENTS, ANTIGRAVITY_TOOL_EVENTS, CODEX_PROFILE, COMMAND_CODE_PROFILE,
     COPILOT_CLI_PROFILE, CURSOR_PROFILE, DSH_EVENTS, GEMINI_PROFILE, HermesHookSet,
@@ -38,7 +38,8 @@ use crate::commands::render_shared::{
     build_kiro_cli_v2_hooks_value, build_kiro_cli_v3_hooks_value,
     build_pool_settings_yaml_with_data_dir, build_profile_payload_for_agent,
     hook_embedded_exe_path, hook_script_for_claude_code, hook_script_for_current_platform,
-    kimi_code_hook_commands, local_hook_policy_v1_supported, mask_secret, shell_quote,
+    is_portable_home_arg, kimi_code_hook_commands, local_hook_policy_v1_supported, mask_secret,
+    portable_hook_home, posix_path_arg, powershell_call_operator, powershell_quote, shell_quote,
     ts_auth_headers_fn, ts_capture_policy_v1, ts_string_literal, ts_timeout_signal,
     yaml_single_quote,
 };
@@ -165,6 +166,265 @@ fn ai_memory_claude_hooks(
 /// staged dir alone no longer says which file was written.
 pub(crate) fn document_carries_ai_memory_hooks(document: &serde_json::Value) -> bool {
     ai_memory_claude_hooks(document).is_some()
+}
+
+/// The endpoint a generated integration (OpenCode, OpenCode 2, Omp, Pi,
+/// OpenClaw) baked as `const SERVER = "<url>".replace(...)`, so a refresh with
+/// no configured `server_url` keeps it instead of falling back to the loopback
+/// default (#2374). `None` when the file has no such line.
+pub(crate) fn baked_generated_server_url(content: &str) -> Option<String> {
+    let literal = content
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("const SERVER = "))?
+        .rsplit_once(".replace(")?
+        .0;
+    serde_json::from_str::<String>(literal)
+        .ok()
+        .filter(|url| !url.is_empty())
+}
+
+/// Only a single endpoint shared by every owned native handler can be
+/// re-rendered without changing where a hook sends observations.
+pub(crate) fn installed_claude_hook_url(
+    args: &InstallHooksArgs,
+    data_dir: &Path,
+) -> Option<String> {
+    if !local_hook_policy_v1_supported() {
+        return None;
+    }
+    let existing = existing_agent_config(args)?;
+    let document: serde_json::Value = serde_json::from_str(&existing).ok()?;
+    baked_hook_url(&document, data_dir, "claude-code")
+}
+
+/// [`installed_claude_hook_url`] for any agent whose `--apply` writes native
+/// hook commands into a hooks document: the endpoint they all share, so
+/// `upgrade` can re-render them in place instead of moving them to the
+/// loopback default. `None` when the installed config holds no ai-memory hooks,
+/// they disagree, or one carries something a refresh would lose.
+pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Option<String> {
+    if args.agent == AgentChoice::ClaudeCode {
+        return installed_claude_hook_url(args, &config.data_dir);
+    }
+    if !local_hook_policy_v1_supported() {
+        return None;
+    }
+    let existing = match (args.agent, &args.config_file) {
+        // `run` resolves the CODEX_HOME-relative file into `args.config_file`
+        // before reading it; resolve it the same way here.
+        (AgentChoice::Codex, None) => {
+            fs::read_to_string(codex_hooks_path(&config.runtime_env).ok()?).ok()?
+        }
+        // DSH's hook config is the `hooks.json` its `--apply` generates beside
+        // the staged scripts, which DSH's patch points at.
+        (AgentChoice::Dsh, None) => fs::read_to_string(
+            hook_staging_root(
+                &config.data_dir,
+                ai_memory_wiki::backup::running_in_container(),
+            )
+            .join("hooks")
+            .join("dsh")
+            .join("hooks.json"),
+        )
+        .ok()?,
+        _ => existing_agent_config(args)?,
+    };
+    let agent = args.agent.kind().as_str();
+    if args.agent == AgentChoice::KimiCode {
+        return baked_toml_hook_url(&existing, &config.data_dir, agent);
+    }
+    let document: serde_json::Value = serde_json::from_str(&existing).ok()?;
+    baked_hook_url(&document, &config.data_dir, agent)
+}
+
+/// [`baked_hook_url`] for Kimi Code's `config.toml`, whose hooks are an array
+/// of `[[hooks]]` tables with one `command` string each.
+fn baked_toml_hook_url(existing: &str, data_dir: &Path, agent: &str) -> Option<String> {
+    let document: toml_edit::DocumentMut = existing.parse().ok()?;
+    let data_dir = data_dir.to_string_lossy();
+    let data_dir = strip_windows_verbatim_prefix(&data_dir);
+    let mut urls = document
+        .get("hooks")?
+        .as_array_of_tables()?
+        .iter()
+        .filter(|entry| is_ai_memory_toml_hook_entry(entry))
+        .map(|entry| {
+            let command = entry.get("command")?.as_str()?;
+            native_hook_url(&serde_json::json!({ "command": command }), &data_dir, agent)
+        });
+    let url = urls.next()??;
+    urls.all(|other| other.as_deref() == Some(url.as_str()))
+        .then_some(url)
+}
+
+/// The one endpoint every ai-memory handler in a hooks document (`hooks` keyed
+/// by event, entries nested under `hooks` or flat) sends to for `agent`.
+fn baked_hook_url(document: &serde_json::Value, data_dir: &Path, agent: &str) -> Option<String> {
+    let hooks = ai_memory_claude_hooks(document)?;
+    let data_dir = data_dir.to_string_lossy();
+    let data_dir = strip_windows_verbatim_prefix(&data_dir);
+    let mut handlers = hooks
+        .values()
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+        .flat_map(|entry| {
+            entry
+                .get("hooks")
+                .and_then(serde_json::Value::as_array)
+                .map_or_else(|| std::slice::from_ref(entry), Vec::as_slice)
+        })
+        .filter(|handler| is_ai_memory_hook_entry(handler));
+    let url = native_hook_url(handlers.next()?, &data_dir, agent)?;
+    handlers
+        .all(|handler| native_hook_url(handler, &data_dir, agent).as_deref() == Some(url.as_str()))
+        .then_some(url)
+}
+
+/// The endpoint one installer-rendered native hook handler for `agent` sends
+/// to, when the handler carries nothing a refresh would lose: the same data
+/// dir, no inline credential, no custom prefix or extra flag.
+fn native_hook_url(handler: &serde_json::Value, data_dir: &str, agent: &str) -> Option<String> {
+    let command = handler.get("command")?.as_str()?;
+    let exec = handler.get("args");
+    // A legacy Windows command double-quotes an absolute executable. A POSIX
+    // home-relative command (#2035) also opens with a double quote, but as
+    // `"$HOME/..."`; it must take the POSIX branch, not the Windows one.
+    // A PowerShell runner's Windows command invokes a single-quoted
+    // executable through the call operator (`& 'C:\...'`, #1462).
+    let quote = if exec.is_none()
+        && command.starts_with("& '")
+        && !powershell_call_operator(agent).is_empty()
+    {
+        HookCommandQuote::PowerShell
+    } else if exec.is_none() && command.starts_with('"') && !command.starts_with("\"$HOME") {
+        HookCommandQuote::Windows
+    } else {
+        HookCommandQuote::Posix
+    };
+    let command = match quote {
+        HookCommandQuote::PowerShell => command.strip_prefix("& ")?,
+        _ => command,
+    };
+    let words: Vec<&str> = if let Some(args) = exec {
+        args.as_array()?
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<_>>()?
+    } else {
+        let (prefix, suffix) = command.split_once(" hook ")?;
+        // The installer renders the data dir either absolute (`shell_quote`)
+        // or, when it sits under `$HOME`, as the portable `"$HOME/..."` form
+        // (#2035). Try both so a home-relative install is still recognized.
+        let rendered_dirs: Vec<String> = match quote {
+            HookCommandQuote::Windows => vec![format!("\"{data_dir}\"")],
+            HookCommandQuote::PowerShell => vec![powershell_quote(data_dir)],
+            HookCommandQuote::Posix => {
+                let mut forms = vec![shell_quote(data_dir)];
+                if let Some(home) = portable_hook_home(agent, false) {
+                    let portable = posix_path_arg(Path::new(data_dir), Some(&home));
+                    if !forms.contains(&portable) {
+                        forms.push(portable);
+                    }
+                }
+                forms
+            }
+        };
+        // Retain the connection only when the replacement will use the
+        // same data directory for that endpoint's credentials.
+        let executable = rendered_dirs
+            .iter()
+            .find_map(|rendered_dir| prefix.strip_suffix(&format!(" --data-dir {rendered_dir}")))?;
+        // Re-render only the executable word generated by the installer: a
+        // bare/shell-quoted word, the portable `"$HOME/..."` form (#2035), or
+        // an older Linux upgrade's kernel deleted-executable marker. A complex
+        // shell prefix can carry per-hook policy that a refresh would lose.
+        let posix = quote == HookCommandQuote::Posix;
+        let is_installer_word = |word: &str| {
+            native_hook_word(word, quote).is_some() || (posix && is_portable_home_arg(word))
+        };
+        (is_installer_word(executable)
+            || (posix
+                && executable
+                    .strip_suffix(" (deleted)")
+                    .is_some_and(is_installer_word)))
+        .then_some(())?;
+        std::iter::once("hook")
+            .chain(suffix.split_ascii_whitespace())
+            .collect()
+    };
+    let words = match words.as_slice() {
+        ["--data-dir", path, rest @ ..] if exec.is_some() && *path == data_dir => rest,
+        _ if exec.is_some() => return None,
+        words => words,
+    };
+    let [
+        "hook",
+        "--event",
+        _,
+        "--agent",
+        named,
+        "--server-url",
+        raw,
+        tail @ ..,
+    ] = words
+    else {
+        return None;
+    };
+    if *named != agent {
+        return None;
+    }
+    let tail = match tail {
+        ["--project-strategy", _, rest @ ..] => rest,
+        tail => tail,
+    };
+    // Legacy inline credentials and hand-edited command forms need a manual
+    // re-apply. A refresh cannot safely recover and move those credentials.
+    if !matches!(tail, [] | ["--capture-assistant"]) {
+        return None;
+    }
+    let url = if exec.is_some() {
+        (*raw).to_owned()
+    } else {
+        native_hook_word(raw, quote)?
+    };
+    let parsed = reqwest::Url::parse(&url).ok()?;
+    (matches!(parsed.scheme(), "http" | "https")
+        && parsed.has_host()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control()))
+    .then_some(url)
+}
+
+/// How an installer-rendered native hook command string quotes its words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookCommandQuote {
+    /// POSIX `shell_quote`, plus the portable `"$HOME/..."` path form (#2035).
+    Posix,
+    /// The double-quoted Windows command string.
+    Windows,
+    /// The Windows command string of an agent that runs hooks through
+    /// PowerShell: `& ` and single-quoted words, `''` standing for a quote.
+    PowerShell,
+}
+
+fn native_hook_word(raw: &str, quote: HookCommandQuote) -> Option<String> {
+    if quote == HookCommandQuote::PowerShell {
+        let value = raw
+            .strip_prefix('\'')?
+            .strip_suffix('\'')?
+            .replace("''", "'");
+        return (!value.is_empty() && powershell_quote(&value) == raw).then_some(value);
+    }
+    if quote == HookCommandQuote::Windows {
+        let value = raw.strip_prefix('"')?.strip_suffix('"')?;
+        return (!value.is_empty() && !value.contains('"')).then(|| value.to_owned());
+    }
+    let value = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .map_or_else(|| raw.to_owned(), |s| s.replace("'\\''", "'"));
+    (!value.is_empty() && shell_quote(&value) == raw).then_some(value)
 }
 
 /// [`document_carries_ai_memory_hooks`] over raw file content; unparsable
@@ -393,12 +653,16 @@ fn declares_cursor_agent(entry: &serde_json::Value) -> bool {
         })
 }
 
-/// `~/.gemini/settings.json`.
+/// `~/.gemini/settings.json` (or `$GEMINI_CLI_HOME/.gemini/settings.json`).
 pub(crate) fn gemini_settings_path() -> anyhow::Result<std::path::PathBuf> {
-    Ok(home_dir()
-        .context("could not locate $HOME for ~/.gemini/settings.json")?
-        .join(".gemini")
-        .join("settings.json"))
+    gemini_settings_path_in(std::env::var_os("GEMINI_CLI_HOME"))
+}
+
+/// [`gemini_settings_path`] with the `GEMINI_CLI_HOME` value passed in.
+fn gemini_settings_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(install_mcp::gemini_home_in(env_override)?.join("settings.json"))
 }
 
 /// `~/.gemini/config/hooks.json` — Antigravity CLI lifecycle hooks.
@@ -408,6 +672,16 @@ pub(crate) fn antigravity_hooks_path() -> anyhow::Result<std::path::PathBuf> {
         .join(".gemini")
         .join("config")
         .join("hooks.json"))
+}
+
+/// `~/.gemini/antigravity-cli/settings.json` — Antigravity CLI settings
+/// (including `statusLine` for measured token-usage observation, #2486).
+pub(crate) fn antigravity_settings_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.gemini/antigravity-cli/settings.json")?
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json"))
 }
 
 /// `~/.grok/hooks/ai-memory.json` — Grok Build CLI lifecycle hooks.
@@ -448,6 +722,15 @@ pub(crate) fn codebuddy_settings_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(home_dir()
         .context("could not locate $HOME for ~/.codebuddy/settings.json")?
         .join(".codebuddy")
+        .join("settings.json"))
+}
+
+/// `~/.workbuddy/settings.json` — Tencent WorkBuddy's user settings. The root
+/// `hooks` block is CodeBuddy's Claude Code nested shape.
+pub(crate) fn workbuddy_settings_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.workbuddy/settings.json")?
+        .join(".workbuddy")
         .join("settings.json"))
 }
 
@@ -504,19 +787,20 @@ pub(crate) fn zcode_config_path() -> anyhow::Result<std::path::PathBuf> {
         .join("config.json"))
 }
 
-/// `~/.devin/hooks.v1.json` — Devin CLI lifecycle hooks (default target).
+/// `<devin_user_config_dir>/hooks.v1.json` — Devin CLI flat hooks file (standalone
+/// `hooks.v1.json` is normally project-level `.devin/hooks.v1.json`).
 pub(crate) fn devin_hooks_path() -> anyhow::Result<std::path::PathBuf> {
-    Ok(home_dir()
-        .context("could not locate $HOME for ~/.devin/hooks.v1.json")?
-        .join(".devin")
+    Ok(devin_user_config_dir()
+        .context("could not locate $HOME for ~/.config/devin/hooks.v1.json")?
         .join("hooks.v1.json"))
 }
 
-/// `~/.devin/config.json` — Devin CLI lifecycle hooks (alternative target under `hooks` key).
+/// `<devin_user_config_dir>/config.json` — Devin CLI user-level lifecycle hooks
+/// (default target, merged under the `"hooks"` key; `~/.config/devin/config.json`
+/// on Linux/macOS/WSL and `%APPDATA%\devin\config.json` on Windows).
 pub(crate) fn devin_config_path() -> anyhow::Result<std::path::PathBuf> {
-    Ok(home_dir()
-        .context("could not locate $HOME for ~/.devin/config.json")?
-        .join(".devin")
+    Ok(devin_user_config_dir()
+        .context("could not locate $HOME for ~/.config/devin/config.json")?
         .join("config.json"))
 }
 
@@ -668,9 +952,28 @@ pub(crate) fn run_with_opencode_dialect(
 
 pub(crate) fn run_with_opencode_dialect_and_mcp_path(
     config: &Config,
+    args: InstallHooksArgs,
+    dialect: Option<ai_memory_workstream::OpenCodeDialect>,
+    mcp_config_path: Option<&Path>,
+) -> Result<()> {
+    run_with_hook_connection(config, args, dialect, mcp_config_path, None)
+}
+
+pub(crate) fn run_with_preserved_hook_url(
+    config: &Config,
+    args: InstallHooksArgs,
+    dialect: Option<ai_memory_workstream::OpenCodeDialect>,
+    url: &str,
+) -> Result<()> {
+    run_with_hook_connection(config, args, dialect, None, Some(url))
+}
+
+fn run_with_hook_connection(
+    config: &Config,
     mut args: InstallHooksArgs,
     dialect: Option<ai_memory_workstream::OpenCodeDialect>,
     mcp_config_path: Option<&Path>,
+    preserved_hook_url: Option<&str>,
 ) -> Result<()> {
     let i18n = &config.i18n;
     let child_env = super::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
@@ -686,28 +989,39 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
     };
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
-    let inferred = if needs_inferred_url || needs_inferred_token {
+    let inferred = if preserved_hook_url.is_none() && (needs_inferred_url || needs_inferred_token) {
         infer_installed_mcp_config(i18n, args.agent, mcp_config_path)?
     } else {
         None
     };
-    let server_url = effective_hook_server_url(config, &args, inferred.as_ref());
+    let server_url = preserved_hook_url.map_or_else(
+        || effective_hook_server_url(config, &args, inferred.as_ref()),
+        str::to_owned,
+    );
     // A token read from `[auth].bearer_token_file` may be persisted to the
     // hook credential files below, but never rendered into the agent config
     // or a printed snippet: that file exists to keep it out of them. Only an
     // inline token (flag, `AI_MEMORY_AUTH_TOKEN`, `[auth].bearer_token`, or one
     // inferred from an existing entry) may fall back to the inline form.
-    let token_file = config.auth.token_file_path();
-    let renderable_token = args
-        .auth_token
-        .clone()
-        .or_else(|| config.auth.renderable_bearer_token().map(str::to_owned))
-        .or_else(|| {
-            inferred
-                .as_ref()
-                .filter(|_| token_file.is_none())
-                .and_then(|mcp| mcp.auth_token.clone())
-        });
+    // The installed URL has no matching authority in the current config.
+    // Retain its on-disk hook credentials and OIDC wiring without importing
+    // another server's bearer from configuration or an MCP entry.
+    let (token_file, renderable_token) = if preserved_hook_url.is_some() {
+        (None, None)
+    } else {
+        let token_file = config.auth.token_file_path();
+        let token = args
+            .auth_token
+            .clone()
+            .or_else(|| config.auth.renderable_bearer_token().map(str::to_owned))
+            .or_else(|| {
+                inferred
+                    .as_ref()
+                    .filter(|_| token_file.is_none())
+                    .and_then(|mcp| mcp.auth_token.clone())
+            });
+        (token_file, token)
+    };
     let auth_token_owned = renderable_token
         .clone()
         .or_else(|| token_file.and(config.auth.bearer_token.clone()));
@@ -912,14 +1226,21 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
             AgentChoice::OpenCode2 => {
                 apply_to_opencode2_plugin(&config.i18n, &server_url, auth, &args, &capture_mode)
             }
-            AgentChoice::Pi => apply_to_pi_extension(
-                &config.i18n,
-                &server_url,
-                auth,
-                &args,
-                &capture_mode,
-                config.pi_tool_exposure,
-            ),
+            AgentChoice::Pi => {
+                let tool_overrides = config.load_pi_tool_overrides()?;
+                apply_to_pi_extension(
+                    &config.i18n,
+                    &server_url,
+                    auth,
+                    &args,
+                    &capture_mode,
+                    PiToolOptions {
+                        exposure: config.pi_tool_exposure,
+                        direct_tools: config.pi_direct_tools.as_deref(),
+                        tool_overrides: tool_overrides.as_ref(),
+                    },
+                )
+            }
             AgentChoice::Omp => {
                 apply_to_omp_extension(&config.i18n, &server_url, auth, &args, &capture_mode)
             }
@@ -1017,7 +1338,7 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
             AgentChoice::Zero => apply_to_zero_hooks(&server_url, auth, &config.data_dir, &args),
             AgentChoice::Zcode => apply_to_zcode_hooks(&server_url, auth, &config.data_dir, &args),
             // Nothing to write or stage: the block invokes the native `hook`
-            // subcommand, and `~/.hermes/config.yaml` is a YAML file the
+            // subcommand, and the Hermes `config.yaml` is a YAML file the
             // operator also edits (and Hermes itself gates hooks behind an
             // acceptance prompt). `--apply` prints the same ready-to-paste
             // block a preview does.
@@ -1123,6 +1444,13 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
                 };
                 apply_to_codebuddy_settings(&path, &server_url, auth, &config.data_dir, &args)
             }
+            AgentChoice::WorkBuddy => {
+                let path = match &args.config_file {
+                    Some(path) => path.clone(),
+                    None => workbuddy_settings_path()?,
+                };
+                apply_to_workbuddy_settings(&path, &server_url, auth, &config.data_dir, &args)
+            }
             AgentChoice::IbmBob => {
                 let path = match &args.config_file {
                     Some(path) => path.clone(),
@@ -1185,13 +1513,21 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
             &preview_capture_mode,
             args.capture_assistant,
         ),
-        AgentChoice::Pi => render_pi_extension(
-            &server_url,
-            auth,
-            strategy,
-            &preview_capture_mode,
-            config.pi_tool_exposure,
-        ),
+        AgentChoice::Pi => {
+            let tool_overrides = config.load_pi_tool_overrides()?;
+            render_pi_extension(
+                &server_url,
+                auth,
+                strategy,
+                &preview_capture_mode,
+                args.capture_assistant,
+                PiToolOptions {
+                    exposure: config.pi_tool_exposure,
+                    direct_tools: config.pi_direct_tools.as_deref(),
+                    tool_overrides: tool_overrides.as_ref(),
+                },
+            )
+        }
         AgentChoice::Omp => render_omp_extension(
             &server_url,
             auth,
@@ -1380,6 +1716,7 @@ pub(crate) fn run_with_opencode_dialect_and_mcp_path(
         AgentChoice::Droid => render_droid(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::Muse => render_muse(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::CodeBuddy => render_codebuddy(&server_url, auth, &config.data_dir, strategy),
+        AgentChoice::WorkBuddy => render_workbuddy(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::IbmBob => render_ibm_bob(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::Dsh => {
             let hooks_dir =
@@ -1519,6 +1856,7 @@ fn existing_capture_assistant_opt_in(args: &InstallHooksArgs) -> bool {
 fn baked_capture_assistant(existing: &str) -> Option<bool> {
     if existing
         .contains("// Auto-generated by `ai-memory install-hooks --agent opencode2 --apply`.")
+        || existing.contains("// Auto-generated by `ai-memory install-hooks --agent pi --apply`.")
     {
         return Some(existing.contains("const CAPTURE_ASSISTANT = true;"));
     }
@@ -1593,11 +1931,11 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Grok => grok_hooks_path().ok()?,
             AgentChoice::Zero => zero_hooks_path().ok()?,
             AgentChoice::Zcode => zcode_config_path().ok()?,
-            // Hermes' hook config is `~/.hermes/config.yaml`, which ai-memory
+            // Hermes' hook config is its home's `config.yaml`, which ai-memory
             // never writes, so there is no install-owned file to recover a
             // baked project strategy from.
             AgentChoice::Hermes => return None,
-            AgentChoice::Devin => devin_hooks_path().ok()?,
+            AgentChoice::Devin => devin_config_path().ok()?,
             AgentChoice::KimiCode => kimi_code_config_path().ok()?,
             AgentChoice::KiroCli => return None,
             // Pool's hook config is per-repo (`.poolside/settings.yaml`), not a
@@ -1609,6 +1947,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             // `run` resolves it into `args.config_file` before any caller.
             AgentChoice::Muse => return None,
             AgentChoice::CodeBuddy => codebuddy_settings_path().ok()?,
+            AgentChoice::WorkBuddy => workbuddy_settings_path().ok()?,
             AgentChoice::IbmBob => ibm_bob_settings_path().ok()?,
             // DSH's hook config is the generated `hooks.json` under the
             // data dir; it carries no baked strategy worth re-reading
@@ -1889,7 +2228,7 @@ fn infer_installed_mcp_config(
         return Ok(None);
     };
     match client {
-        McpClient::ClaudeCode => Ok(infer_json_mcp_config(
+        McpClient::ClaudeCode | McpClient::WorkBuddy => Ok(infer_json_mcp_config(
             &content,
             &["mcpServers", "ai-memory"],
             "url",
@@ -2081,7 +2420,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         // server URL or token from.
         AgentChoice::Zcode => None,
         // `install-mcp --client hermes` is print-only: ai-memory never writes
-        // `~/.hermes/config.yaml`, so there is no entry of its own to infer a
+        // Hermes' `config.yaml`, so there is no entry of its own to infer a
         // server URL or token from.
         AgentChoice::Hermes => None,
         AgentChoice::CopilotCli => Some(McpClient::CopilotCli),
@@ -2089,6 +2428,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         AgentChoice::Muse => Some(McpClient::Muse),
         // No first-party CodeBuddy MCP installer in this change.
         AgentChoice::CodeBuddy => None,
+        AgentChoice::WorkBuddy => Some(McpClient::WorkBuddy),
         AgentChoice::IbmBob => Some(McpClient::IbmBob),
         // DSH has no fixed MCP config file to scrape a server URL or token
         // from (install-mcp --client dsh is print-only), so pass explicit
@@ -2128,6 +2468,7 @@ pub(crate) fn hook_config_target_with(
         AgentChoice::Grok => grok_hooks_path_in(env("GROK_HOME")),
         AgentChoice::AntigravityCli => antigravity_hooks_path(),
         AgentChoice::CopilotCli => copilot_cli_hooks_path_in(env("COPILOT_HOME")),
+        AgentChoice::GeminiCli => gemini_settings_path_in(env("GEMINI_CLI_HOME")),
         AgentChoice::Cline => cline_hooks_path_in(env("HOME")),
         other => anyhow::bail!(
             "{} is not auto-wired by `ai-memory run`",
@@ -2461,15 +2802,15 @@ fn overlay_kiro_cli_event_hooks(
 }
 
 /// Whether `--capture-assistant` may take effect for this agent + platform
-/// (#196, #743): Claude Code, Codex and OpenCode 2 on a native hook platform.
-/// OpenCode 2 forwards completed text through the same native Stop sanitizer.
-/// Any other agent or a script-fallback
+/// (#196, #743, #2240): Claude Code, Codex, OpenCode 2 and Pi on a native hook
+/// platform. OpenCode 2 and Pi forward completed text through the same native
+/// Stop sanitizer. Any other agent or a script-fallback
 /// platform cannot honor the opt-in, so the installer bails instead of enabling
 /// it silently.
 fn capture_assistant_allowed(agent: AgentChoice) -> bool {
     matches!(
         agent,
-        AgentChoice::ClaudeCode | AgentChoice::Codex | AgentChoice::OpenCode2
+        AgentChoice::ClaudeCode | AgentChoice::Codex | AgentChoice::OpenCode2 | AgentChoice::Pi
     ) && local_hook_policy_v1_supported()
 }
 
@@ -2703,7 +3044,9 @@ fn apply_to_grok_settings(
     Ok(())
 }
 
-/// Mutate Devin's hook config (either `~/.devin/hooks.v1.json` or `~/.devin/config.json` hooks key).
+/// Mutate Devin's hook config (defaults to `<devin_user_config_dir>/config.json`
+/// under the `"hooks"` key; `--config-file .../.devin/hooks.v1.json` writes the
+/// flat project-level event map).
 /// Devin uses the same nested hook JSON shape as Claude Code/Grok, but with DEVIN_EVENTS
 /// (PostCompaction instead of PreCompact, no subagent events). SessionStart injects
 /// the handoff via hookSpecificOutput.additionalContext.
@@ -2742,7 +3085,7 @@ fn apply_to_devin_settings_with_staged(
 ) -> Result<()> {
     let path = match &args.config_file {
         Some(p) => p.clone(),
-        None => devin_hooks_path()?,
+        None => devin_config_path()?,
     };
     let command_dir = staged_command_dir(staged, "devin");
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
@@ -3353,7 +3696,7 @@ fn path_needs_shell_quoting(path: &Path) -> bool {
 /// inside JSON string literals (never in structural tokens), so escaping the
 /// whole serialized text is safe and also repairs any `//` in a user's own
 /// preserved entries.
-fn escape_slashes_for_cursor_jsonc(json: &str) -> String {
+pub(crate) fn escape_slashes_for_cursor_jsonc(json: &str) -> String {
     json.replace('/', "\\/")
 }
 
@@ -3414,8 +3757,8 @@ fn merge_cursor_hooks(
 ///
 ///   - `BeforeTool` / `AfterTool`  (ai-memory: `pre-tool-use` / `post-tool-use`)
 ///   - `PreCompress`               (ai-memory: `pre-compact`)
+///   - `BeforeAgent` / `AfterAgent` (ai-memory: `user-prompt-submit` / `stop`)
 ///   - `SessionStart` / `SessionEnd` line up with Claude Code's
-///   - No `UserPromptSubmit` / `Stop` equivalents — skipped
 ///
 /// Like Claude Code, Gemini doesn't honour an `env` field at the
 /// inner-hook level, so the env vars get inlined into the command
@@ -3543,17 +3886,139 @@ fn apply_to_antigravity_settings(
             ApplyOutcome::NoOp => "already up to date",
         }
     );
+    if args.config_file.is_none() {
+        let settings_path = antigravity_settings_path()?;
+        let statusline_outcome =
+            merge_antigravity_statusline(data_dir, &settings_path, args.absolute_paths)?;
+        println!(
+            "✓ {} {} ({})",
+            statusline_outcome.verb(),
+            settings_path.display(),
+            match statusline_outcome {
+                ApplyOutcome::Created => "new file",
+                ApplyOutcome::Updated => "backup written next to it",
+                ApplyOutcome::NoOp => "already up to date",
+            }
+        );
+    }
     println!();
     print!("{ANTIGRAVITY_FINALIZATION_GUIDANCE}");
     Ok(())
 }
 
+/// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
+///
+/// Returns `None` if `command` is not an ai-memory statusline wrapper.
+/// Returns `Some(None)` if it is an ai-memory statusline wrapper with no
+/// chained user command. Returns `Some(Some(original))` if it wraps a
+/// pre-existing user `statusLine` command via `--chain-command-b64`.
+pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
+    use base64::Engine as _;
+    let is_ours = command.contains("ai-memory")
+        && command.contains("hook")
+        && (command.contains("--event statusline --agent antigravity-cli")
+            || command.contains("--agent antigravity-cli --event statusline"));
+    if !is_ours {
+        return None;
+    }
+    const FLAG: &str = "--chain-command-b64 ";
+    let Some(pos) = command.find(FLAG) else {
+        return Some(None);
+    };
+    let rest = command[pos + FLAG.len()..].trim_start();
+    let token = if let Some(after_quote) = rest.strip_prefix('\'') {
+        after_quote.split('\'').next().unwrap_or("")
+    } else if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next().unwrap_or("")
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
+    if token.is_empty() {
+        return Some(None);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(decoded)
+}
+
+/// Merge ai-memory's lightweight `statusLine` token-usage observer into
+/// Antigravity CLI's `settings.json` (`~/.gemini/antigravity-cli/settings.json`).
+///
+/// - When no `statusLine` exists, inserts one with `stack_with_default: true`
+///   so Antigravity's built-in status bar stays intact while ai-memory observes
+///   measured token totals silently.
+/// - When a user `statusLine.command` already exists, wraps it with
+///   `--chain-command-b64` while preserving all other `statusLine` settings.
+/// - On reinstall, recognizes the existing ai-memory wrapper and preserves its
+///   original chained command without double-wrapping.
+pub(crate) fn merge_antigravity_statusline(
+    data_dir: &Path,
+    settings_path: &Path,
+    absolute_paths: bool,
+) -> Result<ApplyOutcome> {
+    apply_atomic(settings_path, |existing| {
+        mutate_json(existing, |root| {
+            let had_statusline = root.get("statusLine").is_some();
+            let status_line = root
+                .entry("statusLine")
+                .or_insert_with(|| {
+                    serde_json::json!({
+                        "type": "command",
+                        "enabled": true,
+                        "stack_with_default": true,
+                    })
+                })
+                .as_object_mut()
+                .context("`statusLine` is present in settings.json but not an object")?;
+            let existing_cmd = status_line
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let chain_command: Option<String> = match existing_cmd {
+                None => None,
+                Some(cmd) => match parse_antigravity_statusline_command(cmd) {
+                    Some(existing_chain) => existing_chain,
+                    None => Some(cmd.to_owned()),
+                },
+            };
+            if !had_statusline || !status_line.contains_key("type") {
+                status_line.insert(
+                    "type".to_string(),
+                    serde_json::Value::String("command".into()),
+                );
+            }
+            if !had_statusline {
+                status_line.insert("enabled".to_string(), serde_json::Value::Bool(true));
+                status_line.insert(
+                    "stack_with_default".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            let rendered = super::render_shared::build_antigravity_statusline_command(
+                data_dir,
+                absolute_paths,
+                chain_command.as_deref(),
+            );
+            status_line.insert("command".to_string(), serde_json::Value::String(rendered));
+            Ok(())
+        })
+    })
+}
+
 const ANTIGRAVITY_FINALIZATION_GUIDANCE: &str = "\
 Antigravity has no conversation-end event. Each finished turn refreshes the\n\
 session summary and its handoff, which a new session in this project picks up\n\
-once the conversation has been quiet for 10 minutes. To close a conversation\n\
-now, hand its baton over at once and queue opt-in SessionEnd consolidation,\n\
-run `ai-memory finalize-session --agent antigravity-cli`.\n";
+once the conversation has been quiet for 10 minutes. Sessions launched with\n\
+`ai-memory run antigravity` finalize automatically on exit, and\n\
+`[sessions] idle_end_after_hours` closes idle sessions server-side and queues\n\
+opt-in consolidation. To close a conversation now, hand its baton over at once\n\
+and queue opt-in SessionEnd consolidation, run\n\
+`ai-memory finalize-session --agent antigravity-cli`.\n";
 
 fn merge_antigravity_hooks(
     staged: &Path,
@@ -4454,39 +4919,18 @@ fn build_opencode2_plugin(
     let (imports, state) = prelude
         .split_once("const SERVER =")
         .context("missing OpenCode capture prelude")?;
-    let rebuilt = replace_opencode_anchor(
+    let mut rebuilt = replace_opencode_anchor(
         imports,
         "import type { Plugin } from \"@opencode-ai/plugin\";",
         "import type { Plugin } from \"@opencode/plugin\";",
         "plugin import",
     )?;
-    let mut rebuilt = replace_opencode_anchor(
-        &rebuilt,
-        "import { execFileSync } from \"node:child_process\";",
-        "import { execFileSync, spawn } from \"node:child_process\";",
-        "child_process import",
-    )?;
-    rebuilt.push_str("import { randomBytes } from \"node:crypto\";\n");
+    // The shared prelude already imports `spawn` and bakes `NATIVE_HOOK` /
+    // `NATIVE_PROJECT_STRATEGY` (#2122); V2 only adds its own `ingest_key`
+    // dedup source and the assistant-capture opt-in.
+    rebuilt.push_str("import { createHash, randomBytes } from \"node:crypto\";\n");
     rebuilt.push_str("const AiMemoryOpencode2: Plugin.Plugin = {\n  id: \"ai-memory-opencode2\",\n  setup: async (ctx) => {\n");
-    // Only the assistant-capture opt-in bakes this host's executable path;
-    // without it the generated file stays portable between machines. Bake the
-    // path as invoked, like every other native hook config: a canonicalized
-    // one pins the target behind a versioned symlink or junction.
-    let native_hook = if capture_assistant {
-        let exe = hook_embedded_exe_path();
-        ts_string_literal(&strip_windows_verbatim_prefix(&exe.to_string_lossy()))
-    } else {
-        "undefined".to_string()
-    };
-    rebuilt.push_str(&format!(
-        "const CAPTURE_ASSISTANT = {capture_assistant};\nconst NATIVE_HOOK: string | undefined = {native_hook};\n"
-    ));
-    rebuilt.push_str(&format!(
-        "const NATIVE_PROJECT_STRATEGY: string | undefined = {};\n",
-        project_strategy
-            .map(ts_string_literal)
-            .unwrap_or_else(|| "undefined".to_string())
-    ));
+    rebuilt.push_str(&format!("const CAPTURE_ASSISTANT = {capture_assistant};\n"));
     // A module is shared by location graphs; queues and session ownership are not.
     rebuilt.push_str("const SERVER =");
     // Cache an empty successful response, but retry an unavailable server on a
@@ -4530,6 +4974,17 @@ const OPENCODE2_BINDING: &str = r#"
     type SessionInfo = Awaited<ReturnType<typeof ctx.session.get>>;
     const sessions = new Map<SessionID, Promise<SessionInfo>>();
     const assistantText = new Map<SessionID, string>();
+    type UsageCall = {
+      call_id: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_write_tokens: number;
+      cache_read_tokens: number;
+      model?: string;
+    };
+    const usageCalls = new Map<SessionID, Map<string, UsageCall>>();
+    const MAX_USAGE_CALLS_PER_SESSION = 256;
+    const SAFE_CALL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
     // Failed startup-context fetches per root session. A failure is retried on
     // the next model request, but only a few times: the `context` hook fires on
     // every model call, and a server slower than the fetch timeout keeps
@@ -4537,9 +4992,146 @@ const OPENCODE2_BINDING: &str = r#"
     // lookup into a request (and a server worker) per model call.
     const handoffFailures = new Map<SessionID, number>();
     const HANDOFF_MAX_ATTEMPTS = 3;
+    // SHA-256 digest of the compaction checkpoint each root session's anchor
+    // was armed for.
+    const anchorCheckpoints = new Map<SessionID, string>();
+    const SESSION_MARKER_CAP = 512;
     // Stops listening on unload. Deliveries keep `hookAbort` until the queued
     // events have had their drain budget.
     const unload = new AbortController();
+
+    function nonNegInt(value: unknown): value is number {
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    }
+
+    function recordUsage(sessionID: SessionID, rawCallID: unknown, tokens: any, rawModel: unknown): void {
+      if (typeof rawCallID !== "string" || !SAFE_CALL_ID.test(rawCallID)) return;
+      if (!tokens || typeof tokens !== "object") return;
+      const input = tokens.input === undefined ? 0 : tokens.input;
+      const output = tokens.output === undefined ? 0 : tokens.output;
+      const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : undefined;
+      const cacheRead = cache?.read === undefined ? 0 : cache.read;
+      const cacheWrite = cache?.write === undefined ? 0 : cache.write;
+      if (!nonNegInt(input) || !nonNegInt(output) || !nonNegInt(cacheRead) || !nonNegInt(cacheWrite)) {
+        return;
+      }
+      if (input + output + cacheRead + cacheWrite === 0) return;
+      const model = typeof rawModel === "string" && rawModel.trim().length > 0
+        ? rawModel.trim().slice(0, 64)
+        : undefined;
+      let perSession = usageCalls.get(sessionID);
+      if (!perSession) {
+        perSession = new Map();
+        usageCalls.set(sessionID, perSession);
+      }
+      const existing = perSession.get(rawCallID);
+      if (existing) {
+        existing.input_tokens = Math.max(existing.input_tokens, input);
+        existing.output_tokens = Math.max(existing.output_tokens, output);
+        existing.cache_read_tokens = Math.max(existing.cache_read_tokens, cacheRead);
+        existing.cache_write_tokens = Math.max(existing.cache_write_tokens, cacheWrite);
+        if (model) existing.model = model;
+        return;
+      }
+      if (perSession.size >= MAX_USAGE_CALLS_PER_SESSION) return;
+      const entry: UsageCall = {
+        call_id: rawCallID,
+        input_tokens: input,
+        output_tokens: output,
+        cache_write_tokens: cacheWrite,
+        cache_read_tokens: cacheRead,
+      };
+      if (model) entry.model = model;
+      perSession.set(rawCallID, entry);
+    }
+
+    function takeUsagePayload(id: SessionID): { _ai_memory_usage_calls?: UsageCall[] } {
+      const perSession = usageCalls.get(id);
+      if (!perSession || perSession.size === 0) return {};
+      usageCalls.delete(id);
+      return { _ai_memory_usage_calls: Array.from(perSession.values()) };
+    }
+
+    function sessionMarkersDir(): string {
+      return join(dirname(hookSpoolDir()), "opencode2-sessions");
+    }
+
+    function sessionMarkerPath(id: SessionID): string {
+      const digest = createHash("sha256").update(id).digest("hex");
+      return join(sessionMarkersDir(), `${digest}.json`);
+    }
+
+    function isSessionCaptured(id: SessionID, cwd: string): boolean {
+      const probe = new URL(`${SERVER}/hook`);
+      if (!applyMarkerParams(probe, cwd)) return false;
+      const policy = capturePolicy({ sessionID: id, cwd }, cwd, "session-start");
+      return policy.disposition !== "drop" || Boolean(policy.serverRoutedProfile && NATIVE_HOOK);
+    }
+
+    function pruneSessionMarkers(dir: string): void {
+      try {
+        const files = readdirSync(dir).filter((name) => name.endsWith(".json"));
+        if (files.length <= SESSION_MARKER_CAP) return;
+        const dated = files.map((name) => {
+          const full = join(dir, name);
+          try {
+            return { full, mtimeMs: statSync(full).mtimeMs };
+          } catch (_e) {
+            return { full, mtimeMs: 0 };
+          }
+        });
+        dated.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const excess = dated.length - SESSION_MARKER_CAP;
+        for (let i = 0; i < excess; i++) {
+          try { unlinkSync(dated[i].full); } catch (_e) {}
+        }
+      } catch (_e) {
+        // Best-effort pruning.
+      }
+    }
+
+    function writeSessionMarker(id: SessionID, cwd: string, parentID?: string): void {
+      if (!isSessionCaptured(id, cwd)) return;
+      try {
+        const dir = sessionMarkersDir();
+        makePrivateSpoolDir(dir);
+        const target = sessionMarkerPath(id);
+        const tmp = `${target}.${spoolSeqPrefix}${randomBytes(6).toString("hex")}.tmp`;
+        const marker: { cwd: string; parentID?: string } = { cwd };
+        if (typeof parentID === "string" && parentID) marker.parentID = parentID;
+        writeFileSync(tmp, JSON.stringify(marker), { mode: 0o600 });
+        try {
+          renameSync(tmp, target);
+        } catch (e) {
+          try { unlinkSync(tmp); } catch (_e) {}
+          throw e;
+        }
+        pruneSessionMarkers(dir);
+      } catch (_e) {
+        // Best-effort persistence; never block the agent.
+      }
+    }
+
+    function readSessionMarker(id: SessionID): { cwd: string; parentID?: string } | undefined {
+      try {
+        const parsed = JSON.parse(readMarkerText(sessionMarkerPath(id), "utf8"));
+        if (!parsed || typeof parsed.cwd !== "string" || !parsed.cwd) return undefined;
+        return typeof parsed.parentID === "string" && parsed.parentID
+          ? { cwd: parsed.cwd, parentID: parsed.parentID }
+          : { cwd: parsed.cwd };
+      } catch (_e) {
+        return undefined;
+      }
+    }
+
+    function removeSessionMarker(id: SessionID): boolean {
+      try {
+        unlinkSync(sessionMarkerPath(id));
+        return true;
+      } catch (_e) {
+        return false;
+      }
+    }
 
     async function sessionInfo(id: SessionID): Promise<SessionInfo> {
       let pending = sessions.get(id);
@@ -4563,10 +5155,27 @@ const OPENCODE2_BINDING: &str = r#"
     function forgetSession(id: SessionID): void {
       sessions.delete(id);
       assistantText.delete(id);
+      usageCalls.delete(id);
       handoffFetches.delete(id);
       handoffFailures.delete(id);
       recapFetches.delete(id);
       anchorFetches.delete(id);
+      anchorCheckpoints.delete(id);
+    }
+
+    // After a compaction OpenCode opens the history with the checkpoint, a
+    // user message whose text starts with `<conversation-checkpoint>`.
+    function compactionCheckpoint(messages: unknown): string | undefined {
+      const first = Array.isArray(messages) ? messages[0] : undefined;
+      if (first?.role !== "user") return undefined;
+      const text = typeof first.content === "string"
+        ? first.content
+        : Array.isArray(first.content)
+          ? first.content.find((part: { type?: string }) => part?.type === "text")?.text
+          : undefined;
+      return typeof text === "string" && text.startsWith("<conversation-checkpoint>")
+        ? createHash("sha256").update(text).digest("hex")
+        : undefined;
     }
 
     async function ensureSession(id: SessionID): Promise<SessionInfo | undefined> {
@@ -4577,7 +5186,11 @@ const OPENCODE2_BINDING: &str = r#"
         sessions.delete(id);
         return undefined;
       }
+      const isNew = !startedSessions.has(id);
       startSession(id, session.location.directory, { title: session.title, ...subagentMarker(session) });
+      if (isNew) {
+        writeSessionMarker(id, session.location.directory, session.parentID);
+      }
       return session;
     }
 
@@ -4588,7 +5201,7 @@ const OPENCODE2_BINDING: &str = r#"
       if (!session) return;
       const text = assistantText.get(id);
       assistantText.delete(id);
-      const payload = { ...hookPayload(id, session), turn_checkpoint: !session.parentID };
+      const payload = { ...hookPayload(id, session), turn_checkpoint: !session.parentID, ...takeUsagePayload(id) };
       if (!NATIVE_HOOK || !text) {
         postHook("stop", payload);
         return;
@@ -4640,47 +5253,86 @@ const OPENCODE2_BINDING: &str = r#"
               } else {
                 assistantText.delete(event.data.sessionID);
               }
+            } else if (event.type === "message.updated") {
+              const info = event.data?.info ?? event.data?.message ?? event.data;
+              const id = info?.sessionID ?? event.data?.sessionID;
+              if (id && (info?.role === undefined || info.role === "assistant") && info?.tokens) {
+                if (!(await ensureSession(id))) continue;
+                const model = typeof info.modelID === "string" ? info.modelID
+                  : typeof info.model?.id === "string" ? info.model.id : undefined;
+                recordUsage(id, info.id ?? info.messageID, info.tokens, model);
+              }
+            } else if (event.type === "message.part.updated" || event.type === "session.step.ended") {
+              const part = event.data?.part ?? event.data;
+              const id = part?.sessionID ?? event.data?.sessionID;
+              if (id && (event.type === "session.step.ended" || part?.type === "step-finish") && part?.tokens) {
+                if (!(await ensureSession(id))) continue;
+                const model = typeof part.modelID === "string" ? part.modelID
+                  : typeof part.model?.id === "string" ? part.model.id : undefined;
+                // Native step events identify the assistant response as assistantMessageID.
+                // https://github.com/anomalyco/opencode/blob/v2.0.14/packages/schema/src/session-event.ts
+                const callID = part.assistantMessageID ?? part.messageID ?? part.id;
+                recordUsage(id, callID, part.tokens, model);
+              }
             } else if (event.type === "session.execution.succeeded" ||
                        event.type === "session.execution.failed" ||
                        event.type === "session.execution.interrupted") {
               await postStop(event.data.sessionID);
             } else if (event.type === "session.deleted") {
               const id = event.data.sessionID;
-              const session = await sessions.get(id)?.catch(() => undefined);
-              endSession(id, directory, undefined, subagentMarker(session));
-              forgetSession(id);
+              const eventDir = (event as { location?: { directory?: string } }).location?.directory;
+              if (eventDir && eventDir !== directory) continue;
+              if (startedSessions.has(id)) {
+                removeSessionMarker(id);
+                const session = await sessions.get(id)?.catch(() => undefined);
+                endSession(id, directory, undefined, { ...subagentMarker(session), ...takeUsagePayload(id) });
+                forgetSession(id);
+              } else {
+                const marker = readSessionMarker(id);
+                if (marker && marker.cwd === directory && removeSessionMarker(id)) {
+                  postHook("session-end", {
+                    sessionID: id,
+                    cwd: marker.cwd,
+                    ...(marker.parentID ? { agent_id: marker.parentID } : {}),
+                    ...takeUsagePayload(id),
+                  });
+                  forgetSession(id);
+                }
+              }
             } else if (event.type === "session.moved") {
               const id = event.data.sessionID;
+              const nextCwd = event.data.location.directory;
               const previousCwd = sessionCwds.get(id);
               const previous = await sessions.get(id)?.catch(() => undefined);
+              const persisted = readSessionMarker(id);
               // Only the old owner emits the explicit transition. Replayed
               // moves keep their ingest key, and stale ordinary events cannot
               // silently rebind a live session in the store.
-              if (previousCwd === directory && event.data.location.directory !== previousCwd) {
+              if (previousCwd === directory && nextCwd !== previousCwd) {
                 postHook("session-start", {
                   sessionID: id,
-                  cwd: event.data.location.directory,
+                  cwd: nextCwd,
                   session_moved: true,
                   session_moved_from_cwd: previousCwd,
                   ...subagentMarker(previous),
                 });
+              }
+              if (previousCwd === directory || persisted?.cwd === directory || (persisted && nextCwd === directory)) {
+                const parentID = previous?.parentID ?? persisted?.parentID;
+                if (nextCwd && isSessionCaptured(id, nextCwd)) {
+                  writeSessionMarker(id, nextCwd, parentID);
+                } else {
+                  removeSessionMarker(id);
+                }
               }
               forgetSession(id);
               startedSessions.delete(id);
               sessionCwds.delete(id);
             } else if (event.type === "session.compaction.started") {
               recapFetches.delete(event.data.sessionID);
-              anchorFetches.delete(event.data.sessionID);
               const session = await ensureSession(event.data.sessionID);
               if (!session) continue;
               postPreCompact(event.data.sessionID, session.location.directory);
-            } else if (event.type === "session.compaction.ended") {
-              // The summary has replaced the history; the next model call's
-              // context hook carries the anchor until the next compaction.
-              const id = event.data.sessionID;
-              const session = await ensureSession(id);
-              if (!session || session.parentID) continue;
-              anchorFetches.set(id, fetchRecap(session.location.directory, id, true));
             }
           } catch (error) {
             if (!unload.signal.aborted) console.warn("ai-memory event capture failed", error);
@@ -4728,6 +5380,16 @@ const OPENCODE2_BINDING: &str = r#"
       const recap = await recapFetches.get(id);
       if (recap) {
         event.system.push({ type: "text", text: recap });
+      }
+      // Armed from the checkpoint in this request, not on
+      // `session.compaction.ended`: OpenCode runs the first request after a
+      // compaction without waiting for the event stream, so an anchor armed
+      // there misses step 1 and changes `event.system` on step 2, which
+      // invalidates the provider's prompt cache.
+      const checkpoint = compactionCheckpoint(event.messages);
+      if (checkpoint && anchorCheckpoints.get(id) !== checkpoint) {
+        anchorCheckpoints.set(id, checkpoint);
+        anchorFetches.set(id, fetchRecap(session.location.directory, id, true));
       }
       const anchor = await anchorFetches.get(id);
       if (anchor) {
@@ -4814,7 +5476,7 @@ pub(crate) const TS_FIND_SETTINGS_MARKER: &str = r#"function declaresSettings(te
   }
   if (/^\s*aliases\s*=/m.test(text)) return true;
   if (/^\s*server\s*=/m.test(text)) return true;
-  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt"]) {
+  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance"]) {
     if (tomlFlag(text, key) !== undefined) return true;
   }
   return false;
@@ -4892,6 +5554,9 @@ pub(crate) fn ts_apply_marker_params(
     let body = r#"function applyMarkerParams(url: URL, cwd: string | undefined): boolean {
   const managedRun = process.env.AI_MEMORY_RUN_ID;
   if (managedRun) url.searchParams.set("managed_run", managedRun);
+  if ((process.env.AI_MEMORY_SESSION_ORIGIN ?? "").trim() === "automation") {
+    url.searchParams.set("session_origin", "automation");
+  }
   if (/^(0|false|no|off)$/.test((process.env.AI_MEMORY_AUTO_HANDOFF ?? "").trim().toLowerCase())) {
     url.searchParams.set("auto_handoff", "0");
   }
@@ -4906,8 +5571,10 @@ pub(crate) fn ts_apply_marker_params(
   let briefingBudget: string | undefined;
   let profileContribute: string | undefined;
   let profileConsume: string | undefined;
-  let handoffOff = false;
-  let recoveryOff = false;
+  let defaultResultLimit: string | undefined;
+  let minRelevance: string | undefined;
+  let handoffValue: string | undefined;
+  let recoveryValue: string | undefined;
   let explicitIdentity: string | undefined;
   let identityStyle: string | undefined;
   let aliases: string | undefined;
@@ -4927,8 +5594,8 @@ pub(crate) fn ts_apply_marker_params(
         briefingBudget = tomlFlag(body, "max_chars");
         profileContribute = profileFlag(tomlFlag(body, "contribute"));
         profileConsume = profileFlag(tomlFlag(body, "consume"));
-        handoffOff = profileFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true)) === "0";
-        recoveryOff = profileFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false)) === "0";
+        handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
+        recoveryValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false));
         if (route) {
           routed = true;
           workspace = route.workspace;
@@ -4961,8 +5628,10 @@ pub(crate) fn ts_apply_marker_params(
       briefingBudget = tomlFlag(body, "max_chars");
       profileContribute = profileFlag(tomlFlag(body, "contribute"));
       profileConsume = profileFlag(tomlFlag(body, "consume"));
-      handoffOff = profileFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true)) === "0";
-      recoveryOff = profileFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false)) === "0";
+      defaultResultLimit = tomlFlag(body, "default_result_limit") ?? "";
+      minRelevance = tomlFlag(body, "min_relevance") ?? "";
+      handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
+      recoveryValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false));
       explicitIdentity = tomlKey(body, "identity");
       identityStyle = tomlKey(body, "identity_style");
       aliases = markerAliases(body);
@@ -4994,8 +5663,10 @@ pub(crate) fn ts_apply_marker_params(
   if (briefingBudget) url.searchParams.set("briefing_budget", briefingBudget);
   if (profileContribute) url.searchParams.set("profile_contribute", profileContribute);
   if (profileConsume) url.searchParams.set("profile_consume", profileConsume);
-  if (handoffOff) url.searchParams.set("handoff", "0");
-  if (recoveryOff) url.searchParams.set("recovery", "0");
+  if (defaultResultLimit !== undefined) url.searchParams.set("default_result_limit", defaultResultLimit);
+  if (minRelevance !== undefined) url.searchParams.set("min_relevance", minRelevance);
+  if (handoffValue !== undefined) url.searchParams.set("handoff", handoffValue);
+  if (recoveryValue !== undefined) url.searchParams.set("recovery", recoveryValue);
   return true;
 }"#
     .replace("__DEFAULT_LINE__", apply_default)
@@ -5289,6 +5960,9 @@ function tomlScopedFlag(text: string, key: string, section: string, exclude: boo
 // Parity with `profile_flag_value` in hook_capture.rs.
 function profileFlag(value: string | undefined): string {
   return value !== undefined && ["0", "false", "no", "off"].includes(value.trim().toLowerCase()) ? "0" : "1";
+}
+function deliveryFlag(value: string | undefined): string | undefined {
+  return value === undefined || value === "" ? undefined : profileFlag(value);
 }"#;
 
 /// `repoRootProject`, shared by every generated TypeScript integration: the
@@ -5419,7 +6093,7 @@ fn add_hook_spooling(source: String) -> Result<String> {
     }
     out = out.replacen(
         import_anchor,
-        "import { closeSync, existsSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from \"node:fs\";",
+        "import { closeSync, existsSync, mkdirSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from \"node:fs\";",
         1,
     );
     Ok(out)
@@ -5438,6 +6112,19 @@ fn build_opencode_plugin(
     let capture_policy = ts_capture_policy_v1(capture_mode);
     let timeout_signal = ts_timeout_signal();
     let auth_headers = ts_auth_headers_fn();
+    // Baked unconditionally (#2122): a server-routed repository (`server =
+    // "<profile>"`, #992) cannot be delivered over this plugin's own HTTP, so
+    // its events go to the native binary instead of being dropped. Bake the
+    // path as invoked, like every other native hook config — a canonicalized
+    // one would pin the target behind a versioned symlink or junction. A moved
+    // binary only affects profile repos (they drop, as today); an ordinary repo
+    // never spawns the native hook.
+    let native_hook = ts_string_literal(&strip_windows_verbatim_prefix(
+        &hook_embedded_exe_path().to_string_lossy(),
+    ));
+    let native_project_strategy = project_strategy
+        .map(ts_string_literal)
+        .unwrap_or_else(|| "undefined".to_string());
     let body = format!(
         r#"// Auto-generated by `ai-memory install-hooks --agent opencode --apply`.
 // Edit by re-running the command, not by hand — install-hooks
@@ -5445,13 +6132,15 @@ fn build_opencode_plugin(
 // re-run.
 
 import type {{ Plugin }} from "@opencode-ai/plugin";
-import {{ execFileSync }} from "node:child_process";
+import {{ execFileSync, spawn }} from "node:child_process";
 import {{ closeSync, existsSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync }} from "node:fs";
 import {{ basename, dirname, join, resolve, sep }} from "node:path";
 import {{ homedir }} from "node:os";
 
 const SERVER = {server_literal}.replace(/\/+$/, "");
 const AGENT = "open-code";
+const NATIVE_HOOK: string | undefined = {native_hook};
+const NATIVE_PROJECT_STRATEGY: string | undefined = {native_project_strategy};
 {token_line}
 {capture_policy}
 
@@ -5672,13 +6361,95 @@ function postPreCompact(id: string | undefined, directory: string): void {{
   postHook("pre-compact", {{ sessionID: id, cwd: cwdFor(id, directory) }});
 }}
 
+// A server-routed repository (`server = "<profile>"`, #992) cannot be delivered
+// over this plugin's own HTTP — the profile's URL and token live behind the
+// native resolver — so #2122 hands the event to the native binary instead of
+// dropping it. The binary re-resolves the route from the payload cwd, demands
+// exactly `profile` (`--expected-profile`, fail-closed), and owns the profile's
+// token and spool; the TS side never learns either. Fire-and-forget and bounded
+// like `postStop`'s native spawn; a spawn failure (a missing or moved binary)
+// drops the event and never falls back to the install default.
+function spawnNativeHook(event: string, payload: Record<string, unknown>, profile: string): void {{
+  if (!NATIVE_HOOK) return;
+  try {{
+    const args = ["--data-dir", dirname(hookSpoolDir()), "hook", "--agent", AGENT,
+      "--event", event, "--server-url", SERVER, "--capture-mode", CAPTURE_MODE,
+      "--expected-profile", profile];
+    if (NATIVE_PROJECT_STRATEGY) args.push("--project-strategy", NATIVE_PROJECT_STRATEGY);
+    const child = spawn(NATIVE_HOOK, args, {{
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+      env: {{ ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" }},
+      timeout: 5000,
+    }});
+    child.on("error", () => {{}});
+    child.stdin.on("error", () => {{}});
+    child.stdin.end(JSON.stringify(payload));
+  }} catch (_e) {{
+    // Best-effort: a spawn failure drops the event, never delivers to the default.
+  }}
+}}
+
+// The handoff for a server-routed repository (#2122) lives on the profile
+// server, claimed with the profile token. The native session-start both records
+// the start and claims+prints the handoff envelope on stdout (claim-once, as
+// for any native OpenCode start); this reads that envelope's `additionalContext`
+// for injection. A missing binary, a divergent profile (the native
+// `--expected-profile` guard emits nothing), a server that is down, or a
+// malformed envelope injects nothing — never the install default's handoff.
+function spawnNativeHandoff(cwd: string, id: string | undefined, profile: string): Promise<string | undefined> {{
+  return new Promise((resolve) => {{
+    if (!NATIVE_HOOK) return resolve(undefined);
+    try {{
+      const args = ["--data-dir", dirname(hookSpoolDir()), "hook", "--agent", AGENT,
+        "--event", "session-start", "--server-url", SERVER, "--capture-mode", CAPTURE_MODE,
+        "--expected-profile", profile];
+      if (NATIVE_PROJECT_STRATEGY) args.push("--project-strategy", NATIVE_PROJECT_STRATEGY);
+      const child = spawn(NATIVE_HOOK, args, {{
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+        env: {{ ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" }},
+        timeout: 5000,
+      }});
+      let out = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {{ if (out.length < 65536) out += chunk; }});
+      child.stdin.on("error", () => {{}});
+      child.on("error", () => resolve(undefined));
+      child.on("close", () => {{
+        const text = out.trim();
+        if (!text) return resolve(undefined);
+        try {{
+          const handoff = (JSON.parse(text) as {{ hookSpecificOutput?: {{ additionalContext?: unknown }} }}).hookSpecificOutput?.additionalContext;
+          resolve(typeof handoff === "string" && handoff.length > 0 ? handoff : undefined);
+        }} catch (_e) {{
+          resolve(undefined);
+        }}
+      }});
+      child.stdin.end(JSON.stringify({{ sessionID: id, cwd }}));
+    }} catch (_e) {{
+      resolve(undefined);
+    }}
+  }});
+}}
+
 function postHook(event: string, payload: Record<string, unknown>): void {{
   const url = new URL(`${{SERVER}}/hook`);
   url.searchParams.set("event", event);
   url.searchParams.set("agent", AGENT);
   if (!applyMarkerParams(url, typeof payload.cwd === "string" ? payload.cwd : undefined)) return;
   const policy = capturePolicy(payload, typeof payload.cwd === "string" ? payload.cwd : undefined, event);
-  if (policy.disposition === "drop") return;
+  if (policy.disposition === "drop") {{
+    // A drop *because the repository is server-routed* (#2122) goes to the
+    // native hook, which owns the profile's server, token and spool. Every
+    // other drop, and a missing native binary, stays dropped. `session-start`
+    // is the one exception: `fetchHandoff` runs the native session-start (which
+    // both records the start and claims the handoff for injection), so spawning
+    // it here too would double-record and claim the handoff into a discarded
+    // stdout. Let `fetchHandoff` own routed session starts.
+    if (policy.serverRoutedProfile && NATIVE_HOOK && event !== "session-start") spawnNativeHook(event, policy.payload, policy.serverRoutedProfile);
+    return;
+  }}
   try {{
     enqueueHook(event, url, policy.payload);
   }} catch (_e) {{
@@ -5691,7 +6462,11 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
   // resolves; with no directory that is its default or last active project,
   // so another repository's baton could be consumed. Leave it open instead.
   if (!cwd) return undefined;
-  if (captureServerRouted(cwd)) return undefined;
+  // #2122: a server-routed repository's handoff lives on the profile server,
+  // not the install default, so the native binary claims it; a repo whose
+  // marker names no readable profile, or an absent binary, injects nothing.
+  const serverRoute = captureServerRouted(cwd);
+  if (serverRoute) return serverRoute.profile && NATIVE_HOOK ? spawnNativeHandoff(cwd, id, serverRoute.profile) : undefined;
   // An allowlist build captures only marked repositories, and the native hook
   // returns before its handoff GET for any other (`hook.rs`). Do the same: the
   // server resolves the directory into a project to look the baton up, so a
@@ -5701,6 +6476,11 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
   url.searchParams.set("agent", AGENT);
   url.searchParams.set("cwd", cwd);
   if (id) url.searchParams.set("session_id", id);
+  // An external-capture run shares its project with the owner's own sessions,
+  // so it offers the baton rather than consuming it (#2148): claim=0 makes the
+  // server announce the handoff for an explicit memory_handoff_accept. Parity
+  // with the native hook and the shell/PowerShell bundles.
+  if (captureOwnedExternally()) url.searchParams.set("claim", "0");
   if (!applyMarkerParams(url, cwd)) return undefined;
   try {{
     // The body goes into the system prompt, so a redirect is refused: a
@@ -5904,6 +6684,8 @@ export default AiMemoryHooks;
 "#,
         server_literal = ts_string_literal(server_url),
         token_line = token_line,
+        native_hook = native_hook,
+        native_project_strategy = native_project_strategy,
         reload_trigger = ai_memory_core::compaction_recap::RELOAD_TRIGGER_JS_REGEX,
         anchor_header = ts_string_literal(super::hook::ANCHOR_HEADER),
     );
@@ -6134,17 +6916,31 @@ fn resolve_omp_extension_path(args: &InstallHooksArgs) -> Result<PathBuf> {
     omp_extension_path(args.profile.as_deref())
 }
 
+#[derive(Clone, Copy)]
+struct PiToolOptions<'a> {
+    exposure: PiToolExposure,
+    direct_tools: Option<&'a [String]>,
+    tool_overrides: Option<&'a std::collections::BTreeMap<String, crate::config::PiToolOverride>>,
+}
+
 fn apply_to_pi_extension(
     i18n: &ai_memory_core::i18n::Localizer,
     server_url: &str,
     auth_token: Option<&str>,
     args: &InstallHooksArgs,
     capture_mode: &str,
-    exposure: PiToolExposure,
+    tool_options: PiToolOptions<'_>,
 ) -> Result<()> {
     let path = resolve_pi_extension_path(args)?;
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
-    let body = build_pi_extension(server_url, auth_token, strategy, capture_mode, exposure);
+    let body = build_pi_extension_with_options(
+        server_url,
+        auth_token,
+        strategy,
+        capture_mode,
+        args.capture_assistant,
+        tool_options,
+    );
 
     let outcome = apply_atomic(&path, move |_existing| Ok(body.clone()))?;
     println!(
@@ -6182,7 +6978,8 @@ fn render_pi_extension(
     auth_token: Option<&str>,
     project_strategy: Option<&str>,
     capture_mode: &str,
-    exposure: PiToolExposure,
+    capture_assistant: bool,
+    tool_options: PiToolOptions<'_>,
 ) -> Result<()> {
     println!(
         "// Pi extension — write to {}",
@@ -6193,12 +6990,13 @@ fn render_pi_extension(
     println!();
     println!(
         "{}",
-        build_pi_extension(
+        build_pi_extension_with_options(
             server_url,
             auth_token,
             project_strategy,
             capture_mode,
-            exposure
+            capture_assistant,
+            tool_options,
         )
     );
     Ok(())
@@ -6211,20 +7009,146 @@ fn resolve_pi_extension_path(args: &InstallHooksArgs) -> Result<PathBuf> {
     pi_extension_path()
 }
 
+/// Pi's assistant-capture funnel, injected only when `--capture-assistant` is
+/// on. Pi has no raw assistant field on `agent_end`; this reads the final
+/// `role: "assistant"` message from the session and routes it through the
+/// native `ai-memory hook` binary, the only path that runs the Rust sanitizer
+/// before the text can reach disk or the wire (invariant #6). The raw reply
+/// never travels over this extension's own HTTP, and a missing binary or an
+/// absent reply falls back to the ordinary Stop so the turn is still recorded.
+const PI_ASSISTANT_CAPTURE_SRC: &str = r#"
+// https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
+function piAssistantText(ctx: any): string | undefined {
+  try {
+    const entries = ctx?.sessionManager?.getEntries?.() ?? [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      const message = entry?.type === "message" ? entry.message : undefined;
+      if (message?.role === "assistant") {
+        const text = contentToText(message.content);
+        return text.length > 0 ? text : undefined;
+      }
+    }
+  } catch (_e) {
+    // Missing or incompatible session APIs must not interrupt capture.
+  }
+  return undefined;
+}
+
+async function postPiStop(ctx: any): Promise<void> {
+  const payload = piSessionPayload(ctx);
+  const text = CAPTURE_ASSISTANT ? piAssistantText(ctx) : undefined;
+  if (!NATIVE_HOOK || !text) {
+    postHook("stop", payload);
+    return;
+  }
+  // Drain this turn's already-enqueued prompt and tool events before the native
+  // Stop is spawned, so the Stop is not stored ahead of them (#2272). Mirrors
+  // OpenCode 2's postStop. This orders the online path only: a request that
+  // fails here is spooled and recovered on a separate drain, so ordering across
+  // an offline backlog is a known shared limitation (see docs/external-lifecycle.md).
+  // The agent_end handler calls this fire-and-forget, so the drain never blocks
+  // the turn's completion.
+  await requestHookDrain();
+  if (hookAbort.signal.aborted) return;
+  try {
+    const args = ["--data-dir", dirname(hookSpoolDir()), "hook", "--agent", AGENT,
+      "--event", "stop", "--server-url", SERVER, "--capture-assistant",
+      "--capture-mode", CAPTURE_MODE];
+    if (NATIVE_PROJECT_STRATEGY) args.push("--project-strategy", NATIVE_PROJECT_STRATEGY);
+    const child = spawn(NATIVE_HOOK, args, {
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+      env: { ...process.env, AI_MEMORY_AUTH_TOKEN: resolveToken() ?? "" },
+      timeout: 5000,
+    });
+    child.on("error", () => { postHook("stop", payload); });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({ ...payload, last_assistant_message: text }));
+  } catch (_e) {
+    postHook("stop", payload);
+  }
+}
+"#;
+
+#[cfg(test)]
 fn build_pi_extension(
     server_url: &str,
     auth_token: Option<&str>,
     project_strategy: Option<&str>,
     capture_mode: &str,
+    capture_assistant: bool,
     exposure: PiToolExposure,
+    direct_tools: Option<&[String]>,
 ) -> String {
-    let lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
-        .replace("install-hooks --agent omp --apply", "install-hooks --agent pi --apply")
-        .replace("const AGENT = \"omp\";", "const AGENT = \"pi\";")
-        .replace(
-            "postHook(\"stop\", sessionPayload(ctx));",
-            "postHook(\"stop\", piSessionPayload(ctx));",
+    build_pi_extension_with_options(
+        server_url,
+        auth_token,
+        project_strategy,
+        capture_mode,
+        capture_assistant,
+        PiToolOptions {
+            exposure,
+            direct_tools,
+            tool_overrides: None,
+        },
+    )
+}
+
+fn build_pi_extension_with_options(
+    server_url: &str,
+    auth_token: Option<&str>,
+    project_strategy: Option<&str>,
+    capture_mode: &str,
+    capture_assistant: bool,
+    tool_options: PiToolOptions<'_>,
+) -> String {
+    let exposure = tool_options.exposure;
+    let direct_tools = tool_options.direct_tools;
+    // When capture is off the output is byte-identical to the pre-#2240 Pi
+    // extension: no `CAPTURE_ASSISTANT`/`NATIVE_HOOK` consts, no `spawn` import,
+    // no funnel, and the Stop post stays the plain direct-HTTP path.
+    let agent_const = if capture_assistant {
+        let native_hook = ts_string_literal(&strip_windows_verbatim_prefix(
+            &hook_embedded_exe_path().to_string_lossy(),
+        ));
+        let native_project_strategy = project_strategy
+            .map(ts_string_literal)
+            .unwrap_or_else(|| "undefined".to_string());
+        format!(
+            "const AGENT = \"pi\";\n\
+             const CAPTURE_ASSISTANT = true;\n\
+             const NATIVE_HOOK: string | undefined = {native_hook};\n\
+             const NATIVE_PROJECT_STRATEGY: string | undefined = {native_project_strategy};"
         )
+    } else {
+        "const AGENT = \"pi\";".to_string()
+    };
+    let stop_post = if capture_assistant {
+        // Fire-and-forget: postPiStop drains the queue before spawning the
+        // native Stop internally (#2272), so agent_end is not blocked.
+        "void postPiStop(ctx);"
+    } else {
+        "postHook(\"stop\", piSessionPayload(ctx));"
+    };
+    let capture_source = if capture_assistant {
+        PI_ASSISTANT_CAPTURE_SRC
+    } else {
+        ""
+    };
+    let export_injection = format!(
+        "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  try {{ void bootstrapMcpBridge(pi); }} catch (_e) {{}}",
+        pi_session_usage_source(),
+        pi_mcp_bridge_source(tool_options),
+        capture_source,
+    );
+    let mut lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
+        .replace(
+            "install-hooks --agent omp --apply",
+            "install-hooks --agent pi --apply",
+        )
+        .replace("const AGENT = \"omp\";", &agent_const)
+        .replace("postHook(\"stop\", sessionPayload(ctx));", stop_post)
         .replace(
             "postHook(\"session-end\", sessionPayload(ctx));",
             "postHook(\"session-end\", piSessionPayload(ctx));",
@@ -6239,13 +7163,24 @@ fn build_pi_extension(
         )
         .replace(
             "export default function AiMemoryExtension(api: any): void {",
-            &format!(
-                "{}\n{}\nexport default function AiMemoryExtension(pi: any): void {{\n  try {{ void bootstrapMcpBridge(pi); }} catch (_e) {{}}",
-                pi_session_usage_source(),
-                pi_mcp_bridge_source(exposure)
-            ),
+            &export_injection,
         )
         .replace("api.on(\"", "pi.on(\"");
+    if direct_tools.is_some() && exposure == PiToolExposure::Direct {
+        const SESSION_START_BODY: &str = "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n  });";
+        debug_assert_eq!(lifecycle.matches(SESSION_START_BODY).count(), 1);
+        lifecycle = lifecycle.replacen(
+            SESSION_START_BODY,
+            "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n    try { if (typeof pi.getActiveTools === \"function\" && typeof pi.setActiveTools === \"function\") { pi.setActiveTools([...new Set([...pi.getActiveTools(), \"tool_search\"])]); } } catch (_e) {}\n  });",
+            1,
+        );
+    }
+    if capture_assistant {
+        lifecycle = lifecycle.replace(
+            "import { execFileSync } from \"node:child_process\";",
+            "import { execFileSync, spawn } from \"node:child_process\";",
+        );
+    }
     debug_assert!(!lifecycle.contains(".omp"));
     lifecycle
 }
@@ -6290,21 +7225,124 @@ function piSessionPayload(ctx: any): Record<string, unknown> {
 /// The registration line [`pi_mcp_bridge_source`] adds `exposure` after.
 const PI_TOOL_LABEL_LINE: &str = "          label: tool.name,\n";
 
-/// The MCP bridge half of the Pi extension. `direct` is Pi's default
-/// `exposure`, so it is left out and the file stays as earlier releases wrote
-/// it; `codemode` is spelled out on every registration (#1988). Values per
+/// The MCP bridge half of the Pi extension. `direct` with `direct_tools: None`
+/// leaves `exposure` out so the file stays byte-identical to earlier releases;
+/// `codemode` spells out `exposure: "codemode"` on every registration (#1988);
+/// `direct_tools: Some(list)` keeps listed tools `direct`, marks all others
+/// `deferred`, and attaches a single `promptGuidelines` discovery hint (#2428).
+/// Values per
 /// <https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md#tool-exposure>.
-fn pi_mcp_bridge_source(exposure: PiToolExposure) -> String {
+fn pi_mcp_bridge_source(options: PiToolOptions<'_>) -> String {
+    const TIMEOUT_LINE: &str = "const MCP_REQUEST_TIMEOUT_MS = 10000;\n";
+    const SCHEMA_FN_LINE: &str = "function toolInputSchema(tool: any): any {\n";
+    const REGISTER_DESC_PARAMS: &str =
+        "          description: tool.description,\n          parameters: toolInputSchema(tool),\n";
+
     let source = PI_MCP_BRIDGE_SOURCE;
     debug_assert_eq!(source.matches(PI_TOOL_LABEL_LINE).count(), 1);
-    match exposure {
-        PiToolExposure::Direct => source.to_string(),
-        PiToolExposure::Codemode => source.replacen(
+    let mut rendered = match (options.exposure, options.direct_tools) {
+        (PiToolExposure::Direct, None) => source.to_string(),
+        (PiToolExposure::Codemode, _) => source.replacen(
             PI_TOOL_LABEL_LINE,
             &format!("{PI_TOOL_LABEL_LINE}          exposure: \"codemode\",\n"),
             1,
         ),
+        (PiToolExposure::Direct, Some(tools)) => {
+            const LOOP_LINE: &str = "    for (const tool of listed?.tools ?? []) {\n";
+            debug_assert_eq!(source.matches(TIMEOUT_LINE).count(), 1);
+            debug_assert_eq!(source.matches(LOOP_LINE).count(), 1);
+            let serialized = serde_json::to_string(tools)
+                .expect("serializing pi_direct_tools to JSON cannot fail");
+            source
+                .replacen(
+                    TIMEOUT_LINE,
+                    &format!("{TIMEOUT_LINE}const DIRECT_TOOLS = new Set({serialized});\n"),
+                    1,
+                )
+                .replacen(
+                    LOOP_LINE,
+                    "    const listedTools = listed?.tools ?? [];\n    \
+                     const guidelineTarget = (DIRECT_TOOLS.has(\"memory_query\") && listedTools.some((t: any) => t?.name === \"memory_query\"))\n      \
+                     ? \"memory_query\"\n      \
+                     : listedTools.find((t: any) => DIRECT_TOOLS.has(t?.name))?.name ?? listedTools[0]?.name;\n    \
+                     for (const tool of listedTools) {\n",
+                    1,
+                )
+                .replacen(
+                    PI_TOOL_LABEL_LINE,
+                    &format!(
+                        "{PI_TOOL_LABEL_LINE}\
+                         {indent}exposure: DIRECT_TOOLS.has(tool.name) ? \"direct\" : \"deferred\",\n\
+                         {indent}...(guidelineTarget && tool.name === guidelineTarget ? {{ promptGuidelines: [\"Additional ai-memory tools are deferred; use tool_search to discover and load them when needed.\"] }} : {{}}),\n",
+                        indent = "          "
+                    ),
+                    1,
+                )
+        }
+    };
+
+    if let Some(overrides) = options.tool_overrides {
+        debug_assert_eq!(rendered.matches(TIMEOUT_LINE).count(), 1);
+        debug_assert_eq!(rendered.matches(SCHEMA_FN_LINE).count(), 1);
+        debug_assert_eq!(rendered.matches(REGISTER_DESC_PARAMS).count(), 1);
+        let serialized = serde_json::to_string(overrides)
+            .expect("serializing pi_tool_overrides to JSON cannot fail");
+        const APPLY_OVERRIDES_FN: &str = r#"function applyToolOverrides(tool: any): any {
+  const override = Object.prototype.hasOwnProperty.call(TOOL_OVERRIDES, tool?.name)
+    ? TOOL_OVERRIDES[tool.name]
+    : undefined;
+  if (!override) return tool;
+  const next: any = { ...tool };
+  if (typeof override.description === "string") {
+    next.description = override.description;
+  }
+  if (override.params && next.inputSchema && typeof next.inputSchema === "object" && !Array.isArray(next.inputSchema)) {
+    const srcProps = next.inputSchema.properties;
+    if (srcProps && typeof srcProps === "object" && !Array.isArray(srcProps)) {
+      const filteredProps: Record<string, any> = {};
+      for (const [key, desc] of Object.entries(override.params)) {
+        if (Object.prototype.hasOwnProperty.call(srcProps, key)) {
+          const prop = srcProps[key];
+          filteredProps[key] = prop && typeof prop === "object" && !Array.isArray(prop)
+            ? { ...prop, description: desc }
+            : { description: desc };
+        }
+      }
+      next.inputSchema = { ...next.inputSchema, properties: filteredProps };
     }
+  }
+  return next;
+}
+
+"#;
+        const REGISTER_CALL: &str = "        pi.registerTool({\n";
+        debug_assert_eq!(rendered.matches(REGISTER_CALL).count(), 1);
+        rendered = rendered
+            .replacen(
+                TIMEOUT_LINE,
+                &format!(
+                    "{TIMEOUT_LINE}const TOOL_OVERRIDES: Record<string, {{ description?: string; params?: Record<string, string> }}> = {serialized};\n"
+                ),
+                1,
+            )
+            .replacen(
+                SCHEMA_FN_LINE,
+                &format!("{APPLY_OVERRIDES_FN}{SCHEMA_FN_LINE}"),
+                1,
+            )
+            .replacen(
+                REGISTER_CALL,
+                &format!("        const effective = applyToolOverrides(tool);\n{REGISTER_CALL}"),
+                1,
+            )
+            .replacen(
+                REGISTER_DESC_PARAMS,
+                "          description: effective.description,\n          parameters: toolInputSchema(effective),\n",
+                1,
+            );
+    }
+
+    rendered
 }
 
 const PI_MCP_BRIDGE_SOURCE: &str = r#"
@@ -6410,6 +7448,8 @@ async function bootstrapMcpBridge(pi: any): Promise<void> {
     }
   } catch (_e) {
     // MCP bridge is best-effort; extension load and lifecycle capture must survive.
+    // Do not print the exception: a server response can contain private details.
+    console.warn("ai-memory: MCP tool discovery failed. Check that the server is running and reachable, then run /reload in Pi to retry. Lifecycle capture remains enabled.");
   }
 }
 "#;
@@ -6689,6 +7729,11 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
   url.searchParams.set("agent", AGENT);
   url.searchParams.set("cwd", cwd);
   if (id) url.searchParams.set("session_id", id);
+  // An external-capture run shares its project with the owner's own sessions,
+  // so it offers the baton rather than consuming it (#2148): claim=0 makes the
+  // server announce the handoff for an explicit memory_handoff_accept. Parity
+  // with the native hook and the shell/PowerShell bundles.
+  if (captureOwnedExternally()) url.searchParams.set("claim", "0");
   if (!applyMarkerParams(url, cwd)) return undefined;
   try {{
     // The body becomes the agent's context, so a redirect is refused: a
@@ -7542,7 +8587,7 @@ fn render_zero(
 /// wrote. Our entries carry a `statusMessage` starting with `ai-memory`
 /// — the only schema-documented free-form key, so ownership is marked
 /// without emitting keys ZCode would drop.
-fn is_our_zcode_hook(hook: &serde_json::Value) -> bool {
+pub(crate) fn is_our_zcode_hook(hook: &serde_json::Value) -> bool {
     hook.get("statusMessage")
         .and_then(|v| v.as_str())
         .is_some_and(|msg| msg.starts_with("ai-memory"))
@@ -7815,19 +8860,16 @@ fn render_zcode(
 
 /// Where the community ai-memory memory-provider plugin for Hermes installs
 /// itself: `$HERMES_HOME/plugins/ai-memory`, with `HERMES_HOME` defaulting to
-/// `~/.hermes` as Hermes and the plugin's installer both resolve it. Both
-/// variables come from the captured environment (invariant #1).
+/// Hermes' platform home (`%LOCALAPPDATA%\hermes` on Windows, `~/.hermes`
+/// elsewhere) as Hermes and the plugin's installer both resolve it. The
+/// environment comes from the captured one (invariant #1).
 pub(crate) fn hermes_plugin_dir(env: &crate::config::RuntimeEnv) -> Option<PathBuf> {
-    hermes_plugin_dir_in(env.var_os("HERMES_HOME"), env.home_dir().map(PathBuf::from))
+    let home = crate::commands::path_util::hermes_home(env, env.home_dir().map(Path::new))?;
+    Some(hermes_plugin_dir_in(home))
 }
 
-fn hermes_plugin_dir_in(
-    hermes_home: Option<std::ffi::OsString>,
-    home: Option<PathBuf>,
-) -> Option<PathBuf> {
-    crate::commands::path_util::agent_config_home(hermes_home)
-        .or_else(|| home.map(|home| home.join(".hermes")))
-        .map(|hermes_home| hermes_home.join("plugins").join("ai-memory"))
+fn hermes_plugin_dir_in(hermes_home: PathBuf) -> PathBuf {
+    hermes_home.join("plugins").join("ai-memory")
 }
 
 /// The plugin posts prompts and session ends and claims the handoff itself,
@@ -7842,7 +8884,7 @@ pub(crate) fn hermes_hook_set(plugin_dir: Option<&Path>) -> HermesHookSet {
 }
 
 /// `install-hooks --agent hermes`: print the ready-to-paste `hooks:` block for
-/// `~/.hermes/config.yaml`.
+/// the Hermes home's `config.yaml`.
 ///
 /// ai-memory deliberately does not write that file. It is YAML the operator
 /// also edits (comments, other hooks) and would have to be spliced, and Hermes
@@ -7887,14 +8929,17 @@ fn render_hermes_output(
     );
     let mut out = String::new();
     out.push_str("# Hermes Agent hooks config — merge the `hooks:` block below\n");
-    out.push_str("# into ~/.hermes/config.yaml and let Hermes accept it when it\n");
-    out.push_str("# prompts (or set `hooks_auto_accept: true`). ai-memory does not\n");
-    out.push_str("# write that file: it is YAML you also edit, and it would have to\n");
-    out.push_str("# be spliced. Restart Hermes (and its gateway) to load it.\n");
+    out.push_str("# into the config.yaml of the Hermes home that runs it\n");
+    out.push_str("# (`$HERMES_HOME/config.yaml`, else `~/.hermes/config.yaml`;\n");
+    out.push_str("#  `%LOCALAPPDATA%\\hermes\\config.yaml` on Windows), and let Hermes\n");
+    out.push_str("# accept it when it prompts (or set `hooks_auto_accept: true`).\n");
+    out.push_str("# ai-memory does not write that file: it is YAML you also edit, and\n");
+    out.push_str("# it would have to be spliced. Restart Hermes (and its gateway) to\n");
+    out.push_str("# load it.\n");
     out.push_str(&format!("# AI-memory server URL: {server_url}\n"));
     if auth_token.is_some() {
         out.push_str("# Auth: this snippet embeds the token in each hook command —\n");
-        out.push_str("#       treat ~/.hermes/config.yaml as sensitive (chmod 600).\n");
+        out.push_str("#       treat the Hermes config as sensitive (chmod 600).\n");
     }
     out.push_str(&hermes_hook_set_notes(hook_set, plugin_dir));
     out.push_str("# NOTE: each `command` is a bare argv line. Hermes splits it with\n");
@@ -8153,6 +9198,93 @@ fn render_codebuddy(
         println!("#       under the data dir instead.");
     }
     print!("{CODEBUDDY_INSTALL_NOTES}");
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
+/// Merge ai-memory's entries into the `hooks` key of WorkBuddy's
+/// `settings.json`, keeping every other key and every other hook,
+/// idempotently.
+fn apply_to_workbuddy_settings(
+    path: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    args: &InstallHooksArgs,
+) -> Result<()> {
+    let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+    let payload = super::render_shared::build_workbuddy_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        strategy,
+    );
+    let our_hooks = payload
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .context("internal: build_workbuddy_hooks_payload didn't return a hooks object")?;
+    let outcome = apply_atomic(path, |existing| {
+        mutate_json(existing, |root| {
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`hooks` is present in the WorkBuddy settings.json but not an object")?;
+            for (event, value) in our_hooks {
+                overlay_event_hooks(hooks, event, value);
+            }
+            Ok(())
+        })
+    })?;
+    println!(
+        "✓ {} {} ({})",
+        outcome.verb(),
+        path.display(),
+        match outcome {
+            ApplyOutcome::Created => "new file",
+            ApplyOutcome::Updated => "backup written next to it",
+            ApplyOutcome::NoOp => "already up to date",
+        }
+    );
+    print!("{WORKBUDDY_INSTALL_NOTES}");
+    Ok(())
+}
+
+const WORKBUDDY_INSTALL_NOTES: &str = "\
+# NOTE: WorkBuddy appends SessionStart stdout (`hookSpecificOutput.additionalContext`)
+#       to the session, so the prior session's handoff is delivered automatically.
+# NOTE: WorkBuddy fires no SessionEnd event, so close a finished session with
+#       `ai-memory finalize-session --agent workbuddy`.
+# NOTE: start a new workbuddy session for it to load the new hooks.
+";
+
+/// Print the `hooks` block for `~/.workbuddy/settings.json` (dry-run
+/// counterpart of [`apply_to_workbuddy_settings`]).
+fn render_workbuddy(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    project_strategy: Option<&str>,
+) -> Result<()> {
+    let payload = super::render_shared::build_workbuddy_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        project_strategy,
+    );
+    let serialized = serde_json::to_string_pretty(&payload["hooks"])
+        .context("serializing workbuddy hook config")?;
+    println!("# WorkBuddy hook config — merge under the `hooks` key of");
+    println!("# ~/.workbuddy/settings.json, or re-run with --apply to merge it in");
+    println!("# place.");
+    println!("# AI-memory server URL: {server_url}");
+    if auth_token.is_some() {
+        println!("# Auth: this printed snippet embeds the token in each hook command —");
+        println!("#       treat settings.json as sensitive (chmod 600). `--apply` stores it");
+        println!("#       under the data dir instead.");
+    }
+    print!("{WORKBUDDY_INSTALL_NOTES}");
     println!();
     println!("{serialized}");
     Ok(())
@@ -8537,14 +9669,14 @@ fn render_devin(
     let serialized =
         serde_json::to_string_pretty(&payload).context("serializing devin hook config")?;
     println!(
-        "# Devin CLI hook config — write to ~/.devin/hooks.v1.json or ~/.devin/config.json hooks key"
+        "# Devin CLI hook config — merge into ~/.config/devin/config.json (or project .devin/hooks.v1.json)"
     );
     println!("# Hook scripts: {}", hooks_dir.display());
     println!("# AI-memory server URL: {server_url}");
     if auth_token.is_some() {
         println!("# Auth: AI_MEMORY_AUTH_TOKEN embedded in each hook command below.");
         println!(
-            "#       Treat ~/.devin/hooks.v1.json or ~/.devin/config.json as sensitive (chmod 600)."
+            "#       Treat ~/.config/devin/config.json (or .devin/hooks.v1.json) as sensitive (chmod 600)."
         );
     }
     println!(
@@ -9188,9 +10320,10 @@ fn write_private_dsh_config(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 /// The Cordis patch-list fragment that mounts the
-/// `@deepseek-ai/dsh-hooks-claude-code` bridge with `configPath` pointing at
-/// the generated `hooks.json` in `command_dir`. Shared by `install-hooks`
-/// and `setup-agent`.
+/// `@deepseek-ai/dsh-hooks-claude-code` bridge (installed into the DSH profile
+/// alongside its required `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer
+/// dependency) with `configPath` pointing at the generated `hooks.json` in
+/// `command_dir`. Shared by `install-hooks` and `setup-agent`.
 pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
     let config_path = command_dir.join("hooks.json");
     // The bridge is a Node plugin that reads this path with
@@ -9203,9 +10336,15 @@ pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
         super::path_util::strip_windows_verbatim_prefix(&config_path.to_string_lossy())
             .into_owned();
     let mut out = String::new();
-    out.push_str("# DeepSeek Harness (DSH) - merge the entry below into the DSH\n");
-    out.push_str("# profile patch at $DSH_HOME/profiles/<profile>/cordis.patch.yml,\n");
-    out.push_str("# then reload or restart the profile (the web profile reloads live).\n");
+    out.push_str("# DeepSeek Harness (DSH) - install the bridge and its required\n");
+    out.push_str("# peer dependency into the profile first (pinning both to your\n");
+    out.push_str("# installed DSH version or @next):\n");
+    out.push_str("#   dsh plugin --profile <profile> add \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hooks-claude-code@<dsh-version> \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hook-protocol@<dsh-version>\n");
+    out.push_str("# Then merge the entry below into the DSH profile patch at\n");
+    out.push_str("# $DSH_HOME/profiles/<profile>/cordis.patch.yml and reload or\n");
+    out.push_str("# restart the profile (the web profile reloads live).\n");
     out.push_str("#\n");
     out.push_str("# The bridge runs the staged ai-memory hooks; a new top-level\n");
     out.push_str("# - insert: item is fine - patch row order carries no load semantics.\n");
@@ -9234,6 +10373,368 @@ mod tests {
     /// `[capture]` section — `state` is "inactive" either way — still admits
     /// capture.
     const CAPTURE_ADMIT_GATE_TS: &str = "const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === \"allowlist\" && !markerPresent) return { disposition: \"drop\", payload };";
+
+    #[test]
+    fn baked_hook_url_requires_one_owned_native_claude_endpoint() {
+        let url = "https://memory.example.invalid/a!b";
+        let data_dir = Path::new("data with spaces");
+        let posix = serde_json::json!({
+            "command": format!("/bin/ai-memory --data-dir 'data with spaces' hook --event stop --agent claude-code --server-url {} --capture-assistant", shell_quote(url))
+        });
+        let windows = serde_json::json!({
+            "command": "C:\\Program Files\\ai-memory.exe",
+            "args": ["--data-dir", "data with spaces", "hook", "--event", "session-start", "--agent", "claude-code", "--server-url", url]
+        });
+        let legacy_windows = serde_json::json!({
+            "command": format!(r#""C:\Program Files\ai-memory.exe" --data-dir "data with spaces" hook --event session-end --agent claude-code --server-url "{url}""#)
+        });
+        let mut settings = serde_json::json!({"hooks": {
+            "Stop": [{"matcher": "", "hooks": [
+                {"command": "/bin/unrelated --server-url https://other.example.invalid"},
+                posix
+            ]}],
+            "SessionStart": [{"matcher": "", "hooks": [windows]}],
+            "SessionEnd": [{"matcher": "", "hooks": [legacy_windows]}]
+        }});
+        assert_eq!(
+            baked_hook_url(&settings, data_dir, "claude-code").as_deref(),
+            Some(url)
+        );
+        assert!(baked_hook_url(&settings, Path::new("other data"), "claude-code").is_none());
+
+        let args = settings["hooks"]["SessionStart"][0]["hooks"][0]["args"]
+            .as_array_mut()
+            .unwrap();
+        args[8] = serde_json::json!("https://other.example.invalid");
+        assert!(baked_hook_url(&settings, data_dir, "claude-code").is_none());
+
+        let args = settings["hooks"]["SessionStart"][0]["hooks"][0]["args"]
+            .as_array_mut()
+            .unwrap();
+        args[8] = serde_json::json!(url);
+        args.extend([
+            serde_json::json!("--auth-token"),
+            serde_json::json!("synthetic-inline"),
+        ]);
+        assert!(baked_hook_url(&settings, data_dir, "claude-code").is_none());
+    }
+
+    #[test]
+    fn baked_hook_url_preserves_custom_claude_command_prefixes_for_manual_refresh() {
+        let data_dir = Path::new("data with spaces");
+        let settings = |executable: &str| {
+            serde_json::json!({"hooks": {
+                "Stop": [{"hooks": [{"command": format!(
+                    "{executable} --data-dir 'data with spaces' hook --event stop --agent claude-code --server-url https://memory.example.invalid"
+                )}]}]
+            }})
+        };
+        for executable in [
+            "/old/bin/ai-memory",
+            "/old/bin/ai-memory (deleted)",
+            "'/old path/ai-memory'",
+            "'/old o'\\''brien/ai-memory'",
+        ] {
+            assert_eq!(
+                baked_hook_url(&settings(executable), data_dir, "claude-code").as_deref(),
+                Some("https://memory.example.invalid"),
+                "a canonical stale executable can be refreshed"
+            );
+        }
+        for executable in [
+            "AI_MEMORY_AUTO_HANDOFF=off /bin/ai-memory",
+            "env AI_MEMORY_AUTO_HANDOFF=off /bin/ai-memory",
+            "/bin/ai-memory --config /custom/config.toml",
+            "/bin/wrapper /bin/ai-memory",
+            "AI_MEMORY_AUTO_HANDOFF=off /bin/ai-memory (deleted)",
+            "env AI_MEMORY_AUTO_HANDOFF=off /bin/ai-memory (deleted)",
+            "/bin/wrapper /bin/ai-memory (deleted)",
+        ] {
+            assert!(
+                baked_hook_url(&settings(executable), data_dir, "claude-code").is_none(),
+                "a custom prefix must stay available for manual refresh"
+            );
+        }
+    }
+
+    /// What `install-hooks --server-url` writes for each agent that keeps its
+    /// hooks in a JSON document reads back as that endpoint, and only for that
+    /// agent and data dir, so `upgrade` re-renders it instead of moving it to
+    /// loopback.
+    #[test]
+    fn baked_hook_url_reads_the_endpoint_every_json_hook_agent_renders() {
+        let remote = "https://memory.example.invalid/team";
+        let data_dir = Path::new("/srv/ai memory/data");
+        let emit_root = Path::new("/srv/ai memory/data/hooks");
+        for (profile, agent) in [
+            (&CODEX_PROFILE, "codex"),
+            (&COPILOT_CLI_PROFILE, "copilot-cli"),
+            (&CURSOR_PROFILE, "cursor"),
+            (&GEMINI_PROFILE, "gemini-cli"),
+            (&COMMAND_CODE_PROFILE, "command-code"),
+        ] {
+            let document = build_profile_payload_for_agent(
+                profile,
+                emit_root,
+                remote,
+                None,
+                agent,
+                Some(data_dir),
+                None,
+                false,
+                true,
+            );
+            assert_eq!(
+                baked_hook_url(&document, data_dir, agent).as_deref(),
+                Some(remote),
+                "{agent}: {document}"
+            );
+            assert!(
+                baked_hook_url(&document, data_dir, "claude-code").is_none(),
+                "{agent}: another agent's commands are not this install"
+            );
+            assert!(
+                baked_hook_url(&document, Path::new("/srv/other"), agent).is_none(),
+                "{agent}: another data dir keeps other credentials"
+            );
+        }
+    }
+
+    /// DSH's generated `hooks.json` is the same kind of document, so the
+    /// endpoint it bakes reads back the same way.
+    #[test]
+    fn baked_hook_url_reads_the_endpoint_dsh_generates() {
+        let remote = "https://memory.example.invalid/team";
+        let data_dir = Path::new("/srv/ai memory/data");
+        let document = build_dsh_hooks_payload(
+            Path::new("/srv/ai memory/data/hooks/dsh"),
+            remote,
+            None,
+            Some(data_dir),
+            None,
+            true,
+        );
+        assert_eq!(
+            baked_hook_url(&document, data_dir, "dsh").as_deref(),
+            Some(remote),
+            "{document}"
+        );
+        assert!(baked_hook_url(&document, Path::new("/srv/other"), "dsh").is_none());
+    }
+
+    /// The refresh keeps an endpoint only when re-rendering loses nothing, for
+    /// every agent as for Claude Code: a third-party hook in the same file is
+    /// ignored, while a second endpoint, an inline credential or a custom
+    /// prefix on one ai-memory hook leaves the endpoint unrecovered.
+    #[test]
+    fn baked_hook_url_refuses_what_a_refresh_would_lose_for_any_agent() {
+        let remote = "https://memory.example.invalid/team";
+        let data_dir = Path::new("/srv/ai-memory");
+        let handler = |prefix: &str, event: &str, url: &str, suffix: &str| {
+            serde_json::json!({
+                "type": "command",
+                "matcher": "",
+                "command": format!(
+                    "{prefix}/usr/local/bin/ai-memory --data-dir /srv/ai-memory hook --event {event} --agent cursor --server-url {}{suffix}",
+                    shell_quote(url)
+                )
+            })
+        };
+        let document = |stop: serde_json::Value| {
+            serde_json::json!({"version": 1, "hooks": {
+                "sessionStart": [handler("", "session-start", remote, "")],
+                "afterShellExecution": [{
+                    "type": "command",
+                    "command": "/opt/audit/bin/notify --server-url https://audit.example.invalid"
+                }],
+                "stop": [stop]
+            }})
+        };
+
+        let installed = document(handler("", "stop", remote, ""));
+        assert_eq!(
+            baked_hook_url(&installed, data_dir, "cursor").as_deref(),
+            Some(remote)
+        );
+        for (case, stop) in [
+            (
+                "a second endpoint",
+                handler("", "stop", "https://other.example.invalid", ""),
+            ),
+            (
+                "an inline credential",
+                handler("", "stop", remote, " --auth-token synthetic-inline"),
+            ),
+            (
+                "a custom prefix",
+                handler("AI_MEMORY_AUTO_HANDOFF=off ", "stop", remote, ""),
+            ),
+            (
+                "userinfo in the endpoint",
+                handler("", "stop", "https://user:pw@memory.example.invalid", ""),
+            ),
+        ] {
+            assert!(
+                baked_hook_url(&document(stop), data_dir, "cursor").is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    /// Kimi Code's `[[hooks]]` tables in `config.toml` read back the same way,
+    /// beside the user's own settings and hooks.
+    #[test]
+    fn baked_toml_hook_url_reads_kimi_code_hooks() {
+        let remote = "https://memory.example.invalid/team";
+        let data_dir = Path::new("/srv/ai memory/data");
+        let render = |stop_url: &str| {
+            let mut document: toml_edit::DocumentMut =
+                "default_model = \"kimi-k2\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"notify-send done --server-url https://other.example.invalid\"\n"
+                    .parse()
+                    .unwrap();
+            let hooks = document["hooks"].as_array_of_tables_mut().unwrap();
+            for (event, command) in kimi_code_hook_commands(
+                Path::new("/srv/ai memory/data/hooks/kimi-code"),
+                remote,
+                None,
+                Some(data_dir),
+                None,
+                true,
+            ) {
+                let command = if event == "Stop" {
+                    command.replace(&shell_quote(remote), &shell_quote(stop_url))
+                } else {
+                    command
+                };
+                let mut table = toml_edit::Table::new();
+                table["event"] = toml_edit::value(event);
+                table["command"] = toml_edit::value(command);
+                hooks.push(table);
+            }
+            document.to_string()
+        };
+
+        assert_eq!(
+            baked_toml_hook_url(&render(remote), data_dir, "kimi-code").as_deref(),
+            Some(remote)
+        );
+        assert!(
+            baked_toml_hook_url(
+                &render("https://other.example.invalid"),
+                data_dir,
+                "kimi-code"
+            )
+            .is_none(),
+            "a second endpoint"
+        );
+        assert!(
+            baked_toml_hook_url(&render(remote), Path::new("/srv/other"), "kimi-code").is_none(),
+            "another data dir"
+        );
+        assert!(
+            baked_toml_hook_url("default_model = \"kimi-k2\"\n", data_dir, "kimi-code").is_none(),
+            "no hooks installed"
+        );
+    }
+
+    /// The Windows command of an agent that runs hooks through PowerShell,
+    /// composed as the renderer composes it: the call operator, then
+    /// single-quoted words with `''` for a quote (#1462).
+    #[test]
+    fn native_hook_url_reads_powershell_run_windows_commands() {
+        let remote = "https://memory.example.invalid/o'brien";
+        let exe = r"C:\Program Files\ai-memory\ai-memory.exe";
+        let data_dir = r"C:\Users\o'brien\AppData\Local\ai-memory";
+        let handler = |prefix: &str, agent: &str, suffix: &str| {
+            serde_json::json!({ "type": "command", "command": format!(
+                "{prefix}{} --data-dir {} hook --event session-start --agent {agent} --server-url {}{suffix}",
+                powershell_quote(exe),
+                powershell_quote(data_dir),
+                powershell_quote(remote)
+            )})
+        };
+        for agent in ["codex", "copilot-cli", "gemini-cli", "grok", "dsh"] {
+            assert_eq!(
+                native_hook_url(&handler("& ", agent, ""), data_dir, agent).as_deref(),
+                Some(remote),
+                "{agent}"
+            );
+            assert!(
+                native_hook_url(
+                    &handler("& ", agent, " --auth-token 'synthetic'"),
+                    data_dir,
+                    agent
+                )
+                .is_none(),
+                "{agent}: an inline credential"
+            );
+            assert!(
+                native_hook_url(
+                    &handler("& 'C:\\bin\\wrapper.exe' ", agent, ""),
+                    data_dir,
+                    agent
+                )
+                .is_none(),
+                "{agent}: a custom prefix"
+            );
+        }
+        // Cursor's Windows runner is not PowerShell, so the installer never
+        // writes this form for it.
+        assert!(native_hook_url(&handler("& ", "cursor", ""), data_dir, "cursor").is_none());
+        // A word PowerShell would read differently is not the installer's.
+        let unbalanced = serde_json::json!({ "command": format!(
+            "& 'C:\\ai-memory.exe' --data-dir {} hook --event stop --agent codex --server-url 'https://a.invalid/x'y'",
+            powershell_quote(data_dir)
+        )});
+        assert!(native_hook_url(&unbalanced, data_dir, "codex").is_none());
+    }
+
+    /// A home-relative install (#2035 renders the binary and data dir as
+    /// `"$HOME/..."`) must still be recognized by the upgrade refresh, so its
+    /// Claude endpoint and credentials are preserved. Before this, recognition
+    /// only matched the absolute `shell_quote` form and silently fell back to
+    /// restaging scripts, losing the endpoint.
+    #[cfg(unix)]
+    #[test]
+    fn native_hook_url_recognizes_home_relative_claude_commands() {
+        use crate::commands::render_shared::TestHookHome;
+
+        let data_dir = "/home/tester/.local/share/ai-memory";
+        let _home = TestHookHome::set(Some(PathBuf::from("/home/tester")));
+        let settings = |executable: &str| {
+            serde_json::json!({ "command": format!(
+                "{executable} --data-dir \"$HOME/.local/share/ai-memory\" \
+                 hook --event stop --agent claude-code \
+                 --server-url https://memory.example.invalid/team --capture-assistant"
+            )})
+        };
+
+        for executable in [
+            // The installer's own home-relative binary word.
+            "\"$HOME/.local/bin/ai-memory\"",
+            // A renamed/stale binary over the same $HOME data dir re-renders.
+            "stale-ai-memory",
+            // An absolute binary paired with a $HOME-rendered data dir.
+            "/opt/ai-memory/bin/ai-memory",
+        ] {
+            assert_eq!(
+                native_hook_url(&settings(executable), data_dir, "claude-code").as_deref(),
+                Some("https://memory.example.invalid/team"),
+                "home-relative command should be recognized: {executable}"
+            );
+        }
+
+        for executable in [
+            // A custom shell prefix carries per-hook policy a refresh would lose.
+            "env AI_MEMORY_AUTO_HANDOFF=off \"$HOME/.local/bin/ai-memory\"",
+            "/bin/wrapper \"$HOME/.local/bin/ai-memory\"",
+        ] {
+            assert!(
+                native_hook_url(&settings(executable), data_dir, "claude-code").is_none(),
+                "a custom prefix must stay available for manual refresh: {executable}"
+            );
+        }
+    }
 
     /// #446's binding requirement: "a protection that disappears on upgrade
     /// without saying so is worse than no protection". A bare `--apply` — what
@@ -9339,7 +10840,6 @@ mod tests {
             Cursor,
             GeminiCli,
             OpenCode,
-            Pi,
             Omp,
             Openclaw,
             AntigravityCli,
@@ -9358,8 +10858,10 @@ mod tests {
                 "{agent:?} must not allow --capture-assistant"
             );
         }
-        // Claude Code and Codex (#743) both carry last_assistant_message on Stop
-        // and track the native-platform gate exactly.
+        // Claude Code and Codex (#743) both carry last_assistant_message on Stop,
+        // OpenCode 2 funnels its reply through the native plugin, and Pi (#2240)
+        // funnels the session reply through the native binary — all track the
+        // native-platform gate exactly.
         assert_eq!(
             capture_assistant_allowed(ClaudeCode),
             local_hook_policy_v1_supported()
@@ -9370,6 +10872,10 @@ mod tests {
         );
         assert_eq!(
             capture_assistant_allowed(OpenCode2),
+            local_hook_policy_v1_supported()
+        );
+        assert_eq!(
+            capture_assistant_allowed(Pi),
             local_hook_policy_v1_supported()
         );
     }
@@ -9913,6 +11419,80 @@ mod tests {
         assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/guard.sh");
     }
 
+    /// `install-hooks --agent workbuddy --apply` merges native `--agent
+    /// workbuddy` commands under the `hooks` key of `settings.json`, keeps
+    /// sibling keys and third-party hooks, changes nothing on a re-apply, and
+    /// wires no `SessionEnd` because WorkBuddy never fires one.
+    #[test]
+    fn workbuddy_apply_merges_native_hooks_and_omits_session_end() {
+        let home = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let settings = home.path().join("settings.json");
+        fs::write(
+            &settings,
+            serde_json::json!({
+                "model": "deepseek-v4.1-flash",
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "/usr/local/bin/guard.sh"}]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::WorkBuddy,
+            config_file: Some(settings.clone()),
+            ..default_hook_args()
+        };
+
+        apply_to_workbuddy_settings(&settings, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        let first = fs::read_to_string(&settings).unwrap();
+        apply_to_workbuddy_settings(&settings, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        assert_eq!(
+            first,
+            fs::read_to_string(&settings).unwrap(),
+            "re-apply is a no-op"
+        );
+
+        let root: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(root["model"], "deepseek-v4.1-flash");
+        for (event, script) in super::super::render_shared::WORKBUDDY_EVENTS {
+            let entries = root["hooks"][event].as_array().unwrap();
+            let ours: Vec<_> = entries
+                .iter()
+                .filter(|entry| is_ai_memory_hook_entry(entry))
+                .collect();
+            assert_eq!(ours.len(), 1, "{event}: exactly one ai-memory entry");
+            assert_eq!(ours[0]["matcher"], "", "{event}");
+            let command = ours[0]["hooks"][0]["command"].as_str().unwrap();
+            let stem = script.trim_end_matches(".sh");
+            assert!(
+                command.contains(&format!(
+                    " hook --event {stem} --agent workbuddy --server-url "
+                )),
+                "{event}: {command}"
+            );
+            assert!(
+                !command.contains(".sh"),
+                "{event}: no script bundle: {command}"
+            );
+        }
+        assert!(
+            root["hooks"].get("SessionEnd").is_none(),
+            "WorkBuddy fires no SessionEnd"
+        );
+        assert!(root["hooks"].get("SubagentStart").is_none());
+        assert!(root["hooks"].get("PostToolUseFailure").is_none());
+        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/guard.sh");
+    }
+
     /// `install-hooks --agent qwen-code --apply` merges native `--agent
     /// qwen-code` commands under the `hooks` key of `settings.json`, keeps
     /// sibling keys and third-party hooks, and a re-apply changes nothing.
@@ -9979,6 +11559,15 @@ mod tests {
         let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/guard.sh");
+        // Qwen fires StopFailure instead of Stop when an API error or its loop
+        // detection ends the turn; it runs the stop event.
+        let stop_failure = root["hooks"]["StopFailure"][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("StopFailure is wired");
+        assert!(
+            stop_failure.contains(" hook --event stop --agent qwen-code "),
+            "{stop_failure}"
+        );
     }
 
     #[test]
@@ -10985,6 +12574,8 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
 
         assert!(output.contains("Antigravity has no conversation-end event"));
         assert!(output.contains("quiet for 10 minutes"));
+        assert!(output.contains("ai-memory run antigravity"));
+        assert!(output.contains("idle_end_after_hours"));
         assert!(
             output.contains("ai-memory finalize-session --agent antigravity-cli"),
             "Antigravity install output must expose the supported finalizer: {output}"
@@ -11016,10 +12607,10 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         );
         assert!(gemini.contains("session-start"));
         assert!(gemini.contains("session-end"));
+        assert!(gemini.contains("user-prompt-submit"), "{gemini}");
+        assert!(gemini.contains("stop.sh"), "{gemini}");
         assert!(
-            !gemini.contains("user-prompt-submit")
-                && !gemini.contains("subagent-start")
-                && !gemini.contains("subagent-stop"),
+            !gemini.contains("subagent-start") && !gemini.contains("subagent-stop"),
             "Gemini manual output must omit scripts outside Gemini's hook vocabulary: {gemini}"
         );
 
@@ -11300,6 +12891,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("- insert:\n"));
         assert!(out.contains("    - id: ai-memory-hooks\n"));
         assert!(out.contains("name: '@deepseek-ai/dsh-hooks-claude-code'"));
+        assert!(out.contains("@deepseek-ai/dsh-hook-protocol@<dsh-version>"));
         // A path with spaces must stay a single quoted YAML scalar (the
         // separator follows the host platform, hence Path::join).
         let expected = Path::new("/tmp/ai memory/hooks/dsh")
@@ -11548,27 +13140,21 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("hermes plugins disable"));
     }
 
+    /// The home itself is resolved by `path_util::hermes_home` (tested
+    /// there); here the plugin sits under its `plugins/ai-memory`.
     #[test]
-    fn hermes_plugin_dir_follows_hermes_home_then_the_home_default() {
+    fn hermes_plugin_dir_joins_the_plugins_entrypoint() {
         let home = PathBuf::from("/home/alice");
         assert_eq!(
-            hermes_plugin_dir_in(None, Some(home.clone())),
-            Some(home.join(".hermes").join("plugins").join("ai-memory"))
+            hermes_plugin_dir_in(home.join(".hermes")),
+            home.join(".hermes").join("plugins").join("ai-memory")
         );
         assert_eq!(
-            hermes_plugin_dir_in(Some("/srv/hermes".into()), Some(home.clone())),
-            Some(
-                PathBuf::from("/srv/hermes")
-                    .join("plugins")
-                    .join("ai-memory")
-            )
+            hermes_plugin_dir_in(PathBuf::from("/srv/hermes")),
+            PathBuf::from("/srv/hermes")
+                .join("plugins")
+                .join("ai-memory")
         );
-        // A blank HERMES_HOME is an unset expansion, not the filesystem root.
-        assert_eq!(
-            hermes_plugin_dir_in(Some("  ".into()), Some(home.clone())),
-            Some(home.join(".hermes").join("plugins").join("ai-memory"))
-        );
-        assert_eq!(hermes_plugin_dir_in(None, None), None);
         // A file of that name is not an installed plugin.
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("ai-memory");
@@ -12896,6 +14482,17 @@ model = "gpt-5"
             written.contains("hook --event session-start --agent codex"),
             "{written}"
         );
+        // An interrupted turn runs Interrupt instead of Stop, through the
+        // same stop command.
+        let parsed: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let command = |event: &str| {
+            parsed
+                .pointer(&format!("/hooks/{event}/0/hooks/0/command"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        assert!(command("Interrupt").is_some(), "{written}");
+        assert_eq!(command("Interrupt"), command("Stop"), "{written}");
     }
 
     /// #552, the regression guard: `--apply` must persist the bearer under the
@@ -13560,7 +15157,9 @@ model = "gpt-5"
         assert!(generated.contains("const policy = capturePolicy(payload"));
         // #1843: the event name gates the `_ai_memory_file` field.
         assert!(generated.contains("payload.cwd : undefined, event);"));
-        assert!(generated.contains("if (policy.disposition === \"drop\") return;"));
+        // Shared across every generated integration; the OpenCode plugins add a
+        // server-routed native branch here (#2122, asserted in their own tests).
+        assert!(generated.contains("if (policy.disposition === \"drop\")"));
         assert!(generated.contains("enqueueHook(event, url, policy.payload);"));
         assert!(generated.contains("const CAPTURE_POLICY_V1 = 1;"));
         assert!(generated.contains("const CAPTURE_MARKER_MAX_BYTES = 64 * 1024;"));
@@ -13592,7 +15191,9 @@ model = "gpt-5"
                     Some("tok"),
                     None,
                     "denylist",
+                    false,
                     PiToolExposure::Direct,
+                    None,
                 ),
             ),
             (
@@ -13969,21 +15570,27 @@ model = "gpt-5"
         assert_eq!(plugin.matches("anchorFetches.delete(id);").count(), 2);
     }
 
-    /// #1983: OpenCode 2 publishes `session.compaction.ended` and runs the
-    /// `compaction` session hook with the summary request's `system` parts
-    /// (both present in the OpenCode 2.2.5 binary).
+    /// #1983 / #2551: OpenCode 2 opens the history after a compaction with a
+    /// `<conversation-checkpoint>` user message and runs the `compaction`
+    /// session hook with the summary request's `system` parts. The anchor is
+    /// armed from that checkpoint in `context`, never from the event stream,
+    /// which OpenCode does not wait for before the next model request.
     #[test]
     fn opencode2_plugin_arms_the_anchor_after_a_compaction() {
         let plugin =
             build_opencode2_plugin("http://127.0.0.1:49374", None, None, "denylist", false)
                 .unwrap();
-        assert!(plugin.contains("event.type === \"session.compaction.ended\""));
+        assert!(plugin.contains("text.startsWith(\"<conversation-checkpoint>\")"));
+        assert!(plugin.contains("createHash(\"sha256\").update(text).digest(\"hex\")"));
+        assert!(plugin.contains("const checkpoint = compactionCheckpoint(event.messages);"));
         assert!(
             plugin.contains(
                 "anchorFetches.set(id, fetchRecap(session.location.directory, id, true));"
             )
         );
-        assert!(plugin.contains("anchorFetches.delete(event.data.sessionID);"));
+        assert!(plugin.contains("anchorCheckpoints.delete(id);"));
+        assert!(!plugin.contains("event.type === \"session.compaction.ended\""));
+        assert!(!plugin.contains("anchorFetches.delete(event.data.sessionID);"));
         assert!(plugin.contains("event.system.push({ type: \"text\", text: anchor });"));
         assert!(plugin.contains("ctx.session.hook(\"compaction\""));
         assert!(plugin.contains(
@@ -14002,7 +15609,9 @@ model = "gpt-5"
                 None,
                 None,
                 "denylist",
+                false,
                 PiToolExposure::Direct,
+                None,
             ),
         ] {
             assert!(!extension.contains("/recap"));
@@ -14022,15 +15631,19 @@ model = "gpt-5"
                 None,
                 None,
                 "denylist",
+                false,
                 PiToolExposure::Direct,
+                None,
             ),
         ] {
             for expected in [
                 "function tomlScopedFlag",
+                "function deliveryFlag",
+                "value === undefined || value === \"\" ? undefined",
                 "tomlScopedFlag(body, \"deliver_on_session_start\", \"recovery\", true)",
                 "tomlScopedFlag(body, \"deliver_on_session_start\", \"recovery\", false)",
-                "url.searchParams.set(\"handoff\", \"0\")",
-                "url.searchParams.set(\"recovery\", \"0\")",
+                "url.searchParams.set(\"handoff\", handoffValue)",
+                "url.searchParams.set(\"recovery\", recoveryValue)",
             ] {
                 assert!(generated.contains(expected), "missing {expected}");
             }
@@ -14068,6 +15681,11 @@ model = "gpt-5"
         assert!(plugin.contains("tomlKey(body, \"drop_subagent_captures\")"));
         assert!(plugin.contains("url.searchParams.set(\"project_strategy\", projectStrategy)"));
         assert!(plugin.contains("url.searchParams.set(\"drop_subagent\", dropSubagent)"));
+        // #2180: the generated client forwards an automation launcher's
+        // `AI_MEMORY_SESSION_ORIGIN` so the server can stamp the session and the
+        // profile harvester can skip its prompts. Only the recognised token.
+        assert!(plugin.contains("process.env.AI_MEMORY_SESSION_ORIGIN"));
+        assert!(plugin.contains("url.searchParams.set(\"session_origin\", \"automation\")"));
         assert!(plugin.contains("function tomlFlag"));
         assert!(plugin.contains("tomlFlag(body, \"default_global\")"));
         assert!(plugin.contains("tomlFlag(body, \"inject_on_session_start\")"));
@@ -14076,10 +15694,14 @@ model = "gpt-5"
         assert!(plugin.contains("url.searchParams.set(\"profile_contribute\", profileContribute)"));
         assert!(plugin.contains("url.searchParams.set(\"profile_consume\", profileConsume)"));
         assert!(
+            plugin.contains("url.searchParams.set(\"default_result_limit\", defaultResultLimit)")
+        );
+        assert!(plugin.contains("url.searchParams.set(\"min_relevance\", minRelevance)"));
+        assert!(
             plugin
                 .contains("tomlScopedFlag(body, \"deliver_on_session_start\", \"recovery\", true)")
         );
-        assert!(plugin.contains("url.searchParams.set(\"handoff\", \"0\")"));
+        assert!(plugin.contains("url.searchParams.set(\"handoff\", handoffValue)"));
         // #668: applyMarkerParams resolves scope/settings via the
         // settings-walk, not the nearest-marker findMarker, so a nested
         // capture-only marker does not shadow an outer marker's scope.
@@ -14091,7 +15713,7 @@ model = "gpt-5"
         ));
         assert!(plugin.contains("if (/^\\s*aliases\\s*=/m.test(text)) return true;"));
         assert!(plugin.contains(
-            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\"])"
+            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\"])"
         ));
         assert!(plugin.contains("if (declaresSettings(text)) return marker;"));
         assert!(plugin.contains(
@@ -14126,7 +15748,7 @@ model = "gpt-5"
             !plugin.contains(r#""session.created": async"#),
             "OpenCode bus events must be handled through the `event` hook"
         );
-        assert!(plugin.contains("import { execFileSync } from \"node:child_process\";"));
+        assert!(plugin.contains("import { execFileSync, spawn } from \"node:child_process\";"));
         assert!(
             plugin.contains("import { basename, dirname, join, resolve, sep } from \"node:path\";")
         );
@@ -14134,7 +15756,9 @@ model = "gpt-5"
         assert!(plugin.contains("boundary ??= dir;"));
         assert!(plugin.contains("function repoRootProject"));
         assert!(plugin.contains("repoProjectCache.set(cwd, project);"));
-        assert_eq!(plugin.matches("windowsHide: true").count(), 3);
+        // Three spool-delivery spawns, the two #2122 server-routed native
+        // spawns (capture and handoff), and the spool dir's whoami and icacls.
+        assert_eq!(plugin.matches("windowsHide: true").count(), 7);
         assert!(plugin.contains("--git-common-dir"));
         assert!(
             plugin
@@ -14338,16 +15962,20 @@ model = "gpt-5"
             build_opencode2_plugin("http://localhost:49374", None, None, "denylist", true).unwrap();
         assert_eq!(baked_capture_assistant(&off), Some(false));
         assert_eq!(baked_capture_assistant(&on), Some(true));
-        // The executable path is baked only with the opt-in, so a plugin
-        // generated without it is portable between machines.
+        // #2122: the executable path is baked unconditionally now (a
+        // server-routed repository is captured natively regardless of assistant
+        // capture), so both builds carry it; `CAPTURE_ASSISTANT` alone gates
+        // the assistant-text path.
         let exe = std::env::current_exe().unwrap();
         let exe = ts_string_literal(&strip_windows_verbatim_prefix(&exe.to_string_lossy()));
-        assert!(off.contains("const NATIVE_HOOK: string | undefined = undefined;"));
-        assert!(!off.contains(&exe));
+        assert!(off.contains(&format!("const NATIVE_HOOK: string | undefined = {exe};")));
         assert!(on.contains(&format!("const NATIVE_HOOK: string | undefined = {exe};")));
         assert!(!on.contains(r"\\\\?\\"), "no verbatim path is baked");
-        // The spawn inherits no console from OpenCode 2's background service.
-        let spawn = &on[on.find("spawn(NATIVE_HOOK, args, {").unwrap()..];
+        // The assistant-capture spawn (the opt-in) inherits no console from
+        // OpenCode 2's background service. Locate `postStop`'s spawn by its
+        // `--capture-assistant` arg, distinct from the server-routed spawn.
+        let assistant = &on[on.find("\"--capture-assistant\"").unwrap()..];
+        let spawn = &assistant[assistant.find("spawn(NATIVE_HOOK, args, {").unwrap()..];
         assert!(spawn[..spawn.find("});").unwrap()].contains("windowsHide: true,"));
         // A hook that cannot run still records the turn, without its text.
         let failed = &spawn[spawn.find("child.on(\"error\"").unwrap()..];
@@ -14400,7 +16028,7 @@ model = "gpt-5"
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.matches("PASS:").count() == 3,
+            output.status.success() && stdout.matches("PASS:").count() == 4,
             "opencode2 host fixture failed ({})\nstdout:\n{stdout}\nstderr:\n{}",
             output.status,
             String::from_utf8_lossy(&output.stderr),
@@ -14555,6 +16183,84 @@ model = "gpt-5"
         let plugin = build_opencode_plugin("http://127.0.0.1:49374", Some("tok"), None, "denylist");
 
         assert_generated_ts_uses_bounded_hook_queue(&plugin);
+        // #2122: the OpenCode plugins route a server-routed drop to the native
+        // hook rather than discarding it (OMP/Pi stay drop-only).
+        assert!(plugin.contains("if (policy.disposition === \"drop\") {"));
+        assert!(plugin.contains("if (policy.serverRoutedProfile && NATIVE_HOOK && event !== \"session-start\") spawnNativeHook(event, policy.payload, policy.serverRoutedProfile);"));
+    }
+
+    /// #2122: both OpenCode plugins hand a server-routed drop to the native
+    /// hook with a fail-closed `--expected-profile` guard, the native binary
+    /// baked unconditionally, and a missing binary dropping (never HTTP).
+    #[test]
+    fn opencode_plugins_spawn_native_for_server_routed_events() {
+        let exe = std::env::current_exe().unwrap();
+        let exe = ts_string_literal(&strip_windows_verbatim_prefix(&exe.to_string_lossy()));
+        let v1 = build_opencode_plugin("http://127.0.0.1:49374", Some("tok"), None, "denylist");
+        let v2 = build_opencode2_plugin(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            None,
+            "denylist",
+            false,
+        )
+        .unwrap();
+        for plugin in [&v1, &v2] {
+            // Baked unconditionally — profile capture does not need the
+            // assistant opt-in.
+            assert!(plugin.contains(&format!("const NATIVE_HOOK: string | undefined = {exe};")));
+            // postHook routes a server-routed drop to the native spawn.
+            assert!(plugin.contains("if (policy.serverRoutedProfile && NATIVE_HOOK && event !== \"session-start\") spawnNativeHook(event, policy.payload, policy.serverRoutedProfile);"));
+            // The spawn demands exactly that profile and never passes a token
+            // in argv; a missing binary returns before spawning (drop).
+            let helper = &plugin[plugin.find("function spawnNativeHook(").unwrap()..];
+            let helper = &helper[..helper.find("\nfunction postHook(").unwrap()];
+            assert!(helper.contains("if (!NATIVE_HOOK) return;"));
+            assert!(helper.contains(
+                "\"--event\", event, \"--server-url\", SERVER, \"--capture-mode\", CAPTURE_MODE,"
+            ));
+            assert!(helper.contains("\"--expected-profile\", profile"));
+            assert!(!helper.contains("--capture-assistant"));
+            assert!(!helper.contains("AI_MEMORY_AUTH_TOKEN: profile"));
+            assert!(helper.contains("windowsHide: true,"));
+            assert!(helper.contains("child.stdin.end(JSON.stringify(payload));"));
+        }
+    }
+
+    /// #2122: both OpenCode plugins fetch a server-routed repository's handoff
+    /// through the native hook (profile server, claim-once) and inject the
+    /// `additionalContext` of its SessionStart envelope; `postHook` leaves the
+    /// routed session-start to this path, so the handoff is never claimed twice.
+    #[test]
+    fn opencode_plugins_fetch_server_routed_handoff_natively() {
+        let v1 = build_opencode_plugin("http://127.0.0.1:49374", Some("tok"), None, "denylist");
+        let v2 = build_opencode2_plugin(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            None,
+            "denylist",
+            false,
+        )
+        .unwrap();
+        for plugin in [&v1, &v2] {
+            // The routed session-start is not spawned by postHook (it would
+            // claim the handoff into a discarded stdout); fetchHandoff owns it.
+            assert!(plugin.contains("event !== \"session-start\") spawnNativeHook("));
+            let fetch = plugin.split_once("async function fetchHandoff(").unwrap().1;
+            assert!(fetch.contains("const serverRoute = captureServerRouted(cwd);"));
+            assert!(fetch.contains(
+                "if (serverRoute) return serverRoute.profile && NATIVE_HOOK ? spawnNativeHandoff(cwd, id, serverRoute.profile) : undefined;"
+            ));
+            // The native handoff spawn demands the profile, reads the envelope
+            // from stdout, and injects its additionalContext.
+            let helper = &plugin[plugin.find("function spawnNativeHandoff(").unwrap()..];
+            let helper = &helper[..helper.find("\nfunction postHook(").unwrap()];
+            assert!(helper.contains("\"--event\", \"session-start\", \"--server-url\", SERVER, \"--capture-mode\", CAPTURE_MODE,"));
+            assert!(helper.contains("\"--expected-profile\", profile"));
+            assert!(helper.contains("stdio: [\"pipe\", \"pipe\", \"ignore\"]"));
+            assert!(helper.contains(".hookSpecificOutput?.additionalContext"));
+            assert!(!helper.contains("--capture-assistant"));
+        }
     }
 
     #[test]
@@ -14657,7 +16363,7 @@ model = "gpt-5"
         assert!(extension.contains("import { execFileSync } from \"node:child_process\";"));
         assert!(extension.contains("function repoRootProject"));
         assert!(extension.contains("repoProjectCache.set(cwd, project);"));
-        assert_eq!(extension.matches("windowsHide: true").count(), 3);
+        assert_eq!(extension.matches("windowsHide: true").count(), 5); // three before, plus the spool dir's whoami and icacls
         assert!(extension.contains("--git-common-dir"));
         assert!(
             extension
@@ -15326,7 +17032,9 @@ model = "gpt-5"
             Some("tok"),
             None,
             "allowlist",
+            false,
             PiToolExposure::Direct,
+            None,
         );
         assert!(
             extension.contains("const CAPTURE_MODE: \"allowlist\" | \"denylist\" = \"allowlist\";"),
@@ -15335,11 +17043,14 @@ model = "gpt-5"
         assert!(extension.contains(CAPTURE_ADMIT_GATE_TS), "{extension}");
     }
 
-    /// #992: the generated integrations do not route `server` profiles, so
-    /// every one must drop a routed repository's events and skip its handoff
-    /// fetch — both before anything reaches the install-default `SERVER`.
+    /// #992/#2122: nothing from a routed repository reaches the install-default
+    /// `SERVER`. Every integration drops the HTTP capture of a routed repo; the
+    /// OpenCode plugins then hand it to the native hook (which claims the
+    /// handoff on the profile server), while OMP/Pi skip the handoff fetch
+    /// entirely. Either way the routing decision precedes the `/handoff` GET.
     #[test]
     fn generated_integrations_fail_closed_on_a_server_profile_marker() {
+        let opencode_family = ["opencode", "opencode2"];
         let plugins = [
             (
                 "opencode",
@@ -15361,14 +17072,16 @@ model = "gpt-5"
                     None,
                     None,
                     "denylist",
+                    false,
                     PiToolExposure::Direct,
+                    None,
                 ),
             ),
         ];
         for (agent, plugin) in plugins {
             assert!(
                 plugin.contains(
-                    "if (captureServerRouted(cwd)) return { disposition: \"drop\", payload };"
+                    "const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: \"drop\", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload };"
                 ),
                 "{agent}: capture must drop a server-routed repository"
             );
@@ -15376,11 +17089,26 @@ model = "gpt-5"
                 .split_once("async function fetchHandoff(")
                 .unwrap_or_else(|| panic!("{agent}: no fetchHandoff"))
                 .1;
-            let guard = handoff
-                .find("if (captureServerRouted(")
-                .unwrap_or_else(|| panic!("{agent}: handoff fetch must be gated"));
             let request = handoff.find("/handoff`").unwrap();
-            assert!(guard < request, "{agent}: gate must precede the request");
+            if opencode_family.contains(&agent) {
+                // The routed repo is handed to the native hook (claim-once on
+                // the profile server) and never reaches the HTTP GET.
+                let guard = handoff
+                    .find("const serverRoute = captureServerRouted(cwd);")
+                    .unwrap_or_else(|| panic!("{agent}: handoff must check server routing"));
+                let native = handoff
+                    .find("spawnNativeHandoff(cwd, id, serverRoute.profile)")
+                    .unwrap_or_else(|| panic!("{agent}: routed handoff must go native"));
+                assert!(
+                    guard < request && native < request,
+                    "{agent}: routing must precede the GET"
+                );
+            } else {
+                let guard = handoff
+                    .find("if (captureServerRouted(")
+                    .unwrap_or_else(|| panic!("{agent}: handoff fetch must be gated"));
+                assert!(guard < request, "{agent}: gate must precede the request");
+            }
         }
     }
 
@@ -15412,7 +17140,9 @@ model = "gpt-5"
                     None,
                     None,
                     "denylist",
+                    false,
                     PiToolExposure::Direct,
+                    None,
                 ),
             ),
         ];
@@ -15458,7 +17188,9 @@ model = "gpt-5"
                     None,
                     None,
                     "allowlist",
+                    false,
                     PiToolExposure::Direct,
+                    None,
                 ),
             ),
         ];
@@ -15527,12 +17259,11 @@ const ctx = (id: string, cwd?: string) => ({
 });
 const unscoped = await handlers["before_agent_start"]({ prompt: "continue" }, ctx("s-unscoped", ""));
 const scoped = await handlers["before_agent_start"]({ prompt: "continue" }, ctx("s-scoped", project));
-console.log(JSON.stringify({
+process.stdout.write(JSON.stringify({
   claims,
   unscoped: unscoped?.message?.content ?? null,
   scoped: scoped?.message?.content ?? null,
-}));
-process.exit(0);
+}) + "\n", (error) => process.exit(error ? 1 : 0));
 "#;
 
         fn node_strips_types() -> bool {
@@ -15721,8 +17452,7 @@ while (!hooks.some((hook) => hook.event === "session-end" && hook.sessionID === 
   if (Date.now() > deadline) break;
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
-console.log(JSON.stringify({ claims, delivered, hooks }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ claims, delivered, hooks }) + "\n", (error) => process.exit(error ? 1 : 0));
 "#;
 
         #[test]
@@ -15884,8 +17614,7 @@ while (!sessions.every(ended)) {
   if (Date.now() > deadline) break;
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
-console.log(JSON.stringify({ claims, delivered, hooks }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ claims, delivered, hooks }) + "\n", (error) => process.exit(error ? 1 : 0));
 "#;
 
         #[test]
@@ -16029,8 +17758,8 @@ const reload = await modelCall("root");
 await compacting("root");
 const afterNext = await modelCall("root");
 await plugin.dispose();
-console.log(JSON.stringify({ oldAfter, before, rootCompacting, taskCompacting, after, taskAfter, reload, afterNext, recaps }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ oldAfter, before, rootCompacting, taskCompacting, after, taskAfter, reload, afterNext, recaps }) + "\n",
+  (error) => process.exit(error ? 1 : 0));
 "#;
 
         #[test]
@@ -16151,13 +17880,12 @@ for (let i = 0; i < 100 && !drained(); i++) {
   await new Promise((resolve) => setTimeout(resolve, 50));
 }
 await new Promise((resolve) => setTimeout(resolve, 300));
-console.log(JSON.stringify({
+process.stdout.write(JSON.stringify({
   handoff: reply?.message?.content ?? null,
   loginHits,
   drained: drained(),
   spooled: readdirSync(spool).filter((name) => name.endsWith(".json")).sort(),
-}));
-process.exit(0);
+}) + "\n", (error) => process.exit(error ? 1 : 0));
 "#;
 
         /// Followed, the gateway's redirect would put its login page in the
@@ -16198,7 +17926,9 @@ process.exit(0);
             Some("tok"),
             None,
             "denylist",
+            false,
             PiToolExposure::Direct,
+            None,
         );
         assert!(
             extension.contains("const CAPTURE_MODE: \"allowlist\" | \"denylist\" = \"denylist\";"),
@@ -16214,7 +17944,9 @@ process.exit(0);
             Some("tok"),
             None,
             "denylist",
+            false,
             PiToolExposure::Direct,
+            None,
         );
 
         assert!(extension.contains("export default function AiMemoryExtension(pi: any): void"));
@@ -16276,7 +18008,7 @@ process.exit(0);
         assert!(extension.contains("import { execFileSync } from \"node:child_process\";"));
         assert!(!extension.contains(".omp"));
         assert!(extension.contains("repoProjectCache.set(cwd, project);"));
-        assert_eq!(extension.matches("windowsHide: true").count(), 3);
+        assert_eq!(extension.matches("windowsHide: true").count(), 5); // three before, plus the spool dir's whoami and icacls
         assert!(!extension.contains("serve --transport stdio"));
         assert!(!extension.contains("serve --stdio"));
         // #676: the pi string-transform (api.on( -> pi.on() must still
@@ -16295,6 +18027,156 @@ process.exit(0);
         );
     }
 
+    /// #2240: with `--capture-assistant`, the Pi extension wires the native
+    /// funnel — it bakes `CAPTURE_ASSISTANT`/`NATIVE_HOOK`, imports `spawn`, and
+    /// routes the `agent_end` Stop through `ai-memory hook --agent pi
+    /// --capture-assistant` with the reply piped to the binary's stdin, so the
+    /// Rust sanitizer runs before the text reaches disk or the wire. With the
+    /// opt-in off the output is the pre-#2240 direct-HTTP extension.
+    #[test]
+    fn pi_extension_assistant_capture_wires_the_native_funnel() {
+        let on = build_pi_extension(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            None,
+            "denylist",
+            true,
+            PiToolExposure::Direct,
+            None,
+        );
+        assert!(on.contains("const CAPTURE_ASSISTANT = true;"), "{on}");
+        assert!(
+            on.contains("const NATIVE_HOOK: string | undefined ="),
+            "{on}"
+        );
+        assert!(
+            on.contains("import { execFileSync, spawn } from \"node:child_process\";"),
+            "{on}"
+        );
+        assert!(on.contains("function piAssistantText(ctx: any)"), "{on}");
+        assert!(
+            on.contains("async function postPiStop(ctx: any): Promise<void>"),
+            "postPiStop must be async so it can await the queue drain (#2272): {on}"
+        );
+        // The funnel references resolveToken() and hookSpoolDir(); both helper
+        // definitions must be present in the generated extension, or the spawn
+        // path throws ReferenceError at runtime (no other test exercises it).
+        assert!(
+            on.contains("function resolveToken("),
+            "resolveToken missing: {on}"
+        );
+        assert!(
+            on.contains("function hookSpoolDir("),
+            "hookSpoolDir missing: {on}"
+        );
+        // The agent_end Stop routes through the funnel, not the direct-HTTP post,
+        // and fires it fire-and-forget so the drain never blocks the turn (#2272).
+        assert!(on.contains("void postPiStop(ctx);"), "{on}");
+        assert!(
+            !on.contains("postHook(\"stop\", piSessionPayload(ctx));"),
+            "capture-on must route Stop through the native funnel, not direct HTTP: {on}"
+        );
+        // #2272: the native Stop must not overtake the turn's already-queued
+        // prompt and tool events. postPiStop drains the direct-hook queue before
+        // it spawns the native hook (mirrors OpenCode 2's postStop).
+        let funnel = on
+            .split_once("async function postPiStop")
+            .expect("postPiStop present")
+            .1;
+        let drain = funnel
+            .find("await requestHookDrain();")
+            .expect("postPiStop must await the queue drain (#2272)");
+        let spawn = funnel
+            .find("spawn(NATIVE_HOOK")
+            .expect("postPiStop spawns the native hook");
+        assert!(
+            drain < spawn,
+            "the queue drain must precede the native Stop spawn (#2272): {funnel}"
+        );
+        // The native hook runs the sanitizer; the reply is piped to it under the
+        // stripped spelling and tagged with --capture-assistant for agent pi.
+        assert!(on.contains("\"--capture-assistant\""), "{on}");
+        assert!(on.contains("\"--agent\", AGENT"), "{on}");
+        assert!(on.contains("last_assistant_message: text"), "{on}");
+
+        // Capture OFF is the pre-#2240 extension: no funnel, no consts, no
+        // `spawn` import, and the Stop stays the plain direct-HTTP post.
+        let off = build_pi_extension(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            None,
+            "denylist",
+            false,
+            PiToolExposure::Direct,
+            None,
+        );
+        assert!(!off.contains("CAPTURE_ASSISTANT"), "{off}");
+        assert!(!off.contains("NATIVE_HOOK"), "{off}");
+        assert!(!off.contains("NATIVE_PROJECT_STRATEGY"), "{off}");
+        assert!(!off.contains("postPiStop"), "{off}");
+        assert!(!off.contains("piAssistantText"), "{off}");
+        assert!(!off.contains("execFileSync, spawn"), "{off}");
+        assert!(
+            off.contains("postHook(\"stop\", piSessionPayload(ctx));"),
+            "{off}"
+        );
+    }
+
+    /// #2270: when `--project-strategy` is baked alongside
+    /// `--capture-assistant`, Pi's `postPiStop` forwards it to `NATIVE_HOOK`
+    /// just as the OpenCode plugins do, instead of falling back to basename.
+    #[test]
+    fn pi_assistant_capture_forwards_project_strategy() {
+        let with_strat = build_pi_extension(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            Some("repo-root"),
+            "denylist",
+            true,
+            PiToolExposure::Direct,
+            None,
+        );
+        let strategy_decl = "const NATIVE_PROJECT_STRATEGY: string | undefined = \"repo-root\";";
+        let push_line = concat!(
+            "if (NATIVE_PROJECT_STRATEGY) ",
+            "args.push(\"--project-strategy\", NATIVE_PROJECT_STRATEGY);",
+        );
+        assert!(with_strat.contains(strategy_decl), "{with_strat}");
+        assert!(with_strat.contains(push_line), "{with_strat}");
+
+        let no_strategy = build_pi_extension(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            None,
+            "denylist",
+            true,
+            PiToolExposure::Direct,
+            None,
+        );
+        let unset_decl = "const NATIVE_PROJECT_STRATEGY: string | undefined = undefined;";
+        assert!(no_strategy.contains(unset_decl), "{no_strategy}");
+
+        // Capture OFF stays identical to pre-#2240: no NATIVE_PROJECT_STRATEGY
+        // even when a project strategy is baked for HTTP posts.
+        let capture_off = build_pi_extension(
+            "http://127.0.0.1:49374",
+            Some("tok"),
+            Some("repo-root"),
+            "denylist",
+            false,
+            PiToolExposure::Direct,
+            None,
+        );
+        assert!(
+            !capture_off.contains("NATIVE_PROJECT_STRATEGY"),
+            "{capture_off}"
+        );
+        assert!(
+            capture_off.contains("const DEFAULT_PROJECT_STRATEGY = \"repo-root\";"),
+            "{capture_off}"
+        );
+    }
+
     /// #1136: `notifications/initialized` is a JSON-RPC notification. The
     /// generated `mcpNotify` helper must omit `id`, must not parse a 2xx
     /// body (the server answers 202 empty), and must be the only path
@@ -16306,7 +18188,9 @@ process.exit(0);
             Some("tok"),
             None,
             "denylist",
+            false,
             PiToolExposure::Direct,
+            None,
         );
 
         let notify_start = extension
@@ -16343,6 +18227,96 @@ process.exit(0);
         );
     }
 
+    /// #2429: failed discovery must give an actionable recovery path without
+    /// leaking the server's response or preventing lifecycle registration.
+    #[test]
+    fn pi_tool_discovery_failure_reports_reload_in_node() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        const HARNESS: &str = r#"
+import { pathToFileURL } from "node:url";
+const failedMethod = process.argv[3];
+const warnings: string[] = [];
+const tools: any[] = [];
+const handlers: string[] = [];
+console.warn = (...values: unknown[]) => { warnings.push(values.join(" ")); };
+globalThis.fetch = async (_url: any, options: any) => {
+  const body = JSON.parse(options.body);
+  if (body.method === failedMethod) {
+    return new Response("private-server-detail", { status: 503 });
+  }
+  if (body.id === undefined) return new Response(null, { status: 202 });
+  const result = body.method === "tools/list"
+    ? { tools: [{ name: "memory_query", description: "d", inputSchema: { type: "object" } }] }
+    : {};
+  return Response.json({ jsonrpc: "2.0", id: body.id, result });
+};
+const { default: extension } = await import(pathToFileURL(process.argv[2]).href);
+extension({
+  on: (name: string) => handlers.push(name),
+  registerTool: (tool: any) => tools.push(tool),
+});
+for (let i = 0; i < 200 && !warnings.length && !tools.length; i++) {
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
+process.stdout.write(JSON.stringify({
+  warnings,
+  names: tools.map((tool) => tool.name),
+  lifecycle: handlers.length > 0,
+}) + "\n", (error) => process.exit(error ? 1 : 0));
+"#;
+        for failed_method in ["initialize", "tools/list", "healthy"] {
+            let tmp = TempDir::new().unwrap();
+            let extension = tmp.path().join("ai-memory-pi.ts");
+            fs::write(
+                &extension,
+                build_pi_extension(
+                    "http://127.0.0.1:49600",
+                    None,
+                    None,
+                    "denylist",
+                    false,
+                    PiToolExposure::Direct,
+                    None,
+                ),
+            )
+            .unwrap();
+            fs::write(tmp.path().join("harness.ts"), HARNESS).unwrap();
+            let mut command = Command::new("node");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("AI_MEMORY_") {
+                    command.env_remove(&key);
+                }
+            }
+            let output = command
+                .args(["--experimental-strip-types", "--no-warnings", "harness.ts"])
+                .arg(&extension)
+                .arg(failed_method)
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path())
+                .env("USERPROFILE", tmp.path())
+                .env("AI_MEMORY_DATA_DIR", tmp.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{failed_method}: {output:?}");
+            let seen: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(seen["lifecycle"], true);
+            if failed_method == "healthy" {
+                assert_eq!(seen["warnings"], serde_json::json!([]));
+                assert_eq!(seen["names"], serde_json::json!(["memory_query"]));
+            } else {
+                assert_eq!(seen["names"], serde_json::json!([]));
+                let warnings = seen["warnings"].as_array().unwrap();
+                assert_eq!(warnings.len(), 1, "{failed_method}: {seen}");
+                let warning = warnings[0].as_str().unwrap();
+                assert!(warning.contains("/reload"), "{warning}");
+                assert!(warning.contains("server"), "{warning}");
+                assert!(!warning.contains("private-server-detail"), "{warning}");
+            }
+        }
+    }
+
     /// #1988: `codemode` adds Pi's `exposure: "codemode"` to the one
     /// `pi.registerTool` call, and `direct` (Pi's own default) leaves the
     /// property out so an existing install re-renders byte for byte.
@@ -16354,7 +18328,9 @@ process.exit(0);
                 Some("tok"),
                 None,
                 "denylist",
+                false,
                 exposure,
+                None,
             )
         };
         let direct = render(PiToolExposure::Direct);
@@ -16430,14 +18406,13 @@ for (let i = 0; i < 200 && tools.length === 0; i++) await new Promise((r) => set
 const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => "pi-codemode-session" } };
 const result = await tools[0].execute("call-1", { query: "x" }, undefined, undefined, ctx);
 const call = calls.find((c) => c.method === "tools/call");
-console.log(JSON.stringify({
+process.stdout.write(JSON.stringify({
   names: tools.map((t) => t.name),
   exposure: tools[0].exposure ?? null,
   text: result.content[0].text,
   actor: call.headers["X-Memory-Actor-Session-Id"] ?? null,
   mcp: call.headers["Mcp-Session-Id"] ?? null,
-}));
-process.exit(0);
+}) + "\n", (error) => process.exit(error ? 1 : 0));
 "#;
         for (exposure, expected) in [
             (PiToolExposure::Direct, serde_json::Value::Null),
@@ -16447,7 +18422,15 @@ process.exit(0);
             let extension = tmp.path().join("ai-memory-pi.ts");
             fs::write(
                 &extension,
-                build_pi_extension("http://127.0.0.1:49600", None, None, "denylist", exposure),
+                build_pi_extension(
+                    "http://127.0.0.1:49600",
+                    None,
+                    None,
+                    "denylist",
+                    false,
+                    exposure,
+                    None,
+                ),
             )
             .unwrap();
             fs::write(tmp.path().join("harness.ts"), HARNESS).unwrap();
@@ -16486,6 +18469,435 @@ process.exit(0);
                 "{exposure:?}"
             );
         }
+    }
+
+    /// #2428: `pi_direct_tools` emits `DIRECT_TOOLS`, conditional `exposure`,
+    /// a single `promptGuidelines` hint, and `session_start` `tool_search`
+    /// activation; `None` stays byte-identical to the default extension.
+    #[test]
+    fn pi_direct_tools_is_baked_into_registration_and_session_start() {
+        let render = |direct_tools: Option<&[String]>| {
+            build_pi_extension(
+                "http://127.0.0.1:49374",
+                Some("tok"),
+                None,
+                "denylist",
+                false,
+                PiToolExposure::Direct,
+                direct_tools,
+            )
+        };
+        let baseline = render(None);
+        assert!(!baseline.contains("DIRECT_TOOLS"), "{baseline}");
+        assert!(!baseline.contains("exposure"), "{baseline}");
+        assert!(!baseline.contains("promptGuidelines"), "{baseline}");
+        assert!(!baseline.contains("setActiveTools"), "{baseline}");
+
+        let list = vec!["memory_query".to_string(), "memory_briefing".to_string()];
+        let selective = render(Some(&list));
+        assert!(
+            selective
+                .contains("const DIRECT_TOOLS = new Set([\"memory_query\",\"memory_briefing\"]);"),
+            "{selective}"
+        );
+        assert!(
+            selective
+                .contains("exposure: DIRECT_TOOLS.has(tool.name) ? \"direct\" : \"deferred\","),
+            "{selective}"
+        );
+        assert!(selective.contains("promptGuidelines:"), "{selective}");
+        let session_start = selective.find("pi.on(\"session_start\"").unwrap();
+        let next_handler = session_start
+            + selective[session_start..]
+                .find("pi.on(\"before_agent_start\"")
+                .unwrap();
+        let activate = selective.find("pi.setActiveTools").unwrap();
+        assert!(session_start < activate && activate < next_handler);
+
+        let defer_all = render(Some(&[]));
+        assert!(
+            defer_all.contains("const DIRECT_TOOLS = new Set([]);"),
+            "{defer_all}"
+        );
+        assert!(defer_all.contains("pi.setActiveTools"), "{defer_all}");
+    }
+
+    /// #2428: `install-hooks --agent pi --apply` respects `pi_direct_tools`,
+    /// is idempotent on re-run, and restores the byte-identical baseline when
+    /// `pi_direct_tools` is unset.
+    #[test]
+    fn pi_apply_follows_pi_direct_tools_idempotently() {
+        let home = TempDir::new().unwrap();
+        let extension = home.path().join("ai-memory-pi.ts");
+        let mut config =
+            crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let args = || InstallHooksArgs {
+            agent: AgentChoice::Pi,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(extension.clone()),
+            ..default_hook_args()
+        };
+
+        run(&config, args()).unwrap();
+        let baseline = fs::read_to_string(&extension).unwrap();
+        assert!(!baseline.contains("DIRECT_TOOLS"), "{baseline}");
+
+        config.pi_direct_tools = Some(vec!["memory_query".to_string()]);
+        run(&config, args()).unwrap();
+        let selective = fs::read_to_string(&extension).unwrap();
+        assert!(
+            selective.contains("const DIRECT_TOOLS = new Set([\"memory_query\"]);"),
+            "{selective}"
+        );
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), selective);
+
+        config.pi_direct_tools = None;
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), baseline);
+    }
+
+    /// #2428 in Node: verifies direct vs deferred registration, single
+    /// `promptGuidelines` placement (preferring `memory_query`, then first
+    /// direct tool, then first tool fallback), and `session_start` activating
+    /// `tool_search` via `getActiveTools`/`setActiveTools`.
+    #[test]
+    fn pi_direct_tools_registers_direct_and_deferred_tools_in_node() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        const HARNESS: &str = r#"
+import { pathToFileURL } from "node:url";
+globalThis.fetch = async (url: any, options: any) => {
+  const target = new URL(url);
+  if (target.pathname !== "/mcp") return new Response(null, { status: 202 });
+  const body = JSON.parse(options.body);
+  if (body.id === undefined) return new Response(null, { status: 202 });
+  const result = body.method === "tools/list"
+    ? {
+        tools: [
+          { name: "memory_write_page", description: "w", inputSchema: { type: "object" } },
+          { name: "memory_briefing", description: "b", inputSchema: { type: "object" } },
+          { name: "memory_query", description: "q", inputSchema: { type: "object" } },
+        ],
+      }
+    : {};
+  return Response.json({ jsonrpc: "2.0", id: body.id, result });
+};
+const tools: any[] = [];
+const handlers: Record<string, any> = {};
+let activeTools = ["bash", "read"];
+const { default: extension } = await import(pathToFileURL(process.argv[2]).href);
+extension({
+  on: (event: string, fn: any) => { handlers[event] = fn; },
+  registerTool: (tool: any) => tools.push(tool),
+  getActiveTools: () => activeTools,
+  setActiveTools: (next: string[]) => { activeTools = next; },
+});
+for (let i = 0; i < 200 && tools.length < 3; i++) await new Promise((r) => setTimeout(r, 10));
+handlers["session_start"]?.({}, { cwd: process.cwd(), sessionManager: { getSessionId: () => "pi-s1" } });
+process.stdout.write(JSON.stringify({
+  tools: tools.map((t) => ({
+    name: t.name,
+    exposure: t.exposure ?? null,
+    guidelines: t.promptGuidelines?.length ?? 0,
+  })),
+  activeTools,
+}) + "\n", (error) => process.exit(error ? 1 : 0));
+"#;
+        let cases: &[(&[&str], serde_json::Value)] = &[
+            (
+                &["memory_query", "memory_briefing"],
+                serde_json::json!([
+                    {"name": "memory_write_page", "exposure": "deferred", "guidelines": 0},
+                    {"name": "memory_briefing", "exposure": "direct", "guidelines": 0},
+                    {"name": "memory_query", "exposure": "direct", "guidelines": 1},
+                ]),
+            ),
+            (
+                &["memory_briefing"],
+                serde_json::json!([
+                    {"name": "memory_write_page", "exposure": "deferred", "guidelines": 0},
+                    {"name": "memory_briefing", "exposure": "direct", "guidelines": 1},
+                    {"name": "memory_query", "exposure": "deferred", "guidelines": 0},
+                ]),
+            ),
+            (
+                &[],
+                serde_json::json!([
+                    {"name": "memory_write_page", "exposure": "deferred", "guidelines": 1},
+                    {"name": "memory_briefing", "exposure": "deferred", "guidelines": 0},
+                    {"name": "memory_query", "exposure": "deferred", "guidelines": 0},
+                ]),
+            ),
+        ];
+
+        for (direct, expected_tools) in cases {
+            let direct_vec: Vec<String> = direct.iter().map(|s| (*s).to_string()).collect();
+            let tmp = TempDir::new().unwrap();
+            let extension = tmp.path().join("ai-memory-pi.ts");
+            fs::write(
+                &extension,
+                build_pi_extension(
+                    "http://127.0.0.1:49600",
+                    None,
+                    None,
+                    "denylist",
+                    false,
+                    PiToolExposure::Direct,
+                    Some(&direct_vec),
+                ),
+            )
+            .unwrap();
+            fs::write(tmp.path().join("harness.ts"), HARNESS).unwrap();
+            let mut command = Command::new("node");
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("AI_MEMORY_") {
+                    command.env_remove(&key);
+                }
+            }
+            let output = command
+                .args(["--experimental-strip-types", "--no-warnings", "harness.ts"])
+                .arg(&extension)
+                .current_dir(tmp.path())
+                .env("HOME", tmp.path())
+                .env("USERPROFILE", tmp.path())
+                .env("AI_MEMORY_DATA_DIR", tmp.path().join("data"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{direct:?}: harness failed\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let seen: serde_json::Value =
+                serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+            assert_eq!(
+                seen,
+                serde_json::json!({
+                    "tools": expected_tools,
+                    "activeTools": ["bash", "read", "tool_search"],
+                }),
+                "{direct:?}"
+            );
+        }
+    }
+
+    /// #2493: `install-hooks --agent pi --apply` respects `pi_tool_overrides`,
+    /// is idempotent on re-run, composes orthogonally with `pi_tool_exposure`
+    /// and `pi_direct_tools`, and restores the byte-identical baseline when
+    /// `pi_tool_overrides` is unset.
+    #[test]
+    fn pi_apply_follows_pi_tool_overrides_idempotently() {
+        let home = TempDir::new().unwrap();
+        let extension = home.path().join("ai-memory-pi.ts");
+        let overrides_file = home.path().join("pi-tool-overrides.json");
+        fs::write(
+            &overrides_file,
+            r#"{
+              "memory_recent": {
+                "description": "Short recent pages.",
+                "params": {
+                  "limit": "Max pages."
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut config =
+            crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let args = || InstallHooksArgs {
+            agent: AgentChoice::Pi,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(extension.clone()),
+            ..default_hook_args()
+        };
+
+        run(&config, args()).unwrap();
+        let baseline = fs::read_to_string(&extension).unwrap();
+        assert!(!baseline.contains("TOOL_OVERRIDES"), "{baseline}");
+        assert!(!baseline.contains("applyToolOverrides"), "{baseline}");
+
+        config.pi_tool_overrides = Some("pi-tool-overrides.json".to_string());
+        run(&config, args()).unwrap();
+        let overridden = fs::read_to_string(&extension).unwrap();
+        assert!(overridden.contains("const TOOL_OVERRIDES"), "{overridden}");
+        assert!(
+            overridden.contains("function applyToolOverrides"),
+            "{overridden}"
+        );
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), overridden);
+
+        // Orthogonal with `pi_direct_tools` and `pi_tool_exposure = "codemode"`.
+        config.pi_direct_tools = Some(vec!["memory_recent".to_string()]);
+        run(&config, args()).unwrap();
+        let with_direct = fs::read_to_string(&extension).unwrap();
+        assert!(with_direct.contains("DIRECT_TOOLS"), "{with_direct}");
+        assert!(with_direct.contains("TOOL_OVERRIDES"), "{with_direct}");
+
+        config.pi_direct_tools = None;
+        config.pi_tool_exposure = PiToolExposure::Codemode;
+        run(&config, args()).unwrap();
+        let with_codemode = fs::read_to_string(&extension).unwrap();
+        assert!(
+            with_codemode.contains("exposure: \"codemode\","),
+            "{with_codemode}"
+        );
+        assert!(with_codemode.contains("TOOL_OVERRIDES"), "{with_codemode}");
+
+        config.pi_tool_exposure = PiToolExposure::Direct;
+        config.pi_tool_overrides = None;
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), baseline);
+    }
+
+    /// #2493 in Node: verifies `applyToolOverrides` replaces `description`,
+    /// filters `parameters.properties` while preserving types/enums/`required`/
+    /// `additionalProperties`, and leaves non-overridden tools untouched.
+    #[test]
+    fn pi_tool_overrides_rewrites_registered_tools_in_node() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        const HARNESS: &str = r#"
+import { pathToFileURL } from "node:url";
+globalThis.fetch = async (url: any, options: any) => {
+  const target = new URL(url);
+  if (target.pathname !== "/mcp") return new Response(null, { status: 202 });
+  const body = JSON.parse(options.body);
+  if (body.id === undefined) return new Response(null, { status: 202 });
+  const result = body.method === "tools/list"
+    ? {
+        tools: [
+          {
+            name: "memory_query",
+            description: "Original long memory_query description",
+            inputSchema: {
+              type: "object",
+              required: ["query"],
+              additionalProperties: false,
+              properties: {
+                query: { type: "string", description: "Original query desc" },
+                limit: { type: "integer", minimum: 1, description: "Original limit desc" },
+                mode: { type: "string", enum: ["fast", "deep"], description: "Original mode desc" },
+                dropped_opt: { type: "boolean", description: "Should be filtered out" },
+              },
+            },
+          },
+          {
+            name: "memory_briefing",
+            description: "Untouched briefing description",
+            inputSchema: {
+              type: "object",
+              properties: {
+                topic: { type: "string", description: "Untouched topic desc" },
+              },
+            },
+          },
+        ],
+      }
+    : {};
+  return Response.json({ jsonrpc: "2.0", id: body.id, result });
+};
+const tools: any[] = [];
+const { default: extension } = await import(pathToFileURL(process.argv[2]).href);
+extension({
+  on: () => {},
+  registerTool: (tool: any) => tools.push(tool),
+});
+for (let i = 0; i < 200 && tools.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+process.stdout.write(JSON.stringify(tools.map((t) => ({
+  name: t.name,
+  description: t.description,
+  parameters: t.parameters,
+}))) + "\n", (error) => process.exit(error ? 1 : 0));
+"#;
+
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert(
+            "memory_query".to_string(),
+            crate::config::PiToolOverride {
+                description: Some("Short query.".to_string()),
+                params: Some(std::collections::BTreeMap::from([
+                    ("query".to_string(), "Terms.".to_string()),
+                    ("mode".to_string(), "Search mode.".to_string()),
+                ])),
+            },
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let extension = tmp.path().join("ai-memory-pi.ts");
+        fs::write(
+            &extension,
+            build_pi_extension_with_options(
+                "http://127.0.0.1:49600",
+                None,
+                None,
+                "denylist",
+                false,
+                PiToolOptions {
+                    exposure: PiToolExposure::Direct,
+                    direct_tools: None,
+                    tool_overrides: Some(&overrides),
+                },
+            ),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("harness.ts"), HARNESS).unwrap();
+        let mut command = Command::new("node");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("AI_MEMORY_") {
+                command.env_remove(&key);
+            }
+        }
+        let output = command
+            .args(["--experimental-strip-types", "--no-warnings", "harness.ts"])
+            .arg(&extension)
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("USERPROFILE", tmp.path())
+            .env("AI_MEMORY_DATA_DIR", tmp.path().join("data"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "harness failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let seen: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            seen,
+            serde_json::json!([
+                {
+                    "name": "memory_query",
+                    "description": "Short query.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["query"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["fast", "deep"], "description": "Search mode." },
+                            "query": { "type": "string", "description": "Terms." },
+                        },
+                    },
+                },
+                {
+                    "name": "memory_briefing",
+                    "description": "Untouched briefing description",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "topic": { "type": "string", "description": "Untouched topic desc" },
+                        },
+                    },
+                },
+            ])
+        );
     }
 
     // Windows 11 + Git Bash support matters for regulated enterprise setups
@@ -17210,6 +19622,8 @@ process.exit(0);
             &[
                 "session-start.sh",
                 "session-end.sh",
+                "user-prompt-submit.sh",
+                "stop.sh",
                 "pre-tool-use.sh",
                 "post-tool-use.sh",
                 "pre-compact.sh",
@@ -17248,6 +19662,13 @@ process.exit(0);
             parsed["hooks"]["BeforeTool"].is_array(),
             "BeforeTool hook should be present"
         );
+        // Gemini's prompt and turn-end events are wired too.
+        for event in ["BeforeAgent", "AfterAgent"] {
+            assert!(
+                parsed["hooks"][event].is_array(),
+                "{event} hook should be present"
+            );
+        }
         // Claude-Code-only events must NOT appear.
         assert!(
             parsed["hooks"].get("PreToolUse").is_none(),
@@ -17424,6 +19845,81 @@ process.exit(0);
         assert_eq!(second, ApplyOutcome::NoOp, "second apply must be a no-op");
     }
 
+    #[test]
+    fn antigravity_statusline_installs_wraps_user_command_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        // 1. Fresh settings.json: creates statusLine with stack_with_default=true.
+        let fresh = tmp.path().join("fresh-settings.json");
+        let outcome = merge_antigravity_statusline(&data_dir, &fresh, false).unwrap();
+        assert_eq!(outcome, ApplyOutcome::Created);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(parsed["statusLine"]["type"].as_str(), Some("command"));
+        assert_eq!(parsed["statusLine"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["statusLine"]["stack_with_default"].as_bool(),
+            Some(true)
+        );
+        let cmd = parsed["statusLine"]["command"].as_str().unwrap();
+        assert_eq!(parse_antigravity_statusline_command(cmd), Some(None));
+        // Reinstall is a NoOp.
+        assert_eq!(
+            merge_antigravity_statusline(&data_dir, &fresh, false).unwrap(),
+            ApplyOutcome::NoOp
+        );
+
+        // 2. Existing user statusLine: preserves user fields and chains command without double-wrapping.
+        let existing = tmp.path().join("user-settings.json");
+        let user_cmd = "~/.gemini/antigravity-cli/my-status.sh --theme 'dark'";
+        std::fs::write(
+            &existing,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "theme": "solarized",
+                "statusLine": {
+                    "type": "command",
+                    "command": user_cmd,
+                    "enabled": true,
+                    "stack_with_default": false,
+                    "padding": 2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let first = merge_antigravity_statusline(&data_dir, &existing, false).unwrap();
+        assert_eq!(first, ApplyOutcome::Updated);
+        let wrapped: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(wrapped["theme"].as_str(), Some("solarized"));
+        assert_eq!(
+            wrapped["statusLine"]["stack_with_default"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(wrapped["statusLine"]["padding"].as_u64(), Some(2));
+        let wrapped_cmd = wrapped["statusLine"]["command"].as_str().unwrap();
+        assert_eq!(
+            parse_antigravity_statusline_command(wrapped_cmd),
+            Some(Some(user_cmd.to_string()))
+        );
+        // Reinstall must not double-wrap.
+        let second = merge_antigravity_statusline(&data_dir, &existing, false).unwrap();
+        assert_eq!(second, ApplyOutcome::NoOp);
+        // Reinstall with a new data dir updates the wrapper while keeping the exact original user command.
+        let data_dir2 = tmp.path().join("data2");
+        let third = merge_antigravity_statusline(&data_dir2, &existing, false).unwrap();
+        assert_eq!(third, ApplyOutcome::Updated);
+        let rewrapped: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(
+            parse_antigravity_statusline_command(
+                rewrapped["statusLine"]["command"].as_str().unwrap()
+            ),
+            Some(Some(user_cmd.to_string()))
+        );
+    }
+
     // ----------------------------------------------------------------
     // Kimi Code tests
     // ----------------------------------------------------------------
@@ -17495,6 +19991,18 @@ process.exit(0);
                 "{event}: command must reference the staged script: {}",
                 entries[i].1
             );
+        }
+        // StopFailure and Interrupt fire in place of Stop and run exactly its
+        // command, whatever the platform renders it as.
+        let command_of = |name: &str| {
+            entries
+                .iter()
+                .find(|(event, _)| event.as_str() == name)
+                .map(|(_, command)| command.clone())
+                .unwrap_or_else(|| panic!("{name} is wired"))
+        };
+        for abnormal in ["StopFailure", "Interrupt"] {
+            assert_eq!(command_of(abnormal), command_of("Stop"), "{abnormal}");
         }
         // Only the allowed keys are written — Kimi Code rejects unknown
         // fields by failing the whole config load.
@@ -17793,6 +20301,18 @@ command = "AI_MEMORY_HOOK_URL=http://old:1 /old/ai-memory/hooks/kimi-code/sessio
             Some(failure),
             parsed
                 .pointer("/hooks/PostToolUse/0/hooks/0/command")
+                .and_then(serde_json::Value::as_str)
+        );
+        // A turn an API error ends runs StopFailure instead of Stop, through
+        // the same stop handler.
+        let stop_failure = parsed
+            .pointer("/hooks/StopFailure/0/hooks/0/command")
+            .and_then(serde_json::Value::as_str)
+            .expect("StopFailure command should be present");
+        assert_eq!(
+            Some(stop_failure),
+            parsed
+                .pointer("/hooks/Stop/0/hooks/0/command")
                 .and_then(serde_json::Value::as_str)
         );
     }
@@ -18329,7 +20849,29 @@ command = "AI_MEMORY_HOOK_URL=http://old:1 /old/ai-memory/hooks/kimi-code/sessio
     // ----------------------------------------------------------------
 
     #[test]
-    fn devin_apply_writes_hooks_v1_json_by_default() {
+    fn devin_default_config_path_uses_user_config_dir() {
+        let path = devin_config_path().unwrap();
+        assert_eq!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("config.json")
+        );
+        #[cfg(not(windows))]
+        {
+            let parent = path.parent().unwrap();
+            assert_eq!(parent.file_name().and_then(|s| s.to_str()), Some("devin"));
+            assert_eq!(
+                parent
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .and_then(|s| s.to_str()),
+                Some(".config")
+            );
+        }
+    }
+
+    #[test]
+    fn devin_apply_project_hooks_v1_json_writes_flat_event_map() {
         let hooks_tmp = TempDir::new().unwrap();
         stub_scripts(
             hooks_tmp.path(),
@@ -19185,6 +21727,36 @@ mod identity_parity_tests {
                 case["name"]
             );
         }
+    }
+
+    /// The generated TypeScript treats an exact empty delivery value as absent;
+    /// a whitespace-only value still forwards `1`, like native and shell.
+    #[test]
+    fn generated_typescript_treats_an_empty_delivery_value_as_absent() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let module = tmp.path().join("delivery-flag.ts");
+        std::fs::write(
+            &module,
+            format!(
+                "{}\nfor (const value of [\"\", \"  \", \"true\", \"false\"]) process.stdout.write((deliveryFlag(value) ?? \"absent\") + \",\");\n",
+                super::TS_TOML_FLAG
+            ),
+        )
+        .unwrap();
+        let output = Command::new("node")
+            .args(["--experimental-strip-types", "--no-warnings"])
+            .arg(&module)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "absent,1,1,0,");
     }
 
     /// #1951: the generated TypeScript adapters forward

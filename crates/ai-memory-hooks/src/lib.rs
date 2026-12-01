@@ -27,6 +27,7 @@ mod brief_tiers;
 pub mod capture_policy;
 pub mod drop_list;
 mod file_field;
+mod gemini;
 mod grants;
 pub mod hermes;
 pub mod idle_end;
@@ -40,9 +41,10 @@ pub mod synth;
 pub mod workstream;
 
 pub use antigravity::{
-    MAX_ANTIGRAVITY_OUTPUT_BYTES, TranscriptCursor, TranscriptPrompt, TranscriptRead,
-    antigravity_conversation_id, antigravity_transcript_path, enrich_antigravity_step_output,
-    is_output_eligible, read_transcript_prompts,
+    MAX_ANTIGRAVITY_OUTPUT_BYTES, MAX_EXTRA_TRANSCRIPT_ROOTS, TranscriptCursor, TranscriptPrompt,
+    TranscriptRead, antigravity_conversation_id, antigravity_transcript_path,
+    antigravity_transcript_path_with_roots, enrich_antigravity_step_output, is_output_eligible,
+    read_transcript_prompts,
 };
 
 // Re-export the sanitizer types from core so callers that grew up
@@ -65,6 +67,7 @@ pub use capture_policy::{
 };
 pub use drop_list::IngestDropList;
 pub use file_field::{FILE_FIELD_KEY, FileSkip, file_field};
+pub use gemini::strip_gemini_prompt_expansion;
 pub use hermes::{hermes_is_delegated_child, hermes_is_first_turn, shape_hermes_lifecycle_body};
 pub use idle_end::{
     IDLE_END_BATCH, IDLE_END_INTERVAL_SECS, IdleEndTickInput, IdleEndTickOutcome, run_idle_end_tick,
@@ -80,10 +83,10 @@ pub use recap::RECAP_BUDGET_MIN;
 pub use router::{
     BACKFILL_MARKER_PREFIX, CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
     DEFAULT_INGEST_GATE_MAX_ENTRIES, DEFAULT_PROJECT_CACHE_MAX_ENTRIES, HookState, IngestGates,
-    IngestRateLimiter, ProjectCache, ProjectCacheStore, SessionAgents, SubagentSessionSet,
-    SubagentSessions, hook_router,
+    IngestRateLimiter, ProjectBriefs, ProjectCache, ProjectCacheStore, SessionAgents,
+    SubagentSessionSet, SubagentSessions, hook_router,
 };
-pub use synth::{SessionDigest, synthesize_session_page};
+pub use synth::{SessionDigest, disambiguate_session_page_title, synthesize_session_page};
 pub use workstream::{NATIVE_SESSION_IN_OTHER_PROJECT, WorkstreamState, workstream_router};
 
 /// Request header every first-party client (native hook and CLI, the shell and

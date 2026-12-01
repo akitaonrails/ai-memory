@@ -7,7 +7,7 @@ use std::sync::Arc;
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
 
 use ai_memory_store::ResolvedScope;
@@ -55,14 +55,14 @@ pub(crate) async fn handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<crate::operations::UsageQuery>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let authorized = match super::authorize_read(&state, viewer, &workspace, &project).await {
+    let caller = super::caller_from_auth(auth, viewer);
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
         Ok(authorized) => authorized,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
-        &i18n, &state, workspace, project, viewer_id, authorized, owner, query,
+        &i18n, &state, workspace, project, caller, authorized, owner, query,
     )
     .await
     .into_response()
@@ -74,11 +74,11 @@ async fn render(
     state: &WebState,
     workspace: String,
     project: String,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
     owner: ai_memory_core::OwnerFilter,
     query: crate::operations::UsageQuery,
-) -> Result<Html<String>, StatusCode> {
+) -> Result<Response, StatusCode> {
     let calls_query = query.store_query()?;
     let session_view = query.session_view()?;
     let (pages, (mailbox, mailbox_total), sessions) = tokio::try_join!(
@@ -107,11 +107,9 @@ async fn render(
     // accessible only through scoped API detail routes.
     let summary = state
         .reader
-        .list_projects_with_stats(viewer)
+        .project_stats_by_name(&workspace, &project, viewer)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .find(|item| item.workspace_name == workspace && item.project_name == project);
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Resolved once, reused for every scope-keyed lookup below (agent
     // breakdown, token total, session list). A project with no resolvable
     // scope yet (no sessions recorded) just shows none of those rather than
@@ -322,7 +320,7 @@ async fn render(
     }
     .render()
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Html(html))
+    Ok(super::private_page(html))
 }
 
 /// Turn grouped pages into sidebar folders: newest first, capped at
@@ -366,7 +364,7 @@ async fn mailbox(
     state: &WebState,
     workspace: &str,
     project: &str,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
 ) -> Result<(Vec<MailboxRow>, u64), StatusCode> {
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {

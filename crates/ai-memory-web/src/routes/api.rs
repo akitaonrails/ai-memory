@@ -5,11 +5,11 @@ use std::sync::Arc;
 use ai_memory_core::{ObservationKind, PagePath, ProjectId, SessionId, WorkspaceId};
 use ai_memory_store::{
     BriefingSnapshot, HealthPage, ObservationOrder, ObservationPage, ObservationRecord, PageHit,
-    RelatedPage, ScopeName, ScopeResolutionError, SessionSummary, lookup_existing_scope_guarded,
-    resolve_many_existing_scopes_guarded,
+    RelatedPage, ScopeCaller, ScopeName, ScopeResolutionError, SessionSummary,
+    lookup_existing_scope_guarded_for_caller, resolve_many_existing_scopes_guarded_for_caller,
 };
 use axum::extract::{Path, Query, RawQuery, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -77,6 +77,7 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(session_observations_handler),
         )
         .route("/graph", axum::routing::get(graph_handler))
+        .route("/source-files", axum::routing::get(source_files_handler))
         .route(
             "/workspaces/{workspace}/projects/{project}/graph",
             axum::routing::get(project_graph_handler),
@@ -120,11 +121,13 @@ fn with_revalidate(resp: Response) -> Response {
 
 async fn workspaces_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> Result<Response, Response> {
+    let caller = super::caller_from_auth(level, viewer);
     let workspaces = state
         .reader
-        .list_workspaces_with_stats(viewer_of(viewer))
+        .list_workspaces_with_stats(caller)
         .await
         .map_err(internal_error)?;
     Ok(with_no_store(Json(workspaces).into_response()))
@@ -139,10 +142,11 @@ async fn workspaces_handler(
 /// the viewer may read (#708).
 async fn graph_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Query(query): Query<GraphQuery>,
 ) -> Result<Response, Response> {
-    let viewer = viewer_of(viewer);
+    let caller = super::caller_from_auth(level, viewer);
     let scope = match (
         trimmed_opt(query.workspace.as_deref()),
         trimmed_opt(query.project.as_deref()),
@@ -150,7 +154,7 @@ async fn graph_handler(
         (None, None) => None,
         (Some(workspace), Some(project)) => {
             let (workspace_id, project_id) =
-                lookup_project(&state, workspace, project, viewer).await?;
+                lookup_project(&state, workspace, project, caller).await?;
             Some((workspace_id, project_id))
         }
         _ => {
@@ -162,7 +166,7 @@ async fn graph_handler(
     };
     let edges = state
         .reader
-        .cross_project_edges(scope, viewer)
+        .cross_project_edges(scope, caller)
         .await
         .map_err(internal_error)?;
     Ok(with_no_store(
@@ -170,15 +174,44 @@ async fn graph_handler(
     ))
 }
 
+/// Latest unexpired pages in `workspace/project` whose frontmatter declares
+/// `source_files`. Enforces `ProjectAccess::Read` (no-create, fail-closed on
+/// missing or partial scope) and `readable_repository_filter` (#708).
+async fn source_files_handler(
+    State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    Query(query): Query<SourceFilesQuery>,
+) -> Result<Response, Response> {
+    let caller = super::caller_from_auth(level, viewer);
+    let (Some(workspace), Some(project)) = (
+        trimmed_opt(query.workspace.as_deref()),
+        trimmed_opt(query.project.as_deref()),
+    ) else {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "workspace and project must be provided together",
+        ));
+    };
+    let (workspace_id, project_id) = lookup_project(&state, workspace, project, caller).await?;
+    let pages = state
+        .reader
+        .pages_with_source_files(workspace_id, project_id, caller)
+        .await
+        .map_err(internal_error)?;
+    Ok(with_no_store(Json(pages).into_response()))
+}
+
 /// In-project link graph: latest unexpired pages and the resolved
 /// wikilinks among them. Same read grant as the project page list.
 async fn project_graph_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project)): Path<(String, String)>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(level, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let graph = state
         .reader
         .project_link_graph(workspace_id, project_id)
@@ -198,10 +231,11 @@ async fn project_graph_handler(
 
 async fn projects_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Query(query): Query<ProjectListQuery>,
 ) -> Result<Response, Response> {
-    let viewer = viewer_of(viewer);
+    let caller = super::caller_from_auth(level, viewer);
     let workspace = query
         .workspace
         .as_deref()
@@ -210,10 +244,10 @@ async fn projects_handler(
     let projects = if let Some(workspace) = workspace {
         state
             .reader
-            .list_projects_with_stats_for_workspace(workspace.to_owned(), viewer)
+            .list_projects_with_stats_for_workspace(workspace.to_owned(), caller)
             .await
     } else {
-        state.reader.list_projects_with_stats(viewer).await
+        state.reader.list_projects_with_stats(caller).await
     }
     .map_err(internal_error)?;
     Ok(with_no_store(Json(projects).into_response()))
@@ -221,10 +255,12 @@ async fn projects_handler(
 
 async fn pages_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project)): Path<(String, String)>,
 ) -> Result<Response, Response> {
-    let _ = lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(level, viewer);
+    let _ = lookup_project(&state, &workspace, &project, caller).await?;
     let pages = state
         .reader
         .list_unexpired_pages(&workspace, &project)
@@ -235,11 +271,13 @@ async fn pages_handler(
 
 async fn page_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Path((workspace, project, path)): Path<(String, String, String)>,
 ) -> Result<Response, Response> {
-    super::authorize_read(&state, viewer, &workspace, &project)
+    let caller = super::caller_from_auth(level, viewer);
+    super::authorize_read(&state, caller, &workspace, &project)
         .await
         .map_err(scope_error_response)?;
     let meta = state
@@ -262,7 +300,7 @@ async fn page_handler(
             meta.workspace_id,
             meta.project_id,
             meta.path.clone(),
-            viewer_of(viewer),
+            caller,
         )
         .await
         .map_err(internal_error)?;
@@ -302,13 +340,7 @@ async fn page_handler(
     let etag_value = format!("\"{etag_hex}\"");
     let etag_header = HeaderValue::from_str(&etag_value).expect("sha256 hex is always valid ASCII");
 
-    // If-None-Match: if the client sends back the exact ETag we issued,
-    // return 304 with no body.
-    if let Some(inm) = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && inm == etag_value
-    {
+    if matches_if_none_match(&headers, etag_header.as_bytes()) {
         let resp = axum::http::Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .body(axum::body::Body::empty())
@@ -332,34 +364,75 @@ async fn page_handler(
     Ok(resp)
 }
 
+/// Conditional page reads use weak entity-tag comparison (RFC 9110 §13.1.2).
+fn matches_if_none_match(headers: &HeaderMap, etag: &[u8]) -> bool {
+    let values = headers.get_all(header::IF_NONE_MATCH);
+    let mut values = values.iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if first.as_bytes().trim_ascii() == b"*" {
+        return values.next().is_none();
+    }
+    std::iter::once(first)
+        .chain(values)
+        .try_fold(false, |matched, value| {
+            weak_etag_list_matches(value.as_bytes(), etag).map(|found| matched || found)
+        })
+        .unwrap_or(false)
+}
+
+fn weak_etag_list_matches(value: &[u8], etag: &[u8]) -> Option<bool> {
+    // A comma inside an opaque tag does not separate validators.
+    let mut quoted = false;
+    let mut matched = false;
+    for tag in value.split(|&byte| {
+        if byte == b'"' {
+            quoted = !quoted;
+        }
+        byte == b',' && !quoted
+    }) {
+        let tag = tag.trim_ascii();
+        if tag.is_empty() {
+            continue;
+        }
+        let tag = tag.strip_prefix(b"W/").unwrap_or(tag);
+        let opaque = tag.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+        if !opaque
+            .iter()
+            .all(|&byte| matches!(byte, b'!' | b'#'..=b'~' | 0x80..=0xff))
+        {
+            return None;
+        }
+        matched |= tag == etag;
+    }
+    Some(matched)
+}
+
 /// A page's stored versions, newest first, and a unified diff between two of
 /// them (default: the newest against the version it replaced). See
 /// `routes/history.rs`; the HTML view renders the same data.
 async fn history_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     Query(query): Query<super::history::HistoryQuery>,
 ) -> Result<Response, Response> {
     use super::history::HistoryError;
-    let history = super::history::load(
-        &state,
-        viewer_of(viewer),
-        &workspace,
-        &project,
-        &path,
-        &query,
-    )
-    .await
-    .map_err(|err| match err {
-        HistoryError::Scope(ScopeResolutionError::ProjectNotFoundInWorkspace {
-            project, ..
-        }) => not_found(format!("project '{project}' not found")),
-        HistoryError::Scope(other) => scope_error_response(other),
-        HistoryError::BadRequest(message) => json_error(StatusCode::BAD_REQUEST, message),
-        HistoryError::NotFound(message) => not_found(message),
-        HistoryError::Internal(error) => internal_error(error),
-    })?;
+    let caller = super::caller_from_auth(level, viewer);
+    let history = super::history::load(&state, caller, &workspace, &project, &path, &query)
+        .await
+        .map_err(|err| match err {
+            HistoryError::Scope(ScopeResolutionError::ProjectNotFoundInWorkspace {
+                project,
+                ..
+            }) => not_found(format!("project '{project}' not found")),
+            HistoryError::Scope(other) => scope_error_response(other),
+            HistoryError::BadRequest(message) => json_error(StatusCode::BAD_REQUEST, message),
+            HistoryError::NotFound(message) => not_found(message),
+            HistoryError::Internal(error) => internal_error(error),
+        })?;
     let side = |side: &super::history::DiffSide| ApiHistorySide {
         id: side.id.to_string(),
         title: side.title.clone(),
@@ -394,6 +467,7 @@ async fn history_handler(
 
 async fn search_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     RawQuery(raw_query): RawQuery,
@@ -402,16 +476,29 @@ async fn search_handler(
     let request = query
         .try_into_request()
         .map_err(ApiFailure::into_response)?;
-    search_with_request(&state, request, viewer_of(viewer), &owner_filter_for(actor)).await
+    search_with_request(
+        &state,
+        request,
+        super::caller_from_auth(level, viewer),
+        &owner_filter_for(actor),
+    )
+    .await
 }
 
 async fn search_post_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Json(request): Json<SearchRequest>,
 ) -> Result<Response, Response> {
-    search_with_request(&state, request, viewer_of(viewer), &owner_filter_for(actor)).await
+    search_with_request(
+        &state,
+        request,
+        super::caller_from_auth(level, viewer),
+        &owner_filter_for(actor),
+    )
+    .await
 }
 
 // A global search is FTS5 over every readable repository, as
@@ -421,14 +508,10 @@ async fn search_post_handler(
 async fn search_with_request(
     state: &WebState,
     request: SearchRequest,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ScopeCaller,
     owner: &ai_memory_core::OwnerFilter,
 ) -> Result<Response, Response> {
     let term = request.q.trim().to_owned();
-    if term.is_empty() {
-        return Ok(Json(Vec::<ApiSearchHit>::new()).into_response());
-    }
-
     let limit = request.limit.unwrap_or_else(default_limit).clamp(1, 100);
     if !request.scopes.is_empty()
         && (request
@@ -445,14 +528,30 @@ async fn search_with_request(
             "scopes cannot be combined with workspace/project",
         ));
     }
-    let hits = match scoped_search_mode(state, &request, viewer).await? {
+    let filter = search_page_filter(&request)?;
+    // The scope and filter are validated before the blank-query answer, so a
+    // partial scope, an oversized `scopes` list, an unknown/restricted project,
+    // a private `_profile.<uid>` scope, or a global filter is refused the same
+    // way with or without a search term.
+    let mode = scoped_search_mode(state, &request, viewer).await?;
+    if matches!(mode, SearchMode::Global) && filter.is_active() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "filters require an explicit project or scope",
+        ));
+    }
+    if term.is_empty() {
+        return Ok(with_no_store(
+            Json(Vec::<ApiSearchHit>::new()).into_response(),
+        ));
+    }
+    let hits = match mode {
         SearchMode::Global => state.reader.search_pages(term, limit, viewer).await,
         SearchMode::Scoped(scopes) => {
             let scopes: Vec<(WorkspaceId, ProjectId)> = scopes
                 .iter()
                 .map(|scope| (scope.workspace_id, scope.project_id))
                 .collect();
-            let filter = ai_memory_store::PageFilter::default();
             crate::recall::search_scopes(state, &scopes, &term, limit, false, owner, filter)
                 .await
                 .map(|result| result.hits.into_iter().map(|(hit, _)| hit).collect())
@@ -466,14 +565,74 @@ async fn search_with_request(
     // browser cache replay one actor's hits at the same URL after the
     // credentials switch, so the filtering path must run on every request.
     Ok(with_no_store(
-        Json(enrich_hits(state, hits).await?).into_response(),
+        Json(enrich_hits(state, hits, viewer).await?).into_response(),
     ))
+}
+
+#[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
+fn bounded_search_filter<'a>(
+    name: &str,
+    value: Option<&'a str>,
+    max_len: usize,
+) -> Result<Option<&'a str>, Response> {
+    let Some(value) = trimmed_opt(value) else {
+        return Ok(None);
+    };
+    if value.chars().take(max_len + 1).count() > max_len || value.chars().any(char::is_control) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{name} must be at most {max_len} characters and contain no control characters"
+            ),
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// Validate the optional page-metadata filters and borrow them from
+/// `request` for the store's pre-ranking `PageFilter`.
+#[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
+fn search_page_filter(
+    request: &SearchRequest,
+) -> Result<ai_memory_store::PageFilter<'_>, Response> {
+    let kind = bounded_search_filter(
+        "kind",
+        request.kind.as_deref(),
+        ai_memory_core::page::MAX_PAGE_KIND_LEN,
+    )?;
+    let path_prefix = bounded_search_filter(
+        "path_prefix",
+        request.path_prefix.as_deref(),
+        MAX_QUERY_PATH_PREFIX_LEN,
+    )?;
+    let tag = bounded_search_filter("tag", request.tag.as_deref(), MAX_QUERY_TAG_LEN)?;
+    let tier = match bounded_search_filter("tier", request.tier.as_deref(), 16)? {
+        Some(tier) => Some(
+            ai_memory_core::Tier::ALL
+                .iter()
+                .find(|candidate| candidate.as_str().eq_ignore_ascii_case(tier))
+                .map(ai_memory_core::Tier::as_str)
+                .ok_or_else(|| {
+                    json_error(
+                        StatusCode::BAD_REQUEST,
+                        "tier must be working, episodic, semantic or procedural",
+                    )
+                })?,
+        ),
+        None => None,
+    };
+    Ok(ai_memory_store::PageFilter {
+        kind,
+        tier,
+        path_prefix,
+        tag,
+    })
 }
 
 async fn scoped_search_mode(
     state: &WebState,
     request: &SearchRequest,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ScopeCaller,
 ) -> Result<SearchMode, Response> {
     if !request.scopes.is_empty() {
         if request.scopes.len() > MAX_SEARCH_SCOPES {
@@ -509,13 +668,13 @@ async fn scoped_search_mode(
 async fn resolve_scopes(
     state: &WebState,
     scopes: &[ApiSearchScope],
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ScopeCaller,
 ) -> Result<Vec<ResolvedSearchScope>, Response> {
     let names: Vec<_> = scopes
         .iter()
         .map(|scope| ScopeName::new(&scope.workspace, &scope.project))
         .collect();
-    resolve_many_existing_scopes_guarded(
+    resolve_many_existing_scopes_guarded_for_caller(
         &state.reader,
         &names,
         MAX_SEARCH_SCOPES,
@@ -616,7 +775,9 @@ fn decode_recent_cursor(raw: &str) -> ApiParseResult<RecentCursor> {
     }
     let cursor: RecentCursor = serde_json::from_slice(&bytes)
         .map_err(|_| ApiFailure::bad_request("invalid recent cursor"))?;
-    if cursor.v != 1 || cursor.path.len() > 2048 || PagePath::new(&cursor.path).is_err() {
+    // The decoded payload cap also bounds the path. A stored nested wiki
+    // path can exceed 2,048 bytes and still fit in the continuation cursor.
+    if cursor.v != 1 || PagePath::new(&cursor.path).is_err() {
         return Err(ApiFailure::bad_request("invalid recent cursor"));
     }
     Ok(cursor)
@@ -624,12 +785,13 @@ fn decode_recent_cursor(raw: &str) -> ApiParseResult<RecentCursor> {
 
 async fn recent_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<RecentQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(level, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let limit = query.limit.clamp(1, 100);
     if query.updated_since.is_none() && query.cursor.is_none() {
         let pages = state
@@ -712,13 +874,14 @@ async fn recent_handler(
 
 async fn briefing_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(level, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let briefing = state
         .reader
         .briefing_for_project(
@@ -735,12 +898,13 @@ async fn briefing_handler(
 
 async fn overview_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path(workspace): Path<String>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
-    let viewer = viewer_of(viewer);
+    let caller = super::caller_from_auth(level, viewer);
     let workspace_id = state
         .reader
         .find_workspace(workspace.clone())
@@ -748,16 +912,16 @@ async fn overview_handler(
         .map_err(internal_error)?
         .ok_or_else(|| not_found(format!("workspace '{workspace}' not found")))?;
 
-    // Every aggregate below is narrowed to the repositories the viewer may
+    // Every aggregate below is narrowed to the repositories the caller may
     // read (#708). A workspace holding none of them is refused rather than
     // answered with an overview of zeros: an empty result would read as
     // "nothing is happening here", which is the one thing authorization must
     // never look like. The name was typed by the caller, so saying it exists
     // tells them nothing the project routes would not.
-    if viewer.is_some()
+    if caller != ScopeCaller::Unrestricted
         && state
             .reader
-            .list_projects_with_stats_for_workspace(workspace.clone(), viewer)
+            .list_projects_with_stats_for_workspace(workspace.clone(), caller)
             .await
             .map_err(internal_error)?
             .is_empty()
@@ -781,7 +945,7 @@ async fn overview_handler(
     let owner_filter = owner_filter_for(actor);
     let handoff = match state
         .reader
-        .latest_open_handoff_for_workspace(workspace_id, owner_filter.clone(), viewer)
+        .latest_open_handoff_for_workspace(workspace_id, owner_filter.clone(), caller)
         .await
         .map_err(internal_error)?
     {
@@ -810,19 +974,19 @@ async fn overview_handler(
             workspace_id,
             query.limit.clamp(1, 100),
             owner_filter,
-            viewer,
+            caller,
         )
         .await
         .map_err(internal_error)?;
 
     let (stale, duplicates, orphans) = state
         .reader
-        .memory_health_for_workspace(workspace_id, viewer)
+        .memory_health_for_workspace(workspace_id, caller)
         .await
         .map_err(internal_error)?;
     let detail = state
         .reader
-        .health_detail_for_workspace(workspace_id, query.limit.clamp(1, 100), viewer)
+        .health_detail_for_workspace(workspace_id, query.limit.clamp(1, 100), caller)
         .await
         .map_err(internal_error)?;
     let health = ApiHealth {
@@ -1035,8 +1199,8 @@ async fn handoffs_handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<HandoffListQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(auth, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let handoff_state = match query.state.as_deref().map(str::trim) {
         None | Some("") => None,
         Some(raw) => Some(raw.parse::<ai_memory_core::HandoffState>().map_err(|_| {
@@ -1095,13 +1259,14 @@ async fn handoffs_handler(
 
 async fn project_overview_handler(
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<LimitQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(level, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let limit = query.limit.clamp(1, 100);
 
     // Same scoping as `overview_handler`; computed once and reused for the
@@ -1175,8 +1340,8 @@ async fn sessions_handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<SessionListQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(auth, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let sessions = state
         .reader
         .sessions_for_scope(
@@ -1202,8 +1367,8 @@ async fn session_observations_handler(
     Path((workspace, project, session_id)): Path<(String, String, String)>,
     Query(query): Query<SessionObservationsQuery>,
 ) -> Result<Response, Response> {
-    let (workspace_id, project_id) =
-        lookup_project(&state, &workspace, &project, viewer_of(viewer)).await?;
+    let caller = super::caller_from_auth(auth, viewer);
+    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
     let session_id = session_id.parse::<SessionId>().map_err(|_| {
         json_error(
             StatusCode::BAD_REQUEST,
@@ -1319,20 +1484,7 @@ pub(crate) fn cap_body(body: &str, max_chars: usize) -> String {
     out
 }
 
-/// The user whose grants apply to this request, if any do.
-///
-/// [`ai_memory_core::AuthorizedViewer`] is stamped only when an operator has
-/// switched per-repository authorization on, and never for root. `None`
-/// therefore covers every posture that authorizes identically — no auth, auth
-/// without authorization, and the operator — which is what keeps existing
-/// installs behaving exactly as they did before the guard existed.
-fn viewer_of(
-    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
-) -> Option<ai_memory_core::UserId> {
-    viewer.map(|axum::Extension(viewer)| viewer.user())
-}
-
-/// Resolve a workspace/project pair the viewer is allowed to read.
+/// Resolve a workspace/project pair `caller` is allowed to read.
 ///
 /// Every `/api/v1` route is a GET, so the whole surface needs exactly
 /// [`ai_memory_store::ProjectAccess::Read`] and no caller has to choose a level.
@@ -1340,13 +1492,13 @@ async fn lookup_project(
     state: &WebState,
     workspace: &str,
     project: &str,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
 ) -> Result<(WorkspaceId, ProjectId), Response> {
-    lookup_existing_scope_guarded(
+    lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await
@@ -1359,12 +1511,16 @@ async fn lookup_project(
     })
 }
 
-async fn enrich_hits(state: &WebState, hits: Vec<PageHit>) -> Result<Vec<ApiSearchHit>, Response> {
+async fn enrich_hits(
+    state: &WebState,
+    hits: Vec<PageHit>,
+    caller: ScopeCaller,
+) -> Result<Vec<ApiSearchHit>, Response> {
     let mut out = Vec::with_capacity(hits.len());
     for hit in hits {
         if let Some(meta) = state
             .reader
-            .page_meta_by_id(hit.id)
+            .page_meta_by_id(hit.id, caller)
             .await
             .map_err(internal_error)?
         {
@@ -1418,6 +1574,8 @@ fn default_limit() -> usize {
 }
 
 const MAX_SEARCH_SCOPES: usize = 25;
+const MAX_QUERY_PATH_PREFIX_LEN: usize = 1_024;
+const MAX_QUERY_TAG_LEN: usize = 128;
 
 #[derive(Debug, Deserialize)]
 struct ProjectListQuery {
@@ -1433,6 +1591,14 @@ struct GraphQuery {
     project: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SourceFilesQuery {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
 #[derive(Debug)]
 struct SearchQuery {
     q: String,
@@ -1440,6 +1606,10 @@ struct SearchQuery {
     project: Option<String>,
     scope: Vec<String>,
     limit: usize,
+    kind: Option<String>,
+    tier: Option<String>,
+    path_prefix: Option<String>,
+    tag: Option<String>,
 }
 
 impl SearchQuery {
@@ -1450,6 +1620,10 @@ impl SearchQuery {
             q: String::new(),
             scope: Vec::new(),
             workspace: None,
+            kind: None,
+            tier: None,
+            path_prefix: None,
+            tag: None,
         };
         let Some(raw_query) = raw_query else {
             return Ok(query);
@@ -1468,6 +1642,10 @@ impl SearchQuery {
                 "q" | "query" => query.q = value,
                 "scope" => query.scope.push(value),
                 "workspace" => query.workspace = Some(value),
+                "kind" => query.kind = Some(value),
+                "tier" => query.tier = Some(value),
+                "path_prefix" => query.path_prefix = Some(value),
+                "tag" => query.tag = Some(value),
                 _ => {}
             }
         }
@@ -1489,6 +1667,10 @@ impl SearchQuery {
             q: self.q,
             scopes,
             workspace: self.workspace,
+            kind: self.kind,
+            tier: self.tier,
+            path_prefix: self.path_prefix,
+            tag: self.tag,
         })
     }
 }
@@ -1505,6 +1687,14 @@ struct SearchRequest {
     scopes: Vec<ApiSearchScope>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    path_prefix: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

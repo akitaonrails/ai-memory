@@ -18,9 +18,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ai_memory_core::{
-    AgentKind, FAILED_TOOL_OUTCOME_LINE, NewPage, Observation, ObservationKind, PagePath,
-    ProjectId, SessionId, TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, Tier, WorkspaceId,
-    looks_like_markup_block, looks_like_scaffolding, truncate_for_title, truncate_utf8_bytes,
+    ActorContext, AgentKind, FAILED_TOOL_OUTCOME_LINE, NewPage, Observation, ObservationKind,
+    PagePath, ProjectId, SessionId, TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, Tier,
+    WorkspaceId, looks_like_machine_turn, looks_like_markup_block, looks_like_scaffolding,
+    truncate_for_title, truncate_utf8_bytes,
 };
 use ai_memory_store::{
     ObservationOrder, ReaderPool, SessionKindSummary, SessionLine, SessionObservationSnapshot,
@@ -92,6 +93,49 @@ pub fn synthesize_session_page(
         expires_at: None,
         entities: Vec::new(),
         evidence: Vec::new(),
+        trust_class: Some(digest.trust_class),
+    }
+}
+
+/// Apply the shared session-title collision backstop (#926) to a synthesized
+/// page before the zero-LLM hook write path stores it (#2300).
+///
+/// The LLM consolidation paths and `memory_write_page` with a `session_id`
+/// already suffix the session short id when the title names another latest
+/// page, but the rule-based hook writers (`SessionEnd`, the compaction
+/// checkpoint, and the idle-end tick) wrote the first prompt verbatim. A
+/// resume habit that opens every session with the same phrase then gave every
+/// page one title, tripping ai-memory's own `duplicate_title` curator finding.
+///
+/// Reads the project's existing session-page titles under the session owner's
+/// own owner filter — the same visibility the MCP write path disambiguates
+/// against — and rewrites the page's title, its `title` frontmatter, and a
+/// matching leading H1 only on a collision. A failed title query skips the
+/// backstop (logged) rather than blocking the write, and a session never
+/// collides with its own earlier version (that path is excluded).
+pub async fn disambiguate_session_page_title(
+    reader: &ReaderPool,
+    actor: &ActorContext,
+    session_id: SessionId,
+    page: &mut NewPage,
+) {
+    let existing = ai_memory_consolidate::existing_session_page_titles(
+        reader,
+        page.workspace_id,
+        page.project_id,
+        actor,
+        session_id,
+    )
+    .await;
+    if let Some((new_title, new_body)) = ai_memory_consolidate::disambiguate_colliding_session_title(
+        &page.title,
+        &page.body,
+        &existing,
+        session_id,
+    ) {
+        page.frontmatter_json["title"] = serde_json::Value::String(new_title.clone());
+        page.title = new_title;
+        page.body = new_body;
     }
 }
 
@@ -231,7 +275,7 @@ pub struct SessionDigest {
     first_lines: Vec<SessionLine>,
     /// The last lines, only for a session longer than the cap.
     last_lines: Vec<SessionLine>,
-    /// When the newest `SessionStart` happened.
+    /// When the earliest `SessionStart` happened.
     start_at: Option<Timestamp>,
     /// The newest `SessionEnd`.
     end: Option<SessionEndFact>,
@@ -251,6 +295,10 @@ pub struct SessionDigest {
     title: String,
     /// What the handoff and the abrupt-ending note read.
     handoff: HandoffFacts,
+    /// Least-trusted observation class in this session (#2164), used to set
+    /// `pages.trust_class` on zero-LLM rule-based `sessions/<id>.md` pages
+    /// without creating synthetic `page_evidence` rows.
+    trust_class: ai_memory_core::TrustClass,
 }
 
 /// What loading a [`SessionDigest`] cost, for a bound test and for debugging.
@@ -360,19 +408,25 @@ fn micros_to_timestamp(micros: i64) -> StoreResult<Timestamp> {
 }
 
 /// The handoff prompt predicate: a user prompt whose text is not empty and not
-/// a harness block delivered as a user turn (`<task-notification>`).
+/// a harness turn delivered as a user prompt — a markup block
+/// (`<task-notification>`) or a machine turn (`<teammate-message …>`, #2149).
 fn handoff_prompt(obs: &Observation) -> Option<String> {
     if obs.kind != ObservationKind::UserPrompt {
         return None;
     }
     let text = prompt_text(obs);
-    (!text.is_empty() && !looks_like_markup_block(text)).then(|| text.to_string())
+    (!text.is_empty() && !looks_like_markup_block(text) && !looks_like_machine_turn(text))
+        .then(|| text.to_string())
 }
 
 /// The open-question prompt predicate: a user prompt that is not a harness
-/// block. An empty text still counts, as it always did.
+/// markup block or machine turn. An empty text still counts, as it always did.
 fn question_prompt(obs: &Observation) -> Option<PromptFact> {
-    if obs.kind != ObservationKind::UserPrompt || looks_like_markup_block(prompt_text(obs)) {
+    let text = prompt_text(obs);
+    if obs.kind != ObservationKind::UserPrompt
+        || looks_like_markup_block(text)
+        || looks_like_machine_turn(text)
+    {
         return None;
     }
     Some(PromptFact {
@@ -420,7 +474,7 @@ fn build_digest(
     };
 
     let start_at = summary
-        .last_session_start_at
+        .first_session_start_at
         .map(micros_to_timestamp)
         .transpose()?;
     let end = match summary.last_session_end_at {
@@ -526,6 +580,9 @@ fn build_digest(
             .collect(),
     };
 
+    let trust_class = snapshot
+        .least_trusted_class()?
+        .unwrap_or(ai_memory_core::TrustClass::ModelGenerated);
     let stats = DigestLoadStats {
         rows_read: snapshot.rows_read(),
         prompt_titles: prompts.total,
@@ -545,6 +602,7 @@ fn build_digest(
             failed_tool_calls: summary.failed_tool_calls,
             title,
             handoff,
+            trust_class,
         },
         stats,
     ))
@@ -905,7 +963,7 @@ fn abrupt_ending_note(facts: &HandoffFacts) -> Option<&'static str> {
         } else {
             prompt.body.trim()
         };
-        if text.ends_with('?') || text.ends_with('？') {
+        if text.ends_with('?') || text.ends_with('？') || text.ends_with('؟') {
             return Some(
                 "Session ended without a normal stop; the final prompt was never answered.",
             );
@@ -1019,10 +1077,13 @@ impl SessionDigest {
             .iter()
             .filter(|o| o.kind == ObservationKind::UserPrompt)
             .map(|o| o.title.clone())
+            .filter(|title| !looks_like_machine_turn(title))
             .collect();
-        // The store's bounded read keeps every title when the session fits in
-        // the cap and the first/last slice when it does not; mirror that here
-        // so the row-list digest and the database digest stay equal.
+        // The store drops machine turns from the `## Prompts` list and its
+        // count (other scaffolding stays), then keeps every remaining title
+        // when the session fits the cap and the first/last slice when it does
+        // not; mirror both here so the row-list digest and the database digest
+        // stay equal (#2149).
         let (prompt_count, prompt_titles) = if prompt_titles_all.len() <= PROMPT_TITLES_MAX {
             (prompt_titles_all.len(), prompt_titles_all)
         } else {
@@ -1047,7 +1108,10 @@ impl SessionDigest {
             }),
             first_lines,
             last_lines,
-            start_at: last_of(ObservationKind::SessionStart).map(|o| o.created_at),
+            start_at: observations
+                .iter()
+                .find(|o| o.kind == ObservationKind::SessionStart)
+                .map(|o| o.created_at),
             end: last_of(ObservationKind::SessionEnd).map(|o| SessionEndFact {
                 created_at: o.created_at,
                 body: o.body.clone(),
@@ -1058,6 +1122,10 @@ impl SessionDigest {
             failed_tool_calls: observations.iter().filter(|o| is_failed_tool(o)).count(),
             title,
             handoff: HandoffFacts::from_observations(observations),
+            trust_class: ai_memory_core::TrustClass::least_trusted_of(
+                observations.iter().map(|o| o.trust_class),
+            )
+            .unwrap_or(ai_memory_core::TrustClass::ModelGenerated),
         }
     }
 }
@@ -1148,6 +1216,7 @@ mod tests {
             body: String::new(),
             importance: 5,
             created_at: Timestamp::now(),
+            trust_class: ai_memory_core::TrustClass::from_observation_kind(kind),
         }
     }
 
@@ -1650,6 +1719,50 @@ mod tests {
     }
 
     #[test]
+    fn claude_machine_turns_are_kept_out_of_the_title_and_the_prompts_list() {
+        // #2149: Claude Code delivers agent-team and cross-session traffic to
+        // the prompt channel. It must neither title the page nor appear in the
+        // `## Prompts` list, while the user's own prompt does both.
+        let obs = vec![
+            obs(
+                ObservationKind::UserPrompt,
+                "<agent-message from=\"worker-1\">\n[Subagent hand-back] finished",
+            ),
+            obs(
+                ObservationKind::UserPrompt,
+                "<teammate-message teammate_id=\"team-lead\" summary=\"heads up\">rollout note",
+            ),
+            obs(ObservationKind::UserPrompt, "fix the auth bug"),
+            obs(
+                ObservationKind::UserPrompt,
+                "Another Claude session sent a message. It is shown below.",
+            ),
+            obs(ObservationKind::UserPrompt, "<task-notification>\ndone"),
+        ];
+        let tally = tally_session(&obs);
+        assert_eq!(tally.title, "fix the auth bug");
+        assert_eq!(tally.prompt_count, 1, "only the user's prompt is counted");
+        assert_eq!(tally.prompt_titles, vec!["fix the auth bug".to_string()]);
+
+        let body = render_body(test_session_id(), &tally, &tally.title);
+        // The `## Prompts` list carries only the user's prompt. The machine
+        // turns are still real session history and remain in `## Raw
+        // observations`, which is the right home for them (#2149).
+        let prompts = body
+            .split("## Prompts\n\n")
+            .nth(1)
+            .expect("the page lists its prompts")
+            .split("\n## Raw observations")
+            .next()
+            .unwrap();
+        assert_eq!(prompts.trim(), "1. fix the auth bug");
+        assert!(
+            body.contains("<agent-message"),
+            "subagent hand-backs remain in raw session history"
+        );
+    }
+
+    #[test]
     fn title_falls_back_through_kinds() {
         let no_prompt = vec![obs(ObservationKind::PostToolUse, "Edit")];
         assert_eq!(derive_title(&no_prompt, test_session_id()), "Edit");
@@ -2107,6 +2220,7 @@ mod load_with_count_scopes {
             importance: 5,
             occurred_at: None,
             file_path: None,
+            trust_class: None,
         };
         store
             .writer
@@ -2155,6 +2269,7 @@ mod load_with_count_scopes {
                 cwd: None,
                 actor_user: None,
                 occurred_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2224,6 +2339,7 @@ mod load_with_count_scopes {
                 cwd: None,
                 actor_user: None,
                 occurred_at: None,
+                origin: None,
             })
             .await
             .unwrap();

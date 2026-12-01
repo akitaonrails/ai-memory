@@ -28,7 +28,12 @@ mod ops;
 pub mod password;
 mod profile;
 mod provenance;
-pub use provenance::{PageDisagreement, PageProvenance, PageSource};
+mod retrieval_criteria;
+mod retrieval_history;
+pub use provenance::{
+    CompiledSource, CompiledSourceObservation, MAX_COMPILED_SOURCES_PAGE, PageCompiledSources,
+    PageDisagreement, PageProvenance, PageSource,
+};
 mod project_authz;
 mod project_coordinates;
 pub mod query_signals;
@@ -49,9 +54,10 @@ pub use auto_improve::{
     ApproveAutoImproveProposalResult, AutoImproveProposalDetail, AutoImproveProposalEvent,
     AutoImproveProposalOperation, AutoImproveProposalStatus, AutoImproveProposalSummary,
     AutoImproveRejectionSummary, AutoImproveTelemetryAggregate, AutoImproveTelemetryCount,
-    FailAutoImproveProposal, NewAutoImproveProposal, OwnedAutoImproveProposalDetail,
-    PendingAutoImproveReview, PendingAutoImproveScope, RejectAutoImproveProposal, SkippedProposal,
-    StageAutoImproveRun, StagedAutoImproveRun, StagedAutoImproveRunReport, artifact_path_for,
+    FailAutoImproveProposal, INTERRUPTED_REVIEW_CLAIM_ERROR, InterruptedAutoImproveClaim,
+    NewAutoImproveProposal, OwnedAutoImproveProposalDetail, PendingAutoImproveReview,
+    PendingAutoImproveScope, RejectAutoImproveProposal, SkippedProposal, StageAutoImproveRun,
+    StagedAutoImproveRun, StagedAutoImproveRunReport, artifact_path_for,
 };
 pub use belief::{BeliefInputs, CONFIDENCE_CAP, confidence};
 pub use dashboard::{AgentUsage, RegisteredAgent};
@@ -63,19 +69,24 @@ pub use decay::{
 pub use error::{
     AmbiguousMatch, AmbiguousProjectHolder, AmbiguousProjectHolders, StoreError, StoreResult,
 };
-pub use grants::{GrantFilter, GrantListing, GrantOutcome, ProjectGrant};
+pub use grants::{
+    GrantFilter, GrantListing, GrantOutcome, ProjectGrant, WorkspaceGrantFilter,
+    WorkspaceGrantListing,
+};
 pub use maintenance::MaintenanceJob;
+pub use migrations::{SchemaStatus, schema_status};
 pub use ops::{
     AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,
-    ConditionalBatchUpsert, ConditionalUpsert, DateOnlyTtlPage, DeleteWorkspaceSummary,
-    EmbedOutcome, EmbeddingWrite, EntityBackfillSummary, HookSessionAdmission, IdentityResolution,
-    IdleEndAction, IdleEndCandidate, IdleEndResult, IngestObservationOutcome,
-    LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES, MergeProjectPage, MergeProjectSummary,
-    MoveSessionSummary, MoveSummary, ObservationPruneOutcome, OkfMigratedPage,
-    PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary, PagesMode,
-    ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary, ReorgSummary,
-    RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason,
-    SkippedSessionTimes, StaleAfterRepair, backfill_entity_index, backfill_page_windows,
+    ConditionalBatchUpsert, ConditionalUpsert, ConsolidationChunkRecord, DateOnlyTtlPage,
+    DeleteWorkspaceSummary, EmbedOutcome, EmbeddingWrite, EntityBackfillSummary,
+    HookSessionAdmission, IdentityResolution, IdleEndAction, IdleEndCandidate, IdleEndResult,
+    IngestObservationOutcome, LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES,
+    MergeProjectPage, MergeProjectSummary, MoveSessionSummary, MoveSummary,
+    ObservationPruneOutcome, OkfMigratedPage, PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition,
+    PageWindowBackfillSummary, PagesMode, ProjectAliasWriteResolution, PurgeMode,
+    PurgeSessionSummary, PurgeSummary, ReorgSummary, RepairSessionTimesSummary,
+    RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason, SkippedSessionTimes,
+    StaleAfterRepair, backfill_entity_index, backfill_page_windows,
     backfill_page_windows_in_batches, purge_session, record_embed_failure,
 };
 pub use profile::{
@@ -85,8 +96,9 @@ pub use profile::{
     ProjectProfileFlags,
 };
 pub use project_authz::{
-    AccessMode, GrantLevel, ProjectAccess, ProjectAuthz, ProjectPrincipal,
-    RESTRICTED_PROJECT_FORBIDDEN, authorize_project, resolve_project_authz,
+    AccessMode, GLOBAL_SCOPE_WRITE_FORBIDDEN, GrantLevel, ProjectAccess, ProjectAuthz,
+    ProjectPrincipal, RESTRICTED_PROJECT_FORBIDDEN, ScopeCaller, authorize_project,
+    resolve_project_authz,
 };
 pub use query_signals::{
     QUERY_SIGNAL_COUNT_CAP, QUERY_SIGNAL_TEXT_MAX_CHARS, QuerySignalRow, normalize_query,
@@ -104,38 +116,50 @@ pub use reader::{
     ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
     OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
     PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
-    PageVersion, PageVersionBody, PageVersions, ProjectCoordinateCollisionReason,
-    ProjectCoordinateDiagnostic, ProjectCoordinateStatus, ProjectSummary, RELATED_WALK_MAX_DEPTH,
-    RELATED_WALK_MAX_NODES, ReaderPool, ReindexTargetStatus, RelatedNode, RelatedPage,
-    RrfContributions, SESSION_LINE_TITLE_CHARS, SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow,
-    SearchExplain, SessionActivity, SessionConsolidationQueue, SessionConsolidationSummary,
-    SessionDependentRows, SessionEndDisposition, SessionKindSummary, SessionLine,
-    SessionObservationSnapshot, SessionPromptTitles, SessionSummary, SessionToolTitles,
-    SessionUsageView, SettledPage, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody,
-    StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport, VectorQuery,
-    WorkspaceScopeRow, WorkspaceSummary, f32_vec_to_bytes, highlighted_snippet_html, plain_snippet,
-    project_name_fold_key,
+    PageVersion, PageVersionBody, PageVersions, PageWithSourceFiles,
+    ProjectCoordinateCollisionReason, ProjectCoordinateDiagnostic, ProjectCoordinateStatus,
+    ProjectSummary, RELATED_WALK_MAX_DEPTH, RELATED_WALK_MAX_NODES, ReaderPool,
+    ReindexTargetStatus, RelatedNode, RelatedPage, RrfContributions, SESSION_LINE_TITLE_CHARS,
+    SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow, SearchExplain, SessionActivity,
+    SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
+    SessionEndDisposition, SessionKindSummary, SessionLine, SessionObservationSnapshot,
+    SessionPromptTitles, SessionSummary, SessionSummaryBackfillCandidate, SessionToolTitles,
+    SessionUsageView, SettledPage, SimilarPageHint, StatusCounts, StorageStatus, StoredEmbedding,
+    StoredPageBody, StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport,
+    UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
+    f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
+};
+pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_history::{
+    DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
+    RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
+    RetrievalHistoryRow,
 };
 pub use retrieval_tuning::{RetrievalTuning, is_session_recall_query};
 pub use scope::{
     PRIVATE_PROFILE_NEEDS_USER, ResolvedScope, ResolvedWriteScope, ScopeName, ScopeResolutionError,
     ScopeResolver, ScopeSource, WORKSPACE_PROJECT_PAIR_REQUIRED, authorize_scope_for,
-    create_explicit_scope, create_explicit_scope_guarded, create_global_scope,
-    create_profile_scope, lookup_existing_scope, lookup_existing_scope_guarded,
-    lookup_existing_workspace, lookup_global_scope, lookup_profile_scope,
-    lookup_project_id_guarded, resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
+    authorize_scope_for_caller, create_explicit_scope, create_explicit_scope_guarded,
+    create_explicit_scope_guarded_for_caller, create_global_scope, create_profile_scope,
+    create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
+    lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
+    lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
+    resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
+    resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
-    SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, enqueue_in_tx,
+    SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,
+    TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR, enqueue_in_tx,
 };
 pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_token};
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
-    ClaudeSessionBoundary, FinishWorkstreamRun, FinishedWorkstreamRun,
+    FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
     LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
-    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, NativeSessionHolder,
-    OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream,
-    RenamedWorkstream, RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
+    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
+    NativeSessionHolder, OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun,
+    RenameWorkstream, RenamedWorkstream, RenewedAttachLease, StoredManagedRunStatus,
+    StoredWorkstreamSummary,
     WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
 pub use writer::{StartupContextAcceptance, WriterHandle};
@@ -171,6 +195,23 @@ pub struct Store {
     db_path: PathBuf,
 }
 
+/// Per-connection SQLite page cache budget: 64 MiB (negative = KiB).
+const SQLITE_CACHE_SIZE_KIB: i64 = -65_536;
+/// Per-connection memory-mapped I/O window: 1 GiB on 64-bit, 256 MiB on 32-bit.
+#[cfg(target_pointer_width = "64")]
+const SQLITE_MMAP_SIZE_BYTES: i64 = 1_073_741_824;
+#[cfg(not(target_pointer_width = "64"))]
+const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456;
+
+/// Apply performance and concurrency PRAGMAs shared by writer and reader connections.
+pub(crate) fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
+    conn.pragma_update(None, "busy_timeout", 5_000)?; // ms
+    conn.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)?;
+    conn.pragma_update(None, "mmap_size", SQLITE_MMAP_SIZE_BYTES)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(())
+}
+
 impl Store {
     /// Open an existing backup snapshot, applying any outstanding migrations.
     /// Unlike [`Self::open`], this refuses to initialize an absent or blank
@@ -192,10 +233,14 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         }
-        // Read-only and without CREATE: this check must not manufacture the
-        // evidence that distinguishes a snapshot from a fresh database.
+        // Open read-write WITHOUT SQLITE_OPEN_CREATE: a pre-migration package
+        // can carry an uncheckpointed `-wal` sidecar without `-shm`, and
+        // SQLite's `SQLITE_OPEN_READ_ONLY` refuses to recover a WAL without
+        // `-shm`. Opening read-write without CREATE lets SQLite recover the
+        // WAL and rebuild `-shm` while still never creating an absent file or
+        // manufacturing migration history.
         let conn =
-            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let has_history: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master \
              WHERE type = 'table' AND name = 'refinery_schema_history')",
@@ -232,7 +277,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "busy_timeout", 5_000)?; // ms
+        apply_connection_pragmas(&conn)?;
         // Writer transactions start IMMEDIATE: a deferred transaction that
         // has already read cannot wait through the busy handler when it
         // upgrades to write, so another process holding the write lock (an
@@ -248,6 +293,8 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         migrations::run(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "analysis_limit", 400)?;
+        conn.execute_batch("PRAGMA optimize;")?;
 
         // One-shot, idempotent entity-index backfill (docs/temporal.md).
         // Populates entities/entity_page_links from existing frontmatter
@@ -424,6 +471,76 @@ mod tests {
         assert!(applied > 1, "the historical snapshot must still migrate");
     }
 
+    #[tokio::test]
+    async fn open_snapshot_recovers_uncheckpointed_wal_without_shm() {
+        let src = TempDir::new().unwrap();
+        let src_store = Store::open(src.path()).unwrap();
+        let ws = src_store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = src_store
+            .writer
+            .get_or_create_project(ws, "wal-test", None)
+            .await
+            .unwrap();
+        drop(src_store);
+
+        // Open a direct WAL connection with autocheckpoint disabled so a new
+        // committed row lives exclusively in `-wal`, never in the main DB file.
+        let src_db = src.path().join("db").join(DB_FILENAME);
+        let writer = Connection::open(&src_db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'wal-only-ws', '2026-01-01T00:00:00Z')",
+                params![WorkspaceId::new().as_bytes()],
+            )
+            .unwrap();
+
+        let src_wal = src.path().join("db").join("memory.sqlite-wal");
+        assert!(
+            std::fs::metadata(&src_wal).unwrap().len() > 0,
+            "WAL file must contain the uncheckpointed transaction"
+        );
+
+        // Copy only the main DB and `-wal` (deliberately omitting `-shm`),
+        // matching what `restore --pre-migration-package` extracts.
+        let snap = TempDir::new().unwrap();
+        std::fs::create_dir(snap.path().join("db")).unwrap();
+        std::fs::copy(&src_db, snap.path().join("db").join(DB_FILENAME)).unwrap();
+        std::fs::copy(&src_wal, snap.path().join("db").join("memory.sqlite-wal")).unwrap();
+        drop(writer);
+
+        assert!(!snap.path().join("db").join("memory.sqlite-shm").exists());
+
+        let restored = Store::open_snapshot(snap.path())
+            .expect("open_snapshot must recover uncheckpointed -wal without -shm");
+        assert!(
+            restored
+                .reader
+                .list_projects_with_stats(None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.project_id == proj.to_string()),
+            "pre-existing rows must also survive"
+        );
+        drop(restored);
+
+        let verify_conn = Connection::open(snap.path().join("db").join(DB_FILENAME)).unwrap();
+        let wal_only_exists: bool = verify_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name = 'wal-only-ws')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(wal_only_exists, "WAL-only row must survive open_snapshot");
+    }
+
     fn sample_page(ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) -> NewPage {
         NewPage {
             workspace_id: ws,
@@ -439,6 +556,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         }
     }
 
@@ -1007,6 +1125,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -1588,6 +1707,18 @@ mod tests {
                 .iter()
                 .any(|row| row.count == 2)
         );
+        assert_eq!(aggregate.eval_gate_rejections, 4);
+
+        let top_one = store
+            .reader
+            .auto_improve_telemetry_aggregate(ws, proj, 0, 1)
+            .await
+            .unwrap();
+        assert_eq!(top_one.rejections_by_reason.len(), 1);
+        assert_eq!(
+            top_one.eval_gate_rejections, 4,
+            "the eval-gate count must not depend on the top-N reason table"
+        );
 
         let other_aggregate = store
             .reader
@@ -1968,6 +2099,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -2365,6 +2497,7 @@ mod tests {
                 agent_kind: AgentKind::AntigravityCli,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3006,6 +3139,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3024,6 +3158,7 @@ mod tests {
                     body: DIRECTORY_PATH_BODY.into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -3762,6 +3897,7 @@ mod tests {
         with_evidence.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-1".into(),
+            observations: Default::default(),
         }];
         store
             .writer
@@ -3771,6 +3907,7 @@ mod tests {
         with_evidence.evidence = vec![PageEvidence {
             kind: PageEvidenceKind::Session,
             source_id: "session-2".into(),
+            observations: Default::default(),
         }];
         store.writer.upsert_page(with_evidence).await.unwrap();
 
@@ -3869,6 +4006,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3887,6 +4025,7 @@ mod tests {
                     body: "the raw-only zebra detail lives here".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -3932,6 +4071,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -3951,6 +4091,7 @@ mod tests {
                         .into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4003,6 +4144,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4020,6 +4162,7 @@ mod tests {
                     body: "tool_family: file".into(),
                     importance: 5,
                     file_path: Some("src/lib.rs".into()),
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             )
@@ -4100,6 +4243,7 @@ mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4116,6 +4260,7 @@ mod tests {
             body: "hello".into(),
             importance: 5,
             file_path: None,
+            trust_class: None,
         };
 
         let first = store
@@ -4136,11 +4281,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending, IngestObservationOutcome::ResumePending);
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap(),
+            "an incomplete key must stay on the full replay path"
+        );
         store
             .writer
             .complete_observation_ingest(proj_a, "entry-1".into())
             .await
             .unwrap();
+        assert!(
+            store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap()
+        );
         let complete = store
             .writer
             .insert_observation_ingest(
@@ -4179,6 +4353,21 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    "entry-1",
+                )
+                .await
+                .unwrap(),
+            "an expired ordinary key must fall through to be swept and inserted"
+        );
         let reused = store
             .writer
             .insert_observation_ingest(
@@ -4207,6 +4396,21 @@ mod tests {
             .complete_observation_ingest(proj_a, recovery_key.clone())
             .await
             .unwrap();
+        assert!(
+            !store
+                .reader
+                .ordinary_ingest_key_completed(
+                    ws,
+                    proj_a,
+                    session_a,
+                    AgentKind::ClaudeCode,
+                    &OwnerFilter::Unattributed,
+                    &recovery_key,
+                )
+                .await
+                .unwrap(),
+            "a recovery key still has to compare event identity"
+        );
         let conn = Connection::open(store.db_path()).unwrap();
         conn.execute(
             "UPDATE ingest_keys SET seen_at = 1 WHERE project_id = ?1 AND key = ?2",
@@ -4285,6 +4489,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4331,6 +4536,7 @@ mod tests {
                 agent_kind: AgentKind::Codex,
                 cwd: None,
                 actor_user: Some("user:alice".into()),
+                origin: None,
             })
             .await
             .unwrap();
@@ -4442,6 +4648,7 @@ mod tests {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4481,6 +4688,7 @@ mod tests {
                     body: "initial work".into(),
                     importance: 8,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4526,6 +4734,7 @@ mod tests {
                     body: "new work".into(),
                     importance: 7,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -4559,6 +4768,360 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_resume_after_end_stays_already_ended_and_preserves_consolidation_generation() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        for (kind, title) in [
+            (ObservationKind::SessionStart, "start"),
+            (ObservationKind::UserPrompt, "initial work"),
+            (ObservationKind::SessionEnd, "end"),
+        ] {
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: None,
+                        session_id,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind,
+                        extension: None,
+                        source_event: None,
+                        title: title.into(),
+                        body: String::new(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
+        }
+        store.writer.end_session(session_id, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session_id)
+                .await
+                .unwrap(),
+            "first end enqueues generation 3"
+        );
+
+        // Empty resume appends only SessionStart (no prompt or tool call).
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::SessionStart,
+                    extension: None,
+                    source_event: None,
+                    title: "resume".into(),
+                    body: String::new(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(session_id, ws, proj, AgentKind::ClaudeCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::AlreadyEnded,
+            "a lifecycle-only resume must not classify as ReEndWithNewWork (#2504)"
+        );
+        assert!(
+            !store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session_id)
+                .await
+                .unwrap(),
+            "AlreadyEnded recovery after an empty resume must not enqueue a duplicate job"
+        );
+        let conn = Connection::open(store.db_path()).unwrap();
+        let jobs: Vec<(u64, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT generation, state FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 ORDER BY generation ASC",
+                )
+                .unwrap();
+            stmt.query_map(params![session_id.as_bytes()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert_eq!(
+            jobs,
+            vec![(3, "pending".to_string())],
+            "existing pending job must remain pending and not be superseded by SessionStart"
+        );
+
+        // Crash-recovery control: if no job existed for the ended generation,
+        // recovery enqueues generation = ended_observation_count (3), not live count (4).
+        conn.execute(
+            "DELETE FROM session_consolidation_jobs WHERE session_id = ?1",
+            params![session_id.as_bytes()],
+        )
+        .unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session_id)
+                .await
+                .unwrap(),
+            "crash recovery must still enqueue when the ended generation has no job"
+        );
+        let recovered_gen: u64 = conn
+            .query_row(
+                "SELECT generation FROM session_consolidation_jobs WHERE session_id = ?1",
+                params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            recovered_gen, 3,
+            "recovered job must use ended_observation_count, not live COUNT(*)"
+        );
+
+        // Later substantive work triggers ReEndWithNewWork and a new generation.
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "follow-up".into(),
+                    body: "real work".into(),
+                    importance: 8,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(session_id, ws, proj, AgentKind::ClaudeCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::ReEndWithNewWork
+        );
+        store.writer.end_session(session_id, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session_id)
+                .await
+                .unwrap(),
+            "re-end with substantive work must enqueue the new generation"
+        );
+        let max_gen: u64 = conn
+            .query_row(
+                "SELECT MAX(generation) FROM session_consolidation_jobs WHERE session_id = ?1",
+                params![session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(max_gen, 5);
+    }
+
+    #[tokio::test]
+    async fn post_prune_empty_resume_stays_already_ended_while_new_work_re_ends() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let old_ts = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let recent_ts = jiff::Timestamp::from_second(1_750_000_000).unwrap();
+        for (kind, title, ts) in [
+            (ObservationKind::SessionStart, "start", old_ts),
+            (ObservationKind::UserPrompt, "old prompt", old_ts),
+            (ObservationKind::PostToolUse, "Edit", recent_ts),
+            (ObservationKind::SessionEnd, "end", recent_ts),
+        ] {
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: Some(ts.as_microsecond()),
+                        session_id,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind,
+                        extension: None,
+                        source_event: None,
+                        title: title.into(),
+                        body: String::new(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
+        }
+        // Record a session page and link it via end_session so observation
+        // pruning considers the session eligible.
+        let page_id = store
+            .writer
+            .upsert_page(sample_page(
+                ws,
+                proj,
+                &format!("sessions/{session_id}.md"),
+                "Consolidated",
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .end_session(session_id, Some(page_id))
+            .await
+            .unwrap();
+
+        let cutoff_us = jiff::Timestamp::from_second(1_725_000_000)
+            .unwrap()
+            .as_microsecond();
+        let mut conn = Connection::open(store.db_path()).unwrap();
+        let outcome =
+            ops::prune_consolidated_observations(&mut conn, ws, proj, cutoff_us, 100).unwrap();
+        assert_eq!(outcome.deleted, 2, "prunes the two old observations");
+        assert_eq!(outcome.sessions_resynced, 1);
+
+        // Empty resume after pruning must still classify as AlreadyEnded.
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::SessionStart,
+                    extension: None,
+                    source_event: None,
+                    title: "empty resume".into(),
+                    body: String::new(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(session_id, ws, proj, AgentKind::ClaudeCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::AlreadyEnded,
+            "post-prune empty resume must stay AlreadyEnded"
+        );
+
+        // New substantive prompt after pruning must still trigger ReEndWithNewWork.
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "new prompt after prune".into(),
+                    body: "real work".into(),
+                    importance: 8,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(session_id, ws, proj, AgentKind::ClaudeCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::ReEndWithNewWork,
+            "post-prune substantive work must trigger ReEndWithNewWork"
+        );
+    }
+
+    #[tokio::test]
     async fn auto_improve_scheduler_candidates_respect_watermark_age_and_runs() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -4585,6 +5148,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4617,6 +5181,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4693,6 +5258,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4769,6 +5335,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4797,6 +5364,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4841,6 +5409,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4889,6 +5458,7 @@ mod tests {
                     agent_kind: AgentKind::OpenCode,
                     cwd: None,
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -4954,6 +5524,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -4977,6 +5548,7 @@ mod tests {
                         body: "durable work".into(),
                         importance: 5,
                         file_path: None,
+                        trust_class: None,
                     },
                     &Sanitizer::builtin(),
                 ))
@@ -5045,6 +5617,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5077,6 +5650,525 @@ mod tests {
             last_failed_at.is_some(),
             "a parked claim must carry its park time"
         );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_unlocks_retention_and_converges() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "backfill", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let day = 86_400_000_000;
+        let sid = aged_open_session(&store, ws, proj, now - 60 * day, 4).await;
+        assert_eq!(
+            store
+                .writer
+                .close_abandoned_sessions(now - 30 * day)
+                .await
+                .unwrap(),
+            1
+        );
+        // The current sweep already stamps a watermark. Model pre-existing rows
+        // by resetting only that field to the historic value.
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        db.execute(
+            "UPDATE sessions SET ended_observation_count = 0 WHERE id = ?1",
+            [sid.as_bytes()],
+        )
+        .unwrap();
+        let prune = || {
+            store
+                .writer
+                .prune_consolidated_observations(ws, proj, now - 30 * day, 100)
+        };
+        assert_eq!(prune().await.unwrap().deleted, 0);
+
+        let selected = store
+            .reader
+            .session_summary_backfill_candidates(now - 30 * day, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        let candidate = &selected[0];
+        assert_eq!(candidate.session_id, sid);
+        let page = backfill_test_page(ws, proj, sid);
+        let result = store
+            .writer
+            .backfill_session_summary(candidate.clone(), Some(page))
+            .await
+            .unwrap();
+        let ConditionalUpsert::Upserted(page_id) = result else {
+            panic!("expected summary page")
+        };
+        let (actual, watermark, ended): (Vec<u8>, i64, i64) = db.query_row(
+            "SELECT summary_page_id, ended_observation_count, ended_at FROM sessions WHERE id = ?1",
+            [sid.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).unwrap();
+        assert_eq!(actual.as_slice(), page_id.as_bytes());
+        let deleted = prune().await.unwrap().deleted;
+        assert_eq!(deleted, 4, "retention needs the backfilled watermark");
+        assert_eq!(watermark, 4);
+        assert_eq!(ended, candidate.ended_at);
+        assert!(
+            store
+                .reader
+                .session_summary_backfill_candidates(now - 30 * day, 200, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_watermark_keeps_a_resumed_session_consolidatable() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(1).await;
+        let sid = sessions[0];
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, Some((ws, proj)), None)
+            .await
+            .unwrap();
+        let generation = candidates[0].observation_count;
+        assert!(apply_backfill_test_page(&store, &candidates[0]).await);
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(sid, ws, proj, AgentKind::OpenCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::AlreadyEnded,
+            "the backfill must not reopen the session"
+        );
+
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: Some(cutoff + 1_000),
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "Resumed prompt".into(),
+                    body: "New work after the backfill.".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(sid, ws, proj, AgentKind::OpenCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::ReEndWithNewWork,
+            "the backfilled watermark must still tell a resumed generation apart"
+        );
+        store.writer.end_session(sid, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, sid)
+                .await
+                .unwrap(),
+            "resumed work must get its own consolidation job"
+        );
+        let db = Connection::open(store.db_path()).unwrap();
+        let jobs: Vec<i64> = db
+            .prepare("SELECT generation FROM session_consolidation_jobs WHERE session_id = ?1")
+            .unwrap()
+            .query_map([sid.as_bytes()], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(jobs, vec![generation + 1]);
+        assert!(
+            !store
+                .writer
+                .enqueue_session_consolidation(ws, proj, sid)
+                .await
+                .unwrap(),
+            "the same generation must not queue twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_cas_preserves_a_competing_summary_pointer() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(2).await;
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        let stale = &candidates[0];
+        let mut winner = backfill_test_page(ws, proj, stale.session_id);
+        winner.path = PagePath::new("sessions/concurrent-summary.md").unwrap();
+        let winner = store.writer.upsert_page(winner).await.unwrap();
+        // A competing end can stamp a pointer without changing the selected
+        // path, timestamp or generation. Isolate exactly that interleaving.
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        db.execute(
+            "UPDATE sessions SET summary_page_id = ?1 WHERE id = ?2",
+            rusqlite::params![winner.as_bytes(), stale.session_id.as_bytes()],
+        )
+        .unwrap();
+
+        assert_backfill_race_loses(&store, stale).await;
+        let pointer: Vec<u8> = db
+            .query_row(
+                "SELECT summary_page_id FROM sessions WHERE id = ?1",
+                [stale.session_id.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pointer.as_slice(), winner.as_bytes());
+        assert!(apply_backfill_test_page(&store, &candidates[1]).await);
+        assert_eq!(stale.session_id, sessions[0]);
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_cas_rejects_late_observations_across_scopes() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(2).await;
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 2);
+        let stale = &candidates[0];
+        assert_eq!(stale.session_id, sessions[0]);
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: Some(cutoff - 5),
+                    session_id: stale.session_id,
+                    workspace_id: ws,
+                    project_id: other,
+                    kind: ObservationKind::Stop,
+                    extension: None,
+                    source_event: None,
+                    title: "Late observation".into(),
+                    body: String::new(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_backfill_race_loses(&store, stale).await;
+        assert!(apply_backfill_test_page(&store, &candidates[1]).await);
+
+        let fresh = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, Some((ws, proj)), None)
+            .await
+            .unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].observation_count, stale.observation_count + 1);
+        assert!(apply_backfill_test_page(&store, &fresh[0]).await);
+        // The home summary covers only home observations.
+        assert_eq!(
+            store
+                .writer
+                .prune_consolidated_observations(ws, other, cutoff, 100)
+                .await
+                .unwrap()
+                .deleted,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_skips_a_late_job_and_a_purged_session() {
+        let (_tmp, store, ws, proj, cutoff, _) = backfill_fixture(3).await;
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        let (queued, purged) = (&candidates[0], &candidates[1]);
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, queued.session_id)
+                .await
+                .unwrap()
+        );
+        store
+            .writer
+            .purge_session(
+                ws,
+                proj,
+                purged.session_id,
+                None,
+                Compaction::Skip,
+                PurgeMode::Commit,
+            )
+            .await
+            .unwrap();
+        assert_backfill_race_loses(&store, queued).await;
+        assert_backfill_race_loses(&store, purged).await;
+        let retry = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].session_id, candidates[2].session_id);
+        assert!(apply_backfill_test_page(&store, &retry[0]).await);
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_selects_only_ended_nonempty_sessions_strictly_before_cutoff() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(1).await;
+        aged_open_session(&store, ws, proj, cutoff - 2_000, 0).await;
+        let exactly_at_cutoff = aged_open_session(&store, ws, proj, cutoff, 1).await;
+        assert_eq!(
+            store
+                .writer
+                .close_abandoned_sessions(cutoff + 1)
+                .await
+                .unwrap(),
+            2
+        );
+        aged_open_session(&store, ws, proj, cutoff - 3_000, 2).await;
+        let selected = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, Some((ws, proj)), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|candidate| candidate.session_id)
+                .collect::<Vec<_>>(),
+            sessions
+        );
+
+        let later = store
+            .reader
+            .session_summary_backfill_candidates(cutoff + 1, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(later.len(), 2);
+        assert_eq!(later[1].session_id, exactly_at_cutoff);
+        assert!(!later[1].substantive);
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_excludes_tombstones_before_taking_the_limit() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(2).await;
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        // Model a tombstone alongside a historical row, even though today's
+        // purge removes the row. The limit must apply after tombstone filtering.
+        db.execute("INSERT INTO purged_sessions (session_id, workspace_id, project_id, purged_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![sessions[0].as_bytes(), ws.as_bytes(), proj.as_bytes(), cutoff]).unwrap();
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 1, Some((ws, proj)), None)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0].session_id, sessions[1],
+            "the oldest row is tombstoned"
+        );
+        db.execute("INSERT INTO purged_scopes (workspace_id, project_id, purged_at) VALUES (?1, zeroblob(16), ?2)",
+            rusqlite::params![ws.as_bytes(), cutoff]).unwrap();
+        assert_backfill_race_loses(&store, &candidates[0]).await;
+        assert!(
+            store
+                .reader
+                .session_summary_backfill_candidates(cutoff, 1, None, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_preserves_a_new_page_and_rejects_foreign_pages() {
+        let (_tmp, store, ws, proj, cutoff, _) = backfill_fixture(3).await;
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        let stale = &candidates[0];
+        let page = backfill_test_page(ws, proj, stale.session_id);
+        let winner = store.writer.upsert_page(page.clone()).await.unwrap();
+        assert!(!apply_backfill_test_page(&store, stale).await);
+        assert_eq!(
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, page.path.to_string())
+                .await
+                .unwrap(),
+            Some(winner)
+        );
+
+        let foreign = &candidates[1];
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let wrong_page = backfill_test_page(ws, other, foreign.session_id);
+        store.writer.upsert_page(wrong_page.clone()).await.unwrap();
+        assert!(matches!(
+            store
+                .writer
+                .backfill_session_summary(foreign.clone(), Some(wrong_page))
+                .await
+                .unwrap(),
+            ConditionalUpsert::Mismatch { .. }
+        ));
+        assert!(matches!(
+            store
+                .writer
+                .backfill_session_summary(foreign.clone(), None)
+                .await
+                .unwrap(),
+            ConditionalUpsert::Mismatch { .. }
+        ));
+        assert!(apply_backfill_test_page(&store, foreign).await);
+
+        let conflict = &candidates[2];
+        let mut wrong_session = backfill_test_page(ws, proj, conflict.session_id);
+        wrong_session.frontmatter_json = serde_json::json!({"session_id": foreign.session_id.to_string(), "consolidated_by": "agent"});
+        let wrong_id = store.writer.upsert_page(wrong_session).await.unwrap();
+        let remaining = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, None, None)
+            .await
+            .unwrap();
+        assert_eq!(remaining[1].seen_page_id, Some(wrong_id));
+        assert!(!apply_backfill_test_page(&store, &remaining[1]).await);
+        assert!(matches!(
+            store
+                .writer
+                .backfill_session_summary(remaining[1].clone(), None)
+                .await
+                .unwrap(),
+            ConditionalUpsert::Mismatch { .. }
+        ));
+    }
+
+    async fn backfill_fixture(
+        count: usize,
+    ) -> (TempDir, Store, WorkspaceId, ProjectId, i64, Vec<SessionId>) {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "backfill", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let cutoff = now - 30 * 86_400_000_000;
+        let mut sessions = Vec::new();
+        for index in 0..count {
+            sessions.push(
+                aged_open_session(&store, ws, proj, cutoff - 1_000 + 10 * index as i64, 3).await,
+            );
+        }
+        assert_eq!(
+            store.writer.close_abandoned_sessions(cutoff).await.unwrap() as usize,
+            count
+        );
+        (tmp, store, ws, proj, cutoff, sessions)
+    }
+
+    async fn apply_backfill_test_page(
+        store: &Store,
+        candidate: &SessionSummaryBackfillCandidate,
+    ) -> bool {
+        let page = backfill_test_page(
+            candidate.workspace_id,
+            candidate.project_id,
+            candidate.session_id,
+        );
+        matches!(
+            store
+                .writer
+                .backfill_session_summary(candidate.clone(), Some(page))
+                .await
+                .unwrap(),
+            ConditionalUpsert::Upserted(_)
+        )
+    }
+
+    async fn assert_backfill_race_loses(
+        store: &Store,
+        candidate: &SessionSummaryBackfillCandidate,
+    ) {
+        assert!(
+            !apply_backfill_test_page(store, candidate).await,
+            "a stale candidate must lose"
+        );
+        assert!(
+            store
+                .reader
+                .latest_page_id_by_ids(
+                    candidate.workspace_id,
+                    candidate.project_id,
+                    format!("sessions/{}.md", candidate.session_id)
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "the failed stamp must roll the page back"
+        );
+    }
+
+    fn backfill_test_page(ws: WorkspaceId, proj: ProjectId, sid: SessionId) -> NewPage {
+        NewPage {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(format!("sessions/{sid}.md")).unwrap(),
+            title: "Backfill fixture".into(),
+            body: "Fixture work distilled into a durable summary.".into(),
+            tier: ai_memory_core::Tier::Episodic,
+            frontmatter_json: serde_json::json!({"session_id": sid.to_string()}),
+            pinned: false,
+            links: vec![],
+            author_id: None,
+            expires_at: None,
+            entities: vec![],
+            evidence: vec![],
+            trust_class: Some(ai_memory_core::TrustClass::ModelGenerated),
+        }
     }
 
     /// A session closed by the sweep returns to the auto-improvement queue
@@ -5137,6 +6229,7 @@ mod tests {
                     body: "more durable work".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -5250,6 +6343,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5298,6 +6392,7 @@ mod tests {
                     body: "more durable work".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
                 &Sanitizer::builtin(),
             ))
@@ -5357,6 +6452,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5460,6 +6556,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5521,6 +6618,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5629,6 +6727,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auto_improve_park_interrupted_claims_only_parks_orphaned_inflight_claims() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "ai-memory", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .ensure_auto_improve_scheduler_state(ws, proj)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+
+        let make_ended_session = || async {
+            let sid = SessionId::new();
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            store.writer.end_session(sid, None).await.unwrap();
+            sid
+        };
+
+        // (a) Orphaned in-flight claim: claimed, no run row, last_failed_at IS NULL.
+        let orphaned_sid = make_ended_session().await;
+        // (b) Completed claim: claimed, matching auto_improve_runs row, last_failed_at IS NULL.
+        let completed_sid = make_ended_session().await;
+        // (c) Retryable failed claim: claimed then failed once (attempts = 1, last_failed_at IS NOT NULL).
+        let retryable_sid = make_ended_session().await;
+
+        let candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 3);
+        for candidate in &candidates {
+            assert!(
+                store
+                    .writer
+                    .claim_auto_improve_scheduler_session(
+                        ws,
+                        proj,
+                        candidate.session_id,
+                        candidate.ended_at,
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+
+        // Record a completed review run for (b).
+        let mut completed_run = stage_input(ws, proj, Vec::new());
+        completed_run.session_id = Some(completed_sid);
+        store
+            .writer
+            .stage_auto_improve_run(completed_run)
+            .await
+            .unwrap();
+
+        // Record one retryable failure for (c).
+        let retryable_attempts = store
+            .writer
+            .record_auto_improve_claim_failure(ws, proj, retryable_sid, "transient timeout")
+            .await
+            .unwrap();
+        assert_eq!(retryable_attempts, 1);
+
+        // Before startup recovery, (a) is hidden from both candidates and parked claims.
+        assert!(
+            store
+                .reader
+                .auto_improve_parked_claims(ws, proj)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let now = jiff::Timestamp::from_microsecond(1_700_000_000_000_000).unwrap();
+        let parked_now = store
+            .writer
+            .park_interrupted_auto_improve_claims(now)
+            .await
+            .unwrap();
+        assert_eq!(
+            parked_now,
+            vec![InterruptedAutoImproveClaim {
+                workspace_id: ws,
+                project_id: proj,
+                session_id: orphaned_sid,
+            }]
+        );
+
+        // Only (a) is surfaced in auto_improve_parked_claims with the interrupted error.
+        let parked = store
+            .reader
+            .auto_improve_parked_claims(ws, proj)
+            .await
+            .unwrap();
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].session_id, orphaned_sid);
+        assert_eq!(parked[0].attempts, AUTO_IMPROVE_CLAIM_MAX_ATTEMPTS);
+        assert_eq!(
+            parked[0].last_error.as_deref(),
+            Some(INTERRUPTED_REVIEW_CLAIM_ERROR)
+        );
+        assert_eq!(parked[0].last_failed_at, Some(now.as_microsecond()));
+
+        // (c) remains a retryable candidate; (a) and (b) are not candidates.
+        let remaining_candidates = store
+            .reader
+            .auto_improve_candidate_sessions(ws, proj, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(remaining_candidates.len(), 1);
+        assert_eq!(remaining_candidates[0].session_id, retryable_sid);
+
+        // Second call is idempotent and returns no rows.
+        let parked_again = store
+            .writer
+            .park_interrupted_auto_improve_claims(
+                jiff::Timestamp::from_microsecond(1_700_000_005_000_000).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(parked_again.is_empty());
+        // Timestamp on (a) was not overwritten by the idempotent second call.
+        let parked_after = store
+            .reader
+            .auto_improve_parked_claims(ws, proj)
+            .await
+            .unwrap();
+        assert_eq!(parked_after.len(), 1);
+        assert_eq!(parked_after[0].last_failed_at, Some(now.as_microsecond()));
+    }
+
+    #[tokio::test]
     async fn auto_improve_scheduler_claim_is_unique_across_store_instances() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -5660,6 +6913,7 @@ mod tests {
                 agent_kind: AgentKind::OpenCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -5747,6 +7001,7 @@ mod tests {
                     body: "upgrade observation survives".into(),
                     importance: 5,
                     file_path: None,
+                    trust_class: None,
                 },
             )
             .unwrap();
@@ -6111,6 +7366,88 @@ mod tests {
         );
     }
 
+    /// The `/web` namespace route asks this before it loads a listing, so an
+    /// unmatched path costs one indexed probe instead of a full project read.
+    /// The answer has to respect the scope, the TTL and `LIKE`
+    /// metacharacters in a path, and a foreign project or workspace must not
+    /// be able to satisfy it.
+    #[tokio::test]
+    async fn prefix_probe_is_scoped_ttl_aware_and_escapes_like() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let scratch = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let elsewhere = store
+            .writer
+            .get_or_create_workspace("elsewhere")
+            .await
+            .unwrap();
+        let elsewhere_scratch = store
+            .writer
+            .get_or_create_project(elsewhere, "scratch", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_second();
+        for (workspace, project, path) in [
+            (ws, scratch, "notes/a.md"),
+            (ws, scratch, "notes_deep/b.md"),
+            (ws, scratch, "notesX2026/z.md"),
+            (ws, other, "sibling/c.md"),
+            (elsewhere, elsewhere_scratch, "solo/d.md"),
+        ] {
+            store
+                .writer
+                .upsert_page(sample_page(workspace, project, path, "body"))
+                .await
+                .unwrap();
+        }
+        let mut expired = sample_page(ws, scratch, "stale/e.md", "body");
+        expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
+        store.writer.upsert_page(expired).await.unwrap();
+
+        let probe = |project: &'static str, prefix: &'static str| {
+            store
+                .reader
+                .has_unexpired_page_under_prefix("default", project, prefix)
+        };
+        // Control: the namespace the route is about to list.
+        assert!(
+            probe("scratch", "notes/").await.unwrap(),
+            "notes/ holds a live page"
+        );
+        // An unmatched path answers without a listing.
+        assert!(!probe("scratch", "missing/").await.unwrap());
+        // A namespace whose only page expired is not a namespace.
+        assert!(!probe("scratch", "stale/").await.unwrap());
+        // A sibling namespace answers for itself, not for `notes/`.
+        assert!(probe("scratch", "notes_deep/").await.unwrap());
+        // `_` is a LIKE wildcard, so an unescaped pattern would treat
+        // `notes_2026/` as a match for `notesX2026/z.md`.
+        assert!(
+            !probe("scratch", "notes_2026/").await.unwrap(),
+            "the underscore in a namespace name is a literal, not a wildcard"
+        );
+        // Another project's namespace does not answer for this one, and the
+        // owning project still does.
+        assert!(!probe("scratch", "sibling/").await.unwrap());
+        assert!(probe("other", "sibling/").await.unwrap());
+        // Same project name, different workspace.
+        assert!(!probe("scratch", "solo/").await.unwrap());
+    }
+
     #[tokio::test]
     async fn reader_page_kinds_follow_canonical_paths_across_surfaces() {
         const CASES: [(&str, &str); 9] = [
@@ -6234,7 +7571,7 @@ mod tests {
         assert_eq!(
             store
                 .reader
-                .page_meta_by_id(session_id)
+                .page_meta_by_id(session_id, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -6244,7 +7581,7 @@ mod tests {
         assert_eq!(
             store
                 .reader
-                .page_meta_by_path("concepts/concept.md")
+                .page_meta_by_path("concepts/concept.md", None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -6306,10 +7643,12 @@ mod tests {
             PageEvidence {
                 kind: PageEvidenceKind::Session,
                 source_id: "session-1".into(),
+                observations: Default::default(),
             },
             PageEvidence {
                 kind: PageEvidenceKind::Session,
                 source_id: "session-2".into(),
+                observations: Default::default(),
             },
         ];
         store.writer.upsert_page(decision_a).await.unwrap();
@@ -6415,6 +7754,7 @@ mod tests {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         };
         store.writer.upsert_page(page).await.unwrap();
 
@@ -7574,7 +8914,7 @@ mod tests {
             native_session_id: "native-session".into(),
             owner_user: None,
             session_start: true,
-            claude_boundary: ClaudeSessionBoundary::Other,
+            session_boundary: ManagedSessionBoundary::Other,
         };
 
         set_managed_run_lease(store.db_path(), run.run_id, 1);
@@ -7602,7 +8942,7 @@ mod tests {
                     native_session_id: "native-session".into(),
                     owner_user: None,
                     session_start: true,
-                    claude_boundary: ClaudeSessionBoundary::Other,
+                    session_boundary: ManagedSessionBoundary::Other,
                 })
                 .await
                 .unwrap(),
@@ -7700,6 +9040,101 @@ mod tests {
             2,
             "the no-op finish must not duplicate events"
         );
+    }
+
+    #[tokio::test]
+    async fn workstream_events_before_pages_backwards_without_gaps() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-before-sequence").await;
+        let run = store
+            .writer
+            .prepare_workstream_run(managed_prepare_input(ws, proj, "test:1"))
+            .await
+            .unwrap();
+        let events = ["first", "second", "third", "fourth", "fifth"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, content)| {
+                managed_event(
+                    &format!("ev-{index}"),
+                    AgentKind::Codex,
+                    "native-1",
+                    content,
+                )
+            })
+            .collect();
+        store
+            .writer
+            .finish_workstream_run(
+                ManagedRunAuthority::from_auth(
+                    ai_memory_core::AuthLevel::Anonymous,
+                    None,
+                    None,
+                    &ai_memory_core::ActorContext::anonymous(),
+                    false,
+                ),
+                FinishWorkstreamRun {
+                    sanitizer: ai_memory_core::Sanitizer::default(),
+                    run_id: run.run_id,
+                    native_session_id: Some("native-1".into()),
+                    source_cursor: None,
+                    events,
+                    complete: true,
+                    segment_path: None,
+                    exit_code: Some(0),
+                },
+            )
+            .await
+            .unwrap();
+
+        let newest = store
+            .reader
+            .search_workstream_events(
+                run.workstream_id,
+                String::new(),
+                10,
+                ai_memory_core::Sanitizer::default(),
+            )
+            .await
+            .unwrap();
+        let sequences: Vec<i64> = newest.iter().map(|event| event.sequence).collect();
+        assert_eq!(sequences.len(), 5);
+        assert!(
+            sequences.windows(2).all(|pair| pair[0] > pair[1]),
+            "newest-first read must be strictly descending: {sequences:?}"
+        );
+
+        let first_page: Vec<i64> = store
+            .reader
+            .workstream_events_before(
+                run.workstream_id,
+                sequences[2],
+                2,
+                ai_memory_core::Sanitizer::default(),
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|event| event.sequence)
+            .collect();
+        assert_eq!(first_page, vec![sequences[3], sequences[4]]);
+        assert!(
+            first_page[0] != first_page[1],
+            "the slice must not repeat an event"
+        );
+
+        let second_page = store
+            .reader
+            .workstream_events_before(
+                run.workstream_id,
+                first_page[1],
+                2,
+                ai_memory_core::Sanitizer::default(),
+            )
+            .await
+            .unwrap();
+        assert!(second_page.is_empty());
     }
 
     #[tokio::test]
@@ -7975,6 +9410,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_context_snapshot_failure_rolls_back_both_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "startup-snapshot-failure").await;
+        let run = store
+            .writer
+            .prepare_workstream_run(managed_prepare_input(ws, proj, "test:1"))
+            .await
+            .unwrap();
+        let id = store
+            .writer
+            .insert_handoff(NewHandoff {
+                workspace_id: ws,
+                project_id: proj,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "continue".into(),
+                open_questions: Vec::new(),
+                next_steps: Vec::new(),
+                files_touched: Vec::new(),
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE handoffs SET next_steps = 'invalid-json' WHERE id = ?1",
+            rusqlite::params![id.as_bytes()],
+        )
+        .unwrap();
+        let result = store
+            .writer
+            .accept_startup_context(
+                Some(HandoffAcceptance {
+                    handoff_id: id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    accepting_agent: AgentKind::Codex,
+                    accepting_session: None,
+                    accepting_user: None,
+                    owner_filter: ai_memory_core::OwnerFilter::Any,
+                    receiving_cwd: None,
+                }),
+                Some(run.run_id),
+                None,
+                jiff::Timestamp::now(),
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "an unreadable snapshot must refuse the whole claim"
+        );
+        let state: String = conn
+            .query_row(
+                "SELECT state FROM handoffs WHERE id = ?1",
+                rusqlite::params![id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "open", "snapshot decoding must precede the commit");
+        assert!(
+            store
+                .writer
+                .accept_managed_run_context(run.run_id)
+                .await
+                .unwrap(),
+            "the failed snapshot must leave the managed packet claimable too"
+        );
+    }
+
+    #[tokio::test]
     async fn startup_context_claim_is_atomic_and_single_use() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
@@ -8019,13 +9527,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            accepted,
-            StartupContextAcceptance {
-                handoff_accepted: true,
-                managed_context_accepted: true,
-            }
-        );
+        assert!(accepted.handoff_accepted);
+        assert!(accepted.managed_context_accepted);
+        let snapshot = accepted.handoff.unwrap();
+        assert_eq!(snapshot.scope.id, first_handoff);
+        assert_eq!(snapshot.lifecycle.state, HandoffState::Accepted);
+        assert_eq!(snapshot.lifecycle.accepted_by, Some(AgentKind::Codex));
+        assert!(snapshot.lifecycle.accepted_at.is_some());
         assert!(
             store
                 .reader
@@ -8046,11 +9554,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            rejected,
-            StartupContextAcceptance::default(),
+        assert!(
+            !rejected.handoff_accepted && !rejected.managed_context_accepted,
             "an already-delivered managed packet must reject the whole claim"
         );
+        assert!(rejected.handoff.is_none());
         assert_eq!(
             store
                 .reader
@@ -8079,6 +9587,7 @@ mod tests {
                     agent_kind: AgentKind::ClaudeCode,
                     cwd: Some(cwd.into()),
                     actor_user: None,
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -8114,7 +9623,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rejected_auto, StartupContextAcceptance::default());
+        assert!(!rejected_auto.handoff_accepted && !rejected_auto.managed_context_accepted);
+        assert!(rejected_auto.handoff.is_none());
         for handoff_id in [stale_auto, selected_auto] {
             assert_eq!(
                 store
@@ -9063,6 +10573,302 @@ mod tests {
                 "name {bad:?} should be rejected, got {failure:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_workstream_fingerprints_migrate_on_select_list_and_rename() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-legacy-migration").await;
+
+        let legacy = || LegacyWorkstreamFingerprints {
+            repo_fingerprint: "legacy-repo".into(),
+            worktree_fingerprint: "legacy-tree".into(),
+        };
+        let prepare_on =
+            |repo: &str, tree: &str, selection: WorkstreamSelection| PrepareWorkstreamRun {
+                scope_by_id: false,
+                repo_fingerprint: repo.into(),
+                worktree_fingerprint: tree.into(),
+                selection,
+                ..managed_prepare_input(ws, proj, "test:1")
+            };
+
+        // 1. Seed a legacy workstream, then select it via Named on canonical fingerprints.
+        let legacy_named = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo",
+                "legacy-tree",
+                WorkstreamSelection::New("feature-a".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_named.run_id)
+            .await
+            .unwrap();
+
+        let migrated_named = store
+            .writer
+            .prepare_workstream_run_with_legacy(
+                prepare_on(
+                    "canonical-repo",
+                    "canonical-tree",
+                    WorkstreamSelection::Named("feature-a".into()),
+                ),
+                Some(legacy()),
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(migrated_named.workstream_id, legacy_named.workstream_id);
+        assert_eq!(migrated_named.workstream_name, "feature-a");
+        store
+            .writer
+            .cancel_managed_run(migrated_named.run_id)
+            .await
+            .unwrap();
+
+        // After migration, canonical queries without legacy aliases find it directly.
+        let canonical_list = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo".into(),
+                "canonical-tree".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(canonical_list.len(), 1);
+        assert_eq!(canonical_list[0].workstream_id, legacy_named.workstream_id);
+
+        // 2. Seed another legacy workstream in a fresh checkout key, then migrate via Current.
+        let legacy_current = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-2",
+                "legacy-tree-2",
+                WorkstreamSelection::New("wip".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_current.run_id)
+            .await
+            .unwrap();
+
+        let migrated_current = store
+            .writer
+            .prepare_workstream_run_with_legacy(
+                prepare_on(
+                    "canonical-repo-2",
+                    "canonical-tree-2",
+                    WorkstreamSelection::Current,
+                ),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-2".into(),
+                    worktree_fingerprint: "legacy-tree-2".into(),
+                }),
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(migrated_current.workstream_id, legacy_current.workstream_id);
+        assert_eq!(migrated_current.workstream_name, "wip");
+        store
+            .writer
+            .cancel_managed_run(migrated_current.run_id)
+            .await
+            .unwrap();
+
+        // 3. Seed a legacy workstream and migrate via list_recent_migrating.
+        let legacy_listed = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-3",
+                "legacy-tree-3",
+                WorkstreamSelection::New("listed".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_listed.run_id)
+            .await
+            .unwrap();
+
+        let listed = store
+            .writer
+            .recent_workstreams_page_migrating(
+                ws,
+                proj,
+                "canonical-repo-3".into(),
+                "canonical-tree-3".into(),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-3".into(),
+                    worktree_fingerprint: "legacy-tree-3".into(),
+                }),
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].workstream_id, legacy_listed.workstream_id);
+        // Verify persisted under canonical coordinates.
+        let persisted = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo-3".into(),
+                "canonical-tree-3".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].workstream_id, legacy_listed.workstream_id);
+
+        // 4. Seed a legacy workstream and migrate via rename_with_legacy.
+        let legacy_renamed = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo-4",
+                "legacy-tree-4",
+                WorkstreamSelection::New("old-name".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_renamed.run_id)
+            .await
+            .unwrap();
+
+        let renamed = store
+            .writer
+            .rename_workstream_with_legacy(
+                RenameWorkstream {
+                    workspace_id: ws,
+                    project_id: proj,
+                    repo_fingerprint: "canonical-repo-4".into(),
+                    worktree_fingerprint: "canonical-tree-4".into(),
+                    selector: WorkstreamSelector::Name("old-name".into()),
+                    new_name: "new-name".into(),
+                },
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo-4".into(),
+                    worktree_fingerprint: "legacy-tree-4".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.workstream_id, legacy_renamed.workstream_id);
+        assert_eq!(renamed.from, "old-name");
+        assert_eq!(renamed.to, "new-name");
+        let after_rename = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                "canonical-repo-4".into(),
+                "canonical-tree-4".into(),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_rename.len(), 1);
+        assert_eq!(after_rename[0].name, "new-name");
+    }
+
+    #[tokio::test]
+    async fn legacy_workstream_migration_disambiguates_name_collisions() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "managed-legacy-collision").await;
+
+        let prepare_on =
+            |repo: &str, tree: &str, selection: WorkstreamSelection| PrepareWorkstreamRun {
+                scope_by_id: false,
+                repo_fingerprint: repo.into(),
+                worktree_fingerprint: tree.into(),
+                selection,
+                ..managed_prepare_input(ws, proj, "test:1")
+            };
+
+        let legacy_ws = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "legacy-repo",
+                "legacy-tree",
+                WorkstreamSelection::New("default".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(legacy_ws.run_id)
+            .await
+            .unwrap();
+
+        let canonical_ws = store
+            .writer
+            .prepare_workstream_run(prepare_on(
+                "canonical-repo",
+                "canonical-tree",
+                WorkstreamSelection::New("default".into()),
+            ))
+            .await
+            .unwrap();
+        store
+            .writer
+            .cancel_managed_run(canonical_ws.run_id)
+            .await
+            .unwrap();
+
+        let listed = store
+            .writer
+            .recent_workstreams_page_migrating(
+                ws,
+                proj,
+                "canonical-repo".into(),
+                "canonical-tree".into(),
+                Some(LegacyWorkstreamFingerprints {
+                    repo_fingerprint: "legacy-repo".into(),
+                    worktree_fingerprint: "legacy-tree".into(),
+                }),
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2, "both colliding workstreams must be kept");
+
+        let kept_canonical = listed
+            .iter()
+            .find(|row| row.workstream_id == canonical_ws.workstream_id)
+            .expect("canonical workstream must remain intact");
+        assert_eq!(kept_canonical.name, "default");
+
+        let kept_legacy = listed
+            .iter()
+            .find(|row| row.workstream_id == legacy_ws.workstream_id)
+            .expect("legacy workstream must be preserved with disambiguated name");
+        assert!(
+            kept_legacy.name.starts_with("default-legacy-"),
+            "unexpected disambiguated name: {}",
+            kept_legacy.name
+        );
     }
 
     #[tokio::test]

@@ -327,7 +327,7 @@ pub fn extract_all_links(
     page_path: &PagePath,
 ) -> Vec<LinkTarget> {
     let mut links = extract_links(body, page_path);
-    links.extend(extract_relation_links(frontmatter));
+    links.extend(relation_links(frontmatter, Some(page_path)));
     links
 }
 
@@ -371,13 +371,21 @@ fn last_segment_names_a_page(target: &str) -> bool {
 /// [`Relation`] vocabulary are skipped (a typo must not silently mint a
 /// new edge kind); malformed paths are skipped likewise.
 pub fn extract_relation_links(frontmatter: &serde_json::Value) -> Vec<LinkTarget> {
+    relation_links(frontmatter, None)
+}
+
+/// [`extract_relation_links`], naming `page` in each skip warning so an
+/// operator can find the page to fix. `None` is for a caller probing a target
+/// that is not on a stored page.
+fn relation_links(frontmatter: &serde_json::Value, page: Option<&PagePath>) -> Vec<LinkTarget> {
     let Some(relations) = frontmatter.get("relations").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
+    let page = page.map(|page| log_bounded(page.as_str()));
     let mut out = Vec::new();
     for (key, targets) in relations {
         let Some(relation) = ai_memory_core::Relation::parse(key) else {
-            tracing::warn!(key = %log_bounded(key), "unknown relation key in frontmatter; skipping");
+            tracing::warn!(page = page.as_deref(), key = %log_bounded(key), "unknown relation key in frontmatter; skipping");
             continue;
         };
         let Some(list) = targets.as_array() else {
@@ -393,7 +401,7 @@ pub fn extract_relation_links(frontmatter: &serde_json::Value) -> Vec<LinkTarget
             let names_a_page = last_segment_names_a_page(raw_path)
                 && (!last.contains('.') || raw_path.ends_with(".md"));
             if !names_a_page {
-                tracing::warn!(target = %log_bounded(target), "relation target is not a page; skipping");
+                tracing::warn!(page = page.as_deref(), target = %log_bounded(target), "relation target is not a page; skipping");
                 continue;
             }
             let normalized = if last.contains('.') {
@@ -402,7 +410,7 @@ pub fn extract_relation_links(frontmatter: &serde_json::Value) -> Vec<LinkTarget
                 format!("{raw_path}.md")
             };
             let Ok(path) = PagePath::new(normalized) else {
-                tracing::warn!(target = %log_bounded(target), "unparseable relation target; skipping");
+                tracing::warn!(page = page.as_deref(), target = %log_bounded(target), "unparseable relation target; skipping");
                 continue;
             };
             out.push(LinkTarget {
@@ -463,15 +471,12 @@ fn split_scope(target: &str) -> LinkKey {
     (None, None, target.to_string())
 }
 
-/// Rewrite `body`'s LOCAL wikilinks (`[[target]]`, `[[target|label]]`, no
-/// scope prefix, or an explicit scope prefix naming `own_project`) into
-/// bundle-relative standard Markdown links (`[label](relative/path.md)`),
-/// computed from `page_path`'s own directory depth. A cross-project
-/// (`[[project:path]]`) or cross-workspace (`[[workspace/project:path]]`)
-/// wikilink that does not resolve to `own_project` is left as literal
-/// `[[...]]` text — no bundle-relative equivalent exists across bundle
-/// boundaries. Export-only: this never runs on the write path, so it never
-/// touches an on-disk wiki file.
+/// Rewrite local wikilinks into bundle-relative Markdown links, using the
+/// page's directory depth. `own_scope` is the bundle's (workspace, project).
+/// Unqualified links and links that name the bundle's project or its full
+/// workspace/project scope are local.
+/// Links to a different project or workspace remain literal `[[...]]` text.
+/// This runs only on the exported copy.
 ///
 /// Skips fenced code blocks and inline code spans exactly like
 /// [`extract_links`] does, reusing the same fence/inline-code detection so
@@ -479,7 +484,11 @@ fn split_scope(target: &str) -> LinkKey {
 /// targets are left untouched, mirroring [`extract_links`]'s own leniency;
 /// this never panics on any body content.
 #[must_use]
-pub fn rewrite_local_wikilinks(body: &str, page_path: &PagePath, own_project: &str) -> String {
+pub fn rewrite_local_wikilinks(
+    body: &str,
+    page_path: &PagePath,
+    own_scope: (&str, &str),
+) -> String {
     let mut out = String::with_capacity(body.len() + 64);
     let mut fence: Option<CodeFence> = None;
     for raw_line in body.split_inclusive('\n') {
@@ -491,7 +500,7 @@ pub fn rewrite_local_wikilinks(body: &str, page_path: &PagePath, own_project: &s
             out.push_str(terminator);
             continue;
         }
-        rewrite_wikilinks_in_line(line, page_path, own_project, &mut out);
+        rewrite_wikilinks_in_line(line, page_path, own_scope, &mut out);
         out.push_str(terminator);
     }
     out
@@ -512,23 +521,23 @@ fn split_line_terminator(raw: &str) -> (&str, &str) {
 fn rewrite_wikilinks_in_line(
     line: &str,
     page_path: &PagePath,
-    own_project: &str,
+    own_scope: (&str, &str),
     out: &mut String,
 ) {
     let code_spans = inline_code_spans(line);
     let mut pos = 0;
     for span in &code_spans {
-        rewrite_wikilinks_in_segment(&line[pos..span.start], page_path, own_project, out);
+        rewrite_wikilinks_in_segment(&line[pos..span.start], page_path, own_scope, out);
         out.push_str(&line[span.clone()]);
         pos = span.end;
     }
-    rewrite_wikilinks_in_segment(&line[pos..], page_path, own_project, out);
+    rewrite_wikilinks_in_segment(&line[pos..], page_path, own_scope, out);
 }
 
 fn rewrite_wikilinks_in_segment(
     seg: &str,
     page_path: &PagePath,
-    own_project: &str,
+    own_scope: (&str, &str),
     out: &mut String,
 ) {
     let mut rest = seg;
@@ -544,7 +553,7 @@ fn rewrite_wikilinks_in_segment(
             return;
         };
         let raw = &after_start[..end];
-        let resolved = resolve_local_wikilink(raw, page_path, own_project)
+        let resolved = resolve_local_wikilink(raw, page_path, own_scope)
             .and_then(|(href, label)| Some((markdown_destination(&href)?, label)));
         match resolved {
             Some((destination, label)) => {
@@ -774,21 +783,19 @@ fn rewrite_wikilink_targets_in_segment(
 fn resolve_local_wikilink(
     raw: &str,
     page_path: &PagePath,
-    own_project: &str,
+    own_scope: (&str, &str),
 ) -> Option<(String, String)> {
     let (target_part, label) = raw
         .split_once('|')
         .map_or((raw, None), |(t, l)| (t, Some(l)));
     let target_part = target_part.trim();
     let (workspace, project, path_part) = split_scope(target_part);
-    // `split_scope` pins `[[_global:path]]` to the default workspace. When
-    // we are exporting that same reserved project, the target is still a
-    // local page even though the workspace is now explicit.
-    let exporting_global_home = own_project == GLOBAL_SCOPE_PROJECT
-        && project.as_deref() == Some(GLOBAL_SCOPE_PROJECT)
-        && workspace.as_deref() == Some(DEFAULT_WORKSPACE_NAME);
-    if workspace.is_some() && !exporting_global_home {
-        return None; // no cross-workspace Markdown equivalent
+    let (own_workspace, own_project) = own_scope;
+    if workspace
+        .as_deref()
+        .is_some_and(|name| name != own_workspace)
+    {
+        return None;
     }
     if let Some(project) = &project
         && project != own_project
@@ -813,8 +820,11 @@ fn resolve_local_wikilink(
             dir.split('/').filter(|s| !s.is_empty()).collect()
         });
     // The wikilink names a literal path; a Markdown destination is a URL
-    // that `extract_links` decodes once, so a literal `%` leaves as `%25`.
-    let mut href = relative_href(&page_dir, &target).replace('%', "%25");
+    // that `extract_links` decodes once. Encode `%` and `&` so URL escapes
+    // and CommonMark character references cannot change the filename.
+    let mut href = relative_href(&page_dir, &target)
+        .replace('%', "%25")
+        .replace('&', "%26");
     href.push_str(suffix);
     let display = label
         .map(str::trim)
@@ -1166,6 +1176,64 @@ fn resolve_relative(page_path: &PagePath, target: &str, root_relative: bool) -> 
 }
 
 #[cfg(test)]
+pub(crate) mod log_capture {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLog {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn warn_subscriber(writer: CapturedLog) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish()
+    }
+
+    /// Captures this thread's warnings. tracing-core caches each callsite's
+    /// interest process-wide, so a parallel test reaching the same `warn!`
+    /// with no subscriber can pin it to `never` and drop the line here. A
+    /// second live `Dispatch` stops that and `rebuild_interest_cache()` heals
+    /// a callsite already pinned; the caller holds both.
+    pub(crate) fn capture_warns() -> (
+        CapturedLog,
+        tracing::subscriber::DefaultGuard,
+        tracing::Dispatch,
+    ) {
+        let captured = CapturedLog::default();
+        let companion = tracing::Dispatch::new(warn_subscriber(CapturedLog::default()));
+        let guard = tracing::subscriber::set_default(warn_subscriber(captured.clone()));
+        tracing::callsite::rebuild_interest_cache();
+        (captured, guard, companion)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1200,6 +1268,56 @@ mod tests {
             "relations": { "x".repeat(5_000): ["ok.md"] }
         });
         assert!(extract_relation_links(&fm).is_empty());
+    }
+
+    /// An operator reading the log has to find the page to fix it, and the
+    /// target alone does not say which of the wiki's pages carries it. Every
+    /// skip reason names the page when the caller knows it.
+    #[test]
+    fn skipped_relations_name_the_page_that_carries_them() {
+        let (log, _guard, _companion) = super::log_capture::capture_warns();
+        let frontmatter = serde_json::json!({
+            "relations": {
+                "not-a-relation": ["notes/other.md"],
+                "fixes": ["notes/draft.txt", "../escape.md"],
+            }
+        });
+
+        let links = extract_all_links(&frontmatter, "body", &page());
+
+        assert!(links.is_empty(), "every entry here is skipped: {links:?}");
+        let text = log.text();
+        for message in [
+            "unknown relation key in frontmatter",
+            "relation target is not a page",
+            "unparseable relation target",
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(message))
+                .unwrap_or_else(|| panic!("`{message}` was not logged: {text}"));
+            assert!(
+                line.contains("notes/here.md"),
+                "`{message}` must name the page: {line}"
+            );
+        }
+    }
+
+    /// The consolidation guards probe a target that is not on any page yet,
+    /// so they have no page to name and must not invent one.
+    #[test]
+    fn relation_probe_without_a_page_logs_no_page_field() {
+        let (log, _guard, _companion) = super::log_capture::capture_warns();
+        let frontmatter = serde_json::json!({ "relations": { "fixes": ["notes/draft.txt"] } });
+
+        assert!(extract_relation_links(&frontmatter).is_empty());
+
+        let text = log.text();
+        assert!(
+            text.contains("relation target is not a page"),
+            "the skip is still logged: {text}"
+        );
+        assert!(!text.contains("page="), "no page to name: {text}");
     }
 
     #[test]
@@ -2070,27 +2188,27 @@ mod tests {
         // concepts/a.md -> decisions/b.md: up one, then into decisions/.
         let a = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("See [[decisions/b.md]].", &a, "proj"),
+            rewrite_local_wikilinks("See [[decisions/b.md]].", &a, ("default", "proj")),
             "See [decisions/b.md](../decisions/b.md)."
         );
 
         // Bundle root -> a nested page: no "../" needed.
         let root = PagePath::new("a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[concepts/c.md]]", &root, "proj"),
+            rewrite_local_wikilinks("[[concepts/c.md]]", &root, ("default", "proj")),
             "[concepts/c.md](concepts/c.md)"
         );
 
         // Same directory: no "../" and no shared-prefix repetition.
         assert_eq!(
-            rewrite_local_wikilinks("[[concepts/c.md]]", &a, "proj"),
+            rewrite_local_wikilinks("[[concepts/c.md]]", &a, ("default", "proj")),
             "[concepts/c.md](c.md)"
         );
 
         // Two levels deep.
         let nested = PagePath::new("a/b/c.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/d.md]]", &nested, "proj"),
+            rewrite_local_wikilinks("[[decisions/d.md]]", &nested, ("default", "proj")),
             "[decisions/d.md](../../decisions/d.md)"
         );
     }
@@ -2099,7 +2217,11 @@ mod tests {
     fn rewrite_local_wikilinks_preserves_explicit_label() {
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b.md|the decision]]", &path, "proj"),
+            rewrite_local_wikilinks(
+                "[[decisions/b.md|the decision]]",
+                &path,
+                ("default", "proj")
+            ),
             "[the decision](../decisions/b.md)"
         );
     }
@@ -2111,11 +2233,11 @@ mod tests {
         // the target in that case.
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b.md|]]", &path, "proj"),
+            rewrite_local_wikilinks("[[decisions/b.md|]]", &path, ("default", "proj")),
             "[decisions/b.md](../decisions/b.md)"
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b|  ]]", &path, "proj"),
+            rewrite_local_wikilinks("[[decisions/b|  ]]", &path, ("default", "proj")),
             "[decisions/b](../decisions/b.md)"
         );
     }
@@ -2133,7 +2255,25 @@ mod tests {
         ] {
             let before = extract_links(body, &page);
             assert_eq!(before.len(), 1, "{body}");
-            let exported = rewrite_local_wikilinks(body, &page, "proj");
+            let exported = rewrite_local_wikilinks(body, &page, ("default", "proj"));
+            assert!(exported.contains(&format!("]({href})")), "{exported}");
+            assert_eq!(extract_links(&exported, &page), before, "{exported}");
+        }
+    }
+
+    #[test]
+    fn rewrite_local_wikilinks_keeps_literal_html_entities_in_the_target() {
+        let page = PagePath::new("notes/here.md").unwrap();
+        for (target, href) in [
+            ("a&copy;.md", "a%26copy;.md"),
+            ("a&amp;.md", "a%26amp;.md"),
+            ("a&b.md", "a%26b.md"),
+            ("a%26copy;&copy;.md", "a%2526copy;%26copy;.md"),
+        ] {
+            let body = format!("See [[notes/{target}]].\n");
+            let before = extract_links(&body, &page);
+            assert_eq!(before.len(), 1, "{body}");
+            let exported = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
             assert!(exported.contains(&format!("]({href})")), "{exported}");
             assert_eq!(extract_links(&exported, &page), before, "{exported}");
         }
@@ -2143,19 +2283,31 @@ mod tests {
     fn rewrite_local_wikilinks_preserves_anchor_and_query_fragments() {
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("See [[decisions/b.md#context]].", &path, "proj"),
+            rewrite_local_wikilinks(
+                "See [[decisions/b.md#context]].",
+                &path,
+                ("default", "proj")
+            ),
             "See [decisions/b.md#context](../decisions/b.md#context)."
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b#context|the decision]]", &path, "proj"),
+            rewrite_local_wikilinks(
+                "[[decisions/b#context|the decision]]",
+                &path,
+                ("default", "proj")
+            ),
             "[the decision](../decisions/b.md#context)"
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b.md?v=1#part-2]]", &path, "proj"),
+            rewrite_local_wikilinks("[[decisions/b.md?v=1#part-2]]", &path, ("default", "proj")),
             "[decisions/b.md?v=1#part-2](../decisions/b.md?v=1#part-2)"
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[decisions/b#my section|My Section]]", &path, "proj"),
+            rewrite_local_wikilinks(
+                "[[decisions/b#my section|My Section]]",
+                &path,
+                ("default", "proj")
+            ),
             "[My Section](<../decisions/b.md#my section>)"
         );
     }
@@ -2164,15 +2316,23 @@ mod tests {
     fn rewrite_local_wikilinks_leaves_cross_project_untouched() {
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[other-project:decisions/b.md]]", &path, "proj"),
+            rewrite_local_wikilinks(
+                "[[other-project:decisions/b.md]]",
+                &path,
+                ("default", "proj")
+            ),
             "[[other-project:decisions/b.md]]"
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[ws/other-project:decisions/b.md]]", &path, "proj"),
+            rewrite_local_wikilinks(
+                "[[ws/other-project:decisions/b.md]]",
+                &path,
+                ("default", "proj")
+            ),
             "[[ws/other-project:decisions/b.md]]"
         );
         assert_eq!(
-            rewrite_local_wikilinks("[[_global:python-env.md]]", &path, "proj"),
+            rewrite_local_wikilinks("[[_global:python-env.md]]", &path, ("default", "proj")),
             "[[_global:python-env.md]]"
         );
     }
@@ -2181,16 +2341,28 @@ mod tests {
     fn rewrite_local_wikilinks_resolves_global_when_exporting_global() {
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[_global:python-env.md]]", &path, GLOBAL_SCOPE_PROJECT),
+            rewrite_local_wikilinks(
+                "[[_global:python-env.md]]",
+                &path,
+                ("default", GLOBAL_SCOPE_PROJECT)
+            ),
             "[_global:python-env.md](../python-env.md)"
         );
         assert_eq!(
             rewrite_local_wikilinks(
                 "[[default/_global:python-env.md]]",
                 &path,
-                GLOBAL_SCOPE_PROJECT,
+                ("default", GLOBAL_SCOPE_PROJECT),
             ),
             "[default/_global:python-env.md](../python-env.md)"
+        );
+        assert_eq!(
+            rewrite_local_wikilinks(
+                "[[_global:python-env.md]]",
+                &path,
+                ("other", GLOBAL_SCOPE_PROJECT),
+            ),
+            "[[_global:python-env.md]]"
         );
     }
 
@@ -2198,7 +2370,7 @@ mod tests {
     fn rewrite_local_wikilinks_resolves_explicit_own_project_scope() {
         let path = PagePath::new("concepts/a.md").unwrap();
         assert_eq!(
-            rewrite_local_wikilinks("[[proj:decisions/b.md]]", &path, "proj"),
+            rewrite_local_wikilinks("[[proj:decisions/b.md]]", &path, ("default", "proj")),
             "[proj:decisions/b.md](../decisions/b.md)"
         );
     }
@@ -2209,7 +2381,7 @@ mod tests {
         let body = "```\n[[decisions/ignored.md]]\n```\n\
                     Use `[[decisions/also-ignored.md]]` inline.\n\
                     [[decisions/kept.md]]\n";
-        let rewritten = rewrite_local_wikilinks(body, &path, "proj");
+        let rewritten = rewrite_local_wikilinks(body, &path, ("default", "proj"));
         assert!(rewritten.contains("[[decisions/ignored.md]]"));
         assert!(rewritten.contains("`[[decisions/also-ignored.md]]`"));
         assert!(rewritten.contains("[decisions/kept.md](../decisions/kept.md)"));
@@ -2219,7 +2391,10 @@ mod tests {
     fn rewrite_local_wikilinks_leaves_malformed_or_empty_targets_untouched() {
         let path = PagePath::new("concepts/a.md").unwrap();
         for body in ["[[]]", "[[   ]]", "[[unterminated", "no links here at all"] {
-            assert_eq!(rewrite_local_wikilinks(body, &path, "proj"), body);
+            assert_eq!(
+                rewrite_local_wikilinks(body, &path, ("default", "proj")),
+                body
+            );
         }
     }
 
@@ -2235,7 +2410,7 @@ mod tests {
             "`[[dangling backtick",
             "[[../../escape.md]]",
         ] {
-            let _ = rewrite_local_wikilinks(body, &path, "proj");
+            let _ = rewrite_local_wikilinks(body, &path, ("default", "proj"));
         }
     }
 
@@ -2247,7 +2422,7 @@ mod tests {
         assert_eq!(links.len(), 1, "only link outside fence extracted");
         assert_eq!(links[0].path.as_str(), "e/f.md");
 
-        let rewritten = rewrite_local_wikilinks(md, &path, "proj");
+        let rewritten = rewrite_local_wikilinks(md, &path, ("default", "proj"));
         assert!(rewritten.contains("[[a/b.md]]"), "a/b remains literal");
         assert!(rewritten.contains("[[c/d.md]]"), "c/d remains literal");
         assert!(
@@ -2292,7 +2467,7 @@ mod tests {
                 "prefix {prefix:?}"
             );
 
-            let rewritten = rewrite_local_wikilinks(&body, &page, "proj");
+            let rewritten = rewrite_local_wikilinks(&body, &page, ("default", "proj"));
             assert!(
                 rewritten.contains("[[decisions/hidden.md]]"),
                 "prefix {prefix:?}: {rewritten}"
@@ -2328,14 +2503,18 @@ mod tests {
     #[test]
     fn rewrite_local_wikilinks_encloses_destinations_with_spaces_in_pointy_brackets() {
         let path = PagePath::new("concepts/a.md").unwrap();
-        let rewritten = rewrite_local_wikilinks("See [[decisions/my decision.md]].", &path, "proj");
+        let rewritten = rewrite_local_wikilinks(
+            "See [[decisions/my decision.md]].",
+            &path,
+            ("default", "proj"),
+        );
         assert_eq!(
             rewritten,
             "See [decisions/my decision.md](<../decisions/my decision.md>)."
         );
 
         // Without spaces, no pointy brackets needed
-        let plain = rewrite_local_wikilinks("See [[decisions/b.md]].", &path, "proj");
+        let plain = rewrite_local_wikilinks("See [[decisions/b.md]].", &path, ("default", "proj"));
         assert_eq!(plain, "See [decisions/b.md](../decisions/b.md).");
     }
 
@@ -2406,7 +2585,7 @@ mod tests {
         let path = PagePath::new("concepts/a.md").unwrap();
         for label in ["array[0] access", r"C:\work\notes", "日本語 [索引]"] {
             let source = format!("[[notes/array.md|{label}]]");
-            let rewritten = rewrite_local_wikilinks(&source, &path, "proj");
+            let rewritten = rewrite_local_wikilinks(&source, &path, ("default", "proj"));
             assert_eq!(
                 extract_links(&rewritten, &path)
                     .iter()
@@ -2478,7 +2657,7 @@ mod tests {
         assert_eq!(linked(md), ["a/b.md", "c/d.md", "g/h.md"]);
 
         let path = PagePath::new("concepts/a.md").unwrap();
-        let rewritten = rewrite_local_wikilinks(md, &path, "proj");
+        let rewritten = rewrite_local_wikilinks(md, &path, ("default", "proj"));
         assert!(rewritten.contains("[a/b.md](../a/b.md)"), "{rewritten}");
         assert!(rewritten.contains("[[e/f.md]]"), "{rewritten}");
 
@@ -2497,7 +2676,8 @@ mod tests {
             "notes/a b).md",
             "notes/(x) y.md",
         ] {
-            let rewritten = rewrite_local_wikilinks(&format!("See [[{target}]]."), &path, "proj");
+            let rewritten =
+                rewrite_local_wikilinks(&format!("See [[{target}]]."), &path, ("default", "proj"));
             assert_eq!(
                 extract_links(&rewritten, &path)
                     .iter()
@@ -2508,9 +2688,9 @@ mod tests {
             );
         }
         // Balanced parentheses need no brackets; unbalanced ones do.
-        let balanced = rewrite_local_wikilinks("[[notes/foo_(1).md]]", &path, "proj");
+        let balanced = rewrite_local_wikilinks("[[notes/foo_(1).md]]", &path, ("default", "proj"));
         assert!(balanced.ends_with("](../notes/foo_(1).md)"), "{balanced}");
-        let unbalanced = rewrite_local_wikilinks("[[notes/a).md]]", &path, "proj");
+        let unbalanced = rewrite_local_wikilinks("[[notes/a).md]]", &path, ("default", "proj"));
         assert!(unbalanced.ends_with("](<../notes/a).md>)"), "{unbalanced}");
     }
 
@@ -2520,9 +2700,12 @@ mod tests {
         // backslash escape the extractor does not read back.
         let path = PagePath::new("concepts/a.md").unwrap();
         let body = "See [[notes/a>b c.md]].";
-        assert_eq!(rewrite_local_wikilinks(body, &path, "proj"), body);
+        assert_eq!(
+            rewrite_local_wikilinks(body, &path, ("default", "proj")),
+            body
+        );
         // Without whitespace or parens a bare destination holds them fine.
-        let bare = rewrite_local_wikilinks("[[notes/a>b.md]]", &path, "proj");
+        let bare = rewrite_local_wikilinks("[[notes/a>b.md]]", &path, ("default", "proj"));
         assert!(bare.ends_with("](../notes/a>b.md)"), "{bare}");
     }
 

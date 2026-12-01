@@ -114,8 +114,10 @@ clears them. Both are refused on a page the digest does not read: one outside
 profile project.
 
 Entries are ordinary wiki pages, markdown in git: edit them by hand, and every
-change is versioned. `memory_delete_page` with `scope: "profile"` removes one
-(git keeps its history). Most entries, though, are learned on their own; see
+change is versioned. `memory_read_page` with `scope: "profile"` opens an entry
+by `path` (with or without the `profile/` prefix) or searches `profile/` by
+`query`; `memory_delete_page` with `scope: "profile"` removes one (git keeps
+its history). Most entries, though, are learned on their own; see
 the next section.
 
 From the command line (root token on a multi-user server):
@@ -131,6 +133,10 @@ ai-memory profile apply                  # write the entries that fit this repo 
 ai-memory profile list --user alice      # an operator's private profile (share = "user")
 ai-memory profile list --workspace work  # a workspace profile (share = "workspace")
 ```
+
+`show` and `forget` accept the path with or without the `profile/` prefix or
+the `.md` suffix. An existing exact path takes precedence. `forget` returns
+an error when no entry matches.
 
 ## Turning the profile into hard rules for one repository
 
@@ -157,10 +163,14 @@ ai-memory profile apply --remove    # take it out again
   `<!-- ai-memory:start -->` routing block and your own rules. Re-running
   replaces only the block, and leaves the file byte-identical when the profile
   has not changed. `--remove` takes the block out and restores the file; a file
-  `apply` created for the block alone is deleted.
+  `apply` created for the block alone is deleted. A start delimiter whose end
+  line was deleted by hand stays where it is with the text after it: `apply`
+  writes a fresh block after it, and later runs and `--remove` act on that
+  block only.
 - **Backups.** The previous version of the file goes to
   `<data dir>/backups/profile-apply/`, never next to the file, so nothing extra
-  shows up in `git status`.
+  shows up in `git status`. Updates within the same second keep separate
+  numbered backups rather than replacing an earlier copy.
 - **Opt-outs.** A project with `[profile] consume = false` refuses `apply`.
 
 It is the only command that writes a file in your repository, and it only runs
@@ -189,10 +199,12 @@ is new since the last one.
   task brief or a pasted review, not you. Text you did not write is skipped
   as well: a harness turn stored as a prompt (Claude Code's
   `<task-notification>` blocks), Claude Code cross-session/plugin turns and
-  side-agent quote blocks, the instruction files Codex injects as a user
-  message, and ai-memory's own routing snippet or recalled-history digest
-  pasted into a prompt (only that block; your sentences around it still
-  count). A prompt written by a program driving the agent through its SDK is
+  side-agent quote blocks, a Claude desktop sub-session's agent-written brief
+  with its shared-notes footer, Codex's app-generated request for a suggested
+  next message, the instruction files Codex injects as a user message, a file
+  attached to the prompt (a `<context ref="…">` block), and ai-memory's own
+  routing snippet or recalled-history digest pasted into a prompt (only that
+  block; your sentences around it still count). A prompt written by a program driving the agent through its SDK is
   skipped whole: one that wraps a transcript ("Here is a conversation between
   a user and a coding agent…") or asks for a verbatim reply ("Reply with
   exactly…") is a summarizer or a demo, and its instructions are the program's,
@@ -205,7 +217,23 @@ is new since the last one.
 - **Curated pages** of the project: `_rules/`, `decisions/`, `gotchas/` and
   `procedures/`. A page contributes its `summary`, or else its first line of
   prose; metadata fields such as `**Status:** Accepted` or `**Date:**` at the
-  top of an ADR are skipped. A page the auto-improve scheduler auto-approved
+  top of an ADR are skipped. Where the page is filed decides what its
+  statement needs. A page under `_rules/` or `procedures/` is a rule by where
+  you put it, whatever its wording. A page under `decisions/` or `gotchas/`
+  can be a session log, an approval or a fact about one system, so its
+  statement counts only when it has the shape a prompt sentence needs (a
+  marker such as *always*, *never*, *prefer*, *instead of*, plus an action or
+  a comparison): "Always use pnpm instead of npm." counts, "Plan approved by
+  the user." does not, however many projects repeat it. In any directory a
+  statement that is a record or a pointer is skipped: one that opens with a
+  wikilink and at most two other words ("Continues [[decisions/…]].",
+  "See [[other-page]]"), or one with a full date outside parentheses and no
+  marker ("Rules reviewed on 2026-11-13."). A rule that cites a date in
+  parentheses ("… (decided 2026-10-22)"), says when it starts ("From
+  2026-10-22, always …") or ends on a link is still a rule, and a month/year
+  stamp such as "11/2026" is not a date. A rule page whose first line is only
+  a dated note is therefore dropped: put the rule first, or give the page a
+  `summary`. A page the auto-improve scheduler auto-approved
   is skipped too: model output nobody reviewed is not curated, but a page a
   human approved still counts.
 - **Stack signals**: the languages the project's activity shows (from file
@@ -222,15 +250,23 @@ becomes an entry when:
   equivalents). A bare "always", "never", "by default" or "from now on" still
   makes a candidate, but it can describe one file, app or task, so it has to
   earn the project threshold below, or
-- the same choice shows up in at least `min_projects` projects (default 2).
+- the same choice shows up in at least `min_projects` projects (default 2) and
+  at least `min_sessions` distinct sessions or curated page sources (default 2).
+  With `min_projects = 1` on a single-repository setup, `min_sessions = 2` holds
+  a one-off comment in `waiting` until a second session repeats it, and under
+  `min_projects = 2` a single session spanning two repositories still waits for
+  a second session.
   The same sentence arriving in several projects within an hour counts as one
   project: that is one message fanned out to several checkouts (a lead agent
-  briefing its workers), not a habit. And one sentence backs at most one
+  briefing its workers), not a habit. The same statement from the same page
+  path in several projects also counts as one project and one source, whenever
+  each was read: that is one page that reached another project, not a rule each
+  project keeps. And one sentence backs at most one
   entry, so a statement the classifier splits into two topics does not
   produce duplicate pages.
 
-A habit seen in only one project stays that project's business; `profile
-review` lists such habits and how many more projects each needs. A language
+A habit below either threshold stays out of `profile/`; `profile review` lists
+such habits alongside how many more projects or sessions each needs. A language
 used in at least `min_projects` projects becomes a `profile/stack/<language>.md`
 entry, scoped to that language, which is how a new project learns your usual
 stack.
@@ -289,6 +325,16 @@ The profile chain does not include the global `[[llm_fallbacks]]`. Add
 - **Remove it:** `ai-memory profile forget <path>`. The harvester remembers the
   entries it wrote, so a removed one is not recreated from the same evidence;
   it comes back only if you state it again later.
+- **Exclude a topic permanently:** write `profile/_do_not_record.md` in that
+  profile scope (with `memory_write_page` at `scope: "profile", path: "_do_not_record.md"`,
+  or `ai-memory write-page`), one topic or phrase per bullet, or set
+  `[profile] do_not_record = ["salary", "pnpm"]` in `config.toml` for the whole
+  server. Matching topics stay blocked even when repeated later or stated with
+  "in all my projects", and `profile/_do_not_record.md` is never rendered into
+  the SessionStart digest, `profile list`, or `profile apply`. In `share = "user"`
+  mode, one operator's `profile/_do_not_record.md` affects only that operator's
+  private profile. Explicit manual writes to other `profile/` pages still work
+  as usual.
 - **Reword it:** edit the page (by hand, or with `memory_write_page` and
   `scope: "profile"`). An entry you edited becomes yours: the harvester never
   rewrites a page it did not write, or one whose body changed since it wrote
@@ -315,6 +361,8 @@ In `config.toml` (or `AI_MEMORY_PROFILE__<KEY>`, for example
 enabled = "auto"            # auto | true | false
 share = "auto"              # auto | global | workspace | user | off
 min_projects = 2
+min_sessions = 2
+do_not_record = []
 inject_on_session_start = true
 digest_max_bytes = 3000     # clamped 1500..12000
 baseline_max_bytes = 6000   # clamped 2000..20000
@@ -345,6 +393,13 @@ llm = true
 - **`min_projects`**: how many distinct projects a choice must appear in before
   it joins the profile on its own (a choice you state as general, such as "in all my
   projects", needs only one).
+- **`min_sessions`**: how many distinct corroborating sessions or curated page
+  sources (`>= 1`, default 2) a project-scoped statement must appear in before
+  automatic harvesting promotes it into `profile/`.
+- **`do_not_record`**: server-wide topics or phrases that automatic harvesting
+  never classifies with the LLM, stores in `profile_candidates`, or converges
+  into `profile/`. Combine with per-scope `profile/_do_not_record.md` when one
+  workspace or user needs private exclusions.
 - **`inject_on_session_start`**: `false` keeps the digest out of session start;
   the profile still reaches `memory_query`.
 - **`digest_max_bytes`** / **`baseline_max_bytes`**: the digest budgets, in
@@ -364,6 +419,8 @@ llm = true
 | Keep work and personal (or two clients) apart | `share = "workspace"` |
 | No LLM involvement in the profile, even with a provider configured | `llm = false` |
 | Only admit habits you repeat in more projects | `min_projects = 3` (or more) |
+| Promote repeated habits inside a single repository | `min_projects = 1` (`min_sessions = 2` still waits for a second session) |
+| Never auto-record specific topics | `do_not_record = ["salary"]` or `profile/_do_not_record.md` |
 | A smaller digest at every session start | `digest_max_bytes = 1500` |
 | The profile in retrieval only, no digest | `inject_on_session_start = false` |
 | No profile at all on a single-user server | `enabled = false` (or `share = "off"`) |
@@ -429,11 +486,46 @@ that sets `[briefing]` keys: an outer marker's `workspace`/`project` do not
 apply through it. `ai-memory profile status` lists the projects that opted out
 of contributing.
 
+## Keeping orchestrator briefs out of the profile
+
+An orchestrator that launches agents non-interactively (a nightly batch, or a
+pane manager that opens each session with a generated brief) is a different
+case from a project you want to exclude. The work those sessions do is worth
+capturing, but their opening brief is not something you said, and a rule-shaped
+sentence in it ("never push", "this run is read-only") can otherwise be
+harvested as your own preference and delivered to every project.
+
+Mark those sessions at launch instead of taking a whole project out. Set
+
+```sh
+AI_MEMORY_SESSION_ORIGIN=automation
+```
+
+in the harness environment the orchestrator starts each agent with. The hook
+clients forward it, and the server records it on the session. Then set the
+server to skip automation sessions when it harvests:
+
+```toml
+[profile]
+harvest_prompts = "interactive"   # default "all"
+```
+
+With both in place, the harvester reads no `user-prompt` from a session marked
+automation, while everything else about those sessions is unchanged: capture,
+handoff, recall, and the projects' curated pages and stack signals still feed
+the profile. `all` (the default) harvests every session's prompts as before, so
+an install that sets neither sees no change. The signal is per session, so an
+interactive session you start by hand in the same project still contributes.
+That is unlike `contribute = false`, which takes the whole project out for
+everyone.
+
 ## Privacy and isolation
 
 - A private profile (`share = "user"`) is a restricted project: another
-  operator's read, write or delete is refused, and a query never unions it for
-  anyone but its owner.
+  operator's read, write or delete — including a non-root trusted-proxy caller
+  with no database user — is refused across MCP, `/api/v1`, `/web` and `/recap`,
+  and cross-project search, recent, link-graph and project-listing queries
+  never include it for anyone but its owner (or root).
 - The shared scopes (`global` and `workspace` profiles) are readable by every
   operator but writable only by root or a `write` grant, because they reach
   everyone's session starts.

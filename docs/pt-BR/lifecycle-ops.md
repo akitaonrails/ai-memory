@@ -18,15 +18,17 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
 | `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão e sua página `sessions/<id>.md`, uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
+| `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ sim | grava páginas `sessions/<id>.md` determinísticas, os ponteiros de resumo das sessões e os watermarks de observações | não (uma consolidação ou término posterior substitui o ponteiro; a captura bruta só sai na varredura de esquecimento) | Prévia por padrão: seleção limitada e somente leitura. Só `--confirm` grava, com um CAS por sessão; sessões cuja captura, página ou elegibilidade mudou após a seleção são ignoradas. Exclusiva para root com múltiplos usuários. |
 | `repair-backfill-timestamps --project --confirm` | ✅ sim | não | sim, se o operador manteve a linha de auditoria ou o relatório de antes/depois da CLI (nada mais) | Corrige `sessions.started_at`/`ended_at` para sessões que um `backfill` mais antigo importou antes de carregar o horário do próprio evento da transcrição. A CLI lê as transcrições locais do operador em modo somente leitura e envia tuplas candidatas `(session_id, started_at, ended_at)` para `POST /admin/repair-session-times`, que valida cada uma contra `(workspace, project)` (um candidato fora desse escopo é `not_found` e não é tocado), só reescreve uma linha cujo `started_at` seja posterior ao próprio término do candidato (`not_flattened` caso contrário, portanto, uma sessão capturada corretamente por hook ou uma reexecução é uma não-operação), recusa horários negativos/invertidos/com datas futuras e nunca atribui um horário de término a uma sessão ainda aberta. Sem `--confirm`, o servidor valida e relata dentro de uma transação revertida (rollback), portanto é uma simulação real; uma execução confirmada grava uma linha em `audit_log` por solicitação com os horários de antes/depois. Toca apenas nas duas colunas de timestamp de linhas já no escopo; `observations` e páginas (incluindo o frontmatter da própria página da sessão) não são tocadas. |
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
+| passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
 | `checkpoints` | ✅ sim | não | n/a | Lista os pontos de verificação recentes do git da wiki. Somente leitura. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ sim | substitui a versão de uma página markdown | sim (restaurar outra versão retida) | Restaura uma página do histórico git da wiki ou uma versão de página retida do SQLite, reindexa-a e grava um ponto de verificação pós-restauração. `--page-id` alcança o histórico de origem preservado por `merge-project`; ele não restaura outro estado do banco de dados. |
 | MCP `memory_restore_page` | ✅ sim | não (grava uma nova versão atual; a substituída permanece acessível) | sim (restaurar outro ponto de verificação) | Lista os pontos de verificação de uma página ou grava um de volta por meio do caminho `memory_write_page`. Apenas administrador, como `restore-page`. Veja [abaixo](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ sim (lado do cliente; nunca toca o servidor ou seu diretório de dados) | não | sim (`restore-agents --apply` mantém cópias com carimbo de data/hora dos arquivos substituídos) | Recursos de configuração do agente, não wiki/banco de dados: configurações do MCP (censuradas a menos que `--include-secrets`), configurações de hooks, instruções, skills, plugins. `restore-agents` é uma simulação (dry run) por padrão; `--apply` grava no disco e `--force` substitui destinos existentes ou diferentes. Recursos que não são do MCP são restaurados literalmente e podem conter segredos, portanto, use `--apply` apenas em um arquivo em cuja origem você confia. |
-| `restore --from <tarball>` | ❌ **pare o servidor primeiro** | substitui o diretório de dados | não (sem backup prévio) | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). Prepara e verifica o arquivo antes de trocá-lo, de modo que uma restauração com falha deixa `wiki/` e `db/` como estavam. Mantém um `config.toml` existente e salva o do backup como `config.toml.from-backup`, a menos que `--with-config` seja passado. Do `.git` do wiki ele restaura apenas os dados do git (objetos, refs, logs, HEAD, o índice) e grava uma configuração de git nova; hooks, a configuração arquivada e qualquer outra coisa que o git executaria ou seguiria ficam de fora e são listados. |
+| `restore --from <tarball>` | ❌ **pare o servidor primeiro** | substitui o diretório de dados | não (sem backup prévio) | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). Prepara e verifica o arquivo antes de trocá-lo, de modo que uma restauração com falha deixa `wiki/` e `db/` como estavam. Mantém um `config.toml` existente e salva o do backup como `config.toml.from-backup`, a menos que `--with-config` seja passado. Do `.git` do wiki ele restaura apenas os dados do git (objetos, refs, logs, HEAD, o índice) e grava uma configuração de git nova; hooks, a configuração arquivada e qualquer outra coisa que o git executaria ou seguiria ficam de fora e são listados. O snapshot preparado é aberto com o binário **atual**, portanto suas migrações pendentes são executadas antes da troca: isso não é um rollback de versão, e a inicialização não garante um backup antes de migrar — antes de qualquer atualização, execute `ai-memory backup` com o binário que está ativo e, para reverter, use o `restore` do binário (ou da imagem) anterior. |
 | `reset --confirm` | ❌ **pare o servidor primeiro** | sim, todos os dados | não | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). |
 | `reindex` | ❌ **pare o servidor primeiro** | sem exclusão da wiki; requer um banco de dados limpo | apenas com backup prévio do banco de dados | Reconstrói páginas/links/FTS a partir de `wiki/` usando manifestos `_meta.md`. Recusa se o SQLite já tiver linhas, para que o estado obsoleto apenas no banco de dados não possa sobreviver silenciosamente. |
 
@@ -539,7 +541,9 @@ a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa nã
 colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
 marcador `<!-- ai-memory:merged-from workspace/source -->` e o corpo de origem.
 O frontmatter de destino prevalece; `expires_at`/`stale_after` sobrevivem apenas quando ambos
-os lados estavam expirando. A nova página mantém o horário de criação anterior e recebe
+os lados estavam expirando. Sua classe de confiança (#2164) é a menos confiável dos dois lados,
+então um texto compilado de um resultado de ferramenta mantém essa classe na página combinada.
+A nova página mantém o horário de criação anterior e recebe
 feedback `stale` nomeando a origem, de modo que `memory_lint` continua relatando-a
 até que uma pessoa ou agente reconcilie a prosa combinada. Cada versão anterior de destino e
 origem permanece sob o caminho de destino e fica disponível para histórico e
@@ -939,6 +943,33 @@ blobs que um ponto de verificação já capturou; excluir um livro-razão não d
 o `wiki/.git` (isso exige que o repositório seja compactado, o que o ai-memory não
 faz).
 
+### Varredura de ferramentas de chamadas de token (`forget-sweep`, opcional)
+
+As referências de ferramentas em chamadas de token (`token_call_tools`) podem ser
+mantidas indefinidamente (o padrão) ou podadas definindo
+`[decay] token_call_tool_retention_days` para um número positivo de dias, ou
+definindo `AI_MEMORY_DECAY__TOKEN_CALL_TOOL_RETENTION_DAYS`. A varredura de
+esquecimento poda referências de ferramentas de chamadas mais antigas apenas para
+sessões encerradas no espaço de trabalho e projeto selecionados, em lotes
+limitados usando `observation_prune_batch`. As chamadas (`token_calls`) e os
+totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução de
+simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
+`token_call_tools_prunable` sem excluir nada.
+
+### `backfill-session-summaries`
+
+Sessões encerradas antes de as páginas `sessions/<id>.md` passarem a ser gravadas automaticamente podem manter captura bruta que `[decay] observation_retention_days` nunca poda: não têm `summary_page_id` nem watermark. Este comando grava a mesma página determinística do término automático por inatividade e depois carimba os dois campos num compare-and-set por sessão. Não faz chamada de LLM, job de consolidação nem handoff.
+
+```bash
+# Prévia somente leitura, limitada a 200 sessões
+ai-memory backfill-session-summaries --ended-before-days 30
+# Aplica um lote e continua com o next_cursor retornado
+ai-memory backfill-session-summaries --ended-before-days 30 --confirm
+ai-memory backfill-session-summaries --ended-before-days 30 --after '<next_cursor>' --confirm
+```
+
+`--ended-before-days` é obrigatório e positivo; `--limit` aceita de 1 a 2000 (padrão 200); `--workspace` e `--project` devem vir juntos ou ambos ausentes para selecionar todos os escopos. Sem `--confirm`, o servidor apenas seleciona e relata contagens, uma amostra de ids de sessão e `next_cursor`: nenhuma página, ponteiro ou watermark é gravado. Um lote completo retorna um cursor; reenvie-o para ignorar as linhas já examinadas, inclusive as sessões apenas de ciclo de vida. O CAS de cada sessão confirmada revalida término, contagem de observações, versão da página, jobs pendentes e túmulos de expurgo vistos na seleção; captura chegada durante o lote faz aquela sessão ser ignorada, em vez de marcada como resumida.
+
 ### `repair-backfill-timestamps`
 
 ```bash
@@ -1284,6 +1315,18 @@ ai-memory restore --from <tarball> --data-dir <path> --force [--with-config]
 Operação direta em disco. Recusa se qualquer outro processo `ai-memory` estiver
 ativo (usa `sysinfo` para varrer a tabela de processos).
 
+Não é um rollback de versão. O snapshot preparado é aberto com o binário **atual**
+(etapa 3), portanto suas migrações pendentes são executadas antes da troca: restaurar
+um backup por meio de um binário mais recente migra esse backup adiante para o
+esquema do binário mais recente, e o armazenamento restaurado não pode mais ser aberto
+pelo anterior. Para voltar a uma versão mais antiga, execute o `restore` do binário
+anterior (ou da imagem anterior) contra o backup feito antes da atualização, mantendo
+o binário antigo à mão. Além disso, a inicialização não garante um backup antes de
+migrar: o único pacote automático pré-migração é o snapshot 1.x→2.0 (o aviso de
+inicialização informa as versões de esquema sempre que uma migração de esquema for
+executada sem um pacote). Antes de qualquer atualização, execute `ai-memory backup`
+com o binário que está ativo.
+
 Ordem das operações:
 
 1. Verifica se o diretório de dados está vazio (ou se o usuário passou `--force`).
@@ -1408,6 +1451,9 @@ O que não é reconstruído:
 
 - Sessões, observações, handoffs, usuários/tokens, linhas de auditoria, contadores de acesso
   e embeddings. Esses são estados exclusivos do banco de dados; mantenha um backup se precisar deles.
+- Classes de confiança das páginas (`trust_class`, #2164). O markdown não as guarda, então toda
+  página reconstruída fica `model_generated`, a classe de uma linha cuja origem nunca foi
+  registrada, e não `operator_authored`.
 
 Cada diretório de escopo traz o manifesto `_meta.md` do qual `reindex` lê o
 nome do espaço de trabalho/projeto. Manifestos de projeto com suporte a identidade também contêm
@@ -1420,6 +1466,36 @@ de inicialização ainda é executado a cada boot e repara uma árvore gravada p
 ou uma cujos manifestos tenham sido removidos manualmente. Se o `reindex` relatar um manifesto ausente,
 inicie o servidor uma vez contra esse diretório de dados e deixe o backfill gravá-lo,
 depois pare o servidor e reindexe novamente.
+
+### Consolidação map-reduce (opcional)
+
+`[consolidation] chunk_input_tokens` (variável
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`) é `0` por padrão: a consolidação
+continua usando um único prompt. Um valor positivo habilita map-reduce apenas
+quando a projeção normal omitiria ou truncaria alguma observação. Uma sessão que
+cabe envia exatamente a mesma requisição de antes.
+
+`chunk_input_tokens * 3 * input_token_safety_margin` caracteres efetivos é o
+alvo de empacotamento dos estágios, não um teto por chamada. O map divide corpos
+em partes ordenadas de no máximo 12.000 caracteres, mantendo o id de cada
+observação, e empacota essas partes em blocos até esse alvo; uma parte maior
+abre seu próprio bloco. Toda chamada tem teto rígido em `max_input_tokens`.
+Todo id do bloco precisa ser citado por uma extração fundamentada ou listado
+como sem fato durável; caso contrário a tarefa falha de forma terminal na
+primeira tentativa. O reduce funde as extrações até que o prompt final da página
+caiba em `max_input_tokens` (no máximo oito níveis). A página publicada leva um
+`consolidation_marker` no frontmatter: uma queda entre publicação e limpeza dos
+checkpoints reconcilia sem outra chamada ao LLM, enquanto uma página escrita pelo
+agente nunca é reconciliada nem sobrescrita.
+
+Estágios concluídos ficam em `consolidation_chunk_progress`, com chave
+`(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints vêm
+de conteúdo (versões dos prompts, modelo, texto e ids das observações, posição no
+estágio), nunca de timestamp; as linhas são removidas após a publicação. Um
+checkpoint de outro escopo é invisível para uma retomada. A chave não pode
+ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
+uma parte mínima do map mais os prompts fixos, com a margem de segurança
+configurada.
 
 ## Fluxos de trabalho do operador
 

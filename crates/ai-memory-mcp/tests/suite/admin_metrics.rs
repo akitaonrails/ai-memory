@@ -86,6 +86,7 @@ async fn harness_with(index_file_paths: bool) -> Harness {
         ingest_semaphore: ingest_semaphore.clone(),
         ingest_gates: ai_memory_hooks::IngestGates::default(),
         session_agents: ai_memory_hooks::SessionAgents::default(),
+        project_briefs: ai_memory_hooks::ProjectBriefs::default(),
         cwd_probes: ai_memory_hooks::CwdProbes::default(),
         consolidate_on_session_end: false,
         session_consolidation_notify: None,
@@ -93,6 +94,8 @@ async fn harness_with(index_file_paths: bool) -> Harness {
         capture_assistant_enabled: false,
         assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
         claim_handoff_on_session_start: false,
+        deliver_handoff_on_session_start: true,
+        deliver_recovery_on_session_start: true,
         create_handoff_on_session_end: false,
         per_user_slots: false,
         mid_session_routing: ai_memory_core::MidSessionRouting::default(),
@@ -120,6 +123,7 @@ async fn harness_with(index_file_paths: bool) -> Harness {
             overrides: Default::default(),
         },
         auto_improve_require_approval: false,
+        auto_improve_require_approval_prefixes: Vec::new(),
         auto_improve_review_config: Default::default(),
         embedder: None,
         provider_health: ProviderHealth::default(),
@@ -135,6 +139,7 @@ async fn harness_with(index_file_paths: bool) -> Harness {
         active_project,
         scope_invalidator: None,
         trusted_proxy_identity: false,
+        compact_jobs: Default::default(),
     });
 
     let auth_state = Arc::new(AuthState::new(Some(ROOT.to_string())).with_multiuser(

@@ -17,6 +17,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
+use quick_xml::reader::NsReader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -39,6 +41,10 @@ const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHEETS: usize = 64;
 const MAX_SPREADSHEET_CELLS: usize = 100_000;
 const MAX_SHARED_STRINGS: usize = MAX_SPREADSHEET_CELLS;
+/// Blank cells omitted from the worksheet stay in place up to this gap.
+/// A wider jump, such as A to XFD, keeps one separator: expanding it would
+/// materialize the empty rectangle and blow the extraction budget.
+const MAX_XLSX_OMITTED_COLUMNS: u32 = 32;
 
 /// Extract one supported local document into one attributed wiki page.
 #[derive(Parser, Debug, Clone)]
@@ -226,6 +232,7 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
         }
     }
 
+    crate::validate_manifest_destination(args.manifest_out.as_deref(), &[&args.file])?;
     let workspace = args
         .workspace
         .clone()
@@ -638,7 +645,7 @@ fn extract_xlsx(bytes: &[u8]) -> Result<String> {
 
 fn pptx_slide_order(presentation: &str, relationships: &str) -> Result<Vec<String>> {
     let targets = office_relationships(relationships, "/slide", pptx_slide_target)?;
-    let mut reader = XmlReader::from_str(presentation);
+    let mut reader = NsReader::from_str(presentation);
     let mut slides = Vec::new();
     loop {
         match reader
@@ -646,7 +653,24 @@ fn pptx_slide_order(presentation: &str, relationships: &str) -> Result<Vec<Strin
             .context("parse PPTX presentation metadata")?
         {
             Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "sldId" => {
-                let id = required_qualified_attribute(&tag, "r:id", "PPTX slide id")?;
+                // PowerPoint section entries refer to slides by numeric ID.
+                // PresentationML slide IDs carry the package relationship.
+                // https://learn.microsoft.com/en-us/openspecs/office_standards/ms-pptx/5bd8a237-8753-4d05-b757-c5e84e5d1ba6
+                let (ResolveResult::Bound(namespace), _) =
+                    reader.resolver().resolve_element(tag.name())
+                else {
+                    continue;
+                };
+                let uri = quick_xml::escape::unescape(namespace.as_ref())
+                    .context("decode PresentationML namespace")?;
+                if !matches!(
+                    uri.as_ref(),
+                    "http://schemas.openxmlformats.org/presentationml/2006/main"
+                        | "http://purl.oclc.org/ooxml/presentationml/main"
+                ) {
+                    continue;
+                }
+                let id = required_office_relationship_id(&reader, &tag, "PPTX slide id")?;
                 let target = targets
                     .get(&id)
                     .ok_or_else(|| anyhow!("PPTX slide id {id:?} has no slide relationship"))?;
@@ -664,7 +688,7 @@ fn pptx_slide_order(presentation: &str, relationships: &str) -> Result<Vec<Strin
 
 fn xlsx_sheet_order(workbook: &str, relationships: &str) -> Result<Vec<(String, String)>> {
     let targets = office_relationships(relationships, "/worksheet", xlsx_sheet_target)?;
-    let mut reader = XmlReader::from_str(workbook);
+    let mut reader = NsReader::from_str(workbook);
     let mut sheets = Vec::new();
     loop {
         match reader
@@ -673,7 +697,7 @@ fn xlsx_sheet_order(workbook: &str, relationships: &str) -> Result<Vec<(String, 
         {
             Event::Start(tag) | Event::Empty(tag) if tag.local_name().as_ref() == "sheet" => {
                 let name = required_attribute(&tag, "name", "XLSX sheet name")?;
-                let id = required_qualified_attribute(&tag, "r:id", "XLSX sheet id")?;
+                let id = required_office_relationship_id(&reader, &tag, "XLSX sheet id")?;
                 // `<sheets>` lists chartsheets and dialogsheets alongside worksheets;
                 // only the relationship type tells them apart, so skip the ones that
                 // carry no worksheet relationship instead of failing the whole import.
@@ -738,6 +762,10 @@ fn xlsx_sheet_target(target: &str) -> Result<String> {
         .strip_prefix("worksheets/")
         .or_else(|| target.strip_prefix("/xl/worksheets/"))
         .ok_or_else(|| anyhow!("unsafe XLSX worksheet relationship target"))?;
+    // The Open XML SDK uses an unnumbered part name for its first worksheet.
+    if filename == "sheet.xml" {
+        return Ok("xl/worksheets/sheet.xml".into());
+    }
     let number = numbered_part(filename, "sheet", ".xml")?;
     Ok(format!("xl/worksheets/sheet{number}.xml"))
 }
@@ -766,20 +794,36 @@ fn required_attribute(
     bail!("missing {description}")
 }
 
-fn required_qualified_attribute(
+fn required_office_relationship_id(
+    reader: &NsReader<&[u8]>,
     tag: &quick_xml::events::BytesStart<'_>,
-    name: &str,
     description: &str,
 ) -> Result<String> {
+    let mut found = None;
     for attribute in tag.attributes() {
         let attribute = attribute.context("parse Office XML attribute")?;
-        if attribute.key.as_ref() == name {
-            return Ok(attribute
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
-                .into_owned());
+        let (namespace, local_name) = reader.resolver().resolve_attribute(attribute.key);
+        if local_name.as_ref() != "id" {
+            continue;
+        }
+        if let ResolveResult::Bound(ns) = namespace {
+            // NamespaceResolver retains the raw XML attribute value, including
+            // character references, so resolve those before comparing the URI.
+            let raw = ns.as_ref();
+            let uri = quick_xml::escape::unescape(raw).context("decode Office namespace")?;
+            if uri == "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                || uri == "http://purl.oclc.org/ooxml/officeDocument/relationships"
+            {
+                let value = attribute
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                    .into_owned();
+                if found.replace(value).is_some() {
+                    bail!("duplicate {description}");
+                }
+            }
         }
     }
-    bail!("missing {description}")
+    found.ok_or_else(|| anyhow!("missing {description}"))
 }
 
 fn xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
@@ -847,6 +891,102 @@ fn extract_xlsx_sheet(
     extract_xlsx_sheet_with_limit(xml, shared_strings, cells, output, MAX_WORKING_TEXT_BYTES)
 }
 
+/// Column index of an A1-style cell reference. `A` is 0 and `XFD` is 16383.
+fn xlsx_column_index(reference: &str) -> Option<u32> {
+    let mut index: u32 = 0;
+    let mut letters = 0u32;
+    for byte in reference.bytes() {
+        if !byte.is_ascii_alphabetic() {
+            break;
+        }
+        // Excel column names are at most three letters.
+        if letters == 3 {
+            return None;
+        }
+        letters += 1;
+        index = index
+            .checked_mul(26)?
+            .checked_add(u32::from(byte.to_ascii_uppercase() - b'A') + 1)?;
+    }
+    (letters > 0).then(|| index.checked_sub(1)).flatten()
+}
+
+fn xlsx_cell_meta(
+    tag: &quick_xml::events::BytesStart<'_>,
+) -> Result<(Option<String>, Option<u32>)> {
+    let mut kind = None;
+    let mut column = None;
+    for attribute in tag.attributes() {
+        let attribute = attribute.context("parse XLSX cell attribute")?;
+        match attribute.key.local_name().as_ref() {
+            "t" => {
+                kind = Some(
+                    attribute
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                        .into_owned(),
+                );
+            }
+            "r" => {
+                let reference = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+                column = xlsx_column_index(&reference);
+            }
+            _ => {}
+        }
+    }
+    Ok((kind, column))
+}
+
+/// How many omitted columns to emit before this cell.
+///
+/// Cells without a reference stay sequential. A backwards or duplicate
+/// reference emits nothing extra. A gap past [`MAX_XLSX_OMITTED_COLUMNS`]
+/// stays a single separator.
+fn xlsx_omitted_columns(previous: Option<u32>, column: Option<u32>) -> u32 {
+    let Some(column) = column else {
+        return 0;
+    };
+    let expected = previous.map_or(0, |seen| seen.saturating_add(1));
+    let Some(gap) = column.checked_sub(expected) else {
+        return 0;
+    };
+    if gap > MAX_XLSX_OMITTED_COLUMNS {
+        0
+    } else {
+        gap
+    }
+}
+
+fn push_xlsx_cell(
+    output: &mut String,
+    row_cells: &mut usize,
+    previous: &mut Option<u32>,
+    column: Option<u32>,
+    value: &str,
+    max_output_bytes: usize,
+) -> Result<()> {
+    let mut leading = *row_cells == 0;
+    for _ in 0..xlsx_omitted_columns(*previous, column) {
+        push_bounded_with_limit(
+            output,
+            if leading { "    " } else { "\t" },
+            max_output_bytes,
+        )?;
+        leading = false;
+        *row_cells += 1;
+    }
+    push_bounded_with_limit(
+        output,
+        if leading { "    " } else { "\t" },
+        max_output_bytes,
+    )?;
+    if !value.is_empty() {
+        push_bounded_with_limit(output, value, max_output_bytes)?;
+    }
+    *row_cells += 1;
+    *previous = column.or_else(|| previous.map(|seen| seen.saturating_add(1)));
+    Ok(())
+}
+
 fn extract_xlsx_sheet_with_limit(
     xml: &str,
     shared_strings: &[String],
@@ -856,7 +996,8 @@ fn extract_xlsx_sheet_with_limit(
 ) -> Result<()> {
     let mut reader = XmlReader::from_str(xml);
     let mut row_cells = None::<usize>;
-    let mut cell = None::<(Option<String>, String)>;
+    let mut previous_column = None::<u32>;
+    let mut cell = None::<(Option<String>, String, Option<u32>)>;
     let mut capture_value = false;
     // Inline strings use the same phonetic markup as shared strings.
     let mut phonetic_depth = 0_usize;
@@ -867,6 +1008,7 @@ fn extract_xlsx_sheet_with_limit(
                     bail!("nested XLSX row");
                 }
                 row_cells = Some(0);
+                previous_column = None;
             }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
@@ -878,18 +1020,8 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
-                let mut kind = None;
-                for attribute in tag.attributes() {
-                    let attribute = attribute.context("parse XLSX cell attribute")?;
-                    if attribute.key.local_name().as_ref() == "t" {
-                        kind = Some(
-                            attribute
-                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
-                                .into_owned(),
-                        );
-                    }
-                }
-                cell = Some((kind, String::new()));
+                let (kind, column) = xlsx_cell_meta(&tag)?;
+                cell = Some((kind, String::new(), column));
             }
             Event::Empty(tag) if tag.local_name().as_ref() == "c" => {
                 *cells = cells
@@ -898,15 +1030,18 @@ fn extract_xlsx_sheet_with_limit(
                 if *cells > MAX_SPREADSHEET_CELLS {
                     bail!("XLSX exceeds the {MAX_SPREADSHEET_CELLS}-cell extraction limit");
                 }
+                let (_, column) = xlsx_cell_meta(&tag)?;
                 let row_cells = row_cells
                     .as_mut()
                     .ok_or_else(|| anyhow!("XLSX cell appears outside a row"))?;
-                push_bounded_with_limit(
+                push_xlsx_cell(
                     output,
-                    if *row_cells == 0 { "    " } else { "\t" },
+                    row_cells,
+                    &mut previous_column,
+                    column,
+                    "",
                     max_output_bytes,
                 )?;
-                *row_cells += 1;
             }
             Event::Start(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth += 1,
             Event::End(tag) if tag.local_name().as_ref() == "rPh" => phonetic_depth -= 1,
@@ -916,17 +1051,17 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = true;
             }
             Event::Text(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value)) = cell.as_mut() {
+                if let Some((_, value, _)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::CData(text) if capture_value && phonetic_depth == 0 => {
-                if let Some((_, value)) = cell.as_mut() {
+                if let Some((_, value, _)) = cell.as_mut() {
                     push_bounded(value, &text.xml10_content())?;
                 }
             }
             Event::GeneralRef(reference) if capture_value => {
-                if let Some((_, value)) = cell.as_mut() {
+                if let Some((_, value, _)) = cell.as_mut() {
                     let decoded = xml_reference(&reference)?;
                     if phonetic_depth == 0 {
                         push_bounded(value, &decoded)?;
@@ -937,7 +1072,7 @@ fn extract_xlsx_sheet_with_limit(
                 capture_value = false;
             }
             Event::End(tag) if tag.local_name().as_ref() == "c" => {
-                let (kind, raw) = cell
+                let (kind, raw, column) = cell
                     .take()
                     .ok_or_else(|| anyhow!("XLSX cell ended without a start"))?;
                 let value: Cow<'_, str> = if kind.as_deref() == Some("s") {
@@ -958,13 +1093,14 @@ fn extract_xlsx_sheet_with_limit(
                 let row_cells = row_cells
                     .as_mut()
                     .ok_or_else(|| anyhow!("XLSX cell appears outside a row"))?;
-                push_bounded_with_limit(
+                push_xlsx_cell(
                     output,
-                    if *row_cells == 0 { "    " } else { "\t" },
+                    row_cells,
+                    &mut previous_column,
+                    column,
+                    &value,
                     max_output_bytes,
                 )?;
-                push_bounded_with_limit(output, &value, max_output_bytes)?;
-                *row_cells += 1;
             }
             Event::End(tag) if tag.local_name().as_ref() == "row" => {
                 let cells_in_row = row_cells
@@ -1234,10 +1370,12 @@ fn xml_text(xml: &str) -> Result<String> {
             // These tab lists define paragraph layout, not tab characters:
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tabs
             // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.drawing.tabstoplist
+            // A moved source is a revision; its destination carries the text.
+            // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.movefromrun
             Event::Start(tag)
                 if matches!(
                     tag.local_name().as_ref(),
-                    "del" | "delText" | "instrText" | "tabs" | "tabLst"
+                    "del" | "delText" | "moveFrom" | "instrText" | "tabs" | "tabLst"
                 ) =>
             {
                 skipped_depth = 1;
@@ -1265,6 +1403,9 @@ fn xml_text(xml: &str) -> Result<String> {
                 match tag.local_name().as_ref() {
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
                     "tab" => push_bounded(&mut output, "\t")?,
+                    // Word can encode a visible hyphen outside its text nodes.
+                    // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.nobreakhyphen
+                    "noBreakHyphen" => push_bounded(&mut output, "\u{2011}")?,
                     _ => {}
                 }
             }
@@ -1615,6 +1756,37 @@ mod tests {
     }
 
     #[test]
+    fn docx_keeps_move_destination_without_duplicating_source() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("moved.docx");
+        write_zip(
+            &file,
+            &[(
+                "word/document.xml",
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:moveToRangeStart w:author="Fixture" w:date="2026-11-13T12:00:00Z" w:id="0" w:name="move1"/><w:moveTo w:id="1" w:author="Fixture"><w:r><w:t xml:space="preserve">MOVED TEXT. </w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="0"/><w:r><w:t xml:space="preserve">KEPT TEXT. </w:t></w:r><w:moveFromRangeStart w:author="Fixture" w:date="2026-11-13T12:00:00Z" w:id="2" w:name="move1"/><w:moveFrom w:id="3" w:author="Fixture"><w:r><w:t>MOVED TEXT.</w:t><w:br/></w:r><w:ins w:id="4" w:author="Fixture"><w:r><w:t>OLD SOURCE.</w:t></w:r></w:ins></w:moveFrom><w:moveFromRangeEnd w:id="2"/></w:p></w:body></w:document>"#,
+            )],
+        );
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body
+                .contains("## Extracted content\n\nMOVED TEXT. KEPT TEXT.\n"),
+            "{}",
+            plan.body
+        );
+        assert_eq!(plan.body.matches("MOVED TEXT.").count(), 1);
+        assert!(!plan.body.contains("OLD SOURCE."));
+    }
+
+    #[test]
+    fn docx_move_filter_keeps_insertions_and_ordinary_text() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t xml:space="preserve">moveFrom is a revision element. </w:t></w:r><w:ins w:id="1" w:author="Fixture"><w:r><w:t>INSERTED TEXT.</w:t></w:r></w:ins><w:del w:id="2" w:author="Fixture"><w:r><w:delText>DELETED TEXT.</w:delText></w:r></w:del></w:p></w:body></w:document>"#;
+        assert_eq!(
+            xml_text(xml).unwrap(),
+            "moveFrom is a revision element. INSERTED TEXT."
+        );
+    }
+
+    #[test]
     fn docx_extracts_document_footnote_text_and_decodes_entities() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("brief.docx");
@@ -1638,6 +1810,31 @@ mod tests {
         assert!(plan.body.contains("Foot"));
         assert!(!plan.body.contains("deleted secret"));
         assert!(!plan.body.contains("field instruction"));
+    }
+
+    #[test]
+    fn docx_preserves_nonbreaking_hyphen_elements() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("hyphen.docx");
+        for hyphen in ["<w:noBreakHyphen/>", "<w:noBreakHyphen></w:noBreakHyphen>"] {
+            let document = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Profit</w:t>{hyphen}<w:t>loss</w:t></w:r></w:p></w:body></w:document>"#
+            );
+            write_zip(&file, &[("word/document.xml", &document)]);
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                plan.body
+                    .contains("## Extracted content\n\nProfit\u{2011}loss\n"),
+                "{hyphen}: {}",
+                plan.body
+            );
+        }
+    }
+
+    #[test]
+    fn docx_nonbreaking_hyphens_keep_literal_text_and_skipped_runs_unchanged() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Profit‑loss</w:t></w:r></w:p><w:p><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>deleted</w:delText><w:noBreakHyphen/></w:r></w:del><w:instrText>field instruction</w:instrText><w:r><w:t> together</w:t></w:r></w:p></w:body></w:document>"#;
+        assert_eq!(xml_text(xml).unwrap(), "Profit\u{2011}loss\nKept together");
     }
 
     #[test]
@@ -1684,6 +1881,47 @@ mod tests {
     }
 
     #[test]
+    fn xlsx_reads_the_open_xml_sdk_worksheet_name() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("workbook.xlsx");
+        for target in ["/xl/worksheets/sheet.xml", "worksheets/sheet.xml"] {
+            let relationships = format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/></Relationships>"#
+            );
+            write_zip(
+                &file,
+                &[
+                    (
+                        "[Content_Types].xml",
+                        r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+                    ),
+                    (
+                        "_rels/.rels",
+                        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+                    ),
+                    (
+                        "xl/workbook.xml",
+                        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" name="Totals" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+                    ),
+                    ("xl/_rels/workbook.xml.rels", &relationships),
+                    (
+                        "xl/worksheets/sheet.xml",
+                        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>42</v></c></row></sheetData></worksheet>"#,
+                    ),
+                ],
+            );
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                plan.body.contains("## Sheet: Totals\n\n    42"),
+                "{}",
+                plan.body
+            );
+        }
+        assert!(xlsx_sheet_target("worksheets/../sheet.xml").is_err());
+        assert!(xlsx_sheet_target("https://example.invalid/xl/worksheets/sheet.xml").is_err());
+    }
+
+    #[test]
     fn xlsx_extracts_sheet_names_and_cells_without_phonetic_hints() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("totals.xlsx");
@@ -1694,6 +1932,51 @@ mod tests {
         assert!(!plan.body.contains("トウキョウ"));
         assert!(!plan.body.contains("オオサカ"));
         assert!(plan.body.contains("Item\t42"), "{}", plan.body);
+        assert!(
+            !plan.body.contains("Item\t\t"),
+            "a jump from A to XFD must not expand the empty rectangle: {}",
+            plan.body
+        );
+    }
+
+    #[test]
+    fn xlsx_keeps_omitted_blank_cells_in_their_columns() {
+        let sheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><t>Item</t></is></c>
+              <c r="B1" t="inlineStr"><is><t>Cost</t></is></c>
+              <c r="C1" t="inlineStr"><is><t>Owner</t></is></c>
+            </row>
+            <row r="2">
+              <c r="A2" t="inlineStr"><is><t>Widget</t></is></c>
+              <c r="C2" t="inlineStr"><is><t>Pat</t></is></c>
+            </row>
+            <row r="3">
+              <c r="B3"><v>44</v></c>
+              <c r="C3" t="inlineStr"><is><t>Chris</t></is></c>
+            </row>
+            <row r="4">
+              <c r="A4" t="inlineStr"><is><t>Near</t></is></c>
+              <c r="AZ4" t="inlineStr"><is><t>Far</t></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        assert_eq!(
+            output,
+            "    Item\tCost\tOwner\n    Widget\t\tPat\n    \t44\tChris\n    Near\tFar\n"
+        );
+    }
+
+    #[test]
+    fn xlsx_column_index_reads_a1_references() {
+        assert_eq!(xlsx_column_index("A1"), Some(0));
+        assert_eq!(xlsx_column_index("C2"), Some(2));
+        assert_eq!(xlsx_column_index("AA10"), Some(26));
+        assert_eq!(xlsx_column_index("XFD1048576"), Some(16_383));
+        assert_eq!(xlsx_column_index("42"), None);
     }
 
     #[test]
@@ -1824,7 +2107,27 @@ mod tests {
             &[
                 (
                     "ppt/presentation.xml",
-                    r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="10" r:id="rId10"/><p:sldId id="2" r:id="rId2"/></p:sldIdLst></p:presentation>"#,
+                    r#"<p:presentation
+                        xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                        xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                        xmlns:sections="http://schemas.microsoft.com/office/powerpoint/2010/main">
+                      <p:sldIdLst>
+                        <p:sldId id="256" r:id="rId10"/>
+                        <p:sldId id="257" r:id="rId2"/>
+                      </p:sldIdLst>
+                      <p:extLst>
+                        <p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}">
+                          <sections:sectionLst>
+                            <sections:section name="Overview" id="{11111111-2222-3333-4444-555555555555}">
+                              <sections:sldIdLst>
+                                <sections:sldId id="256"/>
+                                <sections:sldId id="257"/>
+                              </sections:sldIdLst>
+                            </sections:section>
+                          </sections:sectionLst>
+                        </p:ext>
+                      </p:extLst>
+                    </p:presentation>"#,
                 ),
                 (
                     "ppt/_rels/presentation.xml.rels",
@@ -1859,6 +2162,29 @@ mod tests {
     }
 
     #[test]
+    fn pptx_strict_slide_ids_keep_requiring_relationship_ids() {
+        let presentation = r#"<presentation
+          xmlns="http://purl.oclc.org/ooxml/presentationml/main"
+          xmlns:link="http://purl.oclc.org/ooxml/officeDocument/relationships">
+          <sldIdLst><sldId id="256" link:id="rId1"/></sldIdLst>
+        </presentation>"#;
+        let relationships = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/slide" Target="slides/slide1.xml"/>
+        </Relationships>"#;
+        assert_eq!(
+            pptx_slide_order(presentation, relationships).unwrap(),
+            ["ppt/slides/slide1.xml"]
+        );
+        let missing = presentation.replace(r#" link:id="rId1""#, "");
+        assert_eq!(
+            pptx_slide_order(&missing, relationships)
+                .unwrap_err()
+                .to_string(),
+            "missing PPTX slide id"
+        );
+    }
+
+    #[test]
     fn pptx_run_separators_are_preserved_and_sanitized() {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("separators.pptx");
@@ -1885,7 +2211,7 @@ mod tests {
                 &[
                     (
                         "ppt/presentation.xml",
-                        r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="1" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                        r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
                     ),
                     (
                         "ppt/_rels/presentation.xml.rels",
@@ -2131,6 +2457,38 @@ mod tests {
         assert!(preflight_zip_with_limits(&bytes, 10, 64, 128).is_err());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manifest_cannot_replace_the_source_document() {
+        let temp = TempDir::new().unwrap();
+        let source_dir = temp.path().join("input");
+        fs::create_dir(&source_dir).unwrap();
+        let file = source_dir.join("report.txt");
+        let original = b"Original research notes.\n";
+        fs::write(&file, original).unwrap();
+        let alias_dir = temp.path().join("alias");
+        std::os::unix::fs::symlink(&source_dir, &alias_dir).unwrap();
+
+        let server = MockServer::start(&[("w", "p")]);
+        for (manifest, apply) in [(&file, false), (&alias_dir.join("report.txt"), true)] {
+            let mut args = apply_args(&file, &server.url, manifest);
+            args.apply = apply;
+            let error = run(args).await.unwrap_err();
+            assert!(error.to_string().contains("--manifest-out"), "{error:#}");
+            assert_eq!(fs::read(&file).unwrap(), original);
+        }
+        assert!(server.state().requests.is_empty());
+
+        let manifest = temp.path().join("manifest.json");
+        let mut args = apply_args(&file, &server.url, &manifest);
+        args.apply = false;
+        run(args).await.unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(recorded["status"], "planned");
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
     #[tokio::test]
     async fn apply_is_conditional_idempotent_and_refuses_foreign_pages() {
         let temp = TempDir::new().unwrap();
@@ -2230,5 +2588,85 @@ mod tests {
         assert!(!message.contains("did not write"), "{message}");
         assert_eq!(recorded()["status"], "failed");
         assert_eq!(server.state().stored_versions(), 2);
+    }
+    #[test]
+    fn office_relationship_prefix_is_not_fixed() {
+        let temp = TempDir::new().unwrap();
+        let workbook = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" rel:id="rId1"/></sheets></workbook>"#;
+        let worksheet_relations = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let xlsx = temp.path().join("alternate-prefix.xlsx");
+        write_zip(
+            &xlsx,
+            &[
+                ("xl/workbook.xml", workbook),
+                ("xl/_rels/workbook.xml.rels", worksheet_relations),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row><c><v>42</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+        );
+        let text = extract_xlsx(&fs::read(xlsx).unwrap()).unwrap();
+        assert!(
+            text.contains("## Sheet: Data") && text.contains("42"),
+            "{text}"
+        );
+        let presentation = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="1" rel:id="rId1"/></p:sldIdLst></p:presentation>"#;
+        let slide_relations = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#;
+        let pptx = temp.path().join("alternate-prefix.pptx");
+        write_zip(
+            &pptx,
+            &[
+                ("ppt/presentation.xml", presentation),
+                ("ppt/_rels/presentation.xml.rels", slide_relations),
+                (
+                    "ppt/slides/slide1.xml",
+                    "<slide><p><t>Slide body</t></p></slide>",
+                ),
+            ],
+        );
+        let text = extract_pptx(&fs::read(pptx).unwrap()).unwrap();
+        assert!(
+            text.contains("## Slide 1") && text.contains("Slide body"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn office_relationship_id_resolves_namespace_and_scope() {
+        let relationships = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+        let transitional = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+        let strict = "http://purl.oclc.org/ooxml/officeDocument/relationships";
+        for uri in [transitional, strict] {
+            // A sheet may declare its prefix locally, even if an ancestor used it for something else.
+            let xml = format!(
+                r#"<workbook xmlns:r="urn:wrong"><sheets><sheet xmlns:r="{uri}" name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            assert_eq!(
+                xlsx_sheet_order(&xml, relationships).unwrap(),
+                vec![("Data".into(), "xl/worksheets/sheet1.xml".into())]
+            );
+        }
+        let escaped = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationsh&#105;ps"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        assert_eq!(
+            xlsx_sheet_order(escaped, relationships).unwrap(),
+            vec![("Data".into(), "xl/worksheets/sheet1.xml".into())]
+        );
+        let bad_entity = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationsh&nope;ps"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        assert!(xlsx_sheet_order(bad_entity, relationships).is_err());
+        let both = [r#"r:id="rId1" q:id="rId2""#, r#"q:id="rId2" r:id="rId1""#];
+        for attrs in both {
+            let xml = format!(
+                r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:q="http://schemas.openxmlformats.org/officeDocument/2006/relationsh&#105;ps"><sheets><sheet name="Data" sheetId="1" {attrs}/></sheets></workbook>"#
+            );
+            assert!(xlsx_sheet_order(&xml, relationships).is_err(), "{xml}");
+        }
+        for xml in [
+            r#"<workbook xmlns:r="urn:wrong"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" id="rId1"/></sheets></workbook>"#,
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet xmlns:r="urn:wrong" name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ] {
+            assert!(xlsx_sheet_order(xml, relationships).is_err(), "{xml}");
+        }
     }
 }

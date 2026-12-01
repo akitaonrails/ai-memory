@@ -104,13 +104,22 @@ log_level = "info"
 # MCP URL. Env equivalent: `AI_MEMORY_GEMINI_SAFE_SCHEMAS=true`.
 # gemini_safe_schemas = false
 
-# Optional final LLM relevance pass for project/scopes memory_query calls.
-# Requires an LLM provider and adds at most one provider call per eligible
-# query. The bounded query, page titles, and search snippets are sent to that
-# provider as JSON-encoded untrusted data. Any failed or invalid response keeps
-# the normal ranking. Concurrent provider calls are capped at four; saturated
-# queries keep local order. Env equivalent: `AI_MEMORY_RERANKER=llm`.
+# Optional final relevance pass for project/scopes memory_query calls.
+# Off by default. Failed, timed-out, or invalid responses keep the fused local
+# order; concurrent rerank calls are capped at four, and saturated queries keep
+# local order without waiting. Env equivalent: `AI_MEMORY_RERANKER`.
+#   - "local" (alias "hs-rerank-1"): runs the SHA-256-pinned MIT
+#     hindsight-ai/hs-rerank-1 114M multilingual ModernBERT cross-encoder in
+#     process on CPU (~250 MB fetched once into <data_dir>/models/hs-rerank-1/),
+#     with no API key or data egress and calibrated [0, 1] relevance scores.
+#   - "llm": scores bounded JSON-encoded candidates with the configured
+#     generative provider (one call per eligible query).
+#   - "decisions-choice": calls OpenAI Decisions directly (needs OPENAI_API_KEY
+#     and an explicit llm_model, without a generative provider; choice
+#     probabilities are relative to the pool, so leave min_relevance unset).
 # reranker = "llm"
+#   reranker = "local"
+#   reranker = "decisions-choice"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
@@ -123,7 +132,7 @@ log_level = "info"
 # independently. Top-level keys have `AI_MEMORY_` environment equivalents.
 #   llm_provider = "anthropic"   # or openai | gemini | openai-compat |
 #                                # openai-oauth | anthropic-oauth | codex |
-#                                # copilot | opencode | cursor
+#                                # copilot | opencode | cursor | vertex
 #   llm_model    = "..."         # provider-specific model override
 #   llm_base_url = "..."         # endpoint override; required for openai-compat
 
@@ -170,11 +179,31 @@ log_level = "info"
 # Env equivalent: `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
 # bootstrap_max_concurrent = 1
 
+# Server-wide cap on concurrent LLM calls across all workloads, and per-project
+# cap on background LLM calls (`consolidation`, `auto_improve`, `bootstrap`,
+# `lint`, `profile`, `dream`, `experience`). When `llm_max_concurrent >= 2`, one
+# slot is reserved for interactive foreground calls (`query_answer`, `rerank`)
+# and queued foreground calls wake ahead of background ones. Set
+# `llm_max_concurrent = 0` to disable gating. `llm_max_background_per_project`
+# must be at least 1 when gating is enabled. Env equivalents:
+# `AI_MEMORY_LLM_MAX_CONCURRENT` and `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT`.
+# llm_max_concurrent = 4
+# llm_max_background_per_project = 2
+
 # Reasoning effort sent to the provider. Unset leaves the model default. Values:
 # none, minimal, low, medium, high, xhigh, max, ultra, persistent. Each provider
 # maps the value to its own request field. Env equivalent:
 # `AI_MEMORY_LLM_REASONING_EFFORT`.
 #   llm_reasoning_effort = "medium"
+
+# openai-compat only: read the API key from this file instead of `LLM_API_KEY`,
+# for a gateway whose bearer token rotates while the server runs (a login CLI or
+# a secrets agent rewrites the file). The file is read on first use and read
+# again once after the endpoint answers 401; ai-memory never writes it. A
+# relative path resolves against the data dir. When set, an ambient
+# `LLM_API_KEY` is ignored. Unset by default. Env equivalent:
+# `AI_MEMORY_LLM_API_KEY_FILE`.
+#   llm_api_key_file = "/path/to/api-key"
 
 # Extra HTTP headers attached to every LLM chat request, as `Name: Value` or
 # `Name=Value` entries. Empty by default. Use it for a gateway that wants a
@@ -187,19 +216,31 @@ log_level = "info"
 # `["name=value","name2=value2"]`. A plain comma separated string is rejected.
 # llm_headers = []
 
-# Ordered fallback chain, tried after the primary provider only when a call
-# fails transiently. Empty by default. Each entry needs `provider` and `model`;
+# Ordered fallback chain, tried after the primary provider when a call fails
+# transiently or the provider reports exhausted credit, quota or billing (see
+# docs/llm-provider-fallback.md). Empty by default. Each entry needs `provider` and `model`;
 # `base_url` is required for openai-compat. `api_key_env` names the environment
 # variable holding that entry's key. Every provider without a native credential
 # source (OpenAI OAuth, Copilot) must set it, and it is never inherited from the
 # primary provider. A missing provider or model, or an unknown provider, fails
 # config load. A named variable that is unset fails when the server builds the
-# LLM chain. There is no environment shorthand. See docs/llm-provider-fallback.md.
+# LLM chain. `headers` adds HTTP headers for that entry only, in the
+# `llm_headers` format; a header named in both takes the entry's value. Use it
+# when each key needs its own header value, such as Anthropic's
+# `anthropic-workspace-id`. There is no environment shorthand. See
+# docs/llm-provider-fallback.md.
 #   [[llm_fallbacks]]
 #   provider    = "openai-compat"
 #   model       = "poolside/laguna-s-2.1-free"
 #   base_url    = "http://127.0.0.1:49375/v1"
 #   api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"
+#   headers     = ["x-gateway-tenant: team-b"]
+
+# How long a fallback chain (the default one or a task's) skips a candidate
+# that reported exhausted credit, quota or billing before the next call tries
+# it again, so a topped-up primary takes over without a restart. Default 900
+# seconds, accepted range 30 to 86400. Env: `AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS`.
+# llm_quota_cooldown_secs = 900
 
 # Run LLM consolidation on SessionEnd as well as writing the heuristic session
 # page, when an LLM provider is configured. Off by default. The provider call is
@@ -236,6 +277,26 @@ log_level = "info"
 # `ai-memory install-hooks --agent pi --apply` and restart Pi after changing
 # it. Env equivalent: `AI_MEMORY_PI_TOOL_EXPOSURE`.
 # pi_tool_exposure = "direct"
+
+# Optional list of ai-memory MCP tool names to keep directly exposed in the
+# generated Pi extension while deferring all other ai-memory tools behind Pi's
+# `tool_search` (`exposure: "deferred"`). Unset by default (every tool follows
+# `pi_tool_exposure`). Set to `[]` to defer all ai-memory tools and activate
+# `tool_search`. Mutually exclusive with `pi_tool_exposure = "codemode"`.
+# Re-run `ai-memory install-hooks --agent pi --apply` and restart Pi after
+# changing it. Env equivalent: `AI_MEMORY_PI_DIRECT_TOOLS` (JSON array, e.g.
+# `["memory_query","memory_briefing"]`).
+# pi_direct_tools = ["memory_query", "memory_briefing"]
+
+# Optional JSON file (relative to the config directory, max 64 KiB) that
+# overrides declared tool descriptions and narrows declared parameters in the
+# generated Pi extension. Unset by default (output stays unchanged). Each key
+# is an ai-memory MCP tool name with optional `description` and `params`
+# (`{ "<param>": "<description>" }`; must keep all required parameters). Works
+# alongside `pi_tool_exposure` and `pi_direct_tools`. Re-run
+# `ai-memory install-hooks --agent pi --apply` and restart Pi after changing
+# it. Env equivalent: `AI_MEMORY_PI_TOOL_OVERRIDES`.
+# pi_tool_overrides = "pi-tool-overrides.json"
 
 # Cosine-similarity band `memory_lint` uses to flag two cold pages as a likely
 # contradiction: same topic without being a near-duplicate. Pages at or above
@@ -301,7 +362,11 @@ log_level = "info"
 # 384-dim), no API key, no data egress. The ~87 MB model is fetched once
 # into <data_dir>/models/ in the background (checksum-pinned; hybrid search
 # enables on the next start), and existing pages are backfilled
-# automatically at startup. See docs/local-embeddings.md.
+# automatically at startup. For non-English wikis, set embedding_model to
+# "intfloat/multilingual-e5-small" (or alias "multilingual-e5-small", ~470 MB,
+# 384-dim, automatic "query: " / "passage: " prefixes). With no provider set,
+# any other embedding_model is ignored with a startup warning and the default
+# model runs. See docs/local-embeddings.md.
 #   embedding_provider = "none"           # opt out (FTS + entity + graph only)
 #   embedding_provider = "openai"         # or voyage | google | gemini |
 #                                         # openai-compat | local | copilot | none
@@ -347,6 +412,7 @@ cold_threshold = 0.20
 hard_delete_after_days = 180
 breadth_weight = 0.0
 observation_retention_days = 0     # 0 = never prune raw observations
+token_call_tool_retention_days = 0      # 0 = never prune tools from closed-session calls
 observation_prune_batch = 5000     # rows per prune transaction
 ledger_retention_months = 0        # 0 = never delete hook event ledgers
 
@@ -386,8 +452,9 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 # the global endpoint. api_key_env names an environment variable, never a key
 # value; when omitted, the provider uses its normal credential source. OpenAI
 # OAuth, Codex and Cursor reject api_key_env and keep their native login.
-# A named variable that is missing fails serve startup. Timeout, compatibility
-# options, headers and reasoning effort remain global.
+# A named variable that is missing fails serve startup. `headers` adds headers
+# for the task's primary over `llm_headers`, like a fallback entry's `headers`.
+# Timeout, compatibility options and reasoning effort remain global.
 #
 # Nested scalar environment overrides use double underscores, for example
 # AI_MEMORY_LLM__BOOTSTRAP__PROVIDER. Fallback lists are config-only.
@@ -537,12 +604,29 @@ max_output_tokens = 32000
 # reaches the provider.
 # verbatim_residue = false
 #
+# Opt-in map-reduce for sessions whose observations do not fit the normal
+# projection. 0 (default) keeps the single-request pipeline untouched. A
+# positive value is the packing target in the same approximate token unit
+# as max_input_tokens and cannot exceed it: map/reduce stages pack parts toward
+# chunk_input_tokens * 3 * input_token_safety_margin effective characters.
+# A single larger part opens its own stage; every call is hard-capped by
+# max_input_tokens. Only sessions that would omit or truncate evidence pay
+# for the extra calls;
+# completed stages are checkpointed so an interrupted job resumes them.
+# chunk_input_tokens = 0
+#
 # Multiplier on the max_input_tokens budget, above 0 and at most 1.
 # max_input_tokens is a flat chars-per-token estimate, so it under-budgets denser
 # corpora: pt-BR text and source code tokenize at fewer characters per token
 # than English and can overshoot a provider's real input limit by about 40%.
 # Lower the margin for a corpus that is mostly non-English or code (#884).
 # input_token_safety_margin = 0.8
+#
+# Natural language for generated memory prose (session summaries, lessons, dream
+# merges, auto-improvement proposals). Unset by default: prose follows the
+# dominant language of the input. Evidence quotes, code, identifiers and paths
+# always stay verbatim. A short single-line language name, at most 40 characters.
+# output_language = "English"
 
 # Auto-improvement reviewer.
 #
@@ -558,17 +642,26 @@ max_output_tokens = 32000
 # is ignored by current ai-memory and can be removed when convenient.
 [auto_improve]
 require_approval = false
+# Path prefixes whose proposals wait for manual review while the rest are
+# still approved automatically (empty = every proposal follows
+# require_approval). Entries must end with `/` and must not start with `/`
+# (matching is a plain `starts_with`), so `_rules/` holds `_rules/x.md` but
+# not `_rulesx/z.md`. Blank entries are ignored. require_approval = true
+# still holds every proposal.
+# require_approval_prefixes = ["_rules/"]
 min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
+# Session reviews count the system prompt, response schema and an envelope
+# reserve within this approximate bytes/4 input budget.
 max_input_tokens = 24000
 max_proposals_per_run = 5
 include_raw_fallback = false
 proposal_actor = "auto_improve"
 pending_path = "_pending/auto-improve"
 #
-# Also schedule a reviewer run on SessionEnd. Off by default so hooks stay
-# cheap and fire-and-forget.
+# Accepted for compatibility and has no effect: no review runs from the
+# SessionEnd hook. [auto_improve.scheduler] below reviews completed sessions.
 # on_session_end = false
 #
 # Wiki folder prefixes whose page bodies the reviewer may read. A project that
@@ -579,6 +672,12 @@ pending_path = "_pending/auto-improve"
 # patchable_page_prefixes = ["_rules/", "procedures/"]
 # max_patchable_pages = 8
 # max_patchable_body_chars = 8000
+#
+# List the titles of the reserved `_global` scope's pages to the reviewer,
+# read-only, so it stops proposing project pages that restate a standing
+# cross-project rule. A full-page proposal that reuses one of their paths or
+# titles is rejected. Off by default (#1212).
+# include_global_titles = false
 #
 # Size limits on patch proposals. Raise them only when validated proposals are
 # being rejected for size. max_final_body_chars is also capped at 32000 in
@@ -656,8 +755,16 @@ min_session_age_secs = 600
 #               (`sessions.project_id` is single-valued, and consolidation
 #               writes one page in the session's project). Recommended when
 #               one agent session means one project.
+#
+# brief_on_project_change: when true, a mid-session event that resolves through a
+# `.ai-memory.toml` marker to a project other than the session's own gets that
+# project's core brief (pinned, `_rules/`, `_slots/`, within the brief budget)
+# as additional context, once per project per session. Delivered on Claude Code's
+# UserPromptSubmit. A bare cwd with no marker never triggers it. Off by default.
+# Env equivalent: `AI_MEMORY_ROUTING__BRIEF_ON_PROJECT_CHANGE`.
 [routing]
 mid_session = "follow-cwd"
+brief_on_project_change = false
 
 # How the "currently active project" pointer is keyed. Unscoped MCP calls —
 # the normal case, since the tools default to the current project — resolve
@@ -702,8 +809,24 @@ mid_session = "follow-cwd"
 # [hook_spool]
 # max_attempts = 8
 
-# Session handoff delivery and creation. Both keys apply to every operator on
-# the server.
+# Client-side hook capture settings.
+#
+# antigravity_transcript_roots adds operator-owned root directories where
+# Antigravity hooks may read a conversation's transcript
+# (`<root>/<conversationId>/.system_generated/logs/transcript.jsonl` or
+# `transcript_full.jsonl`), for Antigravity ACP agents whose brain root lives
+# outside `~/.gemini/<app>/brain`. Empty by default (only the built-in
+# `~/.gemini/<app>/brain` roots are accepted). Each entry must be absolute (or
+# `~`-prefixed), contain no `.` or `..` components, canonicalize to a real
+# directory, and at most 16 roots are checked; symlink escapes inside a root
+# are refused. Never read from `.ai-memory.toml` or hook payloads. Env
+# equivalent: `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list
+# separated: `:` on Unix, `;` on Windows).
+# [capture]
+# antigravity_transcript_roots = []
+
+# Session handoff delivery and creation. These settings apply to every operator
+# on the server.
 #
 # claim_on_session_start true (the default) makes a SessionStart that finds a
 # pending handoff claim it automatically. False makes it render a notice with
@@ -716,9 +839,25 @@ mid_session = "follow-cwd"
 # create an automatic open handoff. False still writes the session summary page
 # and queues consolidation but creates no handoff (#1043). Handoffs from
 # `memory_handoff_begin` and managed runs are unaffected.
+#
+# deliver_on_session_start true (the default) delivers a pending handoff at
+# session start, claiming it when claim_on_session_start is on. False delivers
+# no handoff and posts no continuity notice; the baton stays open for
+# `memory_handoff_accept`. A project's `.ai-memory.toml` `[handoff]
+# deliver_on_session_start` overrides this default in either direction.
 # [handoff]
 # claim_on_session_start = true
+# deliver_on_session_start = true
 # create_on_session_end = true
+
+# Session-start unfinished-session recovery. deliver_on_session_start true
+# (the default) renders the bounded recovery snapshot and its backfill marker.
+# False skips only that snapshot; the source session stays open and the brief,
+# profile digest, handoffs and inbox notice are unchanged. A project's
+# `.ai-memory.toml` `[recovery] deliver_on_session_start` overrides this
+# default in either direction.
+# [recovery]
+# deliver_on_session_start = true
 
 # Scheduled server jobs. `enabled` is the master switch. The interval keys are
 # in seconds and 0 disables that job. The forget sweep and lint persist their
@@ -733,7 +872,7 @@ mid_session = "follow-cwd"
 # is skipped with one warning. While it is on, the daily rule-based run keeps
 # the last LLM findings in `_lint/report.md` instead of dropping them.
 #
-# reconcile_tombstones_deleted_pages (#929, docs/okf.md) lets the watcher's 30s
+# reconcile_tombstones_deleted_pages (#929, docs/okf.md) lets the watcher's 300s
 # reconcile pass tombstone an OKF-imported content page whose file was missing
 # on two consecutive passes. Session summary pages are excluded. A circuit
 # breaker skips a scope where more than max(3, 50%) of the candidate pages look
@@ -780,7 +919,11 @@ mid_session = "follow-cwd"
 #
 # abstract_vectors adds the L0 abstract-embedding stream to the fusion. A page
 # gets an abstract vector when its frontmatter carries `abstract:` and the
-# embedding backfill runs.
+# embedding backfill runs. Only an agent passing the optional `abstract` field
+# to memory_write_page or memory_patch_page writes that line. Session
+# consolidation, the dream pass and the forget sweep never add it, so on a
+# default install the stream ranks only the pages whose abstract an agent wrote
+# by hand, and leaving it off loses nothing until abstracts exist.
 #
 # belief_authority_weight folds a page's evidence-derived confidence into its
 # authority factor. 0.0 is inert and negative values are clamped to 0.
@@ -805,6 +948,28 @@ mid_session = "follow-cwd"
 # page up to `weight * similarity` in authority, similarity-capped, so an
 # unrelated query gains nothing. 0.0 (the default) also stops the capture: no
 # queries are stored while the boost is off.
+#
+# default_result_limit is how many hits memory_query returns when a call gives
+# no explicit `limit` (1..=100; out of range is rejected at startup). Unset
+# keeps the built-in 10. A project can override it for itself with
+# `[retrieval] default_result_limit` in its .ai-memory.toml, and an explicit
+# per-call `limit` overrides both.
+#
+# min_relevance is the lowest calibrated reranker relevance (0.0..=1.0; out of
+# range is rejected at startup) a memory_query hit may have when a call gives no
+# explicit `min_relevance`; lower-scoring hits are excluded before the count
+# limit applies. Unset applies no floor. It needs a configured reranker — a
+# query that resolves a floor with none available is rejected, since the fused
+# ranking is not a calibrated relevance score. A project can override it with
+# `[retrieval] min_relevance` in its .ai-memory.toml, and a per-call
+# `min_relevance` overrides both.
+#
+# record_history records each single-project memory_query call to a per-session
+# retrieval history the read-only /web dashboard renders, so retrieval accuracy
+# can be inspected and noisy results debugged. Off by default; turning it off
+# never disables retrieval. history_retention_per_session caps how many records
+# are kept per (workspace, project, session); unset keeps the built-in default,
+# and a value must be at least 1 (0 is rejected at startup).
 # [retrieval]
 # query_intent = false
 # session_recall_bonus = 0.25
@@ -813,6 +978,10 @@ mid_session = "follow-cwd"
 # observation_stream = true
 # feedback_demotion = 0.0
 # query_signal_weight = 0.0
+# default_result_limit = 10
+# min_relevance = 0.2
+# record_history = false
+# history_retention_per_session = 500
 
 # Words dropped from a bare natural-language FTS query before the terms are
 # OR-joined. Unset uses the built-in English list. `[]` turns the filter off. A
@@ -848,22 +1017,37 @@ mid_session = "follow-cwd"
 # "auto", means global on a single-operator server and user on a multi-user one.
 #
 # min_projects is the number of distinct projects a choice must appear in to
-# become an entry. inject_on_session_start delivers the digest at SessionStart.
+# become an entry, and min_sessions is the number of distinct corroborating
+# sessions or curated sources a project-scoped statement needs (useful with a
+# single-repo min_projects floor of 1 so one-off comments wait for a second
+# session). do_not_record lists server-wide topics or phrases that automatic
+# harvesting never classifies, stores, or converges (per-profile exclusions can
+# also live in `profile/_do_not_record.md`). inject_on_session_start delivers
+# the digest at SessionStart.
 # digest_max_bytes caps that digest (clamped to 1500 through 12000) and
 # baseline_max_bytes caps it for a project with no pages yet (clamped to 2000
 # through 20000). apply_max_lines is the most lines `ai-memory profile apply`
 # writes into a rules file. llm lets the profile use the configured LLM
 # provider when there is one.
+#
+# harvest_prompts is "all" (the default) or "interactive". "interactive" skips
+# prompts from sessions a launcher stamped as automation (an orchestrator sets
+# `AI_MEMORY_SESSION_ORIGIN=automation` in the harness environment), so a
+# generated brief is not harvested as your own preference. Those sessions are
+# still captured, and their curated pages and stack signals still contribute.
 # [profile]
 # enabled = "auto"
 # share = "auto"
 # min_projects = 2
+# min_sessions = 2
+# do_not_record = []
 # inject_on_session_start = true
 # digest_max_bytes = 3000
 # baseline_max_bytes = 6000
 # apply_max_lines = 40
 # max_output_tokens = 2000
 # llm = true
+# harvest_prompts = "all"
 
 # Admission webhooks: synchronous HTTP hooks the server calls just before it
 # persists a page (docs/admission-webhooks.md). Empty by default, so no chain is

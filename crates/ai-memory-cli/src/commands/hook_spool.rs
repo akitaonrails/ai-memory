@@ -28,7 +28,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fs2::FileExt as _;
 use serde::{Deserialize, Serialize};
 
-use super::hook_capture::{BatchOutcome, PostOutcome, build_client, post_batch, post_hook};
+use super::hook_capture::{
+    BatchOutcome, CONNECT_TIMEOUT, PostOutcome, build_client, build_client_with_connect_timeout,
+    post_batch, post_batch_with_connect_timeout, post_hook_with_connect_timeout,
+};
 
 /// Default number of failed drain passes before dropping an event — bounds
 /// retries of an event a server keeps refusing or erroring on. An
@@ -274,7 +277,8 @@ fn now_ms() -> u64 {
 /// same millisecond without clobbering an earlier event.
 ///
 /// # Errors
-/// Returns an error only when the spool file cannot be written.
+/// Returns an error when the entry exceeds the spool's byte limit or the
+/// spool file cannot be written.
 #[cfg(test)]
 pub fn enqueue(spool: &Path, entry: &SpoolEntry) -> std::io::Result<()> {
     enqueue_with_config(spool, entry, None)
@@ -296,6 +300,29 @@ pub fn enqueue_with_config(
     let tmp = spool.join(format!("{name}.tmp"));
     let final_path = spool.join(&name);
     let bytes = serde_json::to_vec(entry)?;
+    // An entry past MAX_SPOOL_ENTRY_BYTES can be written but never read back,
+    // so once spooled it can never be sent or charged an attempt and the TTL /
+    // retry cap never reach it — it wedges the queue forever (#2179). The
+    // usual cause is a base64 image in `tool_response`; the server caps that to
+    // TOOL_EXCERPT_MAX_BYTES on receipt, so the multi-MB payload carries no
+    // excerpt worth keeping. Drop it here, as the at-capacity path drops one
+    // event, instead of writing megabytes that can only ever be skipped.
+    if bytes.len() as u64 > MAX_SPOOL_ENTRY_BYTES {
+        eprintln!(
+            "{}",
+            crate::localization::process_diagnostic(&format!(
+                "ai-memory: hook-spool event over {MAX_SPOOL_ENTRY_BYTES} bytes \
+                 ({} bytes); dropping one UNDELIVERED event",
+                bytes.len()
+            ))
+        );
+        // A caller can advance a transcript cursor on success. The next
+        // hook must still be able to carry the usage from this dropped event.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hook spool entry exceeds its byte limit",
+        ));
+    }
     write_private(&tmp, &bytes)?;
     // The capacity lock only serializes concurrent count-then-rename checks
     // so a burst cannot overshoot the cap. If another enqueuer holds it past
@@ -1443,6 +1470,27 @@ pub async fn drain_with_live_token(
     live_token: Option<&str>,
     max_attempts: MaxAttempts,
 ) -> DrainResult {
+    drain_with_live_token_and_connect_timeout(
+        spool,
+        data_dir,
+        total_budget,
+        per_event_timeout,
+        live_token,
+        max_attempts,
+        CONNECT_TIMEOUT,
+    )
+    .await
+}
+
+async fn drain_with_live_token_and_connect_timeout(
+    spool: &Path,
+    data_dir: &Path,
+    total_budget: Duration,
+    per_event_timeout: Duration,
+    live_token: Option<&str>,
+    max_attempts: MaxAttempts,
+    connect_timeout: Duration,
+) -> DrainResult {
     let recovery = match recover_stranded_temp_entries(spool, now_ms()) {
         Ok(recovery) => recovery,
         Err(error) => {
@@ -1499,7 +1547,7 @@ pub async fn drain_with_live_token(
     }
     files.sort();
 
-    let client = build_client();
+    let client = build_client_with_connect_timeout(connect_timeout);
     let started = Instant::now();
     let mut oidc_cache: Option<Option<String>> = None; // outer None = not yet resolved
     let mut profile_tokens = ProfileTokens::new(data_dir);
@@ -1636,7 +1684,16 @@ pub async fn drain_with_live_token(
             };
             let batch_timeout =
                 batch_request_timeout(per_event_timeout, remaining_budget, chunk.len());
-            match post_batch(&client, &base, &payload, bearer.as_deref(), batch_timeout).await {
+            match post_batch_with_connect_timeout(
+                &client,
+                &base,
+                &payload,
+                bearer.as_deref(),
+                batch_timeout,
+                connect_timeout,
+            )
+            .await
+            {
                 BatchOutcome::Detailed {
                     outcomes,
                     failed_index,
@@ -1734,12 +1791,13 @@ pub async fn drain_with_live_token(
                         }
                         let item_bearer =
                             entry_bearer(entry, &client, data_dir, &mut oidc_cache).await;
-                        match post_hook(
+                        match post_hook_with_connect_timeout(
                             &client,
                             &entry.url,
                             &entry.body,
                             item_bearer.as_deref(),
                             per_event_timeout,
+                            connect_timeout,
                         )
                         .await
                         {
@@ -1782,12 +1840,13 @@ pub async fn drain_with_live_token(
                                 );
                                 let retried = match retry {
                                     Some(token) => Some(
-                                        post_hook(
+                                        post_hook_with_connect_timeout(
                                             &client,
                                             &entry.url,
                                             &entry.body,
                                             Some(&token),
                                             per_event_timeout,
+                                            connect_timeout,
                                         )
                                         .await,
                                     ),
@@ -1846,12 +1905,13 @@ pub async fn drain_with_live_token(
                     // keeps today's charging semantics for the entry tried.
                     let mut reroot_answered = false;
                     if let Some(rerooted) = retry {
-                        match post_batch(
+                        match post_batch_with_connect_timeout(
                             &client,
                             &rerooted,
                             &payload,
                             bearer.as_deref(),
                             batch_timeout,
+                            connect_timeout,
                         )
                         .await
                         {
@@ -1945,8 +2005,15 @@ pub async fn drain_with_live_token(
                     );
                     let mut credential_refused = true;
                     if let Some(token) = retry {
-                        match post_batch(&client, &base, &payload, Some(&token), batch_timeout)
-                            .await
+                        match post_batch_with_connect_timeout(
+                            &client,
+                            &base,
+                            &payload,
+                            Some(&token),
+                            batch_timeout,
+                            connect_timeout,
+                        )
+                        .await
                         {
                             BatchOutcome::Detailed { outcomes, .. } => {
                                 settle_retried_detailed(&chunk, &outcomes, &mut result);
@@ -2024,12 +2091,13 @@ pub async fn drain_with_live_token(
         } else {
             // Per-event fallback (server without /hook/batch). Mirrors the
             // original drain's per-entry semantics exactly.
-            match post_hook(
+            match post_hook_with_connect_timeout(
                 &client,
                 &entry.url,
                 &entry.body,
                 bearer.as_deref(),
                 per_event_timeout,
+                connect_timeout,
             )
             .await
             {
@@ -2068,12 +2136,13 @@ pub async fn drain_with_live_token(
                     );
                     let retried = match retry {
                         Some(token) => Some(
-                            post_hook(
+                            post_hook_with_connect_timeout(
                                 &client,
                                 &entry.url,
                                 &entry.body,
                                 Some(&token),
                                 per_event_timeout,
+                                connect_timeout,
                             )
                             .await,
                         ),
@@ -2241,6 +2310,13 @@ fn completed_tombstone_for_path(path: &Path) -> bool {
     matches == 1
 }
 
+/// Whether a spool file is larger than a drainable entry. Such an entry is
+/// undeliverable by construction — [`read_spool_entry_bytes`] refuses it — so
+/// the drain drops it instead of skipping it forever (#2179).
+fn file_exceeds_spool_cap(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_SPOOL_ENTRY_BYTES)
+}
+
 fn read_spool_entry_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let file = File::open(path)?;
@@ -2268,7 +2344,17 @@ fn load_live_entry(path: &Path, result: &mut DrainResult) -> Option<SpoolEntry> 
         return None;
     }
     let Ok(bytes) = read_spool_entry_bytes(path) else {
-        result.remaining += 1;
+        // An entry past MAX_SPOOL_ENTRY_BYTES can never be read back, so it can
+        // never be sent or charged an attempt and the TTL / retry cap never
+        // reach it. Drop it as undelivered rather than let it wedge the queue
+        // forever, and clean up entries an older binary already spooled whole
+        // (#2179). A transient read error (file busy) keeps the entry.
+        if file_exceeds_spool_cap(path) {
+            let _ = std::fs::remove_file(path);
+            result.dropped += 1;
+        } else {
+            result.remaining += 1;
+        }
         return None;
     };
     let Ok(mut entry) = serde_json::from_slice::<SpoolEntry>(&bytes) else {
@@ -3294,6 +3380,40 @@ mod tests {
         assert_eq!(mode, 0o700, "spool dir must be owner-only");
     }
 
+    /// A spool entry carries a static bearer inline. On Windows a new spool
+    /// dir used to inherit the data dir's access list, so a read grant above
+    /// it (a sandbox group on `%LOCALAPPDATA%`) could read every queued
+    /// token. The control file beside the spool proves the grant is there.
+    #[cfg(windows)]
+    #[test]
+    fn enqueue_keeps_a_spooled_bearer_from_a_grant_inherited_from_above() {
+        use super::super::path_util::acl_probe;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        acl_probe::grant_users_read(&data);
+        let control = data.join("control.txt");
+        std::fs::write(&control, "not a secret").unwrap();
+        assert!(acl_probe::names_users(&acl_probe::allowed_sids(&control)));
+
+        let spool = data.join("hook-spool");
+        let entry = entry_for("https://x/hook".into(), "{}".into(), Some("tok"), false);
+        enqueue(&spool, &entry).unwrap();
+
+        let owner = acl_probe::current_sid();
+        let (files, _) = list_entries(&spool).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(std::fs::read_to_string(&files[0]).unwrap().contains("tok"));
+        for path in [spool.clone(), files[0].clone()] {
+            let sids = acl_probe::allowed_sids(&path);
+            assert!(
+                !sids.is_empty() && sids.iter().all(|sid| *sid == owner),
+                "{} must be reachable by the owner alone, got {sids:?}",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn enqueue_names_are_unique_in_tight_loop() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3388,6 +3508,55 @@ mod tests {
         file.set_len(MAX_SPOOL_ENTRY_BYTES + 1).unwrap();
         let error = read_spool_entry_bytes(&path).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn enqueue_drops_an_oversize_event_instead_of_spooling_it() {
+        // A PostToolUse event whose tool_response carries a multi-MB base64
+        // image serializes past the spool cap. It must not be written: once
+        // spooled it could never be read back, so it would wait in the queue
+        // forever (#2179).
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        let huge = "a".repeat(MAX_SPOOL_ENTRY_BYTES as usize + 1);
+        let entry = entry_for(
+            "https://x/hook?event=post-tool-use&agent=codex".into(),
+            format!(r#"{{"session_id":"s","tool_response":"{huge}"}}"#),
+            None,
+            false,
+        );
+        let error = enqueue(&spool, &entry).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            list_entries(&spool).unwrap().0.is_empty(),
+            "an over-cap event must be dropped, not written to the spool"
+        );
+    }
+
+    #[test]
+    fn load_live_entry_drops_an_oversize_entry_instead_of_leaving_it() {
+        // An entry an older binary already spooled whole is undeliverable:
+        // read_spool_entry_bytes refuses it, so the drain used to skip it as
+        // "still queued" every pass forever. It must now be dropped as
+        // undelivered and removed from disk (#2179).
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        create_spool_dir(&spool).unwrap();
+        let path = spool.join("0000000000001-1-0000000000000000-x.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_SPOOL_ENTRY_BYTES + 1).unwrap();
+
+        let mut result = DrainResult::default();
+        assert!(load_live_entry(&path, &mut result).is_none());
+        assert_eq!(
+            result.dropped, 1,
+            "an over-cap entry is an undelivered drop"
+        );
+        assert_eq!(result.remaining, 0, "it must not be left queued");
+        assert!(
+            !path.exists(),
+            "the undeliverable entry is removed from disk"
+        );
     }
 
     #[test]
@@ -3885,6 +4054,128 @@ mod tests {
         assert!(
             list_entries(&spool).unwrap().0.is_empty(),
             "spool is empty after the drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_charges_response_timeouts_drops_poison_entry_and_drains_following() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // #2452: a server that accepts TCP + HTTP request and sleeps past
+        // `per_event_timeout` on a poison entry must charge `attempts`, drop
+        // the poison entry at the limit, and then drain subsequent entries —
+        // while a connection-refused endpoint still leaves `attempts == 0`
+        // (#493). Inject a short connect timeout so the batch deadline outlasts
+        // it (#2465) while keeping the single-endpoint 2-item batch test fast.
+        const LIMIT: u32 = 2;
+        let connect_timeout = Duration::from_millis(50);
+        let per_event_timeout = Duration::from_millis(60);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let buf = read_test_http_request(&mut stream).await;
+                    let req = String::from_utf8_lossy(&buf);
+                    if req.contains("event=poison") {
+                        // Accept and hold past the client's 2-item batch timeout (120ms).
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"accepted\":1}",
+                            )
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"accepted\":1}",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        write_spool_entry(
+            &spool,
+            "evt-0-poison.json",
+            format!("http://{slow_addr}/hook?event=poison"),
+        );
+        write_spool_entry(
+            &spool,
+            "evt-1-healthy.json",
+            format!("http://{slow_addr}/hook?event=healthy"),
+        );
+
+        for pass in 1..=LIMIT {
+            let r = drain_with_live_token_and_connect_timeout(
+                &spool,
+                tmp.path(),
+                Duration::from_secs(2),
+                per_event_timeout,
+                None,
+                MaxAttempts::new(LIMIT),
+                connect_timeout,
+            )
+            .await;
+            assert_eq!(
+                r.dropped,
+                usize::from(pass == LIMIT),
+                "poison entry must be dropped exactly at the limit (pass {pass})"
+            );
+            if pass < LIMIT {
+                // Only the head poison entry is charged; the trailing healthy
+                // entry in the same 2-item batch stays at 0 attempts.
+                assert_eq!(sorted_attempts(&spool), vec![pass, 0]);
+            }
+        }
+
+        // Next pass drains the healthy entry from the same endpoint now that
+        // the poison head is gone.
+        let final_pass = drain_with_live_token_and_connect_timeout(
+            &spool,
+            tmp.path(),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            None,
+            MaxAttempts::new(MAX_ATTEMPTS),
+            connect_timeout,
+        )
+        .await;
+        assert_eq!(final_pass.sent, 1);
+        assert_eq!(final_pass.dropped, 0);
+        assert_eq!(final_pass.remaining, 0);
+        assert!(list_entries(&spool).unwrap().0.is_empty());
+
+        // Control (#493): connection-refused stays Unreachable with 0 attempts.
+        let dead_port = ai_memory_test_support::refusing_port();
+        let dead_addr = dead_port.addr();
+        write_spool_entry(
+            &spool,
+            "evt-2-outage.json",
+            format!("http://{dead_addr}/hook?event=outage"),
+        );
+        for _ in 0..(MAX_ATTEMPTS + 1) {
+            let r = drain_with_live_token_and_connect_timeout(
+                &spool,
+                tmp.path(),
+                Duration::from_secs(2),
+                Duration::from_millis(100),
+                None,
+                MaxAttempts::new(MAX_ATTEMPTS),
+                connect_timeout,
+            )
+            .await;
+            assert_eq!(r.dropped, 0);
+            assert_eq!(r.remaining, 1);
+        }
+        assert_eq!(
+            sorted_attempts(&spool),
+            vec![0],
+            "connection-refused Unreachable must still leave attempts == 0"
         );
     }
 

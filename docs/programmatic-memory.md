@@ -74,7 +74,10 @@ JSON
 
 Check JSON-RPC `error` and `result.isError` even on HTTP 200. Tool payloads are
 JSON encoded inside `result.content[].text`. A page write returns `page_id` and
-`path`; a query returns `hits`.
+`path` (plus an optional `similar_existing_pages` array of up to three
+`{page_id, path, title, rank}` matches in the same project when creating a new
+durable page that overlaps existing ones, so callers can merge or call
+`memory_patch_page` instead of keeping near-duplicates); a query returns `hits`.
 
 ai-memory's own tools report a failure as a JSON-RPC `error` with a code and
 message, for example `-32602` for invalid parameters or `-32603` when an
@@ -99,6 +102,8 @@ Writes and handoff creation may create the explicit scope if it is missing.
 Reads fail closed on missing or partial scope. A handoff is claimed once. To
 claim a particular one, pass the exact `handoff_id` from `memory_handoff_begin`
 or `memory_handoff_list`; the example accepts the latest eligible handoff.
+Leave `handoff_id` out for that default: an empty or whitespace-only id is
+refused with `invalid_params` and claims nothing.
 If SessionStart already owns delivery, let that hook claim it.
 [usage.md](usage.md) describes ownership and handoff states.
 
@@ -115,7 +120,9 @@ page. When the page changed in between, nothing is written or deleted and the
 call fails with JSON-RPC `invalid_request` whose `data` is
 `{"reason": "precondition_failed", "path", "expected_page_id",
 "current_page_id"}`; re-read the page and decide. A caller without write access
-gets the usual authorization error, never the current version.
+gets the usual authorization error, never the current version. An empty or
+whitespace-only `expected_page_id` is refused with `invalid_params` and changes
+nothing; leave the field out for an unconditional write or delete.
 
 Exact `memory_read_page` and `memory_write_page` calls can select an existing
 destination by stable id with `workspace` + `project_id`. This is mutually
@@ -162,6 +169,20 @@ It has no deletion feed or snapshot across calls. Reconcile removals separately
 and account for concurrent updates in a local cache. Endpoint details and
 errors are in [frontend-api.md](frontend-api.md).
 
+### Read source-file links
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Returns a JSON array of `{path, title, tier, kind, source_files: [{path, commit}]}`
+for every latest unexpired page in `workspace/project` whose frontmatter
+declares `source_files`. Both `workspace` and `project` are required (no-create,
+fail-closed on missing or partial scope, filtered by the caller's read grant).
+Client tools such as `ai-memory lint` and `ai-memory check-diff` compare the
+returned paths and commits against a local git checkout without granting the
+server access to repository files.
+
 ## Lifecycle from code
 
 Deleting, restoring and purging memory goes through two surfaces. A page
@@ -176,8 +197,17 @@ any caller the server's auth lets in.
 | Restore a deleted or overwritten page | `POST /admin/restore-page` with `{workspace, project, path, rev}` or `{workspace, project, path, page_id}` | `rev` is any git revision that still holds the page: the delete's `pre_checkpoint`, or `<checkpoint>~1` when `pre_checkpoint` is `null` because the tree was already clean. `page_id` selects a retained SQLite version already belonging to that exact project/path, including source history preserved by `merge-project`. Exactly one source is required. Writes that version back as the latest page and reindexes it. |
 | Find a revision | `GET /admin/checkpoints?limit=N` | Recent checkpoints (up to 100) with `oid` and `summary`. A delete's summary is `memory_delete_page: <path>`. |
 | Purge one session | `POST /admin/purge-session` with `{workspace, project, session_id, confirm}` | Irreversible. Optional `dry_run` and `compact`. |
+| Backfill missing session summaries | `POST /admin/sessions/backfill-summaries` with `{ended_before_days, limit?, after?, workspace?, project?, confirm?}` | Bounded oldest-first batch; preview by default, `confirm: true` writes. `next_cursor` continues past a full batch; `workspace` and `project` must be paired. |
 | Purge a whole project | `POST /admin/purge-project` with `{workspace, project, confirm}` | Irreversible. Optional `dry_run`, `compact`, and `force` (purge despite a live managed-workstream lease). |
 | Read superseded versions | MCP `memory_query` with `include_superseded=true` | Older versions are labelled `superseded: true`. A delete removes them along with the current version. |
+
+`POST /admin/compact` with `{"confirm": true}` rebuilds the FTS indexes and
+`VACUUM`s, replying 200 with the byte counts. Add `"background": true` to get
+202 with a running job instead of waiting for the `VACUUM`; `GET
+/admin/compact` then reports the current or last job (`idle`, `running`,
+`succeeded`, `failed`) from process memory. The two POST forms share one slot
+and answer 409 with the running job while a compaction is in progress. See
+[deploy.md](deploy.md#reclaiming-disk-space) for the proxy-timeout case.
 
 Both purge routes refuse with 400 unless `confirm` is `true`, and `dry_run`
 wins over `confirm`: a body with both set only previews the counts. `confirm`

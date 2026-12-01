@@ -107,6 +107,21 @@ jobs:
               - 'crates/ai-memory-cli/src/commands/render_shared.rs'
               - 'crates/ai-memory-cli/src/commands/service_host.rs'
               - 'crates/ai-memory-cli/src/commands/user_service.rs'
+              # The remaining CLI modules that carry #[cfg(windows)]
+              # code, so a PR touching only them still runs the native Windows
+              # job instead of relying on the `windows` label.
+              - 'crates/ai-memory-cli/src/config.rs'
+              - 'crates/ai-memory-cli/src/install_layout.rs'
+              - 'crates/ai-memory-cli/src/main.rs'
+              - 'crates/ai-memory-cli/src/commands/hook_drain_process.rs'
+              - 'crates/ai-memory-cli/src/commands/hook_spool.rs'
+              - 'crates/ai-memory-cli/src/commands/install_mcp.rs'
+              - 'crates/ai-memory-cli/src/commands/opencode_dialect.rs'
+              - 'crates/ai-memory-cli/src/commands/path_util.rs'
+              - 'crates/ai-memory-cli/src/commands/recovery.rs'
+              - 'crates/ai-memory-cli/src/commands/run.rs'
+              - 'crates/ai-memory-cli/src/commands/setup.rs'
+              - 'crates/ai-memory-cli/src/commands/upgrade.rs'
               # The Windows wrapper launcher and its packaging fixtures: a
               # wrapper change is Windows-only code that no Linux job runs.
               - 'bin/ai-memory.ps1'
@@ -133,10 +148,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+          persist-credentials: false
+      # Installs what rust-toolchain.toml names, with the rustup the runner ships.
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/ai-memory-wikisync
@@ -157,8 +173,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test --workspace --all-targets
@@ -212,6 +230,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: hook bundle (Git Bash)
         shell: bash
         run: sh tests/hooks/test_lib.sh

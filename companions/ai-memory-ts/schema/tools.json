@@ -468,6 +468,12 @@
   },
   "memory_message_list": {
     "properties": {
+      "after_id": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "box": {
         "type": [
           "null",
@@ -607,6 +613,12 @@
           "string"
         ]
       },
+      "scope": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "workspace": {
         "type": [
           "null",
@@ -668,6 +680,12 @@
         "type": [
           "integer",
           "null"
+        ]
+      },
+      "min_relevance": {
+        "type": [
+          "null",
+          "number"
         ]
       },
       "path_prefix": {
@@ -869,6 +887,12 @@
         "type": [
           "integer",
           "null"
+        ]
+      },
+      "path_prefix": {
+        "type": [
+          "null",
+          "string"
         ]
       },
       "project": {

@@ -33,11 +33,12 @@ const SVG_LABEL_CHARS: usize = 24;
 pub(crate) async fn global_handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> Response {
-    let viewer_id = viewer.map(|axum::Extension(viewer)| viewer.user());
-    match render_global(&i18n, &state, viewer_id).await {
-        Ok(html) => html.into_response(),
+    let caller = super::caller_from_auth(level, viewer);
+    match render_global(&i18n, &state, caller).await {
+        Ok(Html(body)) => super::private_page(body),
         Err(status) => status.into_response(),
     }
 }
@@ -46,11 +47,12 @@ pub(crate) async fn global_handler(
 pub(crate) async fn project_handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project)): Path<(String, String)>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let scope = match super::resolve_read_scope(&state, viewer_id, &workspace, &project).await {
+    let caller = super::caller_from_auth(level, viewer);
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
         Ok(scope) => scope,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
@@ -63,7 +65,7 @@ pub(crate) async fn project_handler(
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     match render_project(&i18n, &workspace, &project, graph) {
-        Ok(html) => html.into_response(),
+        Ok(Html(body)) => super::private_page(body),
         Err(status) => status.into_response(),
     }
 }
@@ -71,7 +73,7 @@ pub(crate) async fn project_handler(
 async fn render_global(
     i18n: &ai_memory_core::i18n::Localizer,
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
 ) -> Result<Html<String>, StatusCode> {
     let edges = state
         .reader

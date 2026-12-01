@@ -56,6 +56,8 @@ describe("read tools", () => {
     );
     const recent = await memory.recent({ limit: 5 });
     assert.ok(recent.hits.some((h) => h.path === "notes/a.md"));
+    const recentNotes = await memory.recent({ pathPrefix: "notes/", limit: 1 });
+    assert.deepEqual(recentNotes.hits.map((hit) => hit.path), ["notes/a.md"]);
     const briefing = await memory.briefing();
     assert.ok(briefing.rules.some((r) => r.path === "_rules/style.md"));
     assert.equal(briefing.activity7d.days, 7);
@@ -122,6 +124,17 @@ describe("api namespace", () => {
     assert.ok(first.etag !== undefined);
     const second = await memory.api.page("notes/a.md", { ifNoneMatch: first.etag });
     assert.equal(second.notModified, true);
+  });
+
+  it("reads a listed page whose path contains literal percent escapes", async () => {
+    const path = "notes/%2e/%2E%2E/literal.md";
+    const written = await memory.pages.write({ path, body: "# Literal percent path" });
+    const listed = (await memory.api.pages()).find((page) => page.path === path);
+    assert.ok(listed);
+    const result = await memory.api.page(listed.path);
+    assert.equal(result.notModified, false);
+    assert.equal(result.page.id, written.pageId);
+    assert.equal(result.page.path, path);
   });
 
   it("listings, search, handoffs and sessions", async () => {

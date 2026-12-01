@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ai_memory_core::compaction_recap::{ANCHOR_HEADER_PREFIX, NO_ANCHOR_SESSION_NOTICE};
 use ai_memory_core::scaffolding::{looks_like_codex_instructions, looks_like_scaffolding};
-use ai_memory_core::{HandoffState, IdentityKey, ObservationKind, OwnerFilter, SessionId, UserId};
+use ai_memory_core::{HandoffState, IdentityKey, ObservationKind, OwnerFilter, SessionId};
 use ai_memory_store::{ObservationOrder, ObservationPage, ObservationRecord, ProjectAccess};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -64,6 +64,7 @@ pub(crate) async fn handle_recap(
     State(state): State<Arc<HookState>>,
     Query(query): Query<RecapQuery>,
     actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> impl IntoResponse {
     let Some(raw) = query
@@ -85,12 +86,15 @@ pub(crate) async fn handle_recap(
         }
     };
     let actor = crate::router::actor_identity(actor_ext);
-    let viewer = viewer_ext.map(|axum::Extension(viewer)| viewer.user());
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
     let budget = match mode {
         RecapMode::Recap => clamp_budget(query.budget.as_deref()),
         RecapMode::Anchor => clamp_anchor_budget(query.budget.as_deref()),
     };
-    match build_recap(&state, raw, mode, budget, actor, viewer).await {
+    match build_recap(&state, raw, mode, budget, actor, caller).await {
         Ok(body) => (StatusCode::OK, body),
         Err(e) => {
             warn!(error = %e, agent = ?query.agent, "recap failed");
@@ -105,7 +109,7 @@ async fn build_recap(
     mode: RecapMode,
     budget: usize,
     actor: Option<IdentityKey>,
-    viewer: Option<UserId>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<String> {
     let session_id = SessionId::from_native(raw_session_id);
     let Some((ws, proj)) = state.reader.session_project_ids(session_id).await? else {
@@ -117,7 +121,7 @@ async fn build_recap(
     if let Err(e) = crate::grants::authorize_resolved(
         &state.reader,
         Some((ws, proj)),
-        viewer,
+        caller,
         ProjectAccess::Read,
     )
     .await
@@ -165,7 +169,10 @@ async fn build_recap(
             },
         )
         .await?;
-    let limit_hit = page.records.len() >= RECAP_ROW_LIMIT;
+    // A read that returned every matching row is complete even when it is
+    // exactly `RECAP_ROW_LIMIT` long, so compare against the scope's total
+    // instead of the page length.
+    let limit_hit = page.total > page.records.len() as u64;
     let Some(window) = select_window(&page.records, limit_hit) else {
         return Ok(no_compaction_notice(raw_session_id));
     };
@@ -705,7 +712,9 @@ fn render_prompts(prompts: &[RecapItem], room: usize) -> String {
     kept.reverse();
     let omitted = lines.len() - kept.len();
     let mut out = String::new();
-    if omitted > 0 {
+    if omitted == 1 {
+        out.push_str("- _1 earlier prompt omitted to fit; see the full record below._\n");
+    } else if omitted > 1 {
         out.push_str(&format!(
             "- _{omitted} earlier prompts omitted to fit; see the full record below._\n"
         ));
@@ -1022,7 +1031,7 @@ mod tests {
         }];
         assert_eq!(
             render_prompts(&prompts, OMITTED_LINE_RESERVE + 5),
-            "- _1 earlier prompts omitted to fit; see the full record below._\n"
+            "- _1 earlier prompt omitted to fit; see the full record below._\n"
         );
     }
 
@@ -1440,6 +1449,7 @@ mod tests {
                     cwd: None,
                     actor_user: owner
                         .map(|name| ai_memory_core::IdentityKey::User(name.into()).storage_key()),
+                    origin: None,
                 })
                 .await
                 .unwrap();
@@ -1460,6 +1470,7 @@ mod tests {
                             body: (*body).into(),
                             importance: 5,
                             file_path: None,
+                            trust_class: None,
                         },
                         &Sanitizer::builtin(),
                     ))
@@ -1529,6 +1540,7 @@ mod tests {
                         ..ai_memory_core::ActorContext::default()
                     })
                 }),
+                None,
                 viewer.map(|user| axum::Extension(AuthorizedViewer(user))),
             )
             .await
@@ -1883,6 +1895,28 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        /// A window that fills the row limit exactly was read whole. Only a
+        /// session with more matching rows than the read returned has earlier
+        /// rows the recap did not see.
+        #[tokio::test]
+        async fn recap_marks_unread_rows_only_past_the_row_limit() {
+            let tmp = TempDir::new().unwrap();
+            let state = Arc::new(crate::router::tests::make_state(&tmp).await);
+            let mut rows = vec![(ObservationKind::UserPrompt, "P"); RECAP_ROW_LIMIT - 1];
+            rows.push((ObservationKind::PreCompact, ""));
+            let exact = seed(&state, None, &rows).await;
+            rows.insert(0, (ObservationKind::UserPrompt, "P"));
+            let over = seed(&state, None, &rows).await;
+
+            let (status, body) = recap(&state, Some(exact.to_string()), None, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!body.contains("were not read"), "{body}");
+
+            let (status, body) = recap(&state, Some(over.to_string()), None, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(body.contains("were not read"), "{body}");
         }
 
         /// Devin's `post-compaction` closes the recap window like `pre-compact`.

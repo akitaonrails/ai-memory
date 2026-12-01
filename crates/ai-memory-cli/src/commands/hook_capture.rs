@@ -159,6 +159,26 @@ pub fn extract_cwd(payload: &serde_json::Value) -> Option<String> {
 /// Fixture-backed canonical routing context shared by native marker routing and
 /// pre-spool capture. Only explicit agent payload shapes are accepted.
 pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option<String>) {
+    canonical_context_with_cursor(payload, false)
+}
+
+/// [`canonical_context`] with knowledge of the declared harness.
+///
+/// When `agent` is [`ai_memory_core::AgentKind::Cursor`] (or the payload carries
+/// a non-empty `cursor_version`), `workspace_roots[0]` takes precedence over
+/// top-level `cwd` so Cursor tool events stay anchored to the workspace root
+/// (#2546).
+pub fn canonical_context_for_agent(
+    agent: ai_memory_core::AgentKind,
+    payload: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    canonical_context_with_cursor(payload, agent == ai_memory_core::AgentKind::Cursor)
+}
+
+fn canonical_context_with_cursor(
+    payload: &serde_json::Value,
+    is_cursor_agent: bool,
+) -> (Option<String>, Option<String>) {
     let direct = |keys: &[&str]| {
         keys.iter().find_map(|key| {
             payload
@@ -176,9 +196,10 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
             .map(str::to_owned)
     };
     // `workspacePaths` is Antigravity's spelling, `workspace_roots` is
-    // Cursor's, and `workspaceRoots` is Cline's. Cursor never sends a usable top-level `cwd` — `sessionStart`
-    // / `sessionEnd` omit it and its tool events send `cwd: ""` — so without
-    // this the whole session resolves to no cwd and lands in `default/scratch`.
+    // Cursor's, and `workspaceRoots` is Cline's. Cursor tool events may carry
+    // either `cwd: ""` or a per-command directory alongside `workspace_roots`;
+    // prefer `workspace_roots[0]` for Cursor payloads and fall back to `cwd`
+    // only when `workspace_roots` is missing or empty (#2546).
     let first_array_path = |keys: &[&str]| {
         keys.iter().find_map(|key| {
             payload
@@ -193,21 +214,28 @@ pub fn canonical_context(payload: &serde_json::Value) -> (Option<String>, Option
                 .map(str::to_owned)
         })
     };
-    let cwd = direct(&["cwd", "current_dir", "working_dir", "directory"])
-        .or_else(|| first_array_path(&["workspacePaths", "workspace_roots", "workspaceRoots"]))
-        .or_else(|| {
-            [
-                ["path", "cwd"].as_slice(),
-                ["info", "directory"].as_slice(),
-                ["properties", "info", "directory"].as_slice(),
-                ["event", "properties", "info", "directory"].as_slice(),
-                ["payload", "path", "cwd"].as_slice(),
-                ["payload", "info", "directory"].as_slice(),
-                ["payload", "properties", "info", "directory"].as_slice(),
-            ]
-            .iter()
-            .find_map(|path| nested(path))
-        });
+    let is_cursor = is_cursor_agent || direct(&["cursor_version"]).is_some();
+    let cwd = if is_cursor {
+        first_array_path(&["workspace_roots"])
+            .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| first_array_path(&["workspacePaths", "workspaceRoots"]))
+    } else {
+        direct(&["cwd", "current_dir", "working_dir", "directory"])
+            .or_else(|| first_array_path(&["workspacePaths", "workspace_roots", "workspaceRoots"]))
+    }
+    .or_else(|| {
+        [
+            ["path", "cwd"].as_slice(),
+            ["info", "directory"].as_slice(),
+            ["properties", "info", "directory"].as_slice(),
+            ["event", "properties", "info", "directory"].as_slice(),
+            ["payload", "path", "cwd"].as_slice(),
+            ["payload", "info", "directory"].as_slice(),
+            ["payload", "properties", "info", "directory"].as_slice(),
+        ]
+        .iter()
+        .find_map(|path| nested(path))
+    });
     let session = direct(&[
         "session_id",
         "sessionId",
@@ -345,12 +373,11 @@ const INBOX_NOTICE_FLAGS: &str = "&inbox_only=1&handoff=0&recovery=0&profile_dig
 
 /// The query suffix of a count-only inbox notice fetch: the routing pairs of
 /// [`marker_query_suffix_without_briefing`] followed by
-/// [`INBOX_NOTICE_FLAGS`]. The marker's own `&handoff=0` / `&recovery=0`
-/// delivery opt-outs are left out because the fixed flags already carry
-/// them: `GET /handoff` deserializes its query into a struct, and a repeated
-/// key is a 400, which would hide the notice for exactly the repositories
-/// that turned delivery off. Both the Claude Code prompt notice and the
-/// `mcp-bridge --channel inbox` poll build their query here.
+/// [`INBOX_NOTICE_FLAGS`]. The marker's own `&handoff=` / `&recovery=` values
+/// are left out because the fixed flags already carry them: `GET /handoff`
+/// deserializes its query into a struct, and a repeated key is a 400. Both the
+/// Claude Code prompt notice and the `mcp-bridge --channel inbox` poll build
+/// their query here.
 pub fn inbox_notice_query_suffix(cwd: &str, default_strategy: Option<&str>) -> String {
     match routing_selection(cwd) {
         Ok(selection) => inbox_notice_query_suffix_from_selection(cwd, default_strategy, selection),
@@ -370,7 +397,7 @@ fn inbox_notice_query_suffix_from_selection(
         default_strategy,
         None,
         selection,
-        DeliveryOptOuts::Omit,
+        DeliveryForwarding::Omit,
     );
     qs.push_str(INBOX_NOTICE_FLAGS);
     qs
@@ -791,17 +818,25 @@ fn marker_query_suffix_impl_from_selection(
         default_strategy,
         briefing_key,
         selection,
-        DeliveryOptOuts::Forward,
+        DeliveryForwarding::Forward,
     )
 }
 
-/// Whether a marker suffix carries the `[handoff]` / `[recovery]`
-/// `deliver_on_session_start` opt-outs as `&handoff=0` / `&recovery=0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeliveryOptOuts {
+enum DeliveryForwarding {
     Forward,
     /// The caller appends both flags itself ([`INBOX_NOTICE_FLAGS`]).
     Omit,
+}
+
+fn delivery_flag_value(raw: Option<String>) -> Option<&'static str> {
+    raw.map(|value| {
+        if crate::marker::is_falsy(&value) {
+            "0"
+        } else {
+            "1"
+        }
+    })
 }
 
 fn build_marker_query_suffix(
@@ -809,7 +844,7 @@ fn build_marker_query_suffix(
     default_strategy: Option<&str>,
     briefing_key: Option<BriefingKey>,
     selection: Option<RoutingSelection>,
-    delivery_opt_outs: DeliveryOptOuts,
+    delivery_forwarding: DeliveryForwarding,
 ) -> String {
     let mut qs = format!("&cwd={}", url_encode(cwd));
     let marker = selection.as_ref().map(|selection| selection.path.clone());
@@ -817,8 +852,10 @@ fn build_marker_query_suffix(
     let (mut drop_subagent, mut default_global) = (None, None);
     let (mut briefing, mut briefing_budget) = (None, None);
     let (mut profile_contribute, mut profile_consume) = (None, None);
-    let mut handoff_off = false;
-    let mut recovery_off = false;
+    let mut default_result_limit = None;
+    let mut min_relevance = None;
+    let mut handoff_delivery = None;
+    let mut recovery_delivery = None;
     // `[workstream]` hook-driven attach opt-in (#2113). Off unless the nearest
     // settings marker turns it on; `select`/`lease_idle_secs` only matter then.
     let mut attach_on = false;
@@ -846,19 +883,27 @@ fn build_marker_query_suffix(
         // marker sends nothing, so the server keeps what it stored.
         profile_contribute = Some(profile_flag_value(parse_toml_flag(&marker, "contribute")));
         profile_consume = Some(profile_flag_value(parse_toml_flag(&marker, "consume")));
-        // The delivery keys share a name but not a table. Keep legacy handoff
-        // parsing outside `[recovery]`; recovery itself is section-scoped.
-        handoff_off = crate::marker::parse_toml_flag_outside_section(
+        // `[retrieval] default_result_limit = N` — this project's default hit
+        // count for `memory_query`. Sent explicitly once a marker resolves (an
+        // absent key sends empty), so removing it clears the stored value back
+        // to the global default. The server validates and clamps the integer.
+        default_result_limit =
+            Some(parse_toml_flag(&marker, "default_result_limit").unwrap_or_default());
+        // `[retrieval] min_relevance = F` — this project's calibrated relevance
+        // floor for `memory_query`. Forwarded with the same resolved-marker
+        // semantics as the limit: an absent key sends empty, clearing the stored
+        // floor. The server validates the `0.0..=1.0` range.
+        min_relevance = Some(parse_toml_flag(&marker, "min_relevance").unwrap_or_default());
+        handoff_delivery = delivery_flag_value(crate::marker::parse_toml_flag_outside_section(
             &marker,
             "recovery",
             "deliver_on_session_start",
-        )
-        .as_deref()
-        .is_some_and(crate::marker::is_falsy);
-        recovery_off =
-            crate::marker::parse_toml_section_flag(&marker, "recovery", "deliver_on_session_start")
-                .as_deref()
-                .is_some_and(crate::marker::is_falsy);
+        ));
+        recovery_delivery = delivery_flag_value(crate::marker::parse_toml_section_flag(
+            &marker,
+            "recovery",
+            "deliver_on_session_start",
+        ));
         // `[workstream] attach_direct_launches = true` opts a non-`run` session
         // into joining a managed workstream through its hooks (#2113). The
         // section-scoped reads keep `select` from colliding with any same-named
@@ -920,12 +965,23 @@ fn build_marker_query_suffix(
     if let Some(val) = profile_consume {
         qs.push_str(&format!("&profile_consume={val}"));
     }
-    if delivery_opt_outs == DeliveryOptOuts::Forward {
-        if handoff_off {
-            qs.push_str("&handoff=0");
+    // Per-project `[retrieval] default_result_limit`: the server records it on
+    // the project so `memory_query` returns it when a call gives no explicit
+    // `limit`. An empty value (marker resolved, key absent) clears it.
+    if let Some(val) = default_result_limit {
+        qs.push_str(&format!("&default_result_limit={}", url_encode(&val)));
+    }
+    // Per-project `[retrieval] min_relevance`: same resolved-marker semantics as
+    // the limit above — an empty value clears the stored floor.
+    if let Some(val) = min_relevance {
+        qs.push_str(&format!("&min_relevance={}", url_encode(&val)));
+    }
+    if delivery_forwarding == DeliveryForwarding::Forward {
+        if let Some(value) = handoff_delivery {
+            qs.push_str(&format!("&handoff={value}"));
         }
-        if recovery_off {
-            qs.push_str("&recovery=0");
+        if let Some(value) = recovery_delivery {
+            qs.push_str(&format!("&recovery={value}"));
         }
     }
     // Per-repo brief opt-in: forwarded on every request for simplicity (the
@@ -995,21 +1051,54 @@ fn repository_identity(
 /// party, which has no use for it.
 const NATIVE_HOOK_CLIENT_KIND: &str = "hook";
 
+/// Longest a hook request may spend opening the connection before it surfaces
+/// as unreachable (#493). Also the threshold below which an overall request
+/// timeout cannot prove the request reached the server (#2465).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Build a reqwest client for the hook's one-shot requests. `no_proxy`
 /// ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, which have no
 /// business on a loopback/LAN POST; reqwest is built without its
 /// `system-proxy` feature, so no OS proxy setting is read either way.
 /// Redirects are disabled so a 3xx from an SSO portal or proxy never drops
 /// spooled events, replays payloads, or injects foreign HTML into context.
+/// A bounded `connect_timeout` ensures a dead or blackholed host surfaces as
+/// a connect error (`Unreachable`, #493) rather than a post-connect response
+/// timeout (`Failed`, #2452).
 /// Built once per invocation and reused for both the event POST and the
 /// handoff GET. Default root certs are kept so HTTPS targets (e.g. a TLS
 /// proxy) still work.
 pub fn build_client() -> reqwest::Client {
+    build_client_with_connect_timeout(CONNECT_TIMEOUT)
+}
+
+pub(crate) fn build_client_with_connect_timeout(connect_timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(connect_timeout)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// A request deadline that does not outlast `connect_timeout` cannot prove the
+/// request reached the server, so its timeout is deferred instead of charged
+/// (#2465).
+fn post_outcome_on_deadline_timeout(timeout: Duration, connect_timeout: Duration) -> PostOutcome {
+    if timeout <= connect_timeout {
+        return PostOutcome::Unreachable;
+    }
+
+    PostOutcome::Failed
+}
+
+/// Batch counterpart of [`post_outcome_on_deadline_timeout`].
+fn batch_outcome_on_deadline_timeout(timeout: Duration, connect_timeout: Duration) -> BatchOutcome {
+    if timeout <= connect_timeout {
+        return BatchOutcome::Unreachable;
+    }
+
+    BatchOutcome::Failed
 }
 
 /// Outcome of one spooled-event POST — enough for the drain loop to decide
@@ -1024,15 +1113,18 @@ pub enum PostOutcome {
     /// backpressure, the event was never processed. Keep it queued WITHOUT
     /// bumping attempts so saturation never burns the entry's retry budget.
     Saturated,
-    /// Any other non-2xx: the server answered and refused. A genuine miss
-    /// that should count against the retry limit.
+    /// Any other non-2xx or a post-connect request/response timeout: the
+    /// server was reached (TCP connected) but failed or did not answer in
+    /// time. A genuine miss that should count against the retry limit (#2452).
     Failed,
     /// The request never reached a server — connection refused, DNS failure,
-    /// or timeout. Distinguished from [`Self::Failed`] because it says
+    /// or connect timeout. Distinguished from [`Self::Failed`] because it says
     /// something about the *endpoint* rather than the entry: every other
     /// spooled event addressed to the same endpoint will fail the same way,
     /// so the drain can skip past them instead of stopping at the first one
-    /// (#493).
+    /// (#493). A timeout whose deadline cannot outlast [`CONNECT_TIMEOUT`] is
+    /// included: it may have expired mid-connect and proves nothing about the
+    /// entry (#2465).
     Unreachable,
     /// `403` or `409` — the server understood the request and will never
     /// accept it. A 403 means the author may not write the project the event
@@ -1060,12 +1152,24 @@ pub enum PostOutcome {
 /// this with a budget that tolerates a remote/slow server. Returns a
 /// [`PostOutcome`] (never errors) so the drain can give a 429 (saturation) a
 /// free retry while still bounding genuine failures by `MAX_ATTEMPTS`.
+#[cfg(test)]
 pub async fn post_hook(
     client: &reqwest::Client,
     url: &str,
     body: &str,
     token: Option<&str>,
     timeout: Duration,
+) -> PostOutcome {
+    post_hook_with_connect_timeout(client, url, body, token, timeout, CONNECT_TIMEOUT).await
+}
+
+pub(crate) async fn post_hook_with_connect_timeout(
+    client: &reqwest::Client,
+    url: &str,
+    body: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    connect_timeout: Duration,
 ) -> PostOutcome {
     let mut req = client
         .post(url)
@@ -1091,6 +1195,16 @@ pub async fn post_hook(
             PostOutcome::Refused
         }
         Ok(_) => PostOutcome::Failed,
+        // Post-connect timeout: the server accepted TCP and the request but
+        // did not answer before the deadline. Charge the entry like a 5xx so a
+        // slow/poison payload cannot stall the spool forever (#2452). Connect
+        // timeouts and DNS/refusal errors stay `Unreachable` (#493). A deadline
+        // no longer than the connect budget is ambiguous — it may have expired
+        // while still connecting — so it is deferred without charging a retry
+        // (#2465).
+        Err(err) if err.is_timeout() && !err.is_connect() => {
+            post_outcome_on_deadline_timeout(timeout, connect_timeout)
+        }
         Err(_) => PostOutcome::Unreachable,
     }
 }
@@ -1128,9 +1242,10 @@ pub enum BatchOutcome {
     /// when a global saturation happens after earlier skipped items.
     SaturatedIndices(Vec<usize>),
     /// The request never reached a server — connection refused, DNS failure,
-    /// or timeout. Says something about the *endpoint*, not the batch: every
-    /// other entry addressed there will fail identically, so the drain skips
-    /// past them rather than stopping at the first (#493).
+    /// or connect timeout. Says something about the *endpoint*, not the batch:
+    /// every other entry addressed there will fail identically, so the drain
+    /// skips past them rather than stopping at the first (#493). A timeout
+    /// whose deadline cannot outlast [`CONNECT_TIMEOUT`] is included (#2465).
     Unreachable,
     /// `404`/`405` — the server has no `/hook/batch` (a pre-upgrade build). The
     /// caller falls back to per-event `POST /hook` for the rest of the drain.
@@ -1139,9 +1254,10 @@ pub enum BatchOutcome {
     /// [`PostOutcome::Unauthorized`]; the whole batch shares one identity, so
     /// a rejected credential fails all of it and none of it was processed.
     Unauthorized,
-    /// Transport error or any other non-2xx: the batch outcome is unknown. The
-    /// drain charges conservatively so trailing events that may never have been
-    /// attempted do not burn retry budget.
+    /// Post-connect request/response timeout or any other non-2xx: the batch
+    /// outcome is unknown. The drain charges conservatively (head entry only)
+    /// so trailing events that may never have been attempted do not burn retry
+    /// budget while a poison head entry cannot stall the spool forever (#2452).
     Failed,
 }
 
@@ -1156,6 +1272,18 @@ pub async fn post_batch(
     payload: &str,
     token: Option<&str>,
     timeout: Duration,
+) -> BatchOutcome {
+    post_batch_with_connect_timeout(client, batch_url, payload, token, timeout, CONNECT_TIMEOUT)
+        .await
+}
+
+pub(crate) async fn post_batch_with_connect_timeout(
+    client: &reqwest::Client,
+    batch_url: &str,
+    payload: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    connect_timeout: Duration,
 ) -> BatchOutcome {
     let mut req = client
         .post(batch_url)
@@ -1215,6 +1343,12 @@ pub async fn post_batch(
             } else {
                 BatchOutcome::Failed
             }
+        }
+        // A deadline no longer than the connect budget is ambiguous — it may
+        // have expired while still connecting — so it is deferred without
+        // charging a retry (#2465).
+        Err(err) if err.is_timeout() && !err.is_connect() => {
+            batch_outcome_on_deadline_timeout(timeout, connect_timeout)
         }
         Err(_) => BatchOutcome::Unreachable,
     }
@@ -1362,6 +1496,21 @@ mod tests {
             let _ = stream.write_all(response.as_bytes()).await;
         });
         format!("http://{addr}/handoff")
+    }
+
+    /// Accept one connection and never answer it, holding the stream open so
+    /// the client's failure is a request timeout, not a connect error. The
+    /// accept proves TCP connected even though the request never got a reply
+    /// (#2465).
+    async fn serve_silent_once(path: &str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        format!("http://{addr}{path}")
     }
 
     #[test]
@@ -1521,6 +1670,109 @@ mod tests {
                 post_batch(&build_client(), &url, "[]", None, Duration::from_secs(1)).await;
             assert_eq!(outcome, BatchOutcome::Failed, "{status} is retryable");
         }
+    }
+
+    #[tokio::test]
+    async fn post_hook_and_post_batch_response_timeout_is_failed_not_unreachable() {
+        // #2452: once TCP connects and the HTTP request is sent, a response
+        // timeout must classify as `Failed` (not `Unreachable`) so the spool
+        // drain charges `attempts` on a poison entry instead of stalling
+        // forever, while connection-refused stays `Unreachable` (#493). The
+        // deadline has to outlast CONNECT_TIMEOUT, or the timeout is ambiguous
+        // and deferred instead (#2465).
+        async fn serve_slow_once(delay: Duration) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0_u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(delay).await;
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await;
+                }
+            });
+            format!("http://{addr}/hook/batch")
+        }
+
+        let connect_timeout = Duration::from_millis(50);
+        let client = build_client_with_connect_timeout(connect_timeout);
+        let deadline = connect_timeout + Duration::from_millis(50);
+        let batch_url = serve_slow_once(deadline + Duration::from_millis(300)).await;
+        let hook_url = serve_slow_once(deadline + Duration::from_millis(300)).await;
+        let (batch_outcome, hook_outcome) = tokio::join!(
+            post_batch_with_connect_timeout(
+                &client,
+                &batch_url,
+                "[]",
+                None,
+                deadline,
+                connect_timeout,
+            ),
+            post_hook_with_connect_timeout(
+                &client,
+                &hook_url,
+                "{}",
+                None,
+                deadline,
+                connect_timeout,
+            ),
+        );
+        assert_eq!(
+            batch_outcome,
+            BatchOutcome::Failed,
+            "post-connect batch timeout must charge attempts as Failed, not Unreachable"
+        );
+        assert_eq!(
+            hook_outcome,
+            PostOutcome::Failed,
+            "post-connect single-event timeout must charge attempts as Failed, not Unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_hook_defers_a_timeout_shorter_than_the_connect_budget() {
+        // #2465: the drain passes the remainder of the session-start budget,
+        // often ~1s and so shorter than CONNECT_TIMEOUT. Such a deadline
+        // cannot prove the request reached the server, so the event must stay
+        // queued instead of costing a retry attempt.
+        let url = serve_silent_once("/hook").await;
+        let outcome = post_hook(
+            &build_client(),
+            &url,
+            "{}",
+            None,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(outcome, PostOutcome::Unreachable);
+        assert_ne!(
+            outcome,
+            PostOutcome::Failed,
+            "a short-deadline timeout must not charge a retry attempt"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_batch_defers_a_timeout_shorter_than_the_connect_budget() {
+        // #2465, batch path: same short-deadline ambiguity as `post_hook`, so
+        // the batch stays queued rather than charging the head entry.
+        let url = serve_silent_once("/hook/batch").await;
+        let outcome = post_batch(
+            &build_client(),
+            &url,
+            "[]",
+            None,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(outcome, BatchOutcome::Unreachable);
+        assert_ne!(
+            outcome,
+            BatchOutcome::Failed,
+            "a short-deadline batch timeout must not charge a retry attempt"
+        );
     }
 
     #[tokio::test]
@@ -1816,6 +2068,52 @@ mod tests {
         assert_eq!(
             canonical_context(&tool_event).0,
             Some("/checkouts/repo-a".into())
+        );
+
+        // Cursor tool events carrying a non-empty per-command `cwd` alongside
+        // `workspace_roots` must prefer `workspace_roots[0]` (#2546).
+        for hook_event_name in ["postToolUse", "beforeShellExecution"] {
+            let tool_with_cwd = serde_json::json!({
+                "session_id": "cf111450-8c45-4da1-a384-7a48e08099c3",
+                "hook_event_name": hook_event_name,
+                "cursor_version": "2026.11.01",
+                "cwd": "/home/u/.config/foo",
+                "workspace_roots": ["/checkouts/repo-a"]
+            });
+            assert_eq!(
+                canonical_context(&tool_with_cwd).0,
+                Some("/checkouts/repo-a".into())
+            );
+        }
+
+        // Declared Cursor agent without `cursor_version` also prefers `workspace_roots`.
+        let no_version = serde_json::json!({
+            "session_id": "s-cursor",
+            "cwd": "/home/u/.config/foo",
+            "workspace_roots": ["/checkouts/repo-a"]
+        });
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::Cursor, &no_version).0,
+            Some("/checkouts/repo-a".into())
+        );
+
+        // Empty `workspace_roots` falls back to `cwd`.
+        let empty_roots = serde_json::json!({
+            "session_id": "s-cursor",
+            "hook_event_name": "postToolUse",
+            "cursor_version": "2026.11.01",
+            "cwd": "/home/u/.config/foo",
+            "workspace_roots": []
+        });
+        assert_eq!(
+            canonical_context(&empty_roots).0,
+            Some("/home/u/.config/foo".into())
+        );
+
+        // Non-Cursor payload without `cursor_version` keeps `cwd`.
+        assert_eq!(
+            canonical_context(&no_version).0,
+            Some("/home/u/.config/foo".into())
         );
     }
 
@@ -2274,11 +2572,82 @@ drop_subagent_captures = "true"
         assert!(!none.contains("profile_"), "{none}");
     }
 
-    /// `[handoff] deliver_on_session_start` is forwarded as `&handoff=0` only
-    /// when explicitly falsy; every other shape leaves the request unchanged,
-    /// and a `[handoff]`-only marker is a settings boundary.
+    /// `[retrieval] default_result_limit` is forwarded as written for the
+    /// server to validate; a resolved marker without the key sends it empty so
+    /// removing it clears the stored value, and no marker sends nothing (#2038).
     #[test]
-    fn marker_query_suffix_forwards_the_handoff_opt_out_only_when_falsy() {
+    fn marker_query_suffix_forwards_the_retrieval_default_limit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[retrieval]\ndefault_result_limit = 25\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(qs.contains("&default_result_limit=25"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [retrieval] marker is a settings boundary: {qs}"
+        );
+        // A resolved marker without the key states it empty, so removing it
+        // clears the stored value back to the global default.
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(outer.contains("&default_result_limit="), "{outer}");
+        assert!(!outer.contains("&default_result_limit=2"), "{outer}");
+        // No marker at all: nothing is forwarded.
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("default_result_limit"), "{none}");
+    }
+
+    /// `[retrieval] min_relevance` is forwarded as written for the server to
+    /// validate; a resolved marker without the key sends it empty (clearing the
+    /// stored floor), and no marker forwards nothing (#2038).
+    #[test]
+    fn marker_query_suffix_forwards_the_retrieval_min_relevance() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[retrieval]\nmin_relevance = 0.35\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(qs.contains("&min_relevance=0.35"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [retrieval] marker is a settings boundary: {qs}"
+        );
+        // A resolved marker without the key states it empty, clearing the stored
+        // floor back to the global default.
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(outer.contains("&min_relevance="), "{outer}");
+        assert!(!outer.contains("&min_relevance=0"), "{outer}");
+        // No marker at all: nothing is forwarded.
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("min_relevance"), "{none}");
+    }
+
+    /// `[handoff] deliver_on_session_start` forwards its declared value as
+    /// `&handoff=0` when falsy and `&handoff=1` otherwise, so the server can
+    /// override its configured default; an absent key sends nothing, and a
+    /// `[handoff]`-only marker is a settings boundary.
+    #[test]
+    fn marker_query_suffix_forwards_the_handoff_delivery_value() {
         let tmp = tempfile::TempDir::new().unwrap();
         let inner = tmp.path().join("inner");
         std::fs::create_dir(&inner).unwrap();
@@ -2307,19 +2676,29 @@ drop_subagent_captures = "true"
             )
             .unwrap();
             let qs = marker_query_suffix(inner.to_str().unwrap(), None);
-            assert!(!qs.contains("handoff"), "{on}: {qs}");
+            assert!(qs.contains("&handoff=1"), "{on}: {qs}");
         }
-        // The sibling project keeps delivering: the opt-out is read from the
-        // nearest settings marker only.
+        std::fs::write(inner.join(".ai-memory.toml"), "workspace = \"outer\"\n").unwrap();
+        let absent = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(!absent.contains("handoff"), "{absent}");
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "workspace = \"inner-ws\"\n[handoff]\ndeliver_on_session_start = \"\"\n",
+        )
+        .unwrap();
+        let empty = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(empty.contains("workspace=inner-ws"), "{empty}");
+        assert!(!empty.contains("handoff"), "{empty}");
         let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
         assert!(!outer.contains("handoff"), "{outer}");
     }
 
     /// `[recovery]` has its own delivery flag and is a settings boundary. Its
-    /// same-named key never disables handoffs, and every non-falsy value keeps
-    /// the request byte-identical to a marker without the key.
+    /// same-named key never touches handoff delivery, and it forwards its
+    /// declared value (`0` falsy, `1` otherwise) so the server can override its
+    /// configured default.
     #[test]
-    fn marker_query_suffix_forwards_recovery_independently_only_when_falsy() {
+    fn marker_query_suffix_forwards_the_recovery_delivery_value_independently() {
         let tmp = tempfile::TempDir::new().unwrap();
         let inner = tmp.path().join("inner");
         std::fs::create_dir(&inner).unwrap();
@@ -2330,7 +2709,7 @@ drop_subagent_captures = "true"
         .unwrap();
         let marker = inner.join(".ai-memory.toml");
         let unchanged = format!(
-            "&cwd={}&profile_contribute=1&profile_consume=1",
+            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=",
             url_encode(inner.to_str().unwrap())
         );
 
@@ -2355,10 +2734,19 @@ drop_subagent_captures = "true"
             .unwrap();
             assert_eq!(
                 marker_query_suffix(inner.to_str().unwrap(), None),
-                unchanged,
+                format!("{unchanged}&recovery=1"),
                 "{on}"
             );
         }
+
+        std::fs::write(
+            &marker,
+            "workspace = \"inner-ws\"\n[recovery]\ndeliver_on_session_start = \"\"\n",
+        )
+        .unwrap();
+        let empty = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(empty.contains("workspace=inner-ws"), "{empty}");
+        assert!(!empty.contains("recovery="), "{empty}");
 
         std::fs::write(
             &marker,
@@ -2379,14 +2767,14 @@ drop_subagent_captures = "true"
     }
 
     /// The inbox notice query (#1942) appends its own `handoff=0` and
-    /// `recovery=0`, so it must not also forward the marker's delivery
-    /// opt-outs: `GET /handoff` deserializes its query into `HandoffQuery`,
-    /// which rejects a repeated key, and the notice would never appear for a
-    /// repository that turned handoff or recovery delivery off. Every shape is
+    /// `recovery=0`, so it must not also forward the marker's declared
+    /// `handoff` / `recovery` values: `GET /handoff` deserializes its query
+    /// into `HandoffQuery`, which rejects a repeated key, and the notice would
+    /// never appear for a repository that declares either. Every shape is
     /// parsed with the server's own extractor; the control proves that
     /// extractor rejects the old composition.
     #[test]
-    fn inbox_notice_query_parses_as_a_handoff_query_under_every_delivery_opt_out() {
+    fn inbox_notice_query_parses_as_a_handoff_query_under_every_declared_delivery_value() {
         use ai_memory_hooks::router::HandoffQuery;
         use axum::extract::Query;
 
@@ -2438,13 +2826,30 @@ drop_subagent_captures = "true"
             assert_eq!(query.cwd.as_deref(), Some(cwd), "{name}");
             assert!(query.briefing.is_none(), "{name}: {qs}");
 
-            // Control: the routing suffix that forwards the opt-outs, followed
-            // by the fixed flags, is what both callers used to send.
             let forwarded = marker_query_suffix_impl_from_selection(cwd, None, None, selection());
             let old = format!("{forwarded}{INBOX_NOTICE_FLAGS}");
-            let opted_out = forwarded.contains("&handoff=0") || forwarded.contains("&recovery=0");
-            assert_eq!(parse(&old).is_err(), opted_out, "{name}: {old}");
+            let declared = forwarded.contains("&handoff=") || forwarded.contains("&recovery=");
+            assert_eq!(parse(&old).is_err(), declared, "{name}: {old}");
         }
+    }
+
+    /// The inbox notice query appends its own `handoff=0` and `recovery=0`;
+    /// a marker that declares both keys truthy must not add a second copy,
+    /// because `GET /handoff` rejects a repeated query key.
+    #[test]
+    fn inbox_notice_suffix_never_repeats_delivery_flags() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "[handoff]\ndeliver_on_session_start = true\n\
+             [recovery]\ndeliver_on_session_start = true\n",
+        )
+        .unwrap();
+        let qs = inbox_notice_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert_eq!(qs.matches("handoff=").count(), 1, "{qs}");
+        assert_eq!(qs.matches("recovery=").count(), 1, "{qs}");
+        assert!(qs.contains("&handoff=0"), "{qs}");
+        assert!(qs.contains("&recovery=0"), "{qs}");
     }
 
     /// A marker WITHOUT `drop_subagent_captures` does not forward the flag, so

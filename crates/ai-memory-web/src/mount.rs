@@ -530,8 +530,10 @@ fn api_cors_policy(cors_origins: &[String]) -> Option<ApiCors> {
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
+            header::IF_NONE_MATCH,
             HeaderName::from_static("x-csrf-token"),
         ])
+        .expose_headers([header::ETAG])
         .allow_credentials(true)
         .max_age(Duration::from_secs(600));
     info!(origins = ?cors_origins, "CORS policy configured for /api/v1");
@@ -1337,6 +1339,7 @@ mod tests {
                 expires_at: None,
                 entities: Vec::new(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();
@@ -1351,6 +1354,7 @@ mod tests {
                 agent_kind: ai_memory_core::AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();

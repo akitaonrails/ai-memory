@@ -50,6 +50,7 @@ fn req(ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) -> WritePageReq
         author_id: None,
         actor: ActorContext::anonymous(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -345,6 +346,110 @@ async fn project_search_refuses_a_restricted_project_without_a_grant() {
 }
 
 #[tokio::test]
+async fn blank_api_search_refuses_a_restricted_project_and_marks_empty_hits_no_store() {
+    let f = fixture(true).await;
+    let alice = human(&f.store, "alice").await;
+    let bob = human(&f.store, "bob").await;
+    f.store
+        .writer
+        .grant_memory(alice, f.alpha, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let app = web(&f, Recall::default());
+
+    for raw_q in ["", "%20%20%20"] {
+        let uri = format!("/api/v1/search?q={raw_q}&workspace=default&project=alpha");
+        let (status, body) = get(&app, &uri, Some(bob)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(body.contains("not authorized for alpha"), "{uri}: {body}");
+
+        for viewer in [Some(alice), None] {
+            let mut builder = Request::builder().uri(&uri);
+            if let Some(uid) = viewer {
+                builder = builder.extension(AuthorizedViewer(uid));
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} ({viewer:?})");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "{uri} ({viewer:?}) missing no-store"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"[]", "{uri} ({viewer:?})");
+        }
+    }
+
+    for q in ["", "   "] {
+        for payload in [
+            serde_json::json!({
+                "q": q,
+                "workspace": "default",
+                "project": "alpha"
+            }),
+            serde_json::json!({
+                "q": q,
+                "scopes": [{"workspace": "default", "project": "alpha"}]
+            }),
+        ] {
+            let ungranted = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/search")
+                .header("content-type", "application/json")
+                .extension(AuthorizedViewer(bob))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(ungranted).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{payload}: {body}");
+            assert!(
+                body.contains("not authorized for alpha"),
+                "{payload}: {body}"
+            );
+
+            for viewer in [Some(alice), None] {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/search")
+                    .header("content-type", "application/json");
+                if let Some(uid) = viewer {
+                    builder = builder.extension(AuthorizedViewer(uid));
+                }
+                let resp = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{payload} ({viewer:?})");
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("private, no-store"),
+                    "{payload} ({viewer:?}) missing no-store"
+                );
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(&bytes[..], b"[]", "{payload} ({viewer:?})");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_search_fails_closed_on_unknown_and_partial_scope() {
     let f = fixture(false).await;
     let app = web(&f, Recall::default());
@@ -423,6 +528,36 @@ async fn search_scope_selector_lists_only_readable_projects() {
     assert!(body.contains(r#"<option value="default/beta">"#), "{body}");
 }
 
+/// The recent-pages list a term-less search shows is as scoped as a search: a
+/// restricted project's pages never reach a viewer without a grant.
+#[tokio::test]
+async fn search_without_a_term_lists_only_readable_projects_pages() {
+    let f = fixture(true).await;
+    let alice = human(&f.store, "alice").await;
+    let bob = human(&f.store, "bob").await;
+    f.store
+        .writer
+        .grant_memory(alice, f.alpha, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let app = web(&f, Recall::default());
+
+    let (status, body) = get(&app, "/web/search", Some(bob)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for hidden in ["notes/rotation.md", "notes/beta-rotation.md"] {
+        assert!(!body.contains(hidden), "bob sees {hidden}: {body}");
+    }
+
+    // Controls: the granted reader sees alpha's pages only, an unrestricted
+    // viewer both.
+    let (_, body) = get(&app, "/web/search", Some(alice)).await;
+    assert!(body.contains("notes/rotation.md"), "{body}");
+    assert!(!body.contains("notes/beta-rotation.md"), "{body}");
+    let (_, body) = get(&app, "/web/search", None).await;
+    assert!(body.contains("notes/rotation.md"), "{body}");
+    assert!(body.contains("notes/beta-rotation.md"), "{body}");
+}
+
 /// Web and `/api/v1` project search apply `memory_query`'s owner rule to
 /// observation text: another operator's owned session still lifts its shared
 /// session page, but the hit shows the page's own snippet and the trace no
@@ -449,6 +584,7 @@ async fn project_search_shows_observation_excerpts_only_to_the_sessions_owner() 
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: Some(ai_memory_core::IdentityKey::User("alice".into()).storage_key()),
+            origin: None,
         })
         .await
         .unwrap();
@@ -468,6 +604,7 @@ async fn project_search_shows_observation_excerpts_only_to_the_sessions_owner() 
                 body: "quokka plutonium shipment notes".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
             &ai_memory_core::Sanitizer::builtin(),
         ))
@@ -489,6 +626,7 @@ async fn project_search_shows_observation_excerpts_only_to_the_sessions_owner() 
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -916,6 +1054,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -930,6 +1069,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
             agent_kind: AgentKind::Codex,
             cwd: None,
             actor_user: None,
+            origin: None,
         })
         .await
         .unwrap();
@@ -948,6 +1088,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
                 body: "where does the quokka sleep".into(),
                 importance: 5,
                 file_path: None,
+                trust_class: None,
             },
             &ai_memory_core::Sanitizer::builtin(),
         ))
@@ -970,6 +1111,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
             expires_at: None,
             entities: Vec::new(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -1046,6 +1188,7 @@ async fn cross_project_kind_filter_sees_past_the_candidate_window() {
                 expires_at: None,
                 entities: Vec::new(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
             .unwrap();

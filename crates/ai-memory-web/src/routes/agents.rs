@@ -11,7 +11,7 @@ use askama::Template;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -35,13 +35,11 @@ pub(crate) async fn handler(
     if agent.as_str() != raw {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let scope =
-        match super::resolve_read_scope(&state, viewer.map(|v| v.0.user()), &workspace, &project)
-            .await
-        {
-            Ok(scope) => scope,
-            Err(e) => return super::page::localized_refusal_response(&i18n, &e),
-        };
+    let caller = super::caller_from_auth(auth, viewer);
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
+        Ok(scope) => scope,
+        Err(e) => return super::page::localized_refusal_response(&i18n, &e),
+    };
     let owner = super::api::session_owner_filter_for(actor, auth);
     let rows = match state
         .reader
@@ -94,7 +92,7 @@ pub(crate) async fn handler(
         card,
     };
     match view.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

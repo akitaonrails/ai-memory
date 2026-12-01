@@ -59,6 +59,7 @@ async fn page(store: &Store, ws: WorkspaceId, project: ProjectId, body: &str) {
             expires_at: None,
             entities: vec![],
             evidence: vec![],
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -146,6 +147,7 @@ async fn harness() -> Harness {
         ingest_semaphore: ingest.clone(),
         ingest_gates: ai_memory_hooks::IngestGates::default(),
         session_agents: ai_memory_hooks::SessionAgents::default(),
+        project_briefs: ai_memory_hooks::ProjectBriefs::default(),
         cwd_probes: ai_memory_hooks::CwdProbes::default(),
         consolidate_on_session_end: false,
         session_consolidation_notify: None,
@@ -153,6 +155,8 @@ async fn harness() -> Harness {
         capture_assistant_enabled: false,
         assistant_excerpt_max_bytes: ai_memory_hooks::ASSISTANT_EXCERPT_MAX_BYTES,
         claim_handoff_on_session_start: true,
+        deliver_handoff_on_session_start: true,
+        deliver_recovery_on_session_start: true,
         create_handoff_on_session_end: true,
         per_user_slots: false,
         mid_session_routing: ai_memory_core::MidSessionRouting::default(),

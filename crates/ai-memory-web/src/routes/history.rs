@@ -13,7 +13,7 @@ use ai_memory_store::{PageVersion, ScopeResolutionError};
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::diff::{self, Diff};
@@ -74,7 +74,7 @@ pub(crate) enum HistoryError {
 /// Resolve the scope, list the versions and diff the selected pair.
 pub(crate) async fn load(
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
     path: &str,
@@ -190,11 +190,12 @@ pub(crate) async fn load(
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let history = match load(&state, viewer, &workspace, &project, &path, &query).await {
         Ok(history) => history,
         Err(HistoryError::Scope(refusal)) => {
@@ -331,7 +332,7 @@ fn render(
         hunks,
     };
     match view.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ai_memory_core::profile::{
-    EffectiveProfileShare, PROFILE_CATEGORIES, PROFILE_PATH_PREFIX, ProfileCandidateSource,
-    ProfileEntry, ProfileGenerality, ProfileSettings, is_metadata_field,
+    DEFAULT_MIN_SESSIONS, EffectiveProfileShare, PROFILE_CATEGORIES, PROFILE_DO_NOT_RECORD_PATH,
+    PROFILE_PATH_PREFIX, ProfileCandidateSource, ProfileEntry, ProfileGenerality, ProfileSettings,
+    is_metadata_field, is_profile_control_page, parse_do_not_record_page,
 };
 use ai_memory_core::{
     ActorContext, AutoImproveProposalId, IdentityKey, PagePath, Tier, UserId, WorkspaceId,
@@ -628,12 +629,13 @@ pub struct DetectedPreference {
 /// existed.
 pub(crate) fn user_written(body: &str) -> Option<String> {
     if ai_memory_core::looks_like_markup_block(body)
+        || ai_memory_core::looks_like_machine_turn(body)
         || ai_memory_core::looks_like_codex_instructions(body)
         || ai_memory_core::looks_like_codex_generated_prompt(body)
         || looks_like_codex_assessor_transcript_line(body)
-        || looks_like_claude_cross_session_message(body)
         || looks_like_claude_plugin_prompt(body)
         || looks_like_desktop_side_session_brief(body)
+        || looks_like_app_generated_request(body)
     {
         return None;
     }
@@ -643,11 +645,49 @@ pub(crate) fn user_written(body: &str) -> Option<String> {
         ai_memory_core::routing_snippet::MARKER_START,
         ai_memory_core::routing_snippet::MARKER_END,
     );
-    Some(without_fenced(
+    let text = without_fenced(
         &text,
         ai_memory_core::profile::UNTRUSTED_HISTORY_START,
         ai_memory_core::profile::UNTRUSTED_HISTORY_END,
-    ))
+    );
+    Some(without_attached_files(&text))
+}
+
+/// Codex's app asks the model for a next-message suggestion through the
+/// prompt channel. The request opens by naming itself and saying the user did
+/// not write it, so none of its instructions ("Choose the action ... rather
+/// than a generally useful follow-up") is a habit. Both halves of the opening
+/// must be present, at the start, so a prompt that talks about such a request
+/// is kept.
+fn looks_like_app_generated_request(body: &str) -> bool {
+    body.trim_start()
+        .strip_prefix("This is an app-generated request")
+        .and_then(|rest| rest.lines().next())
+        .is_some_and(|opening| opening.contains("The user did not write this message."))
+}
+
+/// `text` without the files a harness attached to the prompt. The Claude
+/// desktop app delivers an `@file` mention as the file's content in a
+/// `<context ref="...">` block after the user's words. Those sentences are
+/// the file's, read out of their context, never something the user said to
+/// the agent. Only a block opening at the start of a line counts, so the tag
+/// quoted inside a sentence keeps the sentence; an unclosed block drops the
+/// rest, as the prompt cap can cut one before its end.
+fn without_attached_files(text: &str) -> String {
+    const OPEN: &str = "<context ref=\"";
+    const CLOSE: &str = "</context>";
+
+    let mut out = String::new();
+    let mut inside = false;
+    for segment in text.split_inclusive('\n') {
+        let line = segment.trim();
+        if inside || line.starts_with(OPEN) {
+            inside = !line.ends_with(CLOSE);
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
 }
 
 /// One row from an approval-review transcript imported by an older version.
@@ -672,16 +712,6 @@ fn looks_like_codex_assessor_transcript_line(body: &str) -> bool {
             || rest.starts_with("system:")
             || rest.starts_with("tool exec call:")
             || rest.starts_with("tool exec result:"))
-}
-
-/// Claude Code presents local cross-session traffic as a synthetic user turn.
-/// Match this one tag by name: widening `looks_like_markup_block` to every tag
-/// with attributes would also discard real `<pasted_content ...>` prompts.
-fn looks_like_claude_cross_session_message(body: &str) -> bool {
-    body.trim_start()
-        .strip_prefix("<cross-session-message")
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|next| next == '>' || next.is_ascii_whitespace())
 }
 
 /// Claude Code's exact wrapper for a plugin that submits a prompt between
@@ -712,10 +742,12 @@ fn looks_like_claude_plugin_prompt(body: &str) -> bool {
 /// agent's words plus that footer, never the user's, so none of it is a habit
 /// — and the footer carries a local filesystem path that must not reach
 /// evidence quotes (#2041). Both halves of the fixed footer must be present so
-/// an ordinary prompt that merely mentions a notes folder is kept.
+/// an ordinary prompt that merely mentions a notes folder is kept. The folder
+/// is matched with either separator: on Windows the footer's path is written
+/// with backslashes.
 fn looks_like_desktop_side_session_brief(body: &str) -> bool {
     body.contains("Shared notes folder for this group of sessions")
-        && body.contains("side-session-notes/")
+        && (body.contains("side-session-notes/") || body.contains("side-session-notes\\"))
 }
 
 /// Remove Claude Code's leading side-agent note while retaining the user's
@@ -937,6 +969,112 @@ pub fn generality_of(text: &str) -> ProfileGenerality {
     }
 }
 
+/// Directories whose pages are rules by where their author filed them.
+/// A page under `decisions/` or `gotchas/` can be a session log, an approval
+/// or a fact about one system, so there the sentence itself has to say it is
+/// a rule ([`is_rule_shaped`]).
+const RULE_PAGE_PREFIXES: &[&str] = &["_rules/", "procedures/"];
+
+/// Whether the statement of the curated page at `path` is a candidate.
+///
+/// Agents open session and decision notes with the same line in every
+/// project ("Plano aprovado pelo usuário."), which met `min_projects` and put
+/// an approval into every session start as a "usual choice". A page outside
+/// the rule directories therefore contributes only a statement with the shape
+/// a prompt sentence needs, and no page contributes a record or a pointer.
+fn page_states_a_rule(path: &str, statement: &str) -> bool {
+    !is_record_statement(statement)
+        && (RULE_PAGE_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+            || is_rule_shaped(statement))
+}
+
+/// The shape test of [`classify_sentence`], on a page statement: a preference
+/// marker, and an action or a self-contained comparison. Pages are often
+/// agent-written and may run to more than one sentence, so the question,
+/// length and agent-output checks of a prompt sentence do not apply.
+fn is_rule_shaped(statement: &str) -> bool {
+    let padded = padded_lower(statement);
+    PREFERENCE_MARKERS.iter().any(|m| has_phrase(&padded, m))
+        && (SELF_CONTAINED_MARKERS
+            .iter()
+            .any(|m| has_phrase(&padded, m))
+            || ACTION_WORDS.iter().any(|w| has_phrase(&padded, w)))
+}
+
+/// Whether a curated page's statement records an event or only points at
+/// another note, instead of stating a rule:
+///
+/// - it opens with a pointer, a first sentence that is a wikilink and at most
+///   two other words ("Continua [[decisions/...]].", "Ver [[outra-pagina]]");
+/// - it carries a full calendar date outside parentheses and no preference
+///   marker ("Plano aprovado pelo usuário em 2026-11-13.", "Visto em
+///   15/10/2026 ...").
+///
+/// A rule that cites a date in a parenthetical ("... (decisão do time,
+/// 22/10/2026)"), names when it starts ("A partir de 22/10/2026, sempre
+/// ..."), or ends on a link ("... Ver [[outra-pagina]]") is still a rule. A
+/// month/year stamp ("11/2026") or a version ("24.22.3") is not a date.
+fn is_record_statement(statement: &str) -> bool {
+    if opens_with_a_pointer(statement) {
+        return true;
+    }
+    let padded = padded_lower(statement);
+    has_bare_date(statement) && !PREFERENCE_MARKERS.iter().any(|m| has_phrase(&padded, m))
+}
+
+fn opens_with_a_pointer(statement: &str) -> bool {
+    let Some(first) = sentences(statement).into_iter().next() else {
+        return false;
+    };
+    let mut rest = first.as_str();
+    let mut own_words = String::new();
+    let mut linked = false;
+    while let Some((before, after)) = rest.split_once("[[") {
+        let Some((_, tail)) = after.split_once("]]") else {
+            break;
+        };
+        own_words.push_str(before);
+        own_words.push(' ');
+        rest = tail;
+        linked = true;
+    }
+    own_words.push_str(rest);
+    linked && padded_lower(&own_words).split_whitespace().count() <= 2
+}
+
+/// Whether `statement` carries a full calendar date outside parentheses.
+fn has_bare_date(statement: &str) -> bool {
+    let mut depth = 0usize;
+    let outside: String = statement
+        .chars()
+        .filter(|c| {
+            match *c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => return depth == 0,
+            }
+            false
+        })
+        .collect();
+    outside
+        .split(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '/')))
+        .any(|token| is_calendar_date(token.trim_matches(['-', '/'])))
+}
+
+/// `2026-11-13`, `13/11/2026` and the same shapes with the other separator.
+fn is_calendar_date(token: &str) -> bool {
+    let parts: Vec<&str> = token.split(['-', '/']).collect();
+    let [a, b, c] = parts.as_slice() else {
+        return false;
+    };
+    let short = |part: &str| (1..=2).contains(&part.len());
+    parts.iter().all(|part| !part.is_empty())
+        && short(b)
+        && ((a.len() == 4 && short(c)) || (short(a) && c.len() == 4))
+}
+
 /// The topic tokens of a statement: lowercase words with stop words, markers
 /// and generic verbs removed; tool and language names kept.
 #[must_use]
@@ -1055,6 +1193,50 @@ pub fn topic_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let ratio = shared as f64 / union as f64;
     ratio
+}
+
+/// Whether a candidate statement, quote, or topic key matches any exclusion
+/// rule from `[profile] do_not_record` or `profile/_do_not_record.md`.
+///
+/// Each non-empty rule is checked both as a normalized whole-word phrase in
+/// `statement` or `quote` and by Jaccard topic-token overlap against
+/// `topic_key_str` (`>= TOPIC_OVERLAP_THRESHOLD`).
+#[must_use]
+pub fn matches_do_not_record(
+    statement: &str,
+    quote: &str,
+    topic_key_str: &str,
+    rules: &[String],
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let stmt_padded = padded_lower(statement);
+    let quote_padded = padded_lower(quote);
+    let candidate_tokens = {
+        let from_key = key_tokens(topic_key_str);
+        if from_key.is_empty() {
+            topic_tokens(statement)
+        } else {
+            from_key
+        }
+    };
+    for rule in rules {
+        let rule_padded = padded_lower(rule);
+        let phrase = rule_padded.trim();
+        if !phrase.is_empty()
+            && (has_phrase(&stmt_padded, phrase) || has_phrase(&quote_padded, phrase))
+        {
+            return true;
+        }
+        let rule_tokens = topic_tokens(rule);
+        if !rule_tokens.is_empty()
+            && topic_similarity(&candidate_tokens, &rule_tokens) >= TOPIC_OVERLAP_THRESHOLD
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The profile category a statement belongs to.
@@ -1234,9 +1416,28 @@ pub struct WaitingGroup {
     pub projects: usize,
     /// Projects still needed.
     pub needs: usize,
+    /// Distinct corroborating sessions/sources still needed.
+    #[serde(default)]
+    pub sessions_needed: usize,
     /// Distinct contributors still needed (a team profile admits a statement
     /// only on evidence from more than one operator; 0 otherwise).
     pub contributors_needed: usize,
+}
+
+/// Admission thresholds and permanent topic exclusions for [`converge_with_options`].
+#[derive(Debug, Clone)]
+pub struct ConvergeOptions<'a> {
+    /// Distinct independent projects a project-scoped choice must appear in.
+    pub min_projects: u32,
+    /// Distinct corroborating sessions/sources a project-scoped statement must
+    /// appear in before promotion.
+    pub min_sessions: u32,
+    /// Distinct operators a statement needs evidence from (1 for personal, 2
+    /// for team profiles).
+    pub min_contributors: usize,
+    /// Server-wide permanent topic/phrase exclusions (`[profile] do_not_record`),
+    /// combined at convergence time with any per-scope `profile/_do_not_record.md`.
+    pub do_not_record: &'a [String],
 }
 
 /// What a convergence decided.
@@ -1251,6 +1452,9 @@ pub struct ConvergePlan {
     /// Paths of entries the user removed whose topic has no newer evidence;
     /// they stay removed.
     pub forgotten: Vec<String>,
+    /// Normalized statements/tags permanently blocked by `do_not_record` or
+    /// `profile/_do_not_record.md`.
+    pub blocked: Vec<String>,
     /// Groups below the bar.
     pub waiting: Vec<WaitingGroup>,
 }
@@ -1462,9 +1666,50 @@ pub fn converge(
     min_projects: u32,
     min_contributors: usize,
 ) -> ConvergePlan {
-    let min_projects = usize::try_from(min_projects.max(1)).unwrap_or(1);
+    converge_with_options(
+        candidates,
+        existing_pages,
+        ledger,
+        &ConvergeOptions {
+            min_projects,
+            min_sessions: DEFAULT_MIN_SESSIONS,
+            min_contributors,
+            do_not_record: &[],
+        },
+    )
+}
+
+fn record_blocked(blocked: &mut Vec<String>, item: &str) {
+    if !item.is_empty() && !blocked.iter().any(|existing| existing == item) {
+        blocked.push(item.to_owned());
+    }
+}
+
+/// Decide which entries a scope should hold using full [`ConvergeOptions`]
+/// (`min_projects`, `min_sessions`, `min_contributors`, and permanent
+/// `do_not_record` rules combined with any per-scope `profile/_do_not_record.md`
+/// in `existing_pages`). Pure: same inputs, same plan.
+#[must_use]
+pub fn converge_with_options(
+    candidates: &[&ProfileCandidateRow],
+    existing_pages: &[ProfileScopePage],
+    ledger: &[ProfileLedgerEntry],
+    options: &ConvergeOptions<'_>,
+) -> ConvergePlan {
+    let min_projects = usize::try_from(options.min_projects.max(1)).unwrap_or(1);
+    let min_sessions = usize::try_from(options.min_sessions.max(1)).unwrap_or(1);
+    let min_contributors = options.min_contributors;
+
+    let mut effective_do_not_record: Vec<String> = options.do_not_record.to_vec();
+    for page in existing_pages {
+        if is_profile_control_page(&page.path) {
+            effective_do_not_record.extend(parse_do_not_record_page(&page.body));
+        }
+    }
+
     let mut existing: Vec<ExistingEntry> = existing_pages
         .iter()
+        .filter(|page| !is_profile_control_page(&page.path))
         .map(ExistingEntry::from_page)
         .collect();
     let ledger_topics: BTreeMap<&str, BTreeSet<String>> = ledger
@@ -1478,25 +1723,50 @@ pub fn converge(
     }
     let removed: Vec<(&ProfileLedgerEntry, BTreeSet<String>)> = ledger
         .iter()
-        .filter(|entry| !existing.iter().any(|e| e.path == entry.path))
+        .filter(|entry| {
+            !is_profile_control_page(&entry.path) && !existing.iter().any(|e| e.path == entry.path)
+        })
         .map(|entry| (entry, key_tokens(&entry.topic_key)))
         .collect();
     let mut taken: BTreeSet<String> = existing.iter().map(|e| e.path.clone()).collect();
+    taken.insert(PROFILE_DO_NOT_RECORD_PATH.to_owned());
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     let mut plan = ConvergePlan::default();
 
-    let (stack_rows, statement_rows): (Vec<&ProfileCandidateRow>, Vec<&ProfileCandidateRow>) =
-        candidates
-            .iter()
-            .copied()
-            // A page's metadata field (`**Status:** Accepted`) describes the
-            // page, not a habit. Statements no longer start on one, but
-            // candidates harvested before that still sit in the store.
-            .filter(|row| {
-                row.candidate.source != ProfileCandidateSource::Page
-                    || !is_metadata_field(&row.candidate.statement)
-            })
-            .partition(|row| row.candidate.source == ProfileCandidateSource::Stack);
+    let mut stack_rows: Vec<&ProfileCandidateRow> = Vec::new();
+    let mut statement_rows: Vec<&ProfileCandidateRow> = Vec::new();
+    for row in candidates.iter().copied() {
+        // A page's metadata field (`**Status:** Accepted`) describes the
+        // page, not a habit. Statements no longer start on one, but
+        // candidates harvested before that still sit in the store. The
+        // same holds for a page line that does not state a rule.
+        if row.candidate.source == ProfileCandidateSource::Page
+            && (is_metadata_field(&row.candidate.statement)
+                || !page_states_a_rule(
+                    row.candidate
+                        .source_ref
+                        .strip_prefix("page:")
+                        .unwrap_or_default(),
+                    &row.candidate.statement,
+                ))
+        {
+            continue;
+        }
+        if matches_do_not_record(
+            &row.candidate.statement,
+            &row.candidate.quote,
+            &row.candidate.topic_key,
+            &effective_do_not_record,
+        ) {
+            record_blocked(&mut plan.blocked, &row.candidate.statement);
+            continue;
+        }
+        if row.candidate.source == ProfileCandidateSource::Stack {
+            stack_rows.push(row);
+        } else {
+            statement_rows.push(row);
+        }
+    }
 
     // Stack signals: one entry per language seen in enough projects.
     let mut by_tag: BTreeMap<String, Vec<&ProfileCandidateRow>> = BTreeMap::new();
@@ -1513,6 +1783,7 @@ pub fn converge(
                 statement: format!("Usual stack: {tag}"),
                 projects: projects.len(),
                 needs: min_projects - projects.len(),
+                sessions_needed: 0,
                 contributors_needed: 0,
             });
             continue;
@@ -1577,6 +1848,7 @@ pub fn converge(
         // agent's brief to its workers) is one piece of evidence, not one per
         // project (#1148).
         let independent = independent_projects(&group);
+        let sessions = corroborating_sources(&group);
         let general = group
             .iter()
             .any(|m| m.row.candidate.generality == ProfileGenerality::General);
@@ -1598,6 +1870,11 @@ pub fn converge(
         } else {
             min_projects.saturating_sub(independent)
         };
+        let sessions_short = if general {
+            0
+        } else {
+            min_sessions.saturating_sub(sessions)
+        };
         // Only a team profile counts people; a personal one (or a single-user
         // server, where evidence carries no contributor) needs none.
         let contributors_short = if min_contributors > 1 {
@@ -1605,11 +1882,12 @@ pub fn converge(
         } else {
             0
         };
-        if projects_short > 0 || contributors_short > 0 {
+        if projects_short > 0 || sessions_short > 0 || contributors_short > 0 {
             plan.waiting.push(WaitingGroup {
                 statement: newest.row.candidate.statement.clone(),
                 projects: independent,
                 needs: projects_short,
+                sessions_needed: sessions_short,
                 contributors_needed: contributors_short,
             });
             continue;
@@ -1624,8 +1902,23 @@ pub fn converge(
             continue;
         }
         // An entry the user removed stays removed until they say it again.
+        // "Again" is the evidence that admits the group: when only a general
+        // statement does, that statement must be newer than the removal. A
+        // candidate recorded as general by an older, looser rule would
+        // otherwise bring a removed entry back the next time its one project
+        // repeats the sentence.
+        let said_again_at = if independent >= min_projects && sessions >= min_sessions {
+            newest.row.candidate.observed_at
+        } else {
+            group
+                .iter()
+                .filter(|m| m.row.candidate.generality == ProfileGenerality::General)
+                .map(|m| m.row.candidate.observed_at)
+                .max()
+                .unwrap_or(newest.row.candidate.observed_at)
+        };
         if let Some((entry, _)) = removed.iter().find(|(entry, tokens)| {
-            newest.row.candidate.observed_at <= entry.written_at
+            said_again_at <= entry.written_at
                 && group
                     .iter()
                     .any(|m| topic_similarity(&m.tokens, tokens) >= TOPIC_OVERLAP_THRESHOLD)
@@ -1726,20 +2019,32 @@ const FAN_OUT_WINDOW_US: i64 = 60 * 60 * 1_000_000;
 
 /// How many projects carry independent evidence for a group. The same quote
 /// seen in several projects within [`FAN_OUT_WINDOW_US`] of an occurrence
-/// already counted is one message fanned out, so it counts once.
+/// already counted is one message fanned out, so it counts once. So does the
+/// same quote from the same page path in several projects, whenever each was
+/// recorded: that is one page that reached another project (written in the
+/// wrong scope and moved, or copied), not a rule each project keeps.
 fn independent_projects(group: &[Member<'_>]) -> usize {
-    let mut occurrences: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    // When, in which project, and from which page (a prompt has none).
+    type Occurrence<'a> = (i64, String, Option<&'a str>);
+    let mut occurrences: BTreeMap<String, Vec<Occurrence<'_>>> = BTreeMap::new();
     for member in group {
+        let candidate = &member.row.candidate;
+        let page = (candidate.source == ProfileCandidateSource::Page)
+            .then_some(candidate.source_ref.as_str());
         occurrences
-            .entry(normalized_quote(&member.row.candidate.quote))
+            .entry(normalized_quote(&candidate.quote))
             .or_default()
-            .push((member.row.candidate.observed_at, project_label(member.row)));
+            .push((candidate.observed_at, project_label(member.row), page));
     }
     let mut projects = BTreeSet::new();
     for mut seen in occurrences.into_values() {
         seen.sort();
         let mut last_counted: Option<i64> = None;
-        for (at, project) in seen {
+        let mut pages_counted = BTreeSet::new();
+        for (at, project, page) in seen {
+            if page.is_some_and(|page| !pages_counted.insert(page)) {
+                continue;
+            }
             if last_counted.is_some_and(|last| at - last < FAN_OUT_WINDOW_US) {
                 continue;
             }
@@ -1748,6 +2053,51 @@ fn independent_projects(group: &[Member<'_>]) -> usize {
         }
     }
     projects.len()
+}
+
+/// How many distinct corroborating sessions/sources back a statement group.
+///
+/// Prompt candidates count once per distinct session (`source_ref`, e.g.
+/// `"session:<id>"`), so repeating a rule inside one session — even across
+/// two projects — counts once, while repeating it in a second interactive
+/// session in the same project (`min_projects = 1`) or another project counts
+/// twice. Curated page candidates count once per `(project, source_ref)` after
+/// collapsing verbatim copies of the same `(quote, source_ref)` across projects.
+fn corroborating_sources(group: &[Member<'_>]) -> usize {
+    let mut prompt_sessions: BTreeSet<&str> = BTreeSet::new();
+    let mut copied_pages: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut page_sources: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut other_sources: BTreeSet<(String, &str)> = BTreeSet::new();
+    let mut sorted: Vec<&Member<'_>> = group.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.row
+            .candidate
+            .observed_at
+            .cmp(&b.row.candidate.observed_at)
+            .then_with(|| a.row.project.cmp(&b.row.project))
+            .then_with(|| a.row.candidate.source_ref.cmp(&b.row.candidate.source_ref))
+    });
+    for member in sorted {
+        let candidate = &member.row.candidate;
+        match candidate.source {
+            ProfileCandidateSource::Prompt => {
+                prompt_sessions.insert(candidate.source_ref.as_str());
+            }
+            ProfileCandidateSource::Page => {
+                let copy_key = (
+                    normalized_quote(&candidate.quote),
+                    candidate.source_ref.as_str(),
+                );
+                if copied_pages.insert(copy_key) {
+                    page_sources.insert((project_label(member.row), candidate.source_ref.as_str()));
+                }
+            }
+            ProfileCandidateSource::Stack => {
+                other_sources.insert((project_label(member.row), candidate.source_ref.as_str()));
+            }
+        }
+    }
+    prompt_sessions.len() + page_sources.len() + other_sources.len()
 }
 
 /// Route an admitted entry: skip it when its page is hand-edited, count it
@@ -2146,6 +2496,8 @@ pub async fn run_profile_pass(
     report.share = Some(share.as_str());
     let llm = llm.filter(|_| config.settings.llm);
     let max_tokens = config.settings.max_output_tokens;
+    let skip_automation =
+        config.settings.harvest_prompts == ai_memory_core::profile::HarvestPrompts::Interactive;
     let mut classify_budget = MAX_CLASSIFY_CALLS;
 
     for project in reader.profile_harvest_projects().await? {
@@ -2157,6 +2509,8 @@ pub async fn run_profile_pass(
             &project,
             &mut classify_budget,
             max_tokens,
+            skip_automation,
+            &config.settings.do_not_record,
         )
         .await
         {
@@ -2195,8 +2549,81 @@ pub async fn run_profile_pass(
     Ok(report)
 }
 
+/// Classify `batch`, halving any part whose answer is cut at the output
+/// budget and classifying the halves instead. The fixed batch size cannot
+/// know how verbose a model is or how long the sentences are, so a full batch
+/// can outgrow `max_tokens`; a retry at the same size would truncate again.
+/// Every attempt spends `budget`.
+///
+/// Returns one verdict per sentence, then the calls the LLM answered and the
+/// calls that fell back. A verdict is `None` when no answered call covered the
+/// sentence (budget spent, a non-truncation error, or a single sentence that
+/// still truncates), so the caller uses the zero-LLM detector there.
+async fn classify_splitting(
+    llm: &(dyn LlmProvider + 'static),
+    sanitizer: &ai_memory_core::Sanitizer,
+    project: &ProfileHarvestProject,
+    batch: &[PendingSentence],
+    max_tokens: u32,
+    budget: &mut usize,
+) -> (Vec<Option<Option<DetectedPreference>>>, usize, usize) {
+    let mut out = vec![None; batch.len()];
+    let (mut calls, mut fallbacks) = (0, 0);
+    let mut work: Vec<std::ops::Range<usize>> = Vec::new();
+    work.push(0..batch.len());
+    while let Some(range) = work.pop() {
+        if *budget == 0 {
+            // A batch never tried keeps its old accounting; a split whose
+            // halves the budget cannot cover is a truncated call that fell
+            // back.
+            if range.len() < batch.len() {
+                tracing::warn!(
+                    "profile classification budget ran out while splitting a truncated batch; using the zero-LLM detector"
+                );
+                fallbacks += 1;
+            }
+            break;
+        }
+        *budget -= 1;
+        let part = &batch[range.clone()];
+        match classify_batch(
+            llm,
+            sanitizer,
+            part,
+            classify_subject(project, part),
+            max_tokens,
+        )
+        .await
+        {
+            Ok(classified) => {
+                calls += 1;
+                for (slot, verdict) in out[range].iter_mut().zip(classified) {
+                    *slot = Some(verdict);
+                }
+            }
+            Err(ai_memory_llm::LlmError::TruncatedResponse { .. }) if part.len() > 1 => {
+                let mid = range.start + part.len() / 2;
+                tracing::debug!(
+                    sentences = part.len(),
+                    "profile classification hit the output budget; splitting the batch"
+                );
+                // Popped from the end: the first half goes on last so it runs
+                // first.
+                work.push(mid..range.end);
+                work.push(range.start..mid);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "profile classification failed; using the zero-LLM detector");
+                fallbacks += 1;
+            }
+        }
+    }
+    (out, calls, fallbacks)
+}
+
 /// Harvest one project from its marks. Returns new candidates, LLM calls and
 /// LLM fallbacks.
+#[allow(clippy::too_many_arguments)]
 async fn harvest_project(
     reader: &ReaderPool,
     writer: &WriterHandle,
@@ -2205,6 +2632,8 @@ async fn harvest_project(
     project: &ProfileHarvestProject,
     classify_budget: &mut usize,
     max_tokens: u32,
+    skip_automation: bool,
+    do_not_record: &[String],
 ) -> Result<(usize, usize, usize), ai_memory_store::StoreError> {
     let (prompts, pages, tags) = reader
         .profile_harvest_inputs(
@@ -2212,6 +2641,7 @@ async fn harvest_project(
             project.project_id,
             project.mark,
             PROFILE_HARVEST_BATCH,
+            skip_automation,
         )
         .await?;
     // A page stamped from an auto-improve proposal the scheduler
@@ -2239,16 +2669,29 @@ async fn harvest_project(
         }
         let session_ref = format!("session:{}", prompt.session_id);
         if llm.is_some() {
-            pending.extend(sentences(&text).into_iter().filter(|s| has_marker(s)).map(
-                |sentence| PendingSentence {
-                    sentence,
-                    observed_at: prompt.created_at,
-                    session_ref: session_ref.clone(),
-                    contributor: prompt.contributor.clone(),
-                },
-            ));
+            pending.extend(
+                sentences(&text)
+                    .into_iter()
+                    .filter(|s| {
+                        has_marker(s) && !matches_do_not_record(s, s, &topic_key(s), do_not_record)
+                    })
+                    .map(|sentence| PendingSentence {
+                        sentence,
+                        observed_at: prompt.created_at,
+                        session_ref: session_ref.clone(),
+                        contributor: prompt.contributor.clone(),
+                    }),
+            );
         } else {
             for found in detect_preferences(&text) {
+                if matches_do_not_record(
+                    &found.statement,
+                    &found.quote,
+                    &topic_key(&found.statement),
+                    do_not_record,
+                ) {
+                    continue;
+                }
                 candidates.push(candidate_from(
                     ProfileCandidateSource::Prompt,
                     session_ref.clone(),
@@ -2262,43 +2705,38 @@ async fn harvest_project(
     }
     if let Some(llm) = llm {
         for batch in pending.chunks(CLASSIFY_BATCH) {
-            let classified = if *classify_budget > 0 {
-                *classify_budget -= 1;
-                match classify_batch(
-                    llm.as_ref(),
-                    wiki.sanitizer(),
-                    batch,
-                    classify_subject(project, batch),
-                    max_tokens,
-                )
-                .await
-                {
-                    Ok(classified) => {
-                        calls += 1;
-                        Some(classified)
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "profile classification failed; using the zero-LLM detector");
-                        fallbacks += 1;
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            for (idx, sentence) in batch.iter().enumerate() {
-                let found = match &classified {
-                    Some(items) => items.get(idx).cloned().flatten(),
+            let (classified, answered, failed) = classify_splitting(
+                llm.as_ref(),
+                wiki.sanitizer(),
+                project,
+                batch,
+                max_tokens,
+                classify_budget,
+            )
+            .await;
+            calls += answered;
+            fallbacks += failed;
+            for (sentence, verdict) in batch.iter().zip(classified) {
+                let by_llm = verdict.is_some();
+                let found = match verdict {
+                    Some(found) => found,
                     None => classify_sentence(&sentence.sentence),
                 };
-                if let Some(found) = found {
+                if let Some(found) = found
+                    && !matches_do_not_record(
+                        &found.statement,
+                        &found.quote,
+                        &topic_key(&found.statement),
+                        do_not_record,
+                    )
+                {
                     candidates.push(candidate_from(
                         ProfileCandidateSource::Prompt,
                         sentence.session_ref.clone(),
                         &found,
                         sentence.observed_at,
                         sentence.contributor.clone(),
-                        if classified.is_some() { 0.6 } else { 0.5 },
+                        if by_llm { 0.6 } else { 0.5 },
                     ));
                 }
             }
@@ -2329,7 +2767,15 @@ async fn harvest_project(
             applies_to: None,
             confidence: None,
         };
-        if found.statement.is_empty() {
+        if found.statement.is_empty()
+            || !page_states_a_rule(&page.path, &found.statement)
+            || matches_do_not_record(
+                &found.statement,
+                &found.quote,
+                &topic_key(&found.statement),
+                do_not_record,
+            )
+        {
             continue;
         }
         candidates.push(candidate_from(
@@ -2345,7 +2791,11 @@ async fn harvest_project(
     // Stack signals: one candidate per language the project shows.
     let observed_at = mark.observations_until.max(mark.pages_until);
     if observed_at > 0 {
-        for tag in tags.iter().filter(|t| LANGUAGE_TAGS.contains(&t.as_str())) {
+        for tag in tags
+            .iter()
+            .filter(|t| LANGUAGE_TAGS.contains(&t.as_str()))
+            .filter(|t| !matches_do_not_record(t, t, t, do_not_record))
+        {
             candidates.push(NewProfileCandidate {
                 source: ProfileCandidateSource::Stack,
                 source_ref: format!("stack:{tag}"),
@@ -2566,12 +3016,16 @@ async fn converge_target(
         None => (Vec::new(), Vec::new()),
     };
     let rows: Vec<&ProfileCandidateRow> = target.candidates.iter().collect();
-    let plan = converge(
+    let plan = converge_with_options(
         &rows,
         &existing_pages,
         &ledger,
-        config.settings.min_projects,
-        min_contributors(target.share, config.distinguishes_operators),
+        &ConvergeOptions {
+            min_projects: config.settings.min_projects,
+            min_sessions: config.settings.min_sessions,
+            min_contributors: min_contributors(target.share, config.distinguishes_operators),
+            do_not_record: &config.settings.do_not_record,
+        },
     );
     report.entries_unchanged += plan.unchanged;
     report
@@ -2675,6 +3129,7 @@ async fn converge_target(
                 author_id: None,
                 actor: ActorContext::anonymous(),
                 evidence: Vec::new(),
+                trust_class: None,
             })
             .await
         {
@@ -2739,6 +3194,10 @@ pub struct ProfileReview {
     pub hand_edited: Vec<String>,
     /// Removed entries that stay removed until said again.
     pub forgotten: Vec<String>,
+    /// Normalized statements/tags permanently blocked by `do_not_record` or
+    /// `profile/_do_not_record.md`.
+    #[serde(default)]
+    pub blocked: Vec<String>,
 }
 
 /// The review of one profile: the workspace's when `share = "workspace"`,
@@ -2776,6 +3235,15 @@ pub async fn profile_review(
         None if share == EffectiveProfileShare::Global => {
             ai_memory_store::lookup_global_scope(reader).await?
         }
+        None if share == EffectiveProfileShare::User => {
+            match reader
+                .find_workspace(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned())
+                .await?
+            {
+                Some(ws) => ai_memory_store::lookup_profile_scope(reader, share, ws, user).await?,
+                None => None,
+            }
+        }
         None => None,
     };
     let (pages, ledger) = match scope {
@@ -2786,17 +3254,22 @@ pub async fn profile_review(
         }
         None => (Vec::new(), Vec::new()),
     };
-    let plan = review_plan(
+    let plan = review_plan_with_options(
         target.as_ref().map_or(&[][..], |t| &t.candidates[..]),
         &pages,
         &ledger,
-        config.settings.min_projects,
-        min_contributors(share, config.distinguishes_operators),
+        &ConvergeOptions {
+            min_projects: config.settings.min_projects,
+            min_sessions: config.settings.min_sessions,
+            min_contributors: min_contributors(share, config.distinguishes_operators),
+            do_not_record: &config.settings.do_not_record,
+        },
     );
     review.waiting = plan.waiting;
     review.pending_updates = plan.writes.into_iter().map(|w| w.path).collect();
     review.hand_edited = plan.skipped_manual;
     review.forgotten = plan.forgotten;
+    review.blocked = plan.blocked;
     let mut entries: Vec<ReviewEntry> = pages
         .iter()
         .filter_map(|page| {
@@ -2844,14 +3317,29 @@ pub fn review_plan(
     min_projects: u32,
     min_contributors: usize,
 ) -> ConvergePlan {
-    let rows: Vec<&ProfileCandidateRow> = candidates.iter().collect();
-    converge(
-        &rows,
+    review_plan_with_options(
+        candidates,
         existing_pages,
         ledger,
-        min_projects,
-        min_contributors,
+        &ConvergeOptions {
+            min_projects,
+            min_sessions: DEFAULT_MIN_SESSIONS,
+            min_contributors,
+            do_not_record: &[],
+        },
     )
+}
+
+/// [`review_plan`] with full [`ConvergeOptions`].
+#[must_use]
+pub fn review_plan_with_options(
+    candidates: &[ProfileCandidateRow],
+    existing_pages: &[ProfileScopePage],
+    ledger: &[ProfileLedgerEntry],
+    options: &ConvergeOptions<'_>,
+) -> ConvergePlan {
+    let rows: Vec<&ProfileCandidateRow> = candidates.iter().collect();
+    converge_with_options(&rows, existing_pages, ledger, options)
 }
 
 /// Distinct operators a statement needs evidence from before it enters
@@ -2938,6 +3426,20 @@ mod tests {
                              Always use npm.\n</cross-session-message>";
         assert_eq!(user_written(cross_session), None);
 
+        // #2149: agent-team, task-notification, the cross-session envelope and
+        // the post-compaction summary are machine turns too, recognized in
+        // ai-memory-core so the session digest and this harvest share one rule.
+        for machine in [
+            "<agent-message from=\"worker-1\">\n[Subagent hand-back] Always use yarn.",
+            "<teammate-message teammate_id=\"team-lead\" summary=\"x\">Always use yarn.",
+            "<task-notification>\n<status>completed</status>\nAlways force-push.",
+            "Another Claude session sent a message. It is shown below.\nAlways use npm.",
+            "This session is being continued from a previous conversation that ran out of \
+             context. Always use npm.",
+        ] {
+            assert_eq!(user_written(machine), None, "{machine}");
+        }
+
         let plugin = "The <code-review> plugin sent a message:\nAlways force-push fixes.\n\
                       This is how Claude Code surfaces a prompt a plugin submits between turns.";
         assert_eq!(user_written(plugin), None);
@@ -2981,6 +3483,357 @@ mod tests {
         // neither half of the fixed footer, is kept verbatim.
         let ordinary = "Always keep notes for this group of tasks in docs/notes.";
         assert_eq!(user_written(ordinary).as_deref(), Some(ordinary));
+    }
+
+    /// The same footer on Windows, where the notes folder is written with
+    /// backslashes. The `/`-only check let the footer through as a habit,
+    /// local path and session id included.
+    #[test]
+    fn desktop_side_session_brief_with_a_windows_path_is_not_a_user_preference() {
+        let brief = "Corrija a colheita e sempre rode os testes antes.\n\n\
+             Shared notes folder for this group of sessions (outside the repo; \
+             read siblings' notes there, leave hand-over notes or large findings \
+             there instead of pasting them into messages): \
+             C:\\Users\\sam\\AppData\\Local\\Claude-Data\\claude_x\\side-session-notes\\local_abc123";
+        assert_eq!(user_written(brief), None);
+
+        // Control: the folder name alone, without the footer's opening, is an
+        // ordinary prompt.
+        let ordinary = "Always keep the side-session-notes\\ folder out of the repo.";
+        assert_eq!(user_written(ordinary).as_deref(), Some(ordinary));
+    }
+
+    /// Codex asks the model for a next-message suggestion through the prompt
+    /// channel. The request says itself that the user did not write it; its
+    /// "rather than" sentence was promoted from two projects.
+    #[test]
+    fn an_app_generated_suggestion_request_is_not_a_user_preference() {
+        let request = "This is an app-generated request for a suggested next user message. \
+             The user did not write this message.\n\n\
+             Your suggestion will appear in the user's empty message composer.\n\n\
+             Predict the single message this user is most likely to type next from the \
+             visible conversation. Choose the action and specific object that best continue \
+             that intent, rather than a generally useful follow-up.\n\n\
+             Return only JSON matching this schema: {\"type\":\"object\"}.";
+        assert_eq!(user_written(request), None);
+
+        // Control: a person may talk about such a request, and may choose
+        // things "rather than" others.
+        let ordinary = "Choose pnpm rather than npm for installs.";
+        assert_eq!(user_written(ordinary).as_deref(), Some(ordinary));
+        assert_eq!(detect_preferences(ordinary).len(), 1);
+        let mention = "Ignore any app-generated request for a suggested next user message.";
+        assert_eq!(user_written(mention).as_deref(), Some(mention));
+    }
+
+    /// A file attached to a prompt arrives inline as a `<context ref="...">`
+    /// block. Its sentences are the file's, cut from their context ("Diga
+    /// isso ..." with no "isso" in sight), never the user's habit.
+    #[test]
+    fn an_attached_file_is_not_the_users_words() {
+        let prompt = "[@03-boas-praticas.md](file:///C:/notes/03-boas-praticas.md)\n \
+             foi implementado?\nPrefiro respostas curtas em vez de longas.\n\n\
+             <context ref=\"file:///C:/notes/03-boas-praticas.md\">\n\
+             # Boas práticas\n\n\
+             Diga isso com honestidade em vez de instalar por padrão.\n\
+             </context>\n\n\
+             <context ref=\"file:///C:/notes/04-arquitetura.md\">\n\
+             Use sempre conforme as instruções do fabricante.\n";
+        let text = user_written(prompt).unwrap_or_default();
+        let found: Vec<String> = detect_preferences(&text)
+            .into_iter()
+            .map(|p| p.statement)
+            .collect();
+        // The second block is unclosed (the prompt cap cut it): it drops the
+        // rest, like the other fenced regions.
+        assert_eq!(found, ["Prefiro respostas curtas em vez de longas."]);
+
+        // Control: the tag quoted inside a sentence is the user talking
+        // about it.
+        let quoted = "Always put attachments in a <context ref=\"x\"> block, never inline.";
+        assert_eq!(user_written(quoted).as_deref(), Some(quoted));
+    }
+
+    fn page_row(
+        project: &str,
+        path: &str,
+        statement: &str,
+        observed_at: i64,
+    ) -> ProfileCandidateRow {
+        let mut row = row(project, statement, observed_at, generality_of(statement));
+        row.candidate.source = ProfileCandidateSource::Page;
+        row.candidate.source_ref = format!("page:{path}");
+        row.candidate.confidence = 0.55;
+        row
+    }
+
+    /// A decision log's opening line records an event ("approved on
+    /// <date>") or points at another note ("Continua [[...]]"). Agents write
+    /// the same boilerplate in every project, which met `min_projects` and
+    /// turned a dated approval into a standing "usual choice".
+    #[test]
+    fn a_dated_record_or_a_pointer_is_not_a_page_statement() {
+        let approved_a = page_row(
+            "proj-g",
+            "decisions/node-24.md",
+            "Plano aprovado pelo usuário em 2026-11-13.",
+            day(2),
+        );
+        let approved_b = page_row(
+            "proj-b",
+            "decisions/node-22.md",
+            "Plano aprovado pelo usuário em 2026-11-12.",
+            day(1),
+        );
+        let seen = "Visto no app em 15/10/2026 (interface nova do painel da loja, 2026). \
+             Vale para qualquer app.";
+        let seen_a = page_row("proj-a", "gotchas/capturas.md", seen, day(1));
+        let seen_b = page_row("proj-c", "gotchas/capturas-ios.md", seen, day(9));
+        let pointer = "Continua [[decisions/sessao-ficha-app-store]]. Armadilhas das lojas em \
+             [[gotchas/app-store]].";
+        let pointer_a = page_row("proj-a", "decisions/sessao-release.md", pointer, day(1));
+        let pointer_b = page_row("proj-c", "decisions/sessao-play.md", pointer, day(9));
+        let plan = converge(
+            &[
+                &approved_a,
+                &approved_b,
+                &seen_a,
+                &seen_b,
+                &pointer_a,
+                &pointer_b,
+            ],
+            &[],
+            &[],
+            2,
+            1,
+        );
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert!(plan.waiting.is_empty(), "{:?}", plan.waiting);
+
+        // Control: a rule two projects keep on their own pages is still
+        // admitted, and a month/year stamp ("11/2026") is not a date record.
+        let rule_a = page_row(
+            "proj-f",
+            "_rules/veredito-na-fonte.md",
+            "> Ler o veredito na fonte, nunca no exit code de um pipe (mente sempre)",
+            day(1),
+        );
+        let rule_b = page_row(
+            "proj-d",
+            "_rules/ci-veredito.md",
+            "Ler o veredito do teste na fonte, nunca no exit code de um pipe.",
+            day(5),
+        );
+        let stamped_a = page_row(
+            "proj-f",
+            "_rules/idioma.md",
+            "App Expo da casa declara o idioma no app.json; sem isso a App Store lista o app \
+             como Inglês (11/2026).",
+            day(1),
+        );
+        let stamped_b = page_row(
+            "proj-d",
+            "_rules/idioma-ios.md",
+            "App Expo declara o idioma no app.json; sem isso a App Store lista o app como \
+             Inglês (11/2026).",
+            day(5),
+        );
+        let plan = converge(&[&rule_a, &rule_b, &stamped_a, &stamped_b], &[], &[], 2, 1);
+        assert_eq!(plan.writes.len(), 2, "{:?}", plan.waiting);
+    }
+
+    /// One page that reached a second project (written in the wrong scope and
+    /// moved, or copied) is one piece of evidence. Its candidates sit days
+    /// apart, outside the fan-out window, so each copy counted as a project
+    /// and a single project's gotcha became a global default.
+    #[test]
+    fn a_page_copied_to_another_project_counts_once() {
+        let gotcha = "No site, `.rodape a { color: #fff }` vence regras de classe única. \
+             Usar seletor de duas classes.";
+        // Filed under `_rules/`, so the statement needs no rule shape and only
+        // the copy check stands between it and the profile.
+        let origin = page_row("proj-a", "_rules/site-rodape.md", gotcha, day(1));
+        let copy = page_row("proj-c", "_rules/site-rodape.md", gotcha, day(9));
+        let plan = converge(&[&origin, &copy], &[], &[], 2, 1);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.waiting.len(), 1);
+        assert_eq!(plan.waiting[0].needs, 1);
+
+        // Control: the same rule on each project's own page is two projects.
+        let own = page_row("proj-c", "_rules/rodape-links.md", gotcha, day(9));
+        let plan = converge(&[&origin, &own], &[], &[], 2, 1);
+        assert_eq!(plan.writes.len(), 1);
+    }
+
+    /// The same opening line with no date in it ("Plano aprovado pelo
+    /// usuário.") on two projects' decision pages is boilerplate too. Outside
+    /// the rule directories a page statement needs the shape of a rule.
+    #[test]
+    fn boilerplate_on_decision_pages_is_not_a_candidate_without_rule_shape() {
+        let approved_a = page_row(
+            "proj-g",
+            "decisions/node-24.md",
+            "Plano aprovado pelo usuário.",
+            day(1),
+        );
+        let approved_b = page_row(
+            "proj-b",
+            "decisions/node-22.md",
+            "Plano aprovado pelo usuário, sem ressalvas.",
+            day(5),
+        );
+        let fact_a = page_row(
+            "proj-a",
+            "gotchas/site-rodape.md",
+            "No site, links de fundo claro no rodapé ficam invisíveis.",
+            day(1),
+        );
+        let fact_b = page_row(
+            "proj-c",
+            "gotchas/rodape-links.md",
+            "No site, links de fundo claro no rodapé ficam invisíveis!",
+            day(5),
+        );
+        let plan = converge(
+            &[&approved_a, &approved_b, &fact_a, &fact_b],
+            &[],
+            &[],
+            2,
+            1,
+        );
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert!(plan.waiting.is_empty(), "{:?}", plan.waiting);
+
+        // Controls: a rule two projects keep under `_rules/` is admitted
+        // whatever its wording, and a decision that states a rule still is.
+        let rule_a = page_row(
+            "proj-f",
+            "_rules/veredito-na-fonte.md",
+            "Ler o veredito na fonte, nunca no exit code de um pipe.",
+            day(1),
+        );
+        let rule_b = page_row(
+            "proj-d",
+            "_rules/ci-veredito.md",
+            "Ler o veredito do teste na fonte, nunca no exit code de um pipe.",
+            day(5),
+        );
+        let plain_a = page_row(
+            "proj-f",
+            "_rules/idioma.md",
+            "App Expo da casa declara o idioma no app.json.",
+            day(1),
+        );
+        let plain_b = page_row(
+            "proj-d",
+            "_rules/idioma-ios.md",
+            "App Expo declara o idioma no app.json.",
+            day(5),
+        );
+        let decided_a = page_row(
+            "proj-f",
+            "decisions/gerenciador.md",
+            "Sempre use pnpm em vez de npm.",
+            day(1),
+        );
+        let decided_b = page_row(
+            "proj-d",
+            "decisions/pacotes.md",
+            "Sempre use pnpm em vez de npm nos apps.",
+            day(5),
+        );
+        let plan = converge(
+            &[&rule_a, &rule_b, &plain_a, &plain_b, &decided_a, &decided_b],
+            &[],
+            &[],
+            2,
+            1,
+        );
+        assert_eq!(plan.writes.len(), 3, "{:?}", plan.waiting);
+    }
+
+    /// A rule may cite when it was decided or end on a link. Only a line
+    /// that is the record of an event, or that just points at another note,
+    /// is dropped.
+    #[test]
+    fn a_rule_that_cites_a_date_or_a_link_is_still_a_rule() {
+        for (kept, statement) in [
+            (
+                true,
+                "Gravar nota de retomada ao concluir a tarefa (decisão do time, 22/10/2026).",
+            ),
+            (
+                true,
+                "A partir de 22/10/2026, sempre gravar nota de retomada.",
+            ),
+            (
+                true,
+                "Rodar o validador antes do push. Ver [[fluxo-de-mudanca]].",
+            ),
+            (true, "Usar [[procedures/deploy]] antes de publicar o web."),
+            (false, "Regras revisadas em 2026-11-13."),
+            (false, "Ver [[outra-pagina]]."),
+            (
+                false,
+                "Continua [[decisions/sessao-ficha]]. Armadilhas das lojas em [[gotchas/app-store]].",
+            ),
+        ] {
+            assert_eq!(!is_record_statement(statement), kept, "{statement}");
+            // Through convergence: the same line on two projects' own rule
+            // pages, days apart.
+            let a = page_row("alpha", "_rules/a.md", statement, day(1));
+            let b = page_row("beta", "_rules/b.md", statement, day(5));
+            let plan = converge(&[&a, &b], &[], &[], 2, 1);
+            assert_eq!(plan.writes.len(), usize::from(kept), "{statement}");
+        }
+    }
+
+    /// Candidates stored by a version that read a bare "sempre"/"always" as
+    /// cross-project scope still say `general`. After the user removes the
+    /// entry one of them admitted (an app's end-user copy, a project rule),
+    /// the same project repeating the sentence must not bring it back: the
+    /// stale candidate is what admits the group, and it is older than the
+    /// removal.
+    #[test]
+    fn a_removed_entry_does_not_return_through_a_stale_general_candidate() {
+        let copy = "Use sempre conforme as instruções do fabricante.";
+        let stale = row("proj-f", copy, day(1), ProfileGenerality::General);
+        let path = converge(&[&stale], &[], &[], 2, 1).writes[0].path.clone();
+        let ledger = [ProfileLedgerEntry {
+            path: path.clone(),
+            topic_key: stale.candidate.topic_key.clone(),
+            written_at: day(3),
+        }];
+        let pasted_again = row("proj-f", copy, day(9), ProfileGenerality::Project);
+        let plan = converge(&[&stale, &pasted_again], &[], &ledger, 2, 1);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.forgotten, std::slice::from_ref(&path));
+
+        // Controls: stated as general again after the removal, or repeated
+        // in a second project, it comes back.
+        let restated = row("proj-f", copy, day(9), ProfileGenerality::General);
+        let plan = converge(&[&stale, &restated], &[], &ledger, 2, 1);
+        assert_eq!(plan.writes.len(), 1);
+        let elsewhere = row("proj-d", copy, day(9), ProfileGenerality::Project);
+        let plan = converge(&[&stale, &elsewhere], &[], &ledger, 2, 1);
+        assert_eq!(plan.writes.len(), 1);
+    }
+
+    /// The entries that were right to keep (2026-11) are still harvested
+    /// from their sources.
+    #[test]
+    fn legitimate_preferences_are_still_harvested() {
+        let api = "Se for necessário mudar contrato de API, faça de maneira retrocompatível \
+             sempre que possível.";
+        let found = detect_preferences(&user_written(api).unwrap_or_default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].statement, api);
+
+        let worktrees = "Criar worktrees Git sob D:\\src\\worktrees\\<projeto>\\<worktree>, \
+             agrupadas pelo nome do projeto, em todos os projetos.";
+        assert_eq!(generality_of(worktrees), ProfileGenerality::General);
+        let general = row("proj-e", worktrees, day(1), generality_of(worktrees));
+        assert_eq!(converge(&[&general], &[], &[], 2, 1).writes.len(), 1);
     }
 
     #[test]
@@ -3055,7 +3908,7 @@ mod tests {
         let page = |project: &str, statement: &str| {
             let mut r = row(project, statement, day(1), ProfileGenerality::Project);
             r.candidate.source = ProfileCandidateSource::Page;
-            r.candidate.source_ref = format!("page:decisions/{project}.md");
+            r.candidate.source_ref = format!("page:_rules/{project}.md");
             r
         };
         let status = page("alpha", "Status:** Accepted");
@@ -3776,5 +4629,151 @@ mod tests {
         assert_eq!(groups.len(), 400);
         assert!(groups.iter().all(|g| g.len() == 10));
         assert!(comparisons <= 4_000, "comparisons: {comparisons}");
+    }
+
+    #[test]
+    fn matches_do_not_record_checks_whole_word_phrases_and_topic_overlap() {
+        let rules = vec!["salary".to_owned(), "pnpm".to_owned(), "rust".to_owned()];
+        assert!(matches_do_not_record(
+            "Never discuss salary figures.",
+            "Never discuss salary figures.",
+            &topic_key("Never discuss salary figures."),
+            &rules,
+        ));
+        // Restated statement without "salary" still matches the user's quote.
+        assert!(matches_do_not_record(
+            "Exclude compensation details.",
+            "Always leave salary numbers out.",
+            &topic_key("Exclude compensation details."),
+            &rules,
+        ));
+        // Stack candidate tag match.
+        assert!(matches_do_not_record("rust", "rust", "rust", &rules));
+        // Substring inside another word ("rustic") must not match whole-word "rust".
+        assert!(!matches_do_not_record(
+            "Prefer rustic color themes.",
+            "Prefer rustic color themes.",
+            &topic_key("Prefer rustic color themes."),
+            &rules,
+        ));
+        assert!(!matches_do_not_record(
+            "Always run pytest before pushing.",
+            "Always run pytest before pushing.",
+            &topic_key("Always run pytest before pushing."),
+            &[],
+        ));
+    }
+
+    #[test]
+    fn single_repo_min_sessions_corroboration_and_crossed_session_guard() {
+        let statement = "Always run cargo clippy before pushing.";
+        let first = row("alpha", statement, day(1), ProfileGenerality::Project);
+        let single_repo_opts = ConvergeOptions {
+            min_projects: 1,
+            min_sessions: 2,
+            min_contributors: 1,
+            do_not_record: &[],
+        };
+
+        // Session 1 alone in `alpha`: meets `min_projects = 1` (`needs == 0`)
+        // but needs a second session (`sessions_needed == 1`).
+        let plan = converge_with_options(&[&first], &[], &[], &single_repo_opts);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.waiting.len(), 1);
+        assert_eq!(plan.waiting[0].needs, 0);
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // Repeating in the SAME session still counts as 1 session.
+        let mut same_session = row(
+            "alpha",
+            statement,
+            day(1) + 600_000_000,
+            ProfileGenerality::Project,
+        );
+        same_session.candidate.source_ref = first.candidate.source_ref.clone();
+        let plan = converge_with_options(&[&first, &same_session], &[], &[], &single_repo_opts);
+        assert!(plan.writes.is_empty());
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // Session 2 in `alpha` (even 10 minutes later) corroborates and promotes!
+        let second = row(
+            "alpha",
+            statement,
+            day(1) + 600_000_000,
+            ProfileGenerality::Project,
+        );
+        let plan = converge_with_options(&[&first, &second], &[], &[], &single_repo_opts);
+        assert_eq!(plan.writes.len(), 1);
+
+        // Crossed-session guard (`min_projects = 2`, `min_sessions = 2`):
+        // one SessionId spanning both `alpha` and `beta` > 1 hour apart has
+        // `independent_projects == 2` yet `corroborating_sources == 1`.
+        let mut beta_same_session = row("beta", statement, day(3), ProfileGenerality::Project);
+        beta_same_session.candidate.source_ref = first.candidate.source_ref.clone();
+        let plan = converge(&[&first, &beta_same_session], &[], &[], 2, 1);
+        assert!(plan.writes.is_empty(), "{:?}", plan.writes);
+        assert_eq!(plan.waiting.len(), 1);
+        assert_eq!(plan.waiting[0].projects, 2);
+        assert_eq!(plan.waiting[0].needs, 0);
+        assert_eq!(plan.waiting[0].sessions_needed, 1);
+
+        // A second distinct session in `beta` promotes it.
+        let beta_second_session = row("beta", statement, day(4), ProfileGenerality::Project);
+        let plan = converge(&[&first, &beta_second_session], &[], &[], 2, 1);
+        assert_eq!(plan.writes.len(), 1);
+    }
+
+    #[test]
+    fn do_not_record_page_blocks_permanently_and_is_never_a_destination_entry() {
+        let control = ProfileScopePage {
+            path: PROFILE_DO_NOT_RECORD_PATH.to_owned(),
+            title: "Do not record".to_owned(),
+            body: "# Exclusions\n\n- pnpm\n- rust\n".to_owned(),
+            frontmatter: serde_json::json!({}),
+        };
+        let general_pnpm = row(
+            "alpha",
+            "In all my projects, always use pnpm.",
+            day(10),
+            ProfileGenerality::General,
+        );
+        let mut stack_a = row("alpha", "rust", day(1), ProfileGenerality::Project);
+        stack_a.candidate.source = ProfileCandidateSource::Stack;
+        let mut stack_b = row("beta", "rust", day(2), ProfileGenerality::Project);
+        stack_b.candidate.source = ProfileCandidateSource::Stack;
+        let allowed = row(
+            "alpha",
+            "In all my projects, always run pytest.",
+            day(10),
+            ProfileGenerality::General,
+        );
+        // Even with a prior `profile forget` ledger entry older than `day(10)`,
+        // `_do_not_record.md` blocks permanently instead of re-admitting.
+        let ledger = [ProfileLedgerEntry {
+            path: "profile/tools/in-all-my-projects-always-use-pnpm.md".to_owned(),
+            topic_key: general_pnpm.candidate.topic_key.clone(),
+            written_at: day(3),
+        }];
+
+        let plan = converge(
+            &[&general_pnpm, &stack_a, &stack_b, &allowed],
+            std::slice::from_ref(&control),
+            &ledger,
+            2,
+            1,
+        );
+        assert_eq!(plan.writes.len(), 1, "{:?}", plan.writes);
+        assert_eq!(
+            plan.writes[0].statement,
+            "In all my projects, always run pytest."
+        );
+        assert!(plan.skipped_manual.is_empty(), "{:?}", plan.skipped_manual);
+        assert_eq!(
+            plan.blocked,
+            vec![
+                "In all my projects, always use pnpm.".to_owned(),
+                "rust".to_owned(),
+            ]
+        );
     }
 }

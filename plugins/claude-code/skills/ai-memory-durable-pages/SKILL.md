@@ -57,9 +57,13 @@ required `page_id` as `expected_page_id`, and submit one bounded batch.
 response, and with `target: "end_of_page"` takes none; `add_section` takes a
 new level 2-6 heading such as `## Decisions`; `replace_section` takes an
 `anchor` and must also carry that section's returned `sha256` as
-`section_sha256`.
+`section_sha256`. Its `content` is the section body without the heading line.
+It refuses the `#` title, whose section is the whole page; use
+`memory_write_page` to change text under the title.
 All edits resolve against the same captured body and either commit together or
 write nothing. Missing, duplicate, stale, or conflicting anchors fail closed.
+A page read with `scope: "global"` is patched with `scope: "global"` too,
+without `workspace` or `project`.
 Use `memory_write_page` when replacing the whole document.
 
 When the user explicitly wants a note to be temporary, pass `expires_at` as an
@@ -121,4 +125,4 @@ Pinned pages are exempt from retention decay and curation, and the auto-improvem
 
 ## Standing user/team preferences go to the cross-project profile
 
-When the fact is a standing preference that should apply to EVERY project — technology choices ("always use pnpm workspaces"), code style ("prefer composition over inheritance"), personal conventions ("never `--force` without asking") — call `memory_write_page` with `scope: "profile"` instead of the current project. The page joins the cross-project profile under `profile/` (pass a path like `tools/pnpm.md`; it is stored as `profile/tools/pnpm.md`), every project's session start lists it as a default, and default memory reads surface it as `global_scope_hits`. Start the body with a `# Title` and one imperative line; pass `applies_to` (e.g. `["rust"]`) to scope it to projects on that stack, and `enforced_by` (e.g. `"pre-push hook"`) when something already enforces it, which keeps it out of the session-start digest; both are accepted only for profile entries, and a rewrite that omits them clears them. Remove one with `memory_delete_page` and `scope: "profile"`. `scope: "global"` still writes the shared `_global` scope directly. Neither scope can be combined with workspace/project arguments. Use it only for genuinely cross-project preferences; project-specific rules stay in the project (or its instruction file, per the section above). A rules file always wins over the profile: the profile is the default for what the repository does not say.
+When the fact is a standing preference that should apply to EVERY project — technology choices ("always use pnpm workspaces"), code style ("prefer composition over inheritance"), personal conventions ("never `--force` without asking") — call `memory_write_page` with `scope: "profile"` instead of the current project. The page joins the cross-project profile under `profile/` (pass a path like `tools/pnpm.md`; it is stored as `profile/tools/pnpm.md`), every project's session start lists it as a default, and default memory reads surface it as `global_scope_hits`. Start the body with a `# Title` and one imperative line; pass `applies_to` (e.g. `["rust"]`) to scope it to projects on that stack, and `enforced_by` (e.g. `"pre-push hook"`) when something already enforces it, which keeps it out of the session-start digest; both are accepted only for profile entries, and a rewrite that omits them clears them. Read one back with `scope: "profile"` (the retrieval skill covers that read), and remove one with `memory_delete_page` and `scope: "profile"`. `scope: "global"` still reads and writes the shared `_global` scope directly. Neither scope can be combined with workspace/project arguments. Use it only for genuinely cross-project preferences; project-specific rules stay in the project (or its instruction file, per the section above). A rules file always wins over the profile: the profile is the default for what the repository does not say.

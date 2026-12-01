@@ -6,8 +6,10 @@
 //! lifecycle-only decision contain changed, so this file keeps the original
 //! code as the oracle: `full_load` below is `synth.rs` and the handoff half of
 //! `router.rs` at the commit before the change, byte for byte except for the
-//! two `pub(super)` that let the tests call it and the imports it needs from
-//! its new home. It exists in test code only.
+//! two `pub(super)` that let the tests call it, the imports it needs from its
+//! new home, and the #2149 machine-turn filter on the prompt tally — a
+//! rendering-rule change that the bounded path and this reference both apply,
+//! so the two still render identically. It exists in test code only.
 //!
 //! Each test seeds sessions into a real store, runs the oracle on the rows
 //! `observations_for_session` returns, runs the production path on the same
@@ -24,8 +26,8 @@ mod full_load {
 
     use ai_memory_core::{
         AgentKind, NewHandoff, NewPage, Observation, ObservationKind, PagePath, ProjectId,
-        SessionId, Tier, WorkspaceId, looks_like_markup_block, looks_like_scaffolding,
-        truncate_for_title,
+        SessionId, Tier, WorkspaceId, looks_like_machine_turn, looks_like_markup_block,
+        looks_like_scaffolding, truncate_for_title,
     };
     use jiff::tz::TimeZone;
 
@@ -88,6 +90,7 @@ pub(super) fn synthesize_session_page(
         expires_at: None,
         entities: Vec::new(),
         evidence: Vec::new(),
+        trust_class: None,
     }
 }
 
@@ -208,9 +211,16 @@ fn tally_session(observations: &[Observation]) -> SessionTally<'_> {
     };
     for obs in observations {
         match obs.kind {
-            ObservationKind::SessionStart => tally.start = Some(obs),
+            ObservationKind::SessionStart => {
+                tally.start.get_or_insert(obs);
+            }
             ObservationKind::SessionEnd => tally.end = Some(obs),
-            ObservationKind::UserPrompt => tally.prompts.push(obs),
+            // #2149: a machine turn Claude Code routes through the prompt
+            // channel is not a user prompt, so it counts in neither the
+            // `## Prompts` list nor its total, matching the bounded read.
+            ObservationKind::UserPrompt if !looks_like_machine_turn(&obs.title) => {
+                tally.prompts.push(obs);
+            }
             // Count only PostToolUse — each tool call produces both a
             // PreToolUse and a PostToolUse observation, so counting both
             // doubles every reported number ("Bash: 4" for two real calls).
@@ -444,7 +454,7 @@ fn abrupt_ending_note(observations: &[Observation]) -> Option<&'static str> {
         } else {
             prompt.body.trim()
         };
-        if text.ends_with('?') || text.ends_with('？') {
+        if text.ends_with('?') || text.ends_with('？') || text.ends_with('؟') {
             return Some(
                 "Session ended without a normal stop; the final prompt was never answered.",
             );
@@ -684,7 +694,7 @@ fn derive_open_questions(
     // Heuristic 1: last prompt is a question → it is the open question.
     if let Some(p) = last_prompt_obs {
         let body = p.body.trim();
-        if body.ends_with('?') || body.ends_with('？') {
+        if body.ends_with('?') || body.ends_with('？') || body.ends_with('؟') {
             return vec![format!("Unresolved question: {}", cap_handoff_text(body))];
         }
     }
@@ -827,6 +837,7 @@ impl Fixture {
                 agent_kind: AgentKind::ClaudeCode,
                 cwd: None,
                 actor_user: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -891,7 +902,10 @@ impl Fixture {
         // session over the cap still compares byte for byte everywhere else.
         let prompt_titles: Vec<String> = rows
             .iter()
-            .filter(|r| r.kind == ObservationKind::UserPrompt)
+            .filter(|r| {
+                r.kind == ObservationKind::UserPrompt
+                    && !ai_memory_core::looks_like_machine_turn(&r.title)
+            })
             .map(|r| r.title.clone())
             .collect();
         assert_eq!(
@@ -1114,7 +1128,7 @@ fn large(n: usize, ending: Ending) -> Vec<Row> {
     let long = "長い題名".repeat(40);
     let mut rows = vec![
         start(0),
-        // A second start: the newest one is the page's `started_at`.
+        // A second start: the earliest one is the page's `started_at`.
         start(1),
         prompt("make the backpressure test deterministic", 2),
     ];
@@ -1325,9 +1339,15 @@ async fn a_large_mixed_session_renders_identically() {
 async fn a_huge_session_reads_a_bounded_number_of_rows() {
     let fx = fixture().await;
     let rows = large(12_000, Ending::Normal);
+    // The `large` fixture scatters `<task-notification>` machine turns among
+    // the prompts; those are dropped from the `## Prompts` count (#2149), so
+    // the expected count is the user-written prompts alone.
     let prompts = rows
         .iter()
-        .filter(|r| r.kind == ObservationKind::UserPrompt)
+        .filter(|r| {
+            r.kind == ObservationKind::UserPrompt
+                && !ai_memory_core::looks_like_machine_turn(&r.title)
+        })
         .count();
     let sid = fx.seed(&rows).await;
     assert!(
@@ -1581,6 +1601,78 @@ async fn the_prompt_list_is_capped_like_the_raw_observations() {
         .await;
 }
 
+/// #2149: Claude Code machine turns reach the prompt channel, but the store's
+/// `prompt_titles` read drops them from the `## Prompts` list and its count,
+/// while the user's prompt and ordinary scaffolding (an IDE block) stay.
+#[tokio::test]
+async fn machine_turns_are_dropped_from_the_prompt_list_and_count() {
+    use crate::synth::{PROMPT_TITLES_HEAD, PROMPT_TITLES_TAIL};
+
+    let fx = fixture().await;
+    let rows = vec![
+        start(0),
+        row(
+            ObservationKind::UserPrompt,
+            "<teammate-message teammate_id=\"lead\" summary=\"x\">rollout",
+            "",
+            1,
+        ),
+        row(ObservationKind::UserPrompt, "fix the auth bug", "", 2),
+        row(
+            ObservationKind::UserPrompt,
+            "Another Claude session sent a message. It is shown below.",
+            "",
+            3,
+        ),
+        row(
+            ObservationKind::UserPrompt,
+            "<task-notification>\ndone",
+            "",
+            4,
+        ),
+        // Ordinary scaffolding is still real session history and stays listed.
+        row(
+            ObservationKind::UserPrompt,
+            "<ide_opened_file>src/main.rs",
+            "",
+            5,
+        ),
+        end(6),
+    ];
+    let sid = fx.seed(&rows).await;
+
+    let titles = fx
+        .store
+        .reader
+        .read_session_observations(fx.ws, fx.proj, sid, |s| {
+            s.prompt_titles(PROMPT_TITLES_HEAD, PROMPT_TITLES_TAIL)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        titles.total, 2,
+        "only the user's prompt and the IDE block remain"
+    );
+    assert_eq!(
+        titles.first,
+        vec![
+            "fix the auth bug".to_string(),
+            "<ide_opened_file>src/main.rs".to_string(),
+        ]
+    );
+    assert!(titles.last.is_empty());
+    for dropped in [
+        "teammate-message",
+        "Another Claude session sent a message",
+        "task-notification",
+    ] {
+        assert!(
+            titles.first.iter().all(|t| !t.contains(dropped)),
+            "machine turn {dropped:?} must not be listed"
+        );
+    }
+}
+
 /// Exactly at the cap the page still lists every prompt; one over it shows
 /// the head and tail slices and the omission line.
 #[tokio::test]
@@ -1694,4 +1786,111 @@ async fn the_ephemeral_predicate_agrees_for_every_observation_kind() {
             "{kind:?}: digest vs row predicate"
         );
     }
+}
+
+/// A compacted or resumed session emits additional `SessionStart` rows after
+/// its original start. Both the bounded `SessionDigest::load` path and the
+/// row-list oracle must anchor `started_at` and duration on the earliest
+/// `SessionStart`, not the last compaction/resume start (#2502).
+#[tokio::test]
+async fn compacted_and_resumed_sessions_time_from_earliest_session_start() {
+    let fx = fixture().await;
+    let t0_ts = jiff::Timestamp::from_microsecond(BASE_US).unwrap();
+    let expected_started_at = format!(
+        "- **started_at:** {}",
+        t0_ts
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    );
+
+    // Compacted session: SessionStart(T0) -> work -> PreCompact -> SessionStart(T0 + 50m) -> SessionEnd(T0 + 60m).
+    // Duration must be 60m (1h 0m), not 10m.
+    let compacted_rows = vec![
+        start(0),
+        prompt("refactor the storage layer", 10),
+        row(ObservationKind::PostToolUse, "Edit", "edited store.rs", 20),
+        row(ObservationKind::PreCompact, "pre-compact", "", 2990),
+        start(3000),
+        row(ObservationKind::Stop, "stop", "done", 3590),
+        end(3600),
+    ];
+    let compacted_sid = fx.seed(&compacted_rows).await;
+    fx.assert_equivalent("compacted", compacted_sid).await;
+
+    let compacted_obs = fx
+        .store
+        .reader
+        .observations_for_session(compacted_sid)
+        .await
+        .unwrap();
+    let compacted_digest = SessionDigest::load(&fx.store.reader, fx.ws, fx.proj, compacted_sid)
+        .await
+        .unwrap();
+    assert_eq!(
+        compacted_digest,
+        SessionDigest::from_observations(compacted_sid, &compacted_obs),
+        "bounded digest and from_observations must agree on compacted session"
+    );
+    let compacted_page = crate::synthesize_session_page(
+        fx.ws,
+        fx.proj,
+        compacted_sid,
+        AgentKind::ClaudeCode,
+        &compacted_digest,
+    );
+    assert!(
+        compacted_page.body.contains(&expected_started_at),
+        "compacted page must use T0 for started_at:\n{}",
+        compacted_page.body
+    );
+    let compacted_summary = compacted_page.frontmatter_json["summary"].as_str().unwrap();
+    assert!(
+        compacted_summary.contains("over 1h"),
+        "compacted summary must span T2 - T0 (1h), got: {compacted_summary}"
+    );
+
+    // Resumed session: SessionStart(T0) -> work -> SessionEnd(T0 + 5m) -> SessionStart(T0 + 30m) -> work -> SessionEnd(T0 + 45m).
+    // Duration must be 45m, not 15m.
+    let resumed_rows = vec![
+        start(0),
+        prompt("initial investigation", 10),
+        end(300),
+        start(1800),
+        prompt("follow-up fix", 1810),
+        end(2700),
+    ];
+    let resumed_sid = fx.seed(&resumed_rows).await;
+    fx.assert_equivalent("resumed", resumed_sid).await;
+
+    let resumed_obs = fx
+        .store
+        .reader
+        .observations_for_session(resumed_sid)
+        .await
+        .unwrap();
+    let resumed_digest = SessionDigest::load(&fx.store.reader, fx.ws, fx.proj, resumed_sid)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_digest,
+        SessionDigest::from_observations(resumed_sid, &resumed_obs),
+        "bounded digest and from_observations must agree on resumed session"
+    );
+    let resumed_page = crate::synthesize_session_page(
+        fx.ws,
+        fx.proj,
+        resumed_sid,
+        AgentKind::ClaudeCode,
+        &resumed_digest,
+    );
+    assert!(
+        resumed_page.body.contains(&expected_started_at),
+        "resumed page must use T0 for started_at:\n{}",
+        resumed_page.body
+    );
+    let resumed_summary = resumed_page.frontmatter_json["summary"].as_str().unwrap();
+    assert!(
+        resumed_summary.contains("over 45m"),
+        "resumed summary must span T3 - T0 (45m), got: {resumed_summary}"
+    );
 }

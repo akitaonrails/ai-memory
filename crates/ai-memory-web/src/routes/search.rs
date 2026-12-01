@@ -25,7 +25,7 @@ use ai_memory_store::{PAGE_KINDS, PageFilter, SearchExplain, StreamTimings};
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
 use crate::markdown;
@@ -41,6 +41,8 @@ const GLOBAL_DEFAULT_LIMIT: usize = 50;
 const SCOPED_DEFAULT_LIMIT: usize = 20;
 /// Upper bound on `limit`, the same clamp `memory_query` applies.
 const MAX_LIMIT: usize = 100;
+/// Recently updated pages listed when the request carries no search term.
+const RECENT_LIMIT: usize = 10;
 
 /// Query-string parameters for the search endpoint.
 #[derive(Debug, Deserialize)]
@@ -87,6 +89,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Query(params): Query<SearchParams>,
@@ -96,7 +99,7 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {
@@ -178,7 +181,32 @@ pub(crate) async fn handler(
                 Ok(None) => return super::page::not_found_response(&i18n),
                 Err(error) => return internal(error),
             };
-            if !query.is_empty() {
+            if query.is_empty() {
+                let recent = match state
+                    .reader
+                    .recent_pages_for_project(
+                        resolved.workspace_id,
+                        resolved.project_id,
+                        RECENT_LIMIT,
+                    )
+                    .await
+                {
+                    Ok(recent) => recent,
+                    Err(error) => return internal(error),
+                };
+                for hit in recent {
+                    let path = hit.path.as_str().to_owned();
+                    hits.push(SearchHit {
+                        href: page_href(workspace, project, &path),
+                        workspace: workspace.clone(),
+                        project: project.clone(),
+                        path,
+                        title: hit.title,
+                        snippet: markdown::escape_snippet(&hit.snippet),
+                        trace: None,
+                    });
+                }
+            } else {
                 let limit = params
                     .limit
                     .unwrap_or(SCOPED_DEFAULT_LIMIT)
@@ -264,7 +292,24 @@ pub(crate) async fn handler(
                 });
             }
         }
-        None => {}
+        None => {
+            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
+                Ok(recent) => recent,
+                Err(error) => return internal(error),
+            };
+            for h in recent {
+                let path = h.path.as_str().to_owned();
+                hits.push(SearchHit {
+                    href: page_href(&h.workspace_name, &h.project_name, &path),
+                    workspace: h.workspace_name,
+                    project: h.project_name,
+                    path,
+                    title: h.title,
+                    snippet: markdown::escape_snippet(&h.snippet),
+                    trace: None,
+                });
+            }
+        }
     }
 
     let (workspace, project) = scope.unwrap_or_default();
@@ -344,7 +389,7 @@ pub(crate) async fn handler(
         max_results: limit_used,
     };
     match view.render() {
-        Ok(html) => Html(html).into_response(),
+        Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
