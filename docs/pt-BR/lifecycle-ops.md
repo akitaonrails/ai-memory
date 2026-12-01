@@ -1480,22 +1480,64 @@ alvo de empacotamento dos estágios, não um teto por chamada. O map divide corp
 em partes ordenadas de no máximo 12.000 caracteres, mantendo o id de cada
 observação, e empacota essas partes em blocos até esse alvo; uma parte maior
 abre seu próprio bloco. Toda chamada tem teto rígido em `max_input_tokens`.
-Todo id do bloco precisa ser citado por uma extração fundamentada ou listado
-como sem fato durável; caso contrário a tarefa falha de forma terminal na
-primeira tentativa. O reduce funde as extrações até que o prompt final da página
-caiba em `max_input_tokens` (no máximo oito níveis). A página publicada leva um
+O grounding continua estrito para qualquer checkpoint reutilizado: um id citado
+fora do input do estágio, ou uma extração vazia, acima do teto ou com confiança
+fora da faixa, falha de forma terminal. Chamadas novas recuperam falhas por
+divisão recursiva limitada (até `MAX_SPLIT_DEPTH = 3`, no máximo oito folhas
+por bloco ou grupo, e `MAX_EXTRA_SPLIT_CALLS = 64` chamadas extras de divisão
+por sessão):
+
+- **Buracos de cobertura:** um bloco novo de map que deixa ids do input sem
+  contagem divide-se ao meio enquanto houver orçamento de divisão; no limite —
+  ou em qualquer grupo de reduce — os ids sem contagem são normalizados em
+  `no_durable_fact_ids` (removendo duplicatas, ids já citados e ids externos)
+  sem alterar as extrações fundamentadas.
+- **Truncagem no orçamento de saída:** um bloco novo de map ou grupo de reduce
+  cortado no orçamento de saída do provedor divide-se ao meio enquanto houver
+  orçamento de divisão. No limite de divisão, um bloco de map truncado falha de
+  forma fechada, enquanto um grupo de reduce mantém suas extrações de entrada
+  inalteradas sem gravar checkpoint.
+- **Quebras de grounding em respostas novas:** uma resposta nova de map ou
+  reduce sem grounding é descartada por inteiro — sem aproveitar ids nem
+  extrações — e divide-se ao meio enquanto houver orçamento de divisão. No
+  limite do reduce, as entradas fundamentadas passam adiante inalteradas sem
+  checkpoint (falhando de forma fechada pela regra de redução estrita se a
+  rodada não progredir). No limite do map, partes isoladas podem ser descartadas
+  sem checkpoint apenas dentro de um teto estrito (`<= 5%` das partes do map e
+  `<= 3` partes, verificado imediatamente no laço do map para abortar falhas
+  sistemáticas do provedor na hora). Se a execução cair antes da publicação,
+  uma retomada tenta novamente a parte sem checkpoint; uma vez publicada a
+  página da sessão com `consolidation_marker`, os checkpoints são limpos e
+  qualquer parte descartada tolerada permanece omitida da página publicada.
+
+Toda divisão registra warn apenas com contagens, nunca texto ou ids de
+observação. O reduce funde as extrações até que o prompt final da página caiba
+em `max_input_tokens` (no máximo oito níveis). A página publicada leva um
 `consolidation_marker` no frontmatter: uma queda entre publicação e limpeza dos
-checkpoints reconcilia sem outra chamada ao LLM, enquanto uma página escrita pelo
-agente nunca é reconciliada nem sobrescrita.
+checkpoints reconcilia sem outra chamada ao LLM, enquanto uma página escrita
+pelo agente nunca é reconciliada nem sobrescrita.
+
+Se o planejamento recusar a sessão — mais de 64 blocos de map após o
+empacotamento ou divisão, ou uma única parte cuja requisição estimada excede o
+teto — a consolidação recua antes de qualquer chamada ao LLM para o prompt de
+chamada única, registrando warn apenas com a sessão, a causa
+(`too-many-blocks` ou `part-does-not-fit`) e contagens, mantendo intactos
+checkpoints anteriores de map-reduce. Falhas de `ChunkDoesNotFit` no meio do
+processamento (uma rodada de reduce que não encolhe ou um grupo de reduce acima
+do teto) continuam terminais.
 
 Estágios concluídos ficam em `consolidation_chunk_progress`, com chave
-`(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints vêm
-de conteúdo (versões dos prompts, modelo, texto e ids das observações, posição no
-estágio), nunca de timestamp; as linhas são removidas após a publicação. Um
-checkpoint de outro escopo é invisível para uma retomada. A chave não pode
-ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
-uma parte mínima do map mais os prompts fixos, com a margem de segurança
-configurada.
+`(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints
+vêm do conteúdo (versões dos prompts, modelo, texto e ids das observações,
+posição no estágio, mais o marcador de divisão para sub-blocos do map e
+marcador + caminho binário para sub-grupos do reduce), nunca de timestamp; as
+linhas são removidas após a publicação. Pais que falharam não gravam
+checkpoint, metades concluídas gravam o seu, e uma retomada consulta
+checkpoints de sub-blocos e sub-grupos já concluídos antes de chamar o pai, de
+modo que estágios já divididos não custam nova chamada ao LLM. Um checkpoint de
+outro escopo é invisível para uma retomada. A chave não pode ultrapassar
+`max_input_tokens`, e um valor positivo precisa deixar espaço para uma parte
+mínima do map mais os prompts fixos, com a margem de segurança configurada.
 
 ## Fluxos de trabalho do operador
 

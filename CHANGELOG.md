@@ -253,6 +253,19 @@ version in [`docs/changelog/`](docs/changelog/):
   observer by using the same path rendering as its lifecycle hooks. (#2486)
 - Fixed OpenCode 2 token capture for native step completion events that
   identify the response with `assistantMessageID`. (#2486)
+- Recovered map-reduce session consolidation from incomplete observation-id
+  coverage, output-budget truncation, fresh stage grounding breaks, and
+  plan-time oversize sessions without relaxing reused-checkpoint validation:
+  fresh map blocks and reduce groups split recursively in halves up to depth 3
+  within a 64-call per-session split budget, checkpointing finished sub-blocks
+  and sub-groups under distinct fingerprints and probing completed child
+  checkpoints on resume before calling a parent. At the split limit, coverage
+  holes normalize unaccounted ids into `no_durable_fact_ids`, truncated map
+  blocks fail closed while reduce groups pass grounded inputs through unchanged,
+  and ungrounded map leaves drop without a checkpoint only within a `<= 5%` /
+  `<= 3`-part ceiling checked immediately inside the map loop. Sessions that
+  exceed 64 planned map blocks or contain a single part above the input ceiling
+  fall back before any LLM call to the single-call projection. (#2558, #2565)
 
 ### Security
 
