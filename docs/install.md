@@ -3587,11 +3587,8 @@ lists the current ids. Some models in that listing only support the Responses
 API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
 This example configures the LLM only; configure embeddings separately.
 
-[Morse](https://trymorse.ai/inference) is a private, OpenAI-compatible API
-whose catalog includes uncensored and abliterated open-weight models (DeepSeek
-V4.1 Flash, GLM 5.3, Qwen3.8 27B and Kimi K3.1 Pro uncensored variants)
-alongside standard ones, with zero data retention on every model, and also
-uses the existing `openai-compat` provider. Create a key at
+[Morse](https://trymorse.ai/inference) is an OpenAI-compatible LLM gateway and
+also uses the existing `openai-compat` provider. Create a key at
 https://console.trymorse.ai and pass it through the generic compatibility
 credential:
 

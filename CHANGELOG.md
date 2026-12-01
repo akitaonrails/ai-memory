@@ -11,9 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Changed
+### Fixed
 
 - Documented Morse as an endpoint for the existing `openai-compat` provider.
+  (#2574)
 
 ## [3.6.5] - 2026-11-28
 
