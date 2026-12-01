@@ -14,7 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Listed Pi among the agents that support `install-hooks --capture-assistant`
-  in CLI help, installer errors, and the installation guide. (#2240)
+  in CLI help, installer errors, configuration templates, and the installation
+  and architecture guides. (#2240, #2584)
 
 ## [3.6.6] - 2026-12-01
 

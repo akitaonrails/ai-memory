@@ -1074,7 +1074,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
    ai-memory install-hooks --agent codex --capture-assistant --apply
-   ai-memory install-hooks --agent opencode2 --capture-assistant --apply
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1084,8 +1084,13 @@ antes de armazenar. Se qualquer um dos lados estiver desligado, ou o marcador es
 permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` preserva
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
-nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode2`) e Pi (`--agent pi`).
+nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
+sem sondagem) e Pi (`--agent pi`).
 O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
+O Pi obtém a resposta de forma diferente dos demais — ele não tem um campo bruto do
+assistente, então sua extensão lê a mensagem final `role: "assistant"` da sessão salva e
+a envia via pipe pelo binário nativo `ai-memory hook` (nunca pelo HTTP próprio da
+extensão), que é o único caminho que executa o sanitizador.
 O texto do assistente é sensível em termos de privacidade. Leia as notas em
 `SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
 revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.

@@ -1155,7 +1155,7 @@ opt-in**: enable the server first, then the client:
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
    ai-memory install-hooks --agent codex --capture-assistant --apply
-   ai-memory install-hooks --agent opencode2 --capture-assistant --apply
+   ai-memory install-hooks --agent opencode --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1165,7 +1165,8 @@ before storing. If either side is off, or the marker is malformed, the Stop
 stays empty. Re-running `install-hooks` without `--capture-assistant` preserves
 an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
 --apply --yes`, then reinstall without the flag. `--capture-assistant` supports
-Claude Code, Codex, OpenCode 2 (`--agent opencode2`), and Pi (`--agent pi`)
+Claude Code, Codex, OpenCode 2 (`--agent opencode`, or `--agent opencode2`
+without probing), and Pi (`--agent pi`)
 on native hook platforms. The installer rejects the flag for other agents or
 when using the compatibility scripts. Pi reaches the reply
 differently from the others — it has no raw assistant field, so its extension reads the final
