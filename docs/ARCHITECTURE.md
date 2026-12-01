@@ -1135,6 +1135,7 @@ message                     doctor               backfill
 project                     reclaim-ledger-versions  repair-split
 repair-backfill-timestamps  server               backup-agents
 restore-agents              profile              setup
+healthcheck
 ```
 
 Run `ai-memory --help` for the full tree.
@@ -1554,6 +1555,11 @@ observation_stream = true         # R1 observation-evidence stream: FTS over obs
 #                                  # session-aware callers; not_helpful withdraws one and a
 #                                  # session purge deletes its rows. 0.0 disables both
 #                                  # capture and ranking.
+tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.0 disables)
+                                   # applied to pages whose stored trust_class is `tool_result`
+                                   # (#2164), keeping operator_authored and model_generated
+                                   # pages ahead of equally-matching tool-output pages while
+                                   # preserving sole-matching tool_result recall.
 
 [search.fts]                      # FTS5 query-preparation tuning (contrast with [retrieval]:
                                   # this is not a ranking signal). Omit the whole section for

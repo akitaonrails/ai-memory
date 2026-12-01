@@ -739,7 +739,7 @@ OpenAI (including OAuth), Codex CLI credential reuse, GitHub Copilot, Gemini
 (through AI Studio or Vertex AI), OpenCode (Go and Zen), the Cursor Agent CLI (`cursor`), and
 any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 `llm_api_key_file`) are supported for consolidation; local in-process
-(`all-MiniLM-L6-v2` default or checksum-pinned `multilingual-e5-small`),
+(`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
 OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via `llm` or the native OpenAI Decisions
 Choice backend (`reranker = "decisions-choice"`). Configuration lives in
@@ -761,7 +761,7 @@ One Rust binary runs an MCP/HTTP server and owns one data directory:
 ├── wiki/    # markdown source of truth, git-versioned
 ├── raw/     # immutable sanitized managed-workstream transcript segments
 ├── db/      # SQLite indexes, including FTS5, entities, and embeddings
-├── models/  # cached local embedding models (all-MiniLM-L6-v2, multilingual-e5-small)
+├── models/  # cached local embedding models (all-MiniLM-L6-v2, multilingual-e5-small, bge-small-en-v1.5)
 └── logs/    # rolling tracing output
 ```
 

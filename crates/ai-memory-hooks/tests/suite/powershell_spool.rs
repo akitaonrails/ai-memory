@@ -513,7 +513,14 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
          Record-Slot 'ws-start'; \
          Invoke-AiMemoryHook -Event 'post-tool-use' -Agent 'devin'; \
          Invoke-AiMemoryHook -Event 'session-end' -Agent 'devin'; \
-         Record-Slot 'ws-end'",
+         Record-Slot 'ws-end'; \
+         [System.IO.File]::WriteAllText($slot, \"  new-slot `r`n\"); \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \" old-slot`r`n\"); \
+         $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
+         Add-Content -LiteralPath $report -Value ('late-retirement=' + $query); \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \"  new-slot `r`n\"); \
+         $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
+         Add-Content -LiteralPath $report -Value ('retired-fallback-replaced=' + ($query -clike '&session_id=devin-*'))",
         lib = hook_lib()
     );
 
@@ -560,6 +567,8 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
             "pin-nested=present:stale-slot",
             expected_ws.as_str(),
             "ws-end=missing",
+            "late-retirement=&session_id=new-slot",
+            "retired-fallback-replaced=True",
         ]
     );
 

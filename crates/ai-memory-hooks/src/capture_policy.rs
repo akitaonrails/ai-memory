@@ -1703,6 +1703,16 @@ fn agent_family(agent: AgentKind, name: &str) -> ToolFamily {
             _ => {}
         }
     }
+    if agent == AgentKind::AntigravityCli {
+        // Antigravity execution/hook tools that name no workspace file path of
+        // their own (`READ_URL_CONTENT`, `ASK_QUESTION`, `INVOKE_SUBAGENT`).
+        match name.to_ascii_lowercase().as_str() {
+            "read_url_content" | "ask_user_question" | "ask_question" | "invoke_subagent" => {
+                return ToolFamily::NonFile;
+            }
+            _ => {}
+        }
+    }
     family(name)
 }
 
@@ -6212,6 +6222,23 @@ mod tests {
             agent_family(AgentKind::ClaudeCode, "skills"),
             ToolFamily::Unknown
         );
+        for tool in [
+            "read_url_content",
+            "ask_user_question",
+            "ask_question",
+            "invoke_subagent",
+        ] {
+            assert_eq!(
+                agent_family(AgentKind::AntigravityCli, tool),
+                ToolFamily::NonFile,
+                "{tool}"
+            );
+            assert_eq!(
+                agent_family(AgentKind::ClaudeCode, tool),
+                ToolFamily::Unknown,
+                "{tool} stays scoped to Antigravity"
+            );
+        }
 
         // Live Cline CLI 3.0.74 PreToolUse: both envelopes, `run_commands`
         // with `commands[0]` (#1950).

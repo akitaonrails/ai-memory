@@ -58,7 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -667,12 +667,15 @@ ativo contra o Copilot aqui; trate-o como necessitando de um teste de fumaça co
 antes de confiar nele em produção.
 
 `AI_MEMORY_EMBEDDING_PROVIDER=local` não necessita de chave e de nenhum servidor:
-embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2`,
-384-dim), com o modelo baixado uma vez em `<data_dir>/models/` sob
-checksums fixos; consulte [`docs/local-embeddings.md`](local-embeddings.md).
+embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2`
+por padrão, `intfloat/multilingual-e5-small` / `multilingual-e5-small` para wikis
+em outros idiomas, ou `BAAI/bge-small-en-v1.5` / `bge-small-en-v1.5` para maior
+revocação em inglês; todos 384-dim), com o modelo baixado uma vez em
+`<data_dir>/models/` sob checksums fixos; consulte
+[`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra,
+para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,
 e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

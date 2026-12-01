@@ -36,10 +36,10 @@ pub struct EvalServer {
 pub enum EvalEmbeddings {
     /// Deterministic zero-LLM mode: no embedder at all (vectors OFF).
     None,
-    /// In-process local embeddings (all-MiniLM-L6-v2), i.e. vectors ON.
-    /// The model files must already sit in the given models root; the
-    /// harness seeds the server's data dir from there so the server never
-    /// fetches.
+    /// In-process local embeddings (all-MiniLM-L6-v2 unless the config env
+    /// sets `AI_MEMORY_EMBEDDING_MODEL`), i.e. vectors ON. The model files
+    /// must already sit in the given models root; the harness seeds the
+    /// server's data dir from there so the server never fetches.
     Local,
 }
 
@@ -106,11 +106,9 @@ impl EvalServer {
         let bind = format!("127.0.0.1:{port}");
 
         if embeddings == EvalEmbeddings::Local {
-            let src = models_root
-                .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?
-                .join("all-MiniLM-L6-v2");
-            let dest = data_dir_path.join("models/all-MiniLM-L6-v2");
-            seed_model_dir(&src, &dest)?;
+            let root = models_root
+                .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?;
+            seed_local_embedding_models(root, &data_dir_path)?;
         }
         if config.local_reranker {
             let src = models_root
@@ -252,13 +250,44 @@ impl EvalServer {
     }
 }
 
+/// Seed every recognized local embedding model directory present under
+/// `models_root` into `<data_dir>/models/<dir_name>`, leaving reranker or
+/// unrelated directories untouched.
+fn seed_local_embedding_models(
+    models_root: &std::path::Path,
+    data_dir_path: &std::path::Path,
+) -> Result<()> {
+    let mut seeded_any = false;
+    for spec in ai_memory_llm::LOCAL_MODELS {
+        let src = ai_memory_llm::model_dir_for(models_root, spec);
+        if src.is_dir() {
+            let dest = data_dir_path.join("models").join(spec.dir_name);
+            seed_model_dir(&src, &dest)?;
+            seeded_any = true;
+        }
+    }
+    if !seeded_any {
+        let src = ai_memory_llm::model_dir(models_root);
+        let dest = data_dir_path
+            .join("models")
+            .join(ai_memory_llm::DEFAULT_LOCAL_MODEL.dir_name);
+        seed_model_dir(&src, &dest)?;
+    }
+    Ok(())
+}
+
 fn seed_model_dir(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
         let entry = entry?;
-        let target = dest.join(entry.file_name());
-        if std::fs::hard_link(entry.path(), &target).is_err() {
-            std::fs::copy(entry.path(), &target)?;
+        let file_type = entry.file_type()?;
+        if file_type.is_file() {
+            let target = dest.join(entry.file_name());
+            if std::fs::hard_link(entry.path(), &target).is_err() {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        } else if file_type.is_symlink() && entry.path().is_file() {
+            std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
         }
     }
     Ok(())
@@ -297,5 +326,65 @@ mod tests {
         for key in &keys[3..] {
             assert!(!removed.contains(key), "system variable removed: {key:?}");
         }
+    }
+
+    #[test]
+    fn seed_local_embedding_models_skips_reranker_and_nested_directories() {
+        let models = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+
+        let bge = models.path().join("bge-small-en-v1.5");
+        std::fs::create_dir_all(bge.join("1_Pooling")).unwrap();
+        std::fs::write(bge.join("config.json"), b"{}").unwrap();
+        std::fs::write(bge.join("1_Pooling/config.json"), b"{}").unwrap();
+
+        let rerank = models.path().join(ai_memory_llm::LOCAL_RERANK_DIR);
+        std::fs::create_dir_all(&rerank).unwrap();
+        std::fs::write(rerank.join("config.json"), b"rerank").unwrap();
+
+        let stray = models.path().join("unrelated-dir");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join("notes.txt"), b"x").unwrap();
+
+        seed_local_embedding_models(models.path(), data_dir.path()).unwrap();
+        assert!(
+            data_dir
+                .path()
+                .join("models/bge-small-en-v1.5/config.json")
+                .is_file()
+        );
+        assert!(
+            !data_dir
+                .path()
+                .join("models/bge-small-en-v1.5/1_Pooling")
+                .exists(),
+            "nested HuggingFace clone subdirectories must be skipped"
+        );
+        assert!(
+            !data_dir
+                .path()
+                .join("models")
+                .join(ai_memory_llm::LOCAL_RERANK_DIR)
+                .exists(),
+            "embedding seeding must not pre-populate hs-rerank-1"
+        );
+        assert!(!data_dir.path().join("models/unrelated-dir").exists());
+
+        seed_model_dir(
+            &rerank,
+            &data_dir
+                .path()
+                .join("models")
+                .join(ai_memory_llm::LOCAL_RERANK_DIR),
+        )
+        .unwrap();
+        assert!(
+            data_dir
+                .path()
+                .join("models")
+                .join(ai_memory_llm::LOCAL_RERANK_DIR)
+                .join("config.json")
+                .is_file()
+        );
     }
 }

@@ -460,6 +460,42 @@ fn marker_requests_briefing_with_home(cwd: &str, home: Option<&Path>, key: Brief
         .is_some_and(|value| is_truthy(&value))
 }
 
+/// Whether the nearest settings marker opted this checkout into hook-driven
+/// managed-workstream attach (`[workstream] attach_direct_launches`, #2113).
+/// Mirrors the `attach_on` read in [`build_marker_query_suffix`] so the
+/// fingerprint forwarding fires on exactly the checkouts that forward the flag.
+pub(crate) fn marker_requests_workstream_attach_with_home(cwd: &str, home: Option<&Path>) -> bool {
+    crate::marker::routing_selection_with_home(cwd, cwd, home, false)
+        .ok()
+        .flatten()
+        .and_then(|selection| {
+            crate::marker::parse_toml_section_flag(
+                &selection.path,
+                "workstream",
+                "attach_direct_launches",
+            )
+        })
+        .is_some_and(|value| crate::marker::is_truthy(&value))
+}
+
+/// The host-computed repository fingerprints for a hook-driven attach, as query
+/// flags (`&ws_repo_fp=…&ws_worktree_fp=…`), or empty when the checkout did not
+/// opt in or has no resolvable fingerprints. The server has no checkout, so it
+/// cannot derive these; attach fails closed without them.
+pub(crate) fn attach_fingerprint_suffix_with_home(cwd: &str, home: Option<&Path>) -> String {
+    if !marker_requests_workstream_attach_with_home(cwd, home) {
+        return String::new();
+    }
+    match ai_memory_workstream::inspect_repository_fingerprints(Path::new(cwd)) {
+        Ok(fingerprints) => format!(
+            "&ws_repo_fp={}&ws_worktree_fp={}",
+            url_encode(&fingerprints.repo_fingerprint),
+            url_encode(&fingerprints.worktree_fingerprint),
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 /// Host-side routing hints sent with native lifecycle events.
 /// Missing names are left to the server; this inspection creates no scope.
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -814,6 +850,11 @@ fn build_marker_query_suffix(
     let mut min_relevance = None;
     let mut handoff_delivery = None;
     let mut recovery_delivery = None;
+    // `[workstream]` hook-driven attach opt-in (#2113). Off unless the nearest
+    // settings marker turns it on; `select`/`lease_idle_secs` only matter then.
+    let mut attach_on = false;
+    let mut attach_select = None;
+    let mut attach_idle = None;
     // The nearest marker that declares more than `[capture]` (#668): a
     // nested capture-only marker (e.g. one that only sets `ignore_paths`)
     // must not shadow an outer marker's workspace/project/briefing/etc.
@@ -857,6 +898,20 @@ fn build_marker_query_suffix(
             "recovery",
             "deliver_on_session_start",
         ));
+        // `[workstream] attach_direct_launches = true` opts a non-`run` session
+        // into joining a managed workstream through its hooks (#2113). The
+        // section-scoped reads keep `select` from colliding with any same-named
+        // key elsewhere. `select`/`lease_idle_secs` ride along only when attach
+        // is on; the server validates and clamps both.
+        attach_on =
+            crate::marker::parse_toml_section_flag(&marker, "workstream", "attach_direct_launches")
+                .as_deref()
+                .is_some_and(crate::marker::is_truthy);
+        if attach_on {
+            attach_select = crate::marker::parse_toml_section_flag(&marker, "workstream", "select");
+            attach_idle =
+                crate::marker::parse_toml_section_flag(&marker, "workstream", "lease_idle_secs");
+        }
     }
     if let Some(val) = scope.workspace {
         qs.push_str(&format!("&workspace={}", url_encode(&val)));
@@ -935,6 +990,19 @@ fn build_marker_query_suffix(
     }
     if let Some(val) = briefing_budget.filter(|v| !v.is_empty()) {
         qs.push_str(&format!("&briefing_budget={}", url_encode(&val)));
+    }
+    // Hook-driven workstream attach (#2113): only sent when the marker opted in,
+    // so a repository without `[workstream] attach_direct_launches` sends nothing
+    // and the server takes its normal unmanaged path. `ws_select`/`ws_idle` are
+    // advisory; the server validates `select` and clamps the idle seconds.
+    if attach_on {
+        qs.push_str("&ws_attach=1");
+        if let Some(val) = attach_select.filter(|v| !v.is_empty()) {
+            qs.push_str(&format!("&ws_select={}", url_encode(&val)));
+        }
+        if let Some(val) = attach_idle.filter(|v| !v.is_empty()) {
+            qs.push_str(&format!("&ws_idle={}", url_encode(&val)));
+        }
     }
     qs
 }
@@ -1359,6 +1427,53 @@ pub async fn get_handoff(
     }
     let body = resp.text().await.ok()?;
     if body.is_empty() { None } else { Some(body) }
+}
+
+/// Best-effort `POST /hook/attach/poll` for a hook-attached session (#2113).
+/// Never warns on stderr or fails the caller so turn hooks remain quiet on
+/// offline or unauthorized targets.
+pub(crate) async fn post_attach_poll(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Option<ai_memory_core::PollAttachedSessionResponse> {
+    let mut req = client
+        .post(url)
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+        .timeout(timeout);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<ai_memory_core::PollAttachedSessionResponse>()
+        .await
+        .ok()
+}
+
+/// Best-effort `POST /workstream/runs/{id}/finish` batch upload for a
+/// hook-attached session's `Stop` or `SessionEnd` sync (#2113).
+pub(crate) async fn post_workstream_finish(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    request: &ai_memory_core::FinishManagedRunRequest,
+) -> bool {
+    let mut req = client
+        .post(url)
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+        .timeout(timeout)
+        .json(request);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    req.send()
+        .await
+        .is_ok_and(|resp| resp.status().is_success())
 }
 
 #[cfg(test)]
@@ -2201,6 +2316,42 @@ mod tests {
             qs.contains("&identity=acme%2Fplatform&identity_src=explicit"),
             "{qs}"
         );
+    }
+
+    /// `[workstream] attach_direct_launches` forwards the hook-attach flags
+    /// (#2113); without it, nothing workstream-related reaches the server, so a
+    /// project that never opted in keeps its legacy direct-launch path.
+    #[test]
+    fn marker_query_suffix_forwards_the_workstream_attach_opt_in() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cwd = tmp.path().to_str().unwrap();
+        let marker = tmp.path().join(".ai-memory.toml");
+
+        // No marker at all: no workstream flags.
+        let qs = marker_query_suffix(cwd, None);
+        assert!(!qs.contains("ws_attach"), "{qs}");
+
+        // Opted in with an explicit named selection and idle lease.
+        std::fs::write(
+            &marker,
+            "[workstream]\nattach_direct_launches = true\nselect = \"review\"\nlease_idle_secs = 1800\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(qs.contains("&ws_attach=1"), "{qs}");
+        assert!(qs.contains("&ws_select=review"), "{qs}");
+        assert!(qs.contains("&ws_idle=1800"), "{qs}");
+
+        // Present but turned off: the select/idle keys are not forwarded either,
+        // so the server never sees an attach intent for an opted-out project.
+        std::fs::write(
+            &marker,
+            "[workstream]\nattach_direct_launches = false\nselect = \"review\"\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(cwd, None);
+        assert!(!qs.contains("ws_attach"), "{qs}");
+        assert!(!qs.contains("ws_select"), "{qs}");
     }
 
     #[test]

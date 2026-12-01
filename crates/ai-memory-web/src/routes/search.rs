@@ -89,6 +89,7 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Query(params): Query<SearchParams>,
@@ -98,7 +99,7 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {

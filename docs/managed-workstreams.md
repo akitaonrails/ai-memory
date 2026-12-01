@@ -3,7 +3,9 @@
 `ai-memory run` is an opt-in launcher that lets one logical coding session move
 between Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
 CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI, and Gemini CLI. Direct agent launches
-keep their existing ai-memory behavior. There is no global mode toggle and no
+keep their existing ai-memory behavior unless a repository opts into
+[hook-driven workstream attach](#hook-driven-attach-for-direct-claude-launches)
+in `.ai-memory.toml`. There is no global mode toggle and no
 `switch` command: using `run` selects the current workstream and transparently
 creates or resumes the correct native session for the requested harness.
 
@@ -85,6 +87,55 @@ native argv, which keeps OMP's own profile selector unambiguous:
 ```bash
 ai-memory run --profile work omp --profile omp-work
 ```
+
+## Hook-driven attach for direct Claude launches
+
+GUI and IDE hosts that spawn Claude Code directly — the Claude desktop app
+(Code tab), VS Code / JetBrains extensions, and `claude.ai/code` Remote Control
+— have no wrapper executable setting for `ai-memory run`. A repository can opt
+direct Claude Code launches into managed workstreams through `.ai-memory.toml`:
+
+```toml
+[workstream]
+attach_direct_launches = true
+# select = "newest"       # "newest" (default) | "new" | "<name>"
+# lease_idle_secs = 900   # clamped to 60..=86400 seconds
+```
+
+Without `attach_direct_launches = true`, direct launches stay unmanaged. When
+enabled (and no `AI_MEMORY_RUN_ID` wrapper lease is present — `ai-memory run`
+always wins):
+
+- **`SessionStart` attaches and injects unseen ledger context:** the host hook
+  computes the checkout's `repo_fingerprint` and `worktree_fingerprint` and
+  requests attachment on `GET /handoff`. By default (`select = "newest"`), the
+  session joins the newest workstream in that exact checkout and operator scope
+  if its lease is free; if another active session holds that lease, ai-memory
+  never steals it — it opens a fresh `attach-<id>` workstream and notes that in
+  the startup context. `select = "new"` always opens a fresh per-session
+  workstream; `select = "<name>"` selects or creates that named workstream.
+- **Per-event lease renewal and idle lapse:** every hook event (`UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `Stop`) renews the attached lease by
+  `lease_idle_secs` (default `900`, 15 minutes). If a desktop session sits idle
+  past `lease_idle_secs` and another session claims the workstream, the next
+  `UserPromptSubmit` in the old session surfaces a one-time notice that the
+  workstream moved on and continues cleanly as an unattached direct session; if
+  nothing else claimed the workstream during the pause, the session resumes its
+  workstream seamlessly.
+- **Incremental `Stop` import and optional `SessionEnd` release:** after each
+  turn (`Stop`), the host hook exports only the unseen tail of the local Claude
+  transcript (tracked via `source_cursor`, filtered through `[capture]
+  ignore_paths`, and scrubbed before persistence) into the workstream ledger, so
+  continuity never depends on `SessionEnd` firing when a desktop tab is archived.
+  When `SessionEnd` does fire, it imports any remaining delta, records the Git
+  checkpoint, releases the lease immediately, and suppresses a duplicate legacy
+  handoff baton.
+- **Bidirectional cross-harness continuity:** a later `ai-memory run codex` (or
+  any supported `run` harness) in the same checkout receives the desktop Claude
+  session's portable turns, and a direct Claude desktop session receives turns
+  written by an earlier `ai-memory run` session. Attachment requires
+  `ProjectAccess::Write` on the resolved project and refuses non-root proxy
+  writes to reserved scopes (`_global`, `_profile`).
 
 **Multiple Claude accounts (e.g. Corporate and Personal).** Any harness name
 starting with `claude` is accepted (`claude-corp`, `claude-personal`, ...)

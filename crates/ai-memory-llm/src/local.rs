@@ -10,6 +10,9 @@
 //! - `intfloat/multilingual-e5-small` (alias `multilingual-e5-small`,
 //!   384-dim, 100 languages, ~470 MB, asymmetric `"query: "` / `"passage: "`
 //!   prefixes applied automatically)
+//! - `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`, 384-dim,
+//!   English-focused, ~128 MB, `[CLS]` pooling and retrieval query prefix
+//!   applied automatically)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,6 +32,8 @@ pub const LOCAL_MODEL: &str = "all-MiniLM-L6-v2";
 pub const LOCAL_DIM: u32 = 384;
 /// Canonical model identity for the pinned multilingual E5-small local model.
 pub const MULTILINGUAL_E5_SMALL_MODEL: &str = "intfloat/multilingual-e5-small";
+/// Canonical model identity for the pinned English BGE-small v1.5 local model.
+pub const BGE_SMALL_EN_V15_MODEL: &str = "BAAI/bge-small-en-v1.5";
 /// Token cap per input (the models' positional limit is 512; sentence
 /// embeddings degrade past ~256 anyway, matching sentence-transformers'
 /// own default).
@@ -55,6 +60,17 @@ pub const MODEL_FILES: [(&str, &str); 3] = [
 const MODEL_BASE_URL: &str =
     "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main";
 
+/// How token vectors are reduced to one sentence vector. It must match the
+/// model's sentence-transformers `1_Pooling/config.json`: the wrong mode still
+/// yields unit vectors, just measurably worse ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pooling {
+    /// Masked mean over every attended token (MiniLM, E5).
+    Mean,
+    /// The first (`[CLS]`) token's hidden state (BGE).
+    Cls,
+}
+
 /// Static specification for a pinned in-process local embedding model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalModelSpec {
@@ -74,6 +90,8 @@ pub struct LocalModelSpec {
     pub query_prefix: &'static str,
     /// Prefix prepended to documents before truncation and tokenization.
     pub document_prefix: &'static str,
+    /// Sentence pooling the model was trained with.
+    pub pooling: Pooling,
     /// Approximate total download size in megabytes (for startup logs).
     pub approx_download_mb: u32,
 }
@@ -89,6 +107,7 @@ pub const LOCAL_MODELS: &[LocalModelSpec] = &[
         dim: LOCAL_DIM,
         query_prefix: "",
         document_prefix: "",
+        pooling: Pooling::Mean,
         approx_download_mb: 87,
     },
     LocalModelSpec {
@@ -113,7 +132,35 @@ pub const LOCAL_MODELS: &[LocalModelSpec] = &[
         dim: 384,
         query_prefix: "query: ",
         document_prefix: "passage: ",
+        pooling: Pooling::Mean,
         approx_download_mb: 470,
+    },
+    LocalModelSpec {
+        id: BGE_SMALL_EN_V15_MODEL,
+        aliases: &["bge-small-en-v1.5"],
+        dir_name: "bge-small-en-v1.5",
+        base_url: "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+        files: [
+            (
+                "model.safetensors",
+                "3c9f31665447c8911517620762200d2245a2518d6e7208acc78cd9db317e21ad",
+            ),
+            (
+                "tokenizer.json",
+                "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+            ),
+            (
+                "config.json",
+                "094f8e891b932f2000c92cfc663bac4c62069f5d8af5b5278c4306aef3084750",
+            ),
+        ],
+        dim: 384,
+        // BGE v1.5's retrieval instruction for short queries against
+        // passages; passages themselves take no prefix.
+        query_prefix: "Represent this sentence for searching relevant passages: ",
+        document_prefix: "",
+        pooling: Pooling::Cls,
+        approx_download_mb: 128,
     },
 ];
 
@@ -170,6 +217,26 @@ pub fn model_present(models_root: &Path) -> bool {
     model_present_for(models_root, DEFAULT_LOCAL_MODEL)
 }
 
+/// Build the client that downloads local embedding and reranker model files.
+///
+/// Bound the fetch so a stalled connection can't hang startup forever (#602).
+/// Unlike the inference clients' flat 120s, these are large model files
+/// (~87-470 MB total), so a 120s *total* cap would spuriously fail a
+/// slow-but-working download: bound the connection stall tightly and give the
+/// body a generous ceiling instead.
+///
+/// The checksum pin protects the bytes, but a redirect to a cleartext origin
+/// would put the download on the wire unprotected. Follow a redirect only when
+/// it stays on HTTPS, which keeps a model host's CDN hop working.
+pub(crate) fn model_download_client() -> LlmResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(crate::redirect::https_only_redirects())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(900))
+        .build()
+        .map_err(|e| LlmError::UnexpectedShape(e.to_string()))
+}
+
 /// Download the files for `spec` with pinned checksums (atomic: tmp +
 /// verify + rename). Skips files already present and valid; a present
 /// file with a wrong checksum is replaced.
@@ -180,16 +247,7 @@ pub fn model_present(models_root: &Path) -> bool {
 pub async fn fetch_model_for(models_root: &Path, spec: &LocalModelSpec) -> LlmResult<()> {
     let dir = model_dir_for(models_root, spec);
     std::fs::create_dir_all(&dir).map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
-    // Bound the fetch so a stalled connection can't hang startup forever
-    // (#602). Unlike the inference clients' flat 120s, these are large
-    // model files (~87-470 MB total), so a 120s *total* cap would spuriously
-    // fail a slow-but-working download: bound the connection stall tightly
-    // and give the body a generous ceiling instead.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(900))
-        .build()
-        .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+    let client = model_download_client()?;
     for (name, pinned) in spec.files {
         let dest = dir.join(name);
         if let Ok(existing) = std::fs::read(&dest)
@@ -368,23 +426,31 @@ impl LocalEmbedder {
             .model
             .forward(&input_ids, &token_type_ids, Some(&attention_mask))
             .map_err(|e| LlmError::UnexpectedShape(format!("forward pass: {e}")))?;
-        // Masked mean pooling over the token axis (identical to a plain
+        // Pool per the model's training (masked mean is identical to a plain
         // mean when nothing is padded, correct either way), then L2
         // normalise — the sentence-transformers contract, and the unit
         // vector the Embedder trait promises.
-        let mask_f = attention_mask
-            .to_dtype(hidden.dtype())
-            .and_then(|m| m.unsqueeze(2))
-            .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
-        let masked = hidden
-            .broadcast_mul(&mask_f)
-            .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
-        let token_count = mask_vals.iter().map(|&m| m as f32).sum::<f32>().max(1.0);
-        let pooled = masked
-            .sum(1)
-            .and_then(|t| t.squeeze(0))
-            .and_then(|t| t / token_count as f64)
-            .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+        let pooled = match inner.spec.pooling {
+            Pooling::Cls => hidden
+                .get(0)
+                .and_then(|t| t.get(0))
+                .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?,
+            Pooling::Mean => {
+                let mask_f = attention_mask
+                    .to_dtype(hidden.dtype())
+                    .and_then(|m| m.unsqueeze(2))
+                    .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+                let masked = hidden
+                    .broadcast_mul(&mask_f)
+                    .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+                let token_count = mask_vals.iter().map(|&m| m as f32).sum::<f32>().max(1.0);
+                masked
+                    .sum(1)
+                    .and_then(|t| t.squeeze(0))
+                    .and_then(|t| t / token_count as f64)
+                    .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?
+            }
+        };
         let vec: Vec<f32> = pooled
             .to_vec1()
             .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
@@ -492,13 +558,29 @@ mod tests {
         assert_eq!(e5_canonical.query_prefix, "query: ");
         assert_eq!(e5_canonical.document_prefix, "passage: ");
         assert_eq!(e5_canonical.approx_download_mb, 470);
+        assert_eq!(minilm.pooling, Pooling::Mean);
+        assert_eq!(e5_canonical.pooling, Pooling::Mean);
 
-        let err = resolve_local_model("bge-small-en-v1.5").unwrap_err();
+        let bge_canonical = resolve_local_model("BAAI/bge-small-en-v1.5").unwrap();
+        let bge_alias = resolve_local_model("bge-small-en-v1.5").unwrap();
+        assert_eq!(bge_canonical, bge_alias);
+        assert_eq!(bge_canonical.id, BGE_SMALL_EN_V15_MODEL);
+        assert_eq!(bge_canonical.dir_name, "bge-small-en-v1.5");
+        assert_eq!(bge_canonical.dim, 384);
+        assert_eq!(
+            bge_canonical.query_prefix,
+            "Represent this sentence for searching relevant passages: "
+        );
+        assert_eq!(bge_canonical.document_prefix, "");
+        assert_eq!(bge_canonical.pooling, Pooling::Cls);
+
+        let err = resolve_local_model("gte-small").unwrap_err();
         assert!(matches!(err, LlmError::NotConfigured(_)), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("bge-small-en-v1.5"), "{msg}");
+        assert!(msg.contains("gte-small"), "{msg}");
         assert!(msg.contains("all-MiniLM-L6-v2"), "{msg}");
         assert!(msg.contains("intfloat/multilingual-e5-small"), "{msg}");
+        assert!(msg.contains("BAAI/bge-small-en-v1.5"), "{msg}");
     }
 
     #[test]
@@ -747,6 +829,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn pooling_follows_the_model_spec() {
+        // Both specs leave documents unprefixed, so on one multi-token input
+        // the only difference between the two embedders is pooling.
+        let mean = tiny_embedder(resolve_local_model("all-MiniLM-L6-v2").unwrap());
+        let cls = tiny_embedder(resolve_local_model("bge-small-en-v1.5").unwrap());
+
+        let pooled_mean = mean.embed_document("query : hello").await.unwrap();
+        let pooled_cls = cls.embed_document("query : hello").await.unwrap();
+        assert_ne!(
+            pooled_mean, pooled_cls,
+            "CLS pooling must not fall back to the mean"
+        );
+        let norm = pooled_cls.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "CLS vector must be unit length");
+
+        // A one-token input has a single row, so both poolings agree.
+        assert_eq!(
+            mean.embed_document("hello").await.unwrap(),
+            cls.embed_document("hello").await.unwrap()
+        );
+
+        let query = cls.embed_query("hello").await.unwrap();
+        let doc = cls.embed_document("hello").await.unwrap();
+        assert_ne!(query, doc, "BGE prefixes queries but not passages");
+    }
+
     /// Calibration guard: absolute similarity ranges for a known pair.
     /// The padding bug this catches (fixed-length padding in the shipped
     /// tokenizer.json + an all-ones attention mask) flattened every
@@ -791,5 +900,153 @@ mod tests {
             dot(&db, &storage) > dot(&db, &weather),
             "semantic neighbour must beat the unrelated sentence"
         );
+    }
+    #[tokio::test]
+    #[ignore = "needs the fetched bge-small-en-v1.5 model files"]
+    async fn real_bge_small_ranks_the_relevant_passage_first() {
+        let root = std::env::var("AI_MEMORY_TEST_MODELS_DIR")
+            .expect("set AI_MEMORY_TEST_MODELS_DIR to a dir containing bge-small-en-v1.5");
+        let spec = resolve_local_model("bge-small-en-v1.5").unwrap();
+        let embedder = LocalEmbedder::load_model(Path::new(&root), spec).unwrap();
+        let query = embedder
+            .embed_query("where do writes to the database go?")
+            .await
+            .unwrap();
+        let norm: f32 = query.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-4, "unit vector, got {norm}");
+        let relevant = embedder
+            .embed_document("All SQLite writes go through one writer thread.")
+            .await
+            .unwrap();
+        let unrelated = embedder
+            .embed_document("Tomorrow will be sunny with a light breeze.")
+            .await
+            .unwrap();
+        let dot = |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum() };
+        assert!(
+            dot(&query, &relevant) > dot(&query, &unrelated) + 0.1,
+            "relevant {} vs unrelated {}",
+            dot(&query, &relevant),
+            dot(&query, &unrelated)
+        );
+    }
+
+    #[tokio::test]
+    async fn model_download_client_refuses_a_cleartext_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Two loopback listeners: the first redirects to the second over
+        // cleartext `http`, which the policy must refuse.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere_addr = elsewhere.local_addr().unwrap();
+        let target = format!("http://{elsewhere_addr}/model.bin");
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response =
+                format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = model_download_client().expect("client builds");
+        let error = client
+            .get(format!("http://{origin_addr}/model.bin"))
+            .send()
+            .await
+            .expect_err("a cleartext redirect must be refused");
+
+        let rendered = error.to_string();
+        assert!(
+            error.is_redirect() || rendered.contains("non-https origin"),
+            "unexpected error: {rendered}"
+        );
+        drop(elsewhere);
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_refuses_a_same_origin_cleartext_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Same-origin `http` redirect (`http://127.0.0.1:<p1>/a` ->
+        // `http://127.0.0.1:<p1>/b`): `same_origin_redirects()` would allow
+        // this hop, whereas `https_only_redirects()` must refuse it.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let target = format!("http://{origin_addr}/b");
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/a"))
+            .send()
+            .await
+            .expect_err("same-origin cleartext redirect must be refused");
+
+        assert!(
+            err.is_redirect(),
+            "expected redirect refusal error, got: {err:?}"
+        );
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_follows_a_cross_origin_https_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Cross-origin `https` redirect (`http://127.0.0.1:<p1>/model.bin` ->
+        // `https://127.0.0.1:<p2>/model.bin`): `same_origin_redirects()` would
+        // reject the port change before ever connecting to `<p2>`, whereas
+        // `https_only_redirects()` follows the hop, connects to `<p2>`, and
+        // fails only at the TLS handshake when `<p2>` closes the socket.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn.local_addr().unwrap();
+        let target = format!("https://{cdn_addr}/model.bin");
+
+        let origin_serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let cdn_serving = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(5), cdn.accept()).await;
+            let (socket, _) = accepted
+                .expect("client must connect to cross-origin HTTPS target")
+                .expect("listener accept succeeds");
+            drop(socket);
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/model.bin"))
+            .send()
+            .await
+            .expect_err("TLS handshake against plain closed socket must fail");
+
+        cdn_serving.await.unwrap();
+        assert!(
+            !err.is_redirect(),
+            "cross-origin HTTPS redirect must be followed, not refused as redirect: {err:?}"
+        );
+        origin_serving.await.unwrap();
     }
 }

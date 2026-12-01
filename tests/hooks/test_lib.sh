@@ -593,6 +593,16 @@ printf '[messaging]\ninbox_notice_on_prompt = true\n' >"$TMP/inbox-scope/inner/.
 assert_eq "inbox-notice-only marker is a settings boundary" \
     "$TMP/inbox-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/inbox-scope/inner")"
+mkdir -p "$TMP/attach-scope/inner"
+printf 'workspace = "acme"\n' >"$TMP/attach-scope/.ai-memory.toml"
+printf '[workstream]\nattach_direct_launches = true\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "workstream-attach-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
+printf '[retrieval]\ndefault_result_limit = 5\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "retrieval-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
     "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
@@ -2113,6 +2123,20 @@ assert_eq "devin sh whitespace pin reuses fallback id mid-session" "yes" \
 run_devin_hook hooks/devin/session-end.sh "$DEVIN_BARE" "   	" set ""
 assert_eq "devin sh whitespace pin clears slot on session-end" "missing" \
     "$([ -e "$DEVIN_SLOT" ] && printf present || printf missing)"
+
+printf '  new-slot \r\n' >"$DEVIN_SLOT"
+printf ' old-slot\r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+assert_eq "devin sh keeps a fallback after a different ID is retired" "yes" \
+    "$(curl_hook_lines | grep -Fq '&session_id=new-slot' && printf yes || printf no)"
+printf '  new-slot \r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+_am_after_retirement=$(ai_memory_read_session_id "$DEVIN_SLOT")
+assert_eq "devin sh replaces a retired fallback" "yes" \
+    "$([ "${_am_after_retirement#devin-}" != "$_am_after_retirement" ] && printf yes || printf no)"
+assert_eq "devin sh atomic fallback leaves no temp file" "none" \
+    "$(find "$(dirname "$DEVIN_SLOT")" -name 'devin-session-id.tmp.*' | head -n 1 | grep -q . && printf leftover || printf none)"
+rm -f "$DEVIN_SLOT.retired"
 
 # 5. Every Devin POSIX script forwards payloads consistently.
 DEVIN_SCRIPT_COUNT=0

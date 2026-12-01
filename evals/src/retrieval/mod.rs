@@ -638,16 +638,24 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
         }
     }
 
-    // Fetch the local embedding model once if any config needs it.
-    let needs_local = baseline.embeddings == EvalEmbeddings::Local
-        || candidate
-            .as_ref()
-            .is_some_and(|c| c.embeddings == EvalEmbeddings::Local);
-    if needs_local || args.reachability {
+    // Fetch each local embedding model required by baseline, candidate, or
+    // `--reachability` (inspecting `AI_MEMORY_EMBEDDING_MODEL` per side).
+    let local_models = required_local_models(&baseline, candidate.as_ref(), args.reachability)?;
+    if !local_models.is_empty() {
         let root = PathBuf::from("evals/models");
-        if !ai_memory_llm::model_present(&root) {
-            tracing::info!("fetching the local embedding model into evals/models (~87 MB)");
-            ai_memory_llm::fetch_model(&root).await?;
+        for spec in local_models {
+            if !ai_memory_llm::model_present_for(&root, spec) {
+                tracing::info!(
+                    model = spec.id,
+                    approx_mb = spec.approx_download_mb,
+                    "fetching local embedding model into evals/models"
+                );
+                ai_memory_llm::fetch_model_for(&root, spec).await?;
+            } else if args.fetch {
+                // Verify pinned SHA-256 digests when `--fetch` is requested so
+                // a partial or drifted cached file is repaired before launch.
+                ai_memory_llm::fetch_model_for(&root, spec).await?;
+            }
         }
     }
 
@@ -714,6 +722,58 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
     }
     println!("run dir: {}", run_dir.display());
     Ok(())
+}
+
+fn local_model_for_knobs(knobs: &Knobs) -> Result<Option<&'static ai_memory_llm::LocalModelSpec>> {
+    let provider_override = knobs
+        .env
+        .iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("AI_MEMORY_EMBEDDING_PROVIDER"))
+        .map(|(_, v)| v.trim());
+    let uses_local = match provider_override {
+        Some(p) if !p.is_empty() => p.eq_ignore_ascii_case("local"),
+        _ => knobs.embeddings == EvalEmbeddings::Local,
+    };
+    if !uses_local {
+        return Ok(None);
+    }
+    let model_override = knobs
+        .env
+        .iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("AI_MEMORY_EMBEDDING_MODEL"))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty());
+    match model_override {
+        Some(name) => ai_memory_llm::resolve_local_model(name)
+            .map(Some)
+            .with_context(|| format!("{}: invalid AI_MEMORY_EMBEDDING_MODEL", knobs.side)),
+        None => Ok(Some(ai_memory_llm::DEFAULT_LOCAL_MODEL)),
+    }
+}
+
+fn required_local_models(
+    baseline: &Knobs,
+    candidate: Option<&Knobs>,
+    reachability: bool,
+) -> Result<Vec<&'static ai_memory_llm::LocalModelSpec>> {
+    let mut specs = Vec::new();
+    let mut push = |spec: &'static ai_memory_llm::LocalModelSpec| {
+        if !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    };
+    if let Some(spec) = local_model_for_knobs(baseline)? {
+        push(spec);
+    }
+    if let Some(cand) = candidate
+        && let Some(spec) = local_model_for_knobs(cand)?
+    {
+        push(spec);
+    }
+    if reachability {
+        push(ai_memory_llm::DEFAULT_LOCAL_MODEL);
+    }
+    Ok(specs)
 }
 
 fn resolve_qa(args: &qa::QaArgs) -> Option<Arc<qa::QaEngine>> {
@@ -1253,6 +1313,96 @@ mod tests {
                 DatePrefix::Turn,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn required_local_models_respects_embedding_model_overrides_and_reachability() {
+        let base_default = Knobs::parse(
+            "baseline",
+            "local",
+            false,
+            &[],
+            &[],
+            IngestMode::Hooks,
+            DatePrefix::Turn,
+        )
+        .unwrap();
+        let cand_bge = Knobs::parse(
+            "candidate",
+            "local",
+            false,
+            &["AI_MEMORY_EMBEDDING_MODEL=bge-small-en-v1.5".into()],
+            &[],
+            IngestMode::Hooks,
+            DatePrefix::Turn,
+        )
+        .unwrap();
+        let ab_specs = required_local_models(&base_default, Some(&cand_bge), false).unwrap();
+        assert_eq!(
+            ab_specs.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["all-MiniLM-L6-v2", "BAAI/bge-small-en-v1.5"]
+        );
+
+        let single_bge = Knobs::parse(
+            "baseline",
+            "local",
+            false,
+            &["AI_MEMORY_EMBEDDING_MODEL=BAAI/bge-small-en-v1.5".into()],
+            &[],
+            IngestMode::Hooks,
+            DatePrefix::Turn,
+        )
+        .unwrap();
+        let bge_only = required_local_models(&single_bge, None, false).unwrap();
+        assert_eq!(
+            bge_only.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec!["BAAI/bge-small-en-v1.5"]
+        );
+        let bge_with_reachability = required_local_models(&single_bge, None, true).unwrap();
+        assert_eq!(
+            bge_with_reachability
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>(),
+            vec!["BAAI/bge-small-en-v1.5", "all-MiniLM-L6-v2"]
+        );
+
+        let remote_override = Knobs::parse(
+            "candidate",
+            "local",
+            false,
+            &[
+                "AI_MEMORY_EMBEDDING_PROVIDER=openai".into(),
+                "AI_MEMORY_EMBEDDING_MODEL=text-embedding-3-small".into(),
+            ],
+            &[],
+            IngestMode::Hooks,
+            DatePrefix::Turn,
+        )
+        .unwrap();
+        assert!(
+            required_local_models(&remote_override, None, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        let invalid = Knobs::parse(
+            "candidate",
+            "local",
+            false,
+            &["AI_MEMORY_EMBEDDING_MODEL=not-a-local-model".into()],
+            &[],
+            IngestMode::Hooks,
+            DatePrefix::Turn,
+        )
+        .unwrap();
+        let err = required_local_models(&base_default, Some(&invalid), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("candidate: invalid AI_MEMORY_EMBEDDING_MODEL"),
+            "{err}"
         );
     }
 }
