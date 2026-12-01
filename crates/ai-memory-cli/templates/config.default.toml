@@ -949,6 +949,12 @@ brief_on_project_change = false
 # unrelated query gains nothing. 0.0 (the default) also stops the capture: no
 # queries are stored while the boost is off.
 #
+# tool_result_weight scales the authority multiplier of pages whose stored
+# trust_class is `tool_result` (0.0..=1.0, default 0.85; 1.0 disables demotion)
+# so operator-authored and model-generated pages outrank equally-matching
+# tool-output pages while keeping a tool-origin page reachable when it is the
+# genuine match (#2164).
+#
 # default_result_limit is how many hits memory_query returns when a call gives
 # no explicit `limit` (1..=100; out of range is rejected at startup). Unset
 # keeps the built-in 10. A project can override it for itself with
@@ -978,6 +984,7 @@ brief_on_project_change = false
 # observation_stream = true
 # feedback_demotion = 0.0
 # query_signal_weight = 0.0
+# tool_result_weight = 0.85
 # default_result_limit = 10
 # min_relevance = 0.2
 # record_history = false

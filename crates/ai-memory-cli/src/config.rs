@@ -2466,6 +2466,12 @@ pub struct RetrievalSettings {
     /// to `weight * similarity` in authority. `0.0` (the default) is inert —
     /// nothing is captured and nothing is boosted.
     pub query_signal_weight: f64,
+    /// Score multiplier (`0.0..=1.0`, default `0.85`; `1.0` disables demotion)
+    /// applied to pages whose stored `trust_class` is `tool_result` (#2164).
+    /// Keeps `operator_authored` and `model_generated` pages ahead of
+    /// equally-matching `tool_result` pages while still returning a
+    /// `tool_result` page when it is the genuine match.
+    pub tool_result_weight: f64,
     /// Default number of hits `memory_query` returns when a call gives no
     /// explicit `limit` and the queried project carries no stored
     /// `default_result_limit` of its own (#2038). `None` (the default) keeps
@@ -2502,6 +2508,7 @@ impl Default for RetrievalSettings {
             observation_stream: base.observation_stream,
             feedback_demotion: base.feedback_demotion,
             query_signal_weight: base.query_signal_weight,
+            tool_result_weight: base.tool_result_weight,
             default_result_limit: None,
             min_relevance: None,
             record_history: false,
@@ -2528,6 +2535,7 @@ impl RetrievalSettings {
             // weight would penalize confirmed ones.
             feedback_demotion: self.feedback_demotion.max(0.0),
             query_signal_weight: self.query_signal_weight.max(0.0),
+            tool_result_weight: self.tool_result_weight.clamp(0.0, 1.0),
         }
     }
 }
@@ -3119,6 +3127,16 @@ impl Config {
             anyhow::bail!(
                 "retrieval.history_retention_per_session must be at least 1 (got 0); it caps how \
                  many retrieval records are kept per session when retrieval.record_history is on"
+            );
+        }
+        // `tool_result_weight` is a bounded `0.0..=1.0` demotion multiplier
+        // (`1.0` disables demotion; `> 1.0` would promote tool-origin pages
+        // above operator notes and `< 0.0` / NaN is invalid, #2164).
+        let tool_result_weight = config.retrieval.tool_result_weight;
+        if !(0.0..=1.0).contains(&tool_result_weight) {
+            anyhow::bail!(
+                "retrieval.tool_result_weight must be between 0 and 1 (got {tool_result_weight}); \
+                 it scales RRF ranking for tool_result pages (1 disables demotion)"
             );
         }
         config.ingest.drop_list = Box::new(
@@ -5839,6 +5857,39 @@ mod tests {
             error.to_string().contains("history_retention_per_session"),
             "unexpected error: {error:#}"
         );
+    }
+
+    #[test]
+    fn load_validates_tool_result_weight_bounds() {
+        assert_eq!(
+            Config::default().retrieval.tool_result_weight,
+            ai_memory_store::DEFAULT_TOOL_RESULT_WEIGHT
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        for valid in [0.0, 0.5, 0.85, 1.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ntool_result_weight = {valid}\n"),
+            )
+            .unwrap();
+            let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.retrieval.tool_result_weight, valid);
+        }
+        for invalid in [-0.01, 1.01, 2.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ntool_result_weight = {invalid}\n"),
+            )
+            .unwrap();
+            let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err("out-of-range tool_result_weight must fail closed");
+            assert!(
+                err.to_string().contains("retrieval.tool_result_weight"),
+                "unexpected error for {invalid}: {err:#}"
+            );
+        }
     }
 
     #[test]

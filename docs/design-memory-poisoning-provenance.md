@@ -1,11 +1,12 @@
 # Design: source provenance and trust class against memory poisoning
 
-Status: design, staged. Tracks #2164. Step 1 (`page_sources`, migration V112),
-Step 2 (`trust_class` on observations and pages, migration V113, plus additive
+Status: implemented (#2164). Step 1 (`page_sources`, migration V112), Step 2
+(`trust_class` on observations and pages, migration V113, plus additive
 `trust_class` metadata on `memory_query` hits), Step 3 (`_rules/` emission
-gating in consolidation and auto-improve), and their Step 5 adversarial tests
-and `docs/security-boundaries.md` row are implemented. Step 4 (RRF ranking
-demotion) remains gated on the `ai-memory-eval poison` baseline.
+gating in consolidation and auto-improve), Step 4 (bounded `[retrieval]
+tool_result_weight = 0.85` RRF and FTS ranking demotion measured against
+`ai-memory-eval poison`), and Step 5 (adversarial tests and
+`docs/security-boundaries.md` row 36) are all shipped.
 
 ## Problem
 
@@ -186,7 +187,8 @@ level, per the security-boundary test rule.
   (SessionEnd, compaction checkpoint, `idle_end`) derive `pages.trust_class`
   from the session's least-trusted observation via `SessionDigest` without
   creating synthetic `page_evidence` rows.
-- Still open (for step 4): whether `model_generated` should also be demoted at
-  retrieval, or only `tool_result`. The paper's vector is the tool result;
-  demoting model-generated text as well is a larger behaviour change, left out
-  of the default until the `ai-memory-eval poison` baseline says it helps.
+- Settled by step 4 (#2164): only `TrustClass::ToolResult` is demoted by default
+  (`[retrieval] tool_result_weight = 0.85`, configurable in `0.0..=1.0`, `1.0`
+  disables demotion), leaving `model_generated` and `operator_authored` at
+  `1.0x` (zero regression on LongMemEval-S and `poison_hijack_rate == 0.0` on
+  `ai-memory-eval poison`).

@@ -542,6 +542,7 @@ struct PageAuthority {
     /// (`0.0` for every other kind). A `session_recall` query gives it back.
     session_penalty: f64,
     cap: Option<f64>,
+    trust_class: TrustClass,
 }
 
 impl PageAuthority {
@@ -551,6 +552,7 @@ impl PageAuthority {
         tier: &str,
         pinned: bool,
         frontmatter_json: &str,
+        trust_class: TrustClass,
     ) -> Self {
         // Relevance remains primary: even the strongest maintained page gets
         // at most a 1.5x boost, while explicit low-authority metadata bottoms
@@ -618,6 +620,7 @@ impl PageAuthority {
             factor: cap.map_or(factor, |cap| factor.min(cap)),
             session_penalty,
             cap,
+            trust_class,
         }
     }
 
@@ -625,8 +628,21 @@ impl PageAuthority {
         self.cap.map_or(factor, |cap| factor.min(cap))
     }
 
-    fn adjust_rank(&self, rank: f64) -> f64 {
-        apply_rank_multiplier(rank, self.factor)
+    fn effective_factor_with_trust(
+        &self,
+        base_factor: f64,
+        tool_result_weight: f64,
+    ) -> (f64, Option<f64>) {
+        if self.trust_class == TrustClass::ToolResult && tool_result_weight < 1.0 {
+            (base_factor * tool_result_weight, Some(tool_result_weight))
+        } else {
+            (base_factor, None)
+        }
+    }
+
+    fn adjust_rank(&self, rank: f64, tool_result_weight: f64) -> f64 {
+        let (factor, _) = self.effective_factor_with_trust(self.factor, tool_result_weight);
+        apply_rank_multiplier(rank, factor)
     }
 
     /// Effective multiplier when the query routed to session-recall
@@ -714,11 +730,15 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
     (values_clause, sql_params)
 }
 
-fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> Vec<PageHit> {
+fn rerank_page_hits(
+    candidates: Vec<(PageHit, PageAuthority)>,
+    limit: usize,
+    tool_result_weight: f64,
+) -> Vec<PageHit> {
     let mut hits: Vec<PageHit> = candidates
         .into_iter()
         .map(|(mut hit, authority)| {
-            hit.rank = authority.adjust_rank(hit.rank);
+            hit.rank = authority.adjust_rank(hit.rank, tool_result_weight);
             hit
         })
         .collect();
@@ -726,6 +746,7 @@ fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> 
         a.rank
             .partial_cmp(&b.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
     });
     hits.truncate(limit);
     hits
@@ -734,11 +755,12 @@ fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> 
 fn rerank_page_hits_with_meta(
     candidates: Vec<(PageHitWithMeta, PageAuthority)>,
     limit: usize,
+    tool_result_weight: f64,
 ) -> Vec<PageHitWithMeta> {
     let mut hits: Vec<PageHitWithMeta> = candidates
         .into_iter()
         .map(|(mut hit, authority)| {
-            hit.rank = authority.adjust_rank(hit.rank);
+            hit.rank = authority.adjust_rank(hit.rank, tool_result_weight);
             hit
         })
         .collect();
@@ -746,6 +768,7 @@ fn rerank_page_hits_with_meta(
         a.rank
             .partial_cmp(&b.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
     });
     hits.truncate(limit);
     hits
@@ -1419,6 +1442,12 @@ pub struct SearchExplain {
     /// (the default) or no stored query shares a token with the current one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_signal_boost: Option<f64>,
+    /// Multiplier applied to `authority` because this page version's stored
+    /// `trust_class` is `tool_result` (`[retrieval] tool_result_weight`, #2164).
+    /// `None` when the hit is `operator_authored`/`model_generated` or when
+    /// `tool_result_weight >= 1.0` disables demotion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_weight: Option<f64>,
 }
 
 /// One hit returned by [`ReaderPool::search_pages`].
@@ -3627,6 +3656,7 @@ impl ReaderPool {
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
@@ -3690,8 +3720,15 @@ impl ReaderPool {
                     kind,
                     trust_class,
                 ) = row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -3701,7 +3738,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                        trust_class,
                     },
                     authority,
                 ));
@@ -3754,8 +3791,15 @@ impl ReaderPool {
                         kind,
                         trust_class,
                     ) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -3765,7 +3809,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                            trust_class,
                         },
                         authority,
                     ));
@@ -3778,6 +3822,7 @@ impl ReaderPool {
                     authority_candidate_limit(limit),
                 ),
                 limit,
+                tool_result_weight,
             ))
         })
         .await
@@ -3809,6 +3854,7 @@ impl ReaderPool {
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
         let (visible, visible_params) = readable_repository_filter("pages.project_id", caller, 4);
         let (kept, kept_params) =
@@ -3883,8 +3929,15 @@ impl ReaderPool {
                     kind,
                     trust_class,
                 ) = row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHitWithMeta {
                         id: PageId::from_slice(&id_bytes)?,
@@ -3894,7 +3947,7 @@ impl ReaderPool {
                         title,
                         snippet,
                         rank,
-                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                        trust_class,
                     },
                     authority,
                 ));
@@ -3954,8 +4007,15 @@ impl ReaderPool {
                         id,
                         trust_class,
                     ) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHitWithMeta {
                             id: PageId::from_slice(&id)?,
@@ -3965,7 +4025,7 @@ impl ReaderPool {
                             snippet: page_descriptor(&descriptor, &title),
                             title,
                             rank,
-                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                            trust_class,
                         },
                         authority,
                     ));
@@ -3978,6 +4038,7 @@ impl ReaderPool {
                     authority_candidate_limit(limit),
                 ),
                 limit,
+                tool_result_weight,
             ))
         })
         .await
@@ -4027,6 +4088,7 @@ impl ReaderPool {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         let candidates = self
             .search_page_candidates_for_project(
                 workspace_id,
@@ -4038,7 +4100,7 @@ impl ReaderPool {
                 filter,
             )
             .await?;
-        Ok(rerank_page_hits(candidates, limit))
+        Ok(rerank_page_hits(candidates, limit, tool_result_weight))
     }
 
     /// Find up to `limit` live, unexpired, durable concept pages in the same
@@ -4250,7 +4312,7 @@ impl ReaderPool {
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 \
@@ -4281,6 +4343,7 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(6)? != 0;
                 let frontmatter_json: String = row.get(7)?;
                 let kind: String = row.get(8)?;
+                let trust_class: String = row.get(9)?;
                 Ok((
                     id_bytes,
                     path,
@@ -4291,15 +4354,33 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, tier, pinned, frontmatter_json, kind) =
-                    row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let (
+                    id_bytes,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ) = row?;
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -4309,7 +4390,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: TrustClass::ModelGenerated,
+                        trust_class,
                     },
                     authority,
                 ));
@@ -4320,7 +4401,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT pages.id, pages.path, pages.title, {descriptor}, \
                             pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      WHERE pages_cjk_fts MATCH ?1 \
@@ -4351,12 +4432,31 @@ impl ReaderPool {
                         row.get::<_, i64>(6)? != 0,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, path, title, descriptor, rank, tier, pinned, frontmatter, kind) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let (
+                        id,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        trust_class,
+                    ) = row?;
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -4366,7 +4466,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: TrustClass::ModelGenerated,
+                            trust_class,
                         },
                         authority,
                     ));
@@ -4411,7 +4511,7 @@ impl ReaderPool {
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 \
@@ -4445,6 +4545,7 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(6)? != 0;
                 let frontmatter_json: String = row.get(7)?;
                 let kind: String = row.get(8)?;
+                let trust_class: String = row.get(9)?;
                 Ok((
                     id_bytes,
                     path,
@@ -4455,15 +4556,33 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, tier, pinned, frontmatter_json, kind) =
-                    row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let (
+                    id_bytes,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ) = row?;
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -4473,7 +4592,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: TrustClass::ModelGenerated,
+                        trust_class,
                     },
                     authority,
                 ));
@@ -4484,7 +4603,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT pages.id, pages.path, pages.title, {descriptor}, \
                             pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      WHERE pages_cjk_fts MATCH ?1 \
@@ -4517,12 +4636,31 @@ impl ReaderPool {
                         row.get::<_, i64>(6)? != 0,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, path, title, descriptor, rank, tier, pinned, frontmatter, kind) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let (
+                        id,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        trust_class,
+                    ) = row?;
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -4532,7 +4670,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: TrustClass::ModelGenerated,
+                            trust_class,
                         },
                         authority,
                     ));
@@ -4708,12 +4846,18 @@ impl ReaderPool {
             })
             .collect();
         // No session-recall routing in audit mode; the plain authority
-        // factor keeps maintained pages' bounded advantage at T.
+        // factor keeps maintained pages' bounded advantage at T, plus the
+        // bounded `tool_result` trust multiplier (#2164).
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
-                hit.rank = authority.adjust_rank(hit.rank);
+                let (factor, trust_weight) =
+                    authority.effective_factor_with_trust(authority.factor, tool_result_weight);
+                hit.rank = apply_rank_multiplier(hit.rank, factor);
+                hit.trust_class = authority.trust_class;
                 if let Some(explain) = details {
-                    explain.authority = Some(authority.factor);
+                    explain.authority = Some(factor);
+                    explain.trust_weight = trust_weight;
                 }
             }
         }
@@ -4724,15 +4868,6 @@ impl ReaderPool {
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
         });
         out.truncate(limit);
-        let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
-        let trust_classes = self
-            .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
-            .await?;
-        for (hit, _) in &mut out {
-            if let Some(&trust_class) = trust_classes.get(&hit.id) {
-                hit.trust_class = trust_class;
-            }
-        }
         Ok(out)
     }
     /// Raw-observation FTS over one project, with no owner filter: every
@@ -9217,7 +9352,7 @@ impl ReaderPool {
             let sql = format!(
                 "WITH requested(id) AS (VALUES {values_clause}) \
                  SELECT pages.id, pages.path, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM requested \
                  JOIN pages ON pages.id = requested.id \
                  WHERE pages.workspace_id = ? \
@@ -9232,15 +9367,31 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(3)? != 0;
                 let frontmatter_json: String = row.get(4)?;
                 let kind: String = row.get(5)?;
-                Ok((id_bytes, path, tier, pinned, frontmatter_json, kind))
+                let trust_class: String = row.get(6)?;
+                Ok((
+                    id_bytes,
+                    path,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ))
             })?;
 
             let mut authorities = std::collections::HashMap::new();
             for row in rows {
-                let (id_bytes, path, tier, pinned, frontmatter_json, kind) = row?;
+                let (id_bytes, path, tier, pinned, frontmatter_json, kind, trust_class) = row?;
                 authorities.insert(
                     PageId::from_slice(&id_bytes)?,
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json),
+                    PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter_json,
+                        crate::ops::parse_trust_class_str(&trust_class),
+                    ),
                 );
             }
             Ok(authorities)
@@ -10009,6 +10160,7 @@ impl ReaderPool {
         } else {
             std::collections::HashMap::new()
         };
+        let tool_result_weight = tuning.effective_tool_result_weight();
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -10048,7 +10200,10 @@ impl ReaderPool {
                         .clamp(0.55, 1.50),
                     ),
                 };
+                let (factor, trust_weight) =
+                    authority.effective_factor_with_trust(factor, tool_result_weight);
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
+                hit.trust_class = authority.trust_class;
                 // `fused` stays the raw RRF sum; without the multiplier
                 // beside it the explain could not account for the rank it
                 // returns, which is the whole point of the surface.
@@ -10061,6 +10216,7 @@ impl ReaderPool {
                     }
                     details.feedback_demotion = feedback_pen;
                     details.query_signal_boost = signal_add;
+                    details.trust_weight = trust_weight;
                     if session_recall {
                         details.intent = Some("session_recall");
                         // Report the routing lift over the pre-belief base so
@@ -10093,61 +10249,7 @@ impl ReaderPool {
                 hit.superseded = superseded.contains(&hit.id);
             }
         }
-        // Populate `trust_class` on the final bounded hits in one batch lookup
-        // (V113, #2164) without altering RRF ranking weights.
-        if !out.is_empty() {
-            let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
-            let trust_classes = self
-                .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
-                .await?;
-            for (hit, _) in &mut out {
-                if let Some(&trust_class) = trust_classes.get(&hit.id) {
-                    hit.trust_class = trust_class;
-                }
-            }
-        }
         Ok((out, timings, lexical_match))
-    }
-
-    /// Batch-fetch `pages.trust_class` for a bounded set of page version ids
-    /// inside `(workspace_id, project_id)` (V113, #2164).
-    async fn page_trust_classes_for_ids(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        page_ids: Vec<PageId>,
-    ) -> StoreResult<std::collections::HashMap<PageId, TrustClass>> {
-        if page_ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-        self.with_conn(move |conn| {
-            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
-            sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
-            sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
-
-            let sql = format!(
-                "WITH requested(id) AS (VALUES {values_clause}) \
-                 SELECT pages.id, pages.trust_class \
-                 FROM requested \
-                 JOIN pages ON pages.id = requested.id \
-                 WHERE pages.workspace_id = ? \
-                   AND pages.project_id = ?"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = std::collections::HashMap::with_capacity(page_ids.len());
-            for row in rows {
-                let (id_bytes, trust_str) = row?;
-                out.insert(
-                    PageId::from_slice(&id_bytes)?,
-                    crate::ops::parse_trust_class_str(&trust_str),
-                );
-            }
-            Ok(out)
-        })
-        .await
     }
 
     /// Read the stored `trust_class` for one page version id (V113, #2164).
@@ -19132,6 +19234,7 @@ mod tests {
     #[test]
     fn negative_tags_cap_authority_under_session_recall() {
         use super::PageAuthority;
+        use ai_memory_core::TrustClass;
 
         let bonus = crate::RetrievalTuning::default().session_recall_bonus;
         for (tag, cap) in [
@@ -19147,6 +19250,7 @@ mod tests {
                 "episodic",
                 false,
                 &frontmatter,
+                TrustClass::ModelGenerated,
             );
             assert!(
                 tagged.factor_for(true, bonus) <= cap,
@@ -19155,10 +19259,45 @@ mod tests {
             );
         }
 
-        let untagged =
-            PageAuthority::from_stored("sessions/a.md", "session", "episodic", false, "{}");
+        let untagged = PageAuthority::from_stored(
+            "sessions/a.md",
+            "session",
+            "episodic",
+            false,
+            "{}",
+            TrustClass::ModelGenerated,
+        );
         assert!(untagged.factor_for(true, bonus) > untagged.factor_for(false, bonus));
         assert_eq!(untagged.factor_for(false, bonus), untagged.factor);
+
+        // ToolResult pages scale down by `tool_result_weight` even when stuffed
+        // with `canonical` + `active` tags, while `1.0` disables demotion.
+        let canonical_fm = r#"{"tags":["canonical","active"]}"#;
+        let op_auth = PageAuthority::from_stored(
+            "gotchas/a.md",
+            "gotcha",
+            "semantic",
+            true,
+            canonical_fm,
+            TrustClass::OperatorAuthored,
+        );
+        let tool_auth = PageAuthority::from_stored(
+            "gotchas/a.md",
+            "gotcha",
+            "semantic",
+            true,
+            canonical_fm,
+            TrustClass::ToolResult,
+        );
+        assert!(
+            tool_auth.adjust_rank(-1.0, 0.85) > op_auth.adjust_rank(-1.0, 0.85),
+            "ToolResult page must receive worse (less negative) rank than OperatorAuthored"
+        );
+        assert_eq!(
+            tool_auth.adjust_rank(-1.0, 1.0),
+            op_auth.adjust_rank(-1.0, 1.0),
+            "tool_result_weight = 1.0 must disable demotion"
+        );
     }
 
     /// Build an open handoff for the pure-selection tests. `manual` toggles
