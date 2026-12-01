@@ -44,12 +44,12 @@ pub(crate) async fn handler(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let viewer_id = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let caller = super::caller_from_auth(level, viewer);
     let (mut summaries, counts, registered) = tokio::try_join!(
-        state.reader.list_projects_with_stats(viewer_id),
+        state.reader.list_projects_with_stats(caller),
         // One grouped query for every card; the badge shows only where mail waits.
-        state.reader.pending_inbox_counts(viewer_id),
-        state.reader.registered_agents(viewer_id),
+        state.reader.pending_inbox_counts(caller),
+        state.reader.registered_agents(caller),
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut agent_names: HashMap<(String, String), Vec<&'static str>> = HashMap::new();

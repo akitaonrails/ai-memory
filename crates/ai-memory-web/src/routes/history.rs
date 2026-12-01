@@ -74,7 +74,7 @@ pub(crate) enum HistoryError {
 /// Resolve the scope, list the versions and diff the selected pair.
 pub(crate) async fn load(
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
     path: &str,
@@ -190,11 +190,12 @@ pub(crate) async fn load(
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let history = match load(&state, viewer, &workspace, &project, &path, &query).await {
         Ok(history) => history,
         Err(HistoryError::Scope(refusal)) => {
