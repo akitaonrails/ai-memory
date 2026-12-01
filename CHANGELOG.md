@@ -81,6 +81,11 @@ version in [`docs/changelog/`](docs/changelog/):
   explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
   container mounts. (#2183)
 
+- Synced the `dsh` manual-bridge header emitted by `ai-memory install-hooks
+  --agent dsh` and `ai-memory setup-agent dsh` to include the required
+  `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer package alongside
+  `@deepseek-ai/dsh-hooks-claude-code@<dsh-version>`. (#2425)
+
 - Supported `scope: "profile"` in `memory_read_page` for both `path` and
   `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
   operators can read shared team profiles (`[profile] share = "global"` or

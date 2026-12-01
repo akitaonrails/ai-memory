@@ -3521,6 +3521,58 @@ ids atuais. Chaves são criadas no
 [console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
 exemplo configura apenas o LLM; configure embeddings separadamente.
 
+O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
+com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
+chave de API do Standard Compute:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
+-e AI_MEMORY_LLM_MODEL=standardcompute
+-e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
+```
+
+O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
+capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
+`GET https://api.stdcmpt.com/v1/models`. Consulte a
+[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
+e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
+compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
+os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
+portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
+OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
+lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
+para detalhes. Este exemplo configura apenas o LLM; configure embeddings
+separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
