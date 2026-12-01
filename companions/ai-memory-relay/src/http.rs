@@ -85,20 +85,18 @@ pub fn cleartext_bearer_risk(server_url: &str) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    let Some(raw_host) = url.host_str() else {
-        return false;
-    };
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    if host.eq_ignore_ascii_case("localhost") {
-        return false;
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            !(lower == "localhost"
+                || lower
+                    .strip_suffix(".localhost")
+                    .is_some_and(|label| !label.is_empty()))
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        None => false,
     }
-    !host
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 /// The `{url, body}` pair the batch endpoint expects.
@@ -248,9 +246,11 @@ mod tests {
     fn cleartext_bearer_risk_flags_only_off_loopback_http() {
         for risky in [
             "http://memory.internal:49374",
+            "http://localhost.evil.test:49374",
             "http://10.0.0.5:49374",
             "http://192.168.1.20/memory",
             "http://[2001:db8::1]:49374",
+            "http://[::ffff:10.0.0.5]:49374",
         ] {
             assert!(
                 cleartext_bearer_risk(risky),
@@ -262,7 +262,10 @@ mod tests {
             "https://10.0.0.5",
             "http://127.0.0.1:49374",
             "http://localhost:49374",
+            "http://sub.localhost:49374",
+            "http://a.b.LOCALHOST:49374",
             "http://[::1]:49374",
+            "http://[::ffff:127.0.0.1]:49374",
         ] {
             assert!(!cleartext_bearer_risk(safe), "{safe} needs no warning");
         }

@@ -40,20 +40,18 @@ pub fn cleartext_bearer_risk(server_url: &str) -> bool {
     if url.scheme() != "http" {
         return false;
     }
-    let Some(raw_host) = url.host_str() else {
-        return false;
-    };
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(raw_host);
-    if host.eq_ignore_ascii_case("localhost") {
-        return false;
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            !(lower == "localhost"
+                || lower
+                    .strip_suffix(".localhost")
+                    .is_some_and(|label| !label.is_empty()))
+        }
+        Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => !std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+        None => false,
     }
-    !host
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
 }
 
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
@@ -1350,7 +1348,27 @@ struct ImportClient {
 
 impl ImportClient {
     fn new(server_url: &str) -> Result<Self> {
+        let (client, warning) =
+            Self::build_with_token(server_url, std::env::var("AI_MEMORY_AUTH_TOKEN").ok())?;
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        Ok(client)
+    }
+
+    fn build_with_token(server_url: &str, token: Option<String>) -> Result<(Self, Option<String>)> {
         let url = Url::parse(server_url).context("invalid --server-url")?;
+        if !matches!(url.scheme(), "http" | "https") {
+            bail!("--server-url must be http or https, got {:?}", url.scheme());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!(
+                "--server-url must not embed credentials; pass the token in AI_MEMORY_AUTH_TOKEN instead"
+            );
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!("--server-url must not carry a query or fragment");
+        }
         let origin = format!(
             "{}://{}",
             url.scheme(),
@@ -1368,29 +1386,31 @@ impl ImportClient {
         } else {
             base_path
         };
-        let token = std::env::var("AI_MEMORY_AUTH_TOKEN")
-            .ok()
-            .filter(|s| !s.is_empty());
-        if token.is_some() && cleartext_bearer_risk(server_url) {
-            eprintln!(
-                "ai-memory-importer: warning: sending AI_MEMORY_AUTH_TOKEN over plain http to {server_url}; use https or a loopback address"
-            );
-        }
-        Ok(Self {
-            // Never follow a redirect: a proxy or SSO portal answering 3xx
-            // would get the bearer request replayed at another origin, or
-            // hand back a login page as a result (the server's thin-client
-            // policy, #1932). `send` reports the 3xx instead.
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-            origin,
-            base_path,
-            token,
-            mcp_session: Mutex::new(None),
-            mcp_request_id: AtomicU64::new(0),
-        })
+        let token = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+        let sanitized_url = format!("{origin}{base_path}");
+        let warning = (token.is_some() && cleartext_bearer_risk(&sanitized_url)).then(|| {
+            format!(
+                "ai-memory-importer: warning: sending AI_MEMORY_AUTH_TOKEN over plain http to {sanitized_url}; use https or a loopback address"
+            )
+        });
+        Ok((
+            Self {
+                // Never follow a redirect: a proxy or SSO portal answering 3xx
+                // would get the bearer request replayed at another origin, or
+                // hand back a login page as a result (the server's thin-client
+                // policy, #1932). `send` reports the 3xx instead.
+                client: reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+                origin,
+                base_path,
+                token,
+                mcp_session: Mutex::new(None),
+                mcp_request_id: AtomicU64::new(0),
+            },
+            warning,
+        ))
     }
     fn url(&self, path: &str) -> String {
         format!("{}{}{}", self.origin, self.base_path, path)
@@ -2475,9 +2495,11 @@ mod tests {
     fn cleartext_bearer_risk_flags_only_off_loopback_http() {
         for risky in [
             "http://memory.internal:49374",
+            "http://localhost.evil.test:49374",
             "http://10.0.0.5:49374",
             "http://192.168.1.20/memory",
             "http://[2001:db8::1]:49374",
+            "http://[::ffff:10.0.0.5]:49374",
         ] {
             assert!(
                 cleartext_bearer_risk(risky),
@@ -2489,12 +2511,59 @@ mod tests {
             "https://10.0.0.5",
             "http://127.0.0.1:49374",
             "http://localhost:49374",
+            "http://sub.localhost:49374",
+            "http://a.b.LOCALHOST:49374",
             "http://[::1]:49374",
+            "http://[::ffff:127.0.0.1]:49374",
         ] {
             assert!(
                 !cleartext_bearer_risk(safe),
                 "{safe} stays encrypted or on this machine"
             );
+        }
+    }
+
+    #[test]
+    fn import_client_validates_url_without_echoing_secrets_and_trims_empty_tokens() {
+        for bad in [
+            "ftp://10.0.0.5:49374",
+            "http://user:urlsecret@10.0.0.5:49374",
+            "http://10.0.0.5:49374?token=urlsecret",
+            "http://10.0.0.5:49374#urlsecret",
+        ] {
+            let err = ImportClient::build_with_token(bad, Some("tok".into()))
+                .err()
+                .unwrap_or_else(|| panic!("expected {bad} to fail"));
+            let msg = format!("{err:#}");
+            assert!(!msg.contains("urlsecret"), "secret leaked in error: {msg}");
+        }
+
+        for blank in [None, Some(String::new()), Some("  \t\n ".into())] {
+            let (client, warning) =
+                ImportClient::build_with_token("http://10.0.0.5:49374/base/", blank).unwrap();
+            assert!(client.token.is_none());
+            assert_eq!(warning, None);
+            let req = client
+                .request(reqwest::Method::GET, "/api/v1/health")
+                .build()
+                .unwrap();
+            assert!(req.headers().get(reqwest::header::AUTHORIZATION).is_none());
+        }
+
+        let (client, warning) =
+            ImportClient::build_with_token("http://10.0.0.5:49374/base/", Some("  tok  ".into()))
+                .unwrap();
+        assert_eq!(client.token.as_deref(), Some("tok"));
+        let warning = warning.expect("off-loopback plain http with token must warn");
+        assert!(warning.contains("http://10.0.0.5:49374/base;"), "{warning}");
+
+        for loopback in [
+            "http://sub.localhost:49374",
+            "http://[::ffff:127.0.0.1]:49374",
+        ] {
+            let (_, warning) =
+                ImportClient::build_with_token(loopback, Some("tok".into())).unwrap();
+            assert_eq!(warning, None, "{loopback}");
         }
     }
 }
