@@ -353,6 +353,10 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
 
     // 4. `ai-memory lint --repo <dir> --no-llm --dry-run` computes `CodeStaleDrift`
     //    client-side via `git2` and surfaces `code_stale` findings from `/admin/lint`.
+    fs::remove_file(repo_dir.join("src/guide.rs")).unwrap();
+    let mut index = repo.index().unwrap();
+    index.remove_path(Path::new("src/guide.rs")).unwrap();
+    index.write().unwrap();
     let (ok_lint, lint_out, lint_err) = run_cli(
         &data_dir,
         &home,
@@ -375,8 +379,16 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
         .iter()
         .filter(|f| f["kind"] == "code_stale")
         .collect();
-    // 4 pages (5 source_files entries total: 4 modified + 1 missing `src/obsolete.rs`).
+    // Four pages: three modified references and two missing files.
     assert_eq!(code_stale_findings.len(), 5, "{lint_json}");
+    let guide_drift = code_stale_findings
+        .iter()
+        .find(|finding| finding["pages"] == json!(["notes/guide.md"]))
+        .unwrap();
+    assert!(
+        guide_drift["message"].as_str().unwrap().contains("missing"),
+        "{guide_drift}"
+    );
 
     // 5. Running `ai-memory lint` outside a git repository degrades gracefully.
     let non_git = TempDir::new().unwrap();

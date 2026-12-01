@@ -22,7 +22,7 @@ const GIT_IDXENTRY_SKIP_WORKTREE: u16 = 0x4000;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CodeStaleStatus {
-    /// The file no longer exists in either the working tree or `HEAD`.
+    /// The referenced file is absent from the checkout (or `HEAD` in a bare repository).
     Missing,
     /// The file's content hash differs from the blob at its recorded commit.
     Modified,
@@ -80,6 +80,56 @@ fn is_valid_commit_hex(commit: &str) -> bool {
     (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Compute the Git blob OID of `file_path` (`rel_path` inside `repo`) after
+/// applying Git's clean (`GIT_FILTER_TO_ODB`) conversions (`core.autocrlf`,
+/// `.gitattributes` `text` / `eol`, etc.) in memory without mutating the index
+/// or object database.
+fn workdir_filtered_blob_oid(
+    repo: &git2::Repository,
+    index: Option<&git2::Index>,
+    rel_path: &str,
+    file_path: &Path,
+) -> Option<git2::Oid> {
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(rel_path)
+        .disable_pathspec_match(true)
+        .include_untracked(true)
+        .include_ignored(true)
+        .show_binary(true);
+    let Ok(diff) = repo.diff_index_to_workdir(index, Some(&mut opts)) else {
+        return git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok();
+    };
+    if diff.deltas().len() == 0 {
+        return index
+            .and_then(|idx| idx.get_path(Path::new(rel_path), 0))
+            .map(|entry| entry.id)
+            .or_else(|| git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok());
+    }
+    let target = Path::new(rel_path);
+    for idx in 0..diff.deltas().len() {
+        let Some(delta) = diff.get_delta(idx) else {
+            continue;
+        };
+        if delta.status() == git2::Delta::Deleted {
+            continue;
+        }
+        if delta.new_file().path() != Some(target) {
+            continue;
+        }
+        let mut id = delta.new_file().id();
+        if id.is_zero() {
+            let _ = git2::Patch::from_diff(&diff, idx);
+            if let Some(refreshed) = diff.get_delta(idx) {
+                id = refreshed.new_file().id();
+            }
+        }
+        if !id.is_zero() {
+            return Some(id);
+        }
+    }
+    git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok()
+}
+
 /// Inspect `pages` against the git repository discovered from `repo_root` and
 /// return every `source_files` entry whose file is missing or modified since
 /// its recorded commit.
@@ -112,13 +162,27 @@ pub fn inspect_source_files_in_repo(
                 continue;
             }
 
-            let mut workdir_missing_tracked = false;
+            // `git rm` removes the index entry as well as the file. Only a
+            // skip-worktree entry justifies falling back to `HEAD` when a
+            // worktree path is absent or replaced by a directory/non-directory
+            // ancestor and the index is readable.
+            let missing_unless_sparse = || {
+                index.as_ref().is_some_and(|idx| {
+                    idx.get_path(Path::new(rel_path), 0)
+                        .is_none_or(|entry| entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE == 0)
+                })
+            };
+            let mut workdir_missing = false;
             let workdir_oid = workdir.as_deref().and_then(|wd| {
                 let file_path = rel_path.split('/').fold(wd.to_path_buf(), |mut acc, seg| {
                     acc.push(seg);
                     acc
                 });
                 match std::fs::symlink_metadata(&file_path) {
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        workdir_missing = missing_unless_sparse();
+                        None
+                    }
                     Ok(meta) => {
                         if !meta.file_type().is_file() {
                             return None;
@@ -129,15 +193,15 @@ pub fn inspect_source_files_in_repo(
                                 return None;
                             }
                         }
-                        git2::Oid::hash_file(git2::ObjectType::Blob, &file_path).ok()
+                        workdir_filtered_blob_oid(&repo, index.as_ref(), rel_path, &file_path)
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        if let Some(idx) = index.as_ref()
-                            && let Some(entry) = idx.get_path(Path::new(rel_path), 0)
-                            && (entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE) == 0
-                        {
-                            workdir_missing_tracked = true;
-                        }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        workdir_missing = missing_unless_sparse();
                         None
                     }
                     Err(_) => None,
@@ -150,7 +214,7 @@ pub fn inspect_source_files_in_repo(
                 .filter(|entry| entry.kind() == Some(git2::ObjectType::Blob))
                 .map(|entry| entry.id());
 
-            let current_oid = if workdir_missing_tracked {
+            let current_oid = if workdir_missing {
                 None
             } else {
                 workdir_oid.or(head_oid)
