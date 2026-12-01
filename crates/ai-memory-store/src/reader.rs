@@ -12331,12 +12331,17 @@ impl ReaderPool {
     /// List the workspace and project names the caller can read, in no
     /// particular order. Used by the web search scope selector.
     ///
+    /// `caller` lists only the repositories that caller may read — see
+    /// [`readable_repository_filter`]; `None` / [`crate::ScopeCaller::Unrestricted`]
+    /// lists every one.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn list_readable_project_names(
         &self,
-        caller: crate::ScopeCaller,
+        caller: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<(String, String)>> {
+        let caller = caller.into();
         self.with_conn(move |conn| {
             let (visible, bound) = readable_repository_filter("p.id", caller, 1);
             let mut stmt = conn.prepare_cached(&format!(
