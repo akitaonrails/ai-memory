@@ -3500,7 +3500,7 @@ impl Wiki {
     /// Returns [`WikiError`] for any filesystem, parsing, or store
     /// error.
     pub async fn apply_batch(&self, requests: Vec<WritePageRequest>) -> WikiResult<Vec<PageId>> {
-        match self.apply_batch_inner(requests, None).await? {
+        match self.apply_batch_inner(requests, None, false).await? {
             ConditionalBatchWrite::Written(ids) => Ok(ids),
             ConditionalBatchWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page batch reported a precondition mismatch",
@@ -3518,13 +3518,30 @@ impl Wiki {
         requests: Vec<(WritePageRequest, PagePrecondition)>,
     ) -> WikiResult<ConditionalBatchWrite> {
         let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        self.apply_batch_inner(requests, Some(preconditions)).await
+        self.apply_batch_inner(requests, Some(preconditions), false)
+            .await
+    }
+
+    /// [`Self::apply_batch_if`], capping each entry's explicit `trust_class`
+    /// against its path's prior live, tombstoned, or deleted lineage so an
+    /// unattributed MCP batch cannot escalate provenance.
+    ///
+    /// # Errors
+    /// As [`Self::apply_batch_if`].
+    pub async fn apply_batch_if_non_escalating(
+        &self,
+        requests: Vec<(WritePageRequest, PagePrecondition)>,
+    ) -> WikiResult<ConditionalBatchWrite> {
+        let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
+        self.apply_batch_inner(requests, Some(preconditions), true)
+            .await
     }
 
     async fn apply_batch_inner(
         &self,
         requests: Vec<WritePageRequest>,
         preconditions: Option<Vec<PagePrecondition>>,
+        cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalBatchWrite> {
         if requests.is_empty() {
             return Ok(ConditionalBatchWrite::Written(Vec::new()));
@@ -3717,7 +3734,13 @@ impl Wiki {
                         .into_iter()
                         .zip(preconditions.iter().copied())
                         .collect();
-                    self.writer.upsert_pages_batch_if(pages).await
+                    if cap_to_prior_lineage {
+                        self.writer
+                            .upsert_pages_batch_if_non_escalating(pages)
+                            .await
+                    } else {
+                        self.writer.upsert_pages_batch_if(pages).await
+                    }
                 }
                 None => self
                     .writer
@@ -3828,7 +3851,22 @@ impl Wiki {
     /// # Errors
     /// Returns [`WikiError`] for any filesystem, parsing, or store error.
     pub async fn write_page(&self, req: WritePageRequest) -> WikiResult<PageId> {
-        match self.write_page_inner(req, None, None).await? {
+        match self.write_page_inner(req, None, None, false).await? {
+            ConditionalWrite::Written(id) => Ok(id),
+            ConditionalWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
+                "an unconditional page write reported a precondition mismatch",
+            )),
+        }
+    }
+
+    /// [`Self::write_page`], capping any explicit `trust_class` against the
+    /// path's prior live, tombstoned, or deleted lineage so an unattributed
+    /// MCP overwrite or recreate cannot escalate provenance.
+    ///
+    /// # Errors
+    /// As [`Self::write_page`].
+    pub async fn write_page_non_escalating(&self, req: WritePageRequest) -> WikiResult<PageId> {
+        match self.write_page_inner(req, None, None, true).await? {
             ConditionalWrite::Written(id) => Ok(id),
             ConditionalWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page write reported a precondition mismatch",
@@ -3853,7 +3891,22 @@ impl Wiki {
         req: WritePageRequest,
         precondition: PagePrecondition,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None).await
+        self.write_page_inner(req, Some(precondition), None, false)
+            .await
+    }
+
+    /// [`Self::write_page_if`], capping any explicit `trust_class` against the
+    /// path's prior live, tombstoned, or deleted lineage.
+    ///
+    /// # Errors
+    /// As [`Self::write_page_if`].
+    pub async fn write_page_if_non_escalating(
+        &self,
+        req: WritePageRequest,
+        precondition: PagePrecondition,
+    ) -> WikiResult<ConditionalWrite> {
+        self.write_page_inner(req, Some(precondition), None, true)
+            .await
     }
 
     /// Write a rule-based summary and attach it to the selected ended session.
@@ -3874,7 +3927,7 @@ impl Wiki {
         // waits for this task, and cancellation never starts further pages.
         let wiki = self.clone();
         tokio::spawn(async move {
-            wiki.write_page_inner(req, Some(precondition), Some(candidate))
+            wiki.write_page_inner(req, Some(precondition), Some(candidate), false)
                 .await
         })
         .await
@@ -3886,6 +3939,7 @@ impl Wiki {
         req: WritePageRequest,
         precondition: Option<PagePrecondition>,
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
+        cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalWrite> {
         self.confined_page_path(
             req.workspace_id,
@@ -4045,18 +4099,30 @@ impl Wiki {
                 evidence,
                 trust_class,
             };
-            let written = match (backfill, precondition) {
-                (Some(candidate), _) => {
+            let written = match (backfill, precondition, cap_to_prior_lineage) {
+                (Some(candidate), _, _) => {
                     self.writer
                         .backfill_session_summary(candidate, Some(page))
                         .await
                 }
-                (None, None) => self
+                (None, None, true) => self
+                    .writer
+                    .upsert_page_non_escalating(page)
+                    .await
+                    .map(ConditionalUpsert::Upserted),
+                (None, None, false) => self
                     .writer
                     .upsert_page(page)
                     .await
                     .map(ConditionalUpsert::Upserted),
-                (None, Some(precondition)) => self.writer.upsert_page_if(page, precondition).await,
+                (None, Some(precondition), true) => {
+                    self.writer
+                        .upsert_page_if_non_escalating(page, precondition)
+                        .await
+                }
+                (None, Some(precondition), false) => {
+                    self.writer.upsert_page_if(page, precondition).await
+                }
             };
             match written {
                 Ok(ConditionalUpsert::Upserted(id)) => {
@@ -5235,9 +5301,11 @@ mod tests {
         assert_eq!(paths, vec!["notes/real.md"]);
     }
 
-    /// OKF requires every timestamp to carry an explicit UTC offset, while
-    /// the TTL key also accepts a bare date. The file on disk must name the
-    /// instant the TTL machinery hides the page, not the date as typed.
+    /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that
+    /// day in UTC (`00:00:00Z`), whereas ai-memory's `expires_at` TTL reads a
+    /// bare date as the END of that day (`23:59:59.999999Z`). The derived
+    /// `stale_after` on disk must name the instant the TTL machinery hides the
+    /// page, while standalone/imported bare dates stay untouched.
     #[tokio::test]
     async fn a_date_only_ttl_lands_on_disk_as_an_okf_stale_after_instant() {
         let tmp = TempDir::new().unwrap();

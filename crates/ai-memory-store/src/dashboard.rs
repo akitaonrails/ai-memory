@@ -1,7 +1,7 @@
 //! Scoped metadata for the human operations dashboard.
 
 use ai_memory_core::{
-    AgentKind, AgentMessage, MessageBox, MessageState, OwnerFilter, ProjectId, SessionId, UserId,
+    AgentKind, AgentMessage, MessageBox, MessageState, OwnerFilter, ProjectId, SessionId,
     WorkspaceId,
 };
 use rusqlite::params;
@@ -46,10 +46,11 @@ impl ReaderPool {
     /// List registered project/harness recipients in one access-filtered query.
     pub async fn registered_agents(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RegisteredAgent>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = crate::reader::readable_repository_predicate("p.id", viewer);
+            let visible = crate::reader::readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name,p.name,s.agent_kind FROM sessions s \
                  JOIN projects p ON p.id=s.project_id AND p.workspace_id=s.workspace_id \

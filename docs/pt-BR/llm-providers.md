@@ -58,7 +58,7 @@ Padrões recomendados:
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -553,6 +553,8 @@ quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para r
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas ao provedor são limitadas
 a quatro; consultas saturadas mantêm sua classificação local sem aguardar.
 
+`reranker = "local"` (apelido `"hs-rerank-1"` ou `AI_MEMORY_RERANKER=local`) executa no processo em CPU, via Candle seguro, o cross-encoder multilíngue `hindsight-ai/hs-rerank-1` (MIT, 114M parâmetros, ModernBERT em oito idiomas, fixado por SHA-256 em `<data_dir>/models/hs-rerank-1/`, cerca de 250 MB baixados uma única vez), produzindo pontuações sigmoide calibradas em `[0, 1]` compatíveis com `min_relevance` sem chave de API nem saída de dados. Para OpenAI Decisions direto sem provedor generativo, use `reranker = "decisions-choice"` com `OPENAI_API_KEY` e `llm_model` explícito (deixando `min_relevance` indefinido).
+
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)
@@ -670,7 +672,7 @@ embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2
 checksums fixos; consulte [`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra,
+para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,
 e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

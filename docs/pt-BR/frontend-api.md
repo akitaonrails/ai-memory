@@ -143,7 +143,7 @@ com um destes status:
 
 | Status | Quando |
 |---|---|
-| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), `q` vazio, id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
+| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
 | `401 Unauthorized` | sessão humana ou Bearer de máquina ausente, expirado, revogado ou inválido. |
 | `403 Forbidden` | cabeçalho Host fora da lista permitida; mutação via cookie sem CSRF válido; mudança de senha pendente; ou a autoridade autenticada não possui a capacidade solicitada. |
 | `404 Not Found` | espaço de trabalho, projeto ou página não existe; arquivo da página ausente no disco; ou um id de sessão que não é visível naquele projeto para o chamador. |
@@ -309,7 +309,7 @@ Content-Type: application/json
 
 Regras:
 
-- `q` é obrigatório e não vazio (400 caso contrário).
+- Um `q` em branco ou omitido valida e autoriza o escopo solicitado primeiro e então retorna `200 []`.
 - `limit` é limitado a `1..=100`. Padrão `10`.
 - Escopo parcial é **rejeitado** com `400` (passar apenas `workspace` ou
   apenas `project` para manter o escopo inequívoco).

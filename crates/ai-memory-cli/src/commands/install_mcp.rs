@@ -23,7 +23,7 @@ use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use serde_json::json;
 
-use crate::cli::{InstallMcpArgs, McpClient, SchemaFlavor};
+use crate::cli::{InstallMcpArgs, McpClient, SchemaFlavor, ToolProfileArg};
 use crate::commands::apply_shared::{ApplyOutcome, apply_atomic, mutate_json, mutate_toml};
 use crate::commands::path_util::{
     claude_config_dir, devin_user_config_dir_in, home_dir, strip_windows_verbatim_prefix,
@@ -376,8 +376,9 @@ fn is_bridge_command(command: &str) -> bool {
 }
 
 /// Arguments of the session-less bridge for `args`: the URL carries the
-/// client's schema-flavor marker, because the bridge forwards `tools/list`
-/// to it verbatim and the client is the one that needs the dialect.
+/// client's schema-flavor and tool-profile markers, and an explicit
+/// `--tool-profile core` also passes `--profile core` so the bridge enforces
+/// the 8-tool allowlist locally as well as upstream.
 fn session_less_bridge_args(args: &InstallMcpArgs) -> Vec<String> {
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
     let mut argv = vec![
@@ -386,8 +387,19 @@ fn session_less_bridge_args(args: &InstallMcpArgs) -> Vec<String> {
         "--server-url".to_owned(),
         flavored_url_for(args, base_url),
     ];
+    argv.extend(bridge_tool_profile_args(args));
     argv.extend(bridge_data_dir_args(args));
     argv
+}
+
+/// `--profile <marker>` for a bridge entry when [`InstallMcpArgs::tool_profile`]
+/// selects a non-default profile (`core`), else nothing.
+fn bridge_tool_profile_args(args: &InstallMcpArgs) -> Vec<String> {
+    args.tool_profile
+        .and_then(ToolProfileArg::marker)
+        .map_or_else(Vec::new, |profile| {
+            vec!["--profile".to_owned(), profile.to_owned()]
+        })
 }
 
 /// `--data-dir <dir>` for a bridge entry when [`InstallMcpArgs::bridge_data_dir`]
@@ -438,6 +450,98 @@ pub(crate) fn bridge_entry_url(entry: &serde_json::Value) -> Option<&str> {
         .position(|arg| *arg == "--server-url")
         .and_then(|i| argv.get(i + 1))
         .copied()
+}
+
+/// Extract an explicit `--profile` / `--tool-profile` `core` flag from a bridge
+/// entry, if any.
+pub(crate) fn bridge_entry_tool_profile(entry: &serde_json::Value) -> Option<ToolProfileArg> {
+    let entry = entry
+        .get("transport")
+        .filter(|transport| transport.is_object())
+        .unwrap_or(entry);
+    let argv: Vec<&str> = match entry.get("command")? {
+        serde_json::Value::String(command) if is_bridge_command(command) => entry
+            .get("args")?
+            .as_array()?
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect(),
+        serde_json::Value::Array(command) => {
+            let mut words = command.iter().filter_map(serde_json::Value::as_str);
+            if !words.next().is_some_and(is_bridge_command) {
+                return None;
+            }
+            words.collect()
+        }
+        _ => return None,
+    };
+    if argv.first() != Some(&"mcp-bridge") {
+        return None;
+    }
+    argv.windows(2).find_map(|pair| match pair {
+        ["--profile" | "--tool-profile", "core"] => Some(ToolProfileArg::Core),
+        ["--profile" | "--tool-profile", "full"] => Some(ToolProfileArg::Full),
+        _ => None,
+    })
+}
+
+/// Non-default tool profile pinned on an existing entry (via `?profile=core` on
+/// its URL or `--profile core` on its `mcp-bridge` argv), so `auth enable`
+/// re-registrations preserve it.
+pub(crate) fn existing_entry_tool_profile(
+    client: McpClient,
+    path: &Path,
+    name: &str,
+) -> Option<ToolProfileArg> {
+    let text = fs::read_to_string(path).ok()?;
+    if matches!(client, McpClient::Codex | McpClient::Grok) {
+        let doc: toml_edit::DocumentMut = text.parse().ok()?;
+        let table = doc.get("mcp_servers")?.get(name)?.as_table_like()?;
+        let as_json = json!({
+            "url": table.get("url").and_then(toml_edit::Item::as_str),
+            "command": table.get("command").and_then(toml_edit::Item::as_str),
+            "args": table.get("args").and_then(toml_edit::Item::as_array).map(|args| {
+                args.iter().filter_map(toml_edit::Value::as_str).collect::<Vec<_>>()
+            }),
+        });
+        return bridge_entry_tool_profile(&as_json)
+            .or_else(|| entry_endpoint(&as_json).and_then(pinned_url_tool_profile));
+    }
+    let location = json_mcp_location(client)?;
+    let root: serde_json::Value = jsonc_parser::parse_to_ast(
+        &text,
+        &jsonc_parser::CollectOptions::default(),
+        &ParseOptions::default(),
+    )
+    .ok()?
+    .value
+    .map_or(serde_json::Value::Null, Into::into);
+    let pointers: &[&str] = match location {
+        JsonMcpLocation::RootMcpServers => &["/mcpServers"],
+        JsonMcpLocation::RootMcp => &["/mcp"],
+        JsonMcpLocation::NestedMcpServers => &["/mcp/servers"],
+        JsonMcpLocation::RootServers => &["/servers"],
+        JsonMcpLocation::RootContextServers => &["/context_servers"],
+        JsonMcpLocation::MuseServers => &["/mcpServers", "/mcp_servers"],
+    };
+    let entry = pointers
+        .iter()
+        .find_map(|pointer| root.pointer(pointer).and_then(|servers| servers.get(name)))?;
+    bridge_entry_tool_profile(entry).or_else(|| {
+        existing_entry_endpoint(client, path, name)
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(pinned_url_tool_profile)
+    })
+}
+
+fn pinned_url_tool_profile(url: &str) -> Option<ToolProfileArg> {
+    let query = url.split_once('?')?.1;
+    query.split('&').find_map(|pair| match pair {
+        "profile=core" => Some(ToolProfileArg::Core),
+        _ => None,
+    })
 }
 
 /// What the entry `name` in `client`'s config file at `path` targets: an
@@ -1790,10 +1894,30 @@ fn flavored_mcp_url(server_url: &str, flavor: &str) -> String {
 /// adding it here would leave those entries behind.
 pub(crate) const FLAVOR_MARKERS: [&str; 3] = ["moonshot", "bedrock", "gemini"];
 
+/// Every non-default tool-profile marker `install-mcp --tool-profile` can write
+/// into an MCP URL (`profile=core`). `uninstall` walks this alongside
+/// [`FLAVOR_MARKERS`] in both query-parameter orders so profiled entries are
+/// cleanly removed.
+pub(crate) const PROFILE_MARKERS: [&str; 1] = ["core"];
+
 /// [`flavored_mcp_url`] for a marker already in hand — what `uninstall` needs
 /// to rebuild each candidate URL form without knowing the flavor type.
 pub(crate) fn flavored_mcp_url_for_marker(server_url: &str, marker: &str) -> String {
     flavored_mcp_url(server_url, marker)
+}
+
+/// Append `profile=<profile>` idempotently to an MCP endpoint URL.
+pub(crate) fn profiled_mcp_url(server_url: &str, profile: &str) -> String {
+    let marker = format!("profile={profile}");
+    let url = server_url.trim();
+    let already_marked = url
+        .split_once('?')
+        .is_some_and(|(_, query)| query.split('&').any(|pair| pair == marker));
+    if already_marked {
+        return url.to_string();
+    }
+    let separator = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{separator}{marker}")
 }
 
 /// The dialect a client always needs, from its name alone. Only clients with a
@@ -1808,18 +1932,20 @@ fn client_default_flavor(client: McpClient) -> Option<&'static str> {
 }
 
 /// The URL to write into the client config: the endpoint plus whichever
-/// `?flavor=` marker applies. An explicit `--flavor` wins over the client's
-/// built-in default, which is safe in one direction only by construction —
-/// every flavor is at least as permissive as any default, so an override can
-/// relax the advertised schema but never tighten it past what the client needs.
+/// `?flavor=` and `?profile=` markers apply. Leaving `--tool-profile` unset or
+/// `full` keeps the URL byte-identical to prior installs.
 pub(crate) fn flavored_url_for(args: &InstallMcpArgs, server_url: &str) -> String {
-    match args
+    let url = match args
         .flavor
         .map(SchemaFlavor::marker)
         .or_else(|| client_default_flavor(args.client))
     {
         Some(marker) => flavored_mcp_url(server_url, marker),
         None => server_url.to_string(),
+    };
+    match args.tool_profile.and_then(ToolProfileArg::marker) {
+        Some(profile) => profiled_mcp_url(&url, profile),
+        None => url,
     }
 }
 
@@ -1847,6 +1973,7 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
                     "--server-url".to_owned(),
                     base_url.to_owned(),
                 ];
+                argv.extend(bridge_tool_profile_args(args));
                 argv.extend(bridge_data_dir_args(args));
                 entry.insert("args".into(), json!(argv));
                 if let Some(token) = &args.auth_token {
@@ -2073,7 +2200,8 @@ fn build_mcp_entry_opencode2(args: &InstallMcpArgs) -> Result<serde_json::Value>
 
 fn build_mcp_entry_openclaw(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("url".into(), json!(server_url));
     entry.insert("transport".into(), json!("streamable-http"));
@@ -2088,7 +2216,8 @@ fn build_mcp_entry_openclaw(args: &InstallMcpArgs) -> Result<serde_json::Value> 
 /// `type: "http"` + `url` + a `headers` map (issue #156).
 fn build_mcp_entry_zero(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("type".into(), json!("http"));
     entry.insert("url".into(), json!(server_url));
@@ -2105,7 +2234,8 @@ fn build_mcp_entry_zero(args: &InstallMcpArgs) -> Result<serde_json::Value> {
 /// emits nothing else (issue #511).
 fn build_mcp_entry_zcode(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
-    let server_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let server_url = flavored_url_for(args, base_url);
     let mut entry = serde_json::Map::new();
     entry.insert("type".into(), json!("http"));
     entry.insert("url".into(), json!(server_url));
@@ -2143,6 +2273,11 @@ fn build_mcp_entry_muse(args: &InstallMcpArgs) -> Result<serde_json::Value> {
         json!("--server-url"),
         json!(base_url),
     ];
+    argv.extend(
+        bridge_tool_profile_args(args)
+            .into_iter()
+            .map(|arg| json!(arg)),
+    );
     argv.extend(bridge_data_dir_args(args).into_iter().map(|arg| json!(arg)));
     entry.insert("args".into(), serde_json::Value::Array(argv));
     if let Some(token) = &args.auth_token {
@@ -2242,7 +2377,8 @@ fn codex_upsert_mcp_server(
             .and_then(|server| server.get("tools")),
     );
     let mut server = Table::new();
-    server["url"] = value(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    server["url"] = value(flavored_url_for(args, base_url));
     // Auto-approve ai-memory's tool calls. Without this, Codex
     // prompts on EVERY tool invocation ("approve memory_query?"
     // "approve memory_briefing?" …) which makes the MCP unusable
@@ -2336,7 +2472,8 @@ fn grok_upsert_mcp_server(
         upsert_toml_mcp_server(doc, &args.name, server);
         return Ok(());
     }
-    server["url"] = value(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    server["url"] = value(flavored_url_for(args, base_url));
     server["enabled"] = value(true);
     if let Some(b) = bearer_header_value(args.auth_token.as_deref()) {
         let mut headers = Table::new();
@@ -2379,12 +2516,23 @@ fn upsert_toml_mcp_server(doc: &mut toml_edit::DocumentMut, name: &str, server: 
 
 fn render_claude_code(args: &InstallMcpArgs, config_path: &Path) -> Result<String> {
     let bearer = bearer_header_value(args.auth_token.as_deref());
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let http_url = flavored_url_for(args, base_url);
+    let http_url_arg = if http_url.contains('?') {
+        shell_quote(&http_url)
+    } else {
+        http_url
+    };
     let cli_line = if args.session_aware {
         let env = args
             .auth_token
             .as_deref()
             .map(|token| format!(" --env \"AI_MEMORY_AUTH_TOKEN={token}\""))
             .unwrap_or_default();
+        let profile = args
+            .tool_profile
+            .and_then(ToolProfileArg::marker)
+            .map_or_else(String::new, |marker| format!(" --profile {marker}"));
         let data_dir = args
             .bridge_data_dir
             .as_ref()
@@ -2397,24 +2545,25 @@ fn render_claude_code(args: &InstallMcpArgs, config_path: &Path) -> Result<Strin
                 format!(" --data-dir {}", shell_quote(&data_dir))
             });
         format!(
-            "claude mcp add --transport stdio{env} {name} -- \\\n    {command} mcp-bridge --server-url {url}{data_dir}",
+            "claude mcp add --transport stdio{env} {name} -- \\\n    {command} mcp-bridge --server-url {url}{profile}{data_dir}",
             name = args.name,
             command = shell_quote(&bridge_command()),
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = base_url,
+            profile = profile,
             data_dir = data_dir,
         )
     } else if let Some(b) = &bearer {
         format!(
             "claude mcp add --transport http {name} {url} \\\n    --header \"Authorization: {b}\"",
             name = args.name,
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = http_url_arg,
             b = b,
         )
     } else {
         format!(
             "claude mcp add --transport http {name} {url}",
             name = args.name,
-            url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL),
+            url = http_url_arg,
         )
     };
     let snippet = render_json_mcp_fragment(args)?;
@@ -2733,7 +2882,8 @@ fn render_dsh_snippet(args: &InstallMcpArgs) -> String {
     // a valid `--name 123` into an integer `serverName`, and a URL or token
     // carrying `"`, `\` or ` #` would no longer parse as one string.
     let name = yaml_single_quote(&args.name);
-    let url = yaml_single_quote(args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL));
+    let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
+    let url = yaml_single_quote(&flavored_url_for(args, base_url));
     let mut out = String::new();
     out.push_str("- insert:\n");
     out.push_str(&format!("    - id: {name}\n"));
@@ -3080,6 +3230,7 @@ mod tests {
             config_file: None,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,
@@ -3112,6 +3263,7 @@ mod tests {
             config_file: None,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,
@@ -6855,6 +7007,122 @@ mod tests {
                 .unwrap()
                 .get("ai.memory")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn profiled_mcp_url_and_flavored_url_for_preserve_defaults_and_compose_cleanly() {
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp", "core"),
+            "http://127.0.0.1:49374/mcp?profile=core"
+        );
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp?profile=core", "core"),
+            "http://127.0.0.1:49374/mcp?profile=core"
+        );
+        assert_eq!(
+            profiled_mcp_url("http://127.0.0.1:49374/mcp?flavor=moonshot", "core"),
+            "http://127.0.0.1:49374/mcp?flavor=moonshot&profile=core"
+        );
+
+        // Unset and Full leave every client URL 100% byte-identical.
+        let mut cursor = args_for(McpClient::Cursor);
+        cursor.server_url = Some("https://memory.example/mcp".into());
+        let baseline = build_mcp_entry(&cursor).unwrap();
+        cursor.tool_profile = Some(ToolProfileArg::Full);
+        assert_eq!(build_mcp_entry(&cursor).unwrap(), baseline);
+
+        // Core appends ?profile=core on HTTP clients and composes after ?flavor=.
+        cursor.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            build_mcp_entry(&cursor).unwrap()["url"],
+            "https://memory.example/mcp?profile=core"
+        );
+
+        let mut kimi = args_for(McpClient::KimiCode);
+        kimi.server_url = Some("https://memory.example/mcp".into());
+        kimi.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            build_mcp_entry(&kimi).unwrap()["url"],
+            "https://memory.example/mcp?flavor=moonshot&profile=core"
+        );
+        kimi.flavor = Some(SchemaFlavor::Gemini);
+        assert_eq!(
+            build_mcp_entry(&kimi).unwrap()["url"],
+            "https://memory.example/mcp?flavor=gemini&profile=core"
+        );
+
+        let mut codex = args_for(McpClient::Codex);
+        codex.server_url = Some("https://memory.example/mcp".into());
+        codex.tool_profile = Some(ToolProfileArg::Core);
+        let mut doc = toml_edit::DocumentMut::new();
+        codex_upsert_mcp_server(&mut doc, &codex).unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["ai-memory"]["url"].as_str(),
+            Some("https://memory.example/mcp?profile=core")
+        );
+    }
+
+    #[test]
+    fn session_aware_and_session_less_bridge_entries_wire_tool_profile_core_cleanly() {
+        let mut claude = args_for(McpClient::ClaudeCode);
+        claude.server_url = Some("https://memory.example/mcp".into());
+        claude.session_aware = true;
+        claude.tool_profile = Some(ToolProfileArg::Core);
+
+        let entry = build_mcp_entry(&claude).unwrap();
+        let argv: Vec<&str> = entry["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "mcp-bridge",
+                "--server-url",
+                "https://memory.example/mcp",
+                "--profile",
+                "core",
+            ]
+        );
+        assert_eq!(
+            bridge_entry_url(&entry),
+            Some("https://memory.example/mcp"),
+            "session-aware bridge must keep bare --server-url for uninstall matching"
+        );
+        assert_eq!(
+            bridge_entry_tool_profile(&entry),
+            Some(ToolProfileArg::Core)
+        );
+
+        let mut muse = args_for(McpClient::Muse);
+        muse.server_url = Some("https://memory.example/mcp".into());
+        muse.tool_profile = Some(ToolProfileArg::Core);
+        let muse_entry = build_mcp_entry_muse(&muse).unwrap();
+        assert_eq!(
+            bridge_entry_url(&muse_entry),
+            Some("https://memory.example/mcp")
+        );
+        assert_eq!(
+            bridge_entry_tool_profile(&muse_entry),
+            Some(ToolProfileArg::Core)
+        );
+
+        let mut hermes = args_for(McpClient::Hermes);
+        hermes.server_url = Some("https://memory.example/mcp".into());
+        hermes.tool_profile = Some(ToolProfileArg::Core);
+        assert_eq!(
+            session_less_bridge_args(&hermes),
+            vec![
+                "mcp-bridge",
+                "--no-session-id",
+                "--server-url",
+                "https://memory.example/mcp?profile=core",
+                "--profile",
+                "core",
+            ]
         );
     }
 }

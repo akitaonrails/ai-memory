@@ -20,6 +20,7 @@ const LINT_SYSTEM_PROMPT: &str = include_str!("../prompts/lint_system.md");
 use crate::EmbeddingCoord;
 use crate::cold_cluster::cosine_distance;
 use crate::consolidator::title_collision_key;
+use crate::source_files::{CodeStaleDrift, CodeStaleStatus, inspect_source_files_in_repo};
 use ai_memory_core::{PageId, PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmOperationId, LlmProvider, LlmWorkload, Role,
@@ -42,7 +43,7 @@ fn default_lint_severity() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct LintFinding {
     /// Discriminator: `contradiction` | `similarity_candidate` | `stale` |
-    /// `duplicate` | `empty` | `other`.
+    /// `duplicate` | `empty` | `ungrounded` | `code_stale` | `other`.
     pub kind: String,
     /// `info` | `warning`. Defaults to `"warning"` so older prompts that
     /// omit the field don't hard-fail deserialization.
@@ -174,6 +175,14 @@ pub struct LintOptions {
     /// pass is on (#2021): both write the same `_lint/report.md`, and a
     /// daily rule-only run must not erase a weekly contradiction pass.
     pub keep_llm_findings: bool,
+    /// Optional local git checkout root for zero-LLM `source_files` drift
+    /// inspection (`code_stale`). Server-side handlers leave this `None` and
+    /// accept client-computed `client_code_stale` instead.
+    pub repo_root: Option<std::path::PathBuf>,
+    /// Client-computed `source_files` drift submitted over `POST /admin/lint`.
+    /// Cross-checked against `(workspace_id, project_id)`'s live `source_files`
+    /// in SQLite before any finding is emitted.
+    pub client_code_stale: Vec<CodeStaleDrift>,
 }
 
 impl Default for LintOptions {
@@ -186,6 +195,8 @@ impl Default for LintOptions {
             contradiction_band_min: DEFAULT_CONTRADICTION_SIM_LOW,
             contradiction_band_max: DEFAULT_CONTRADICTION_SIM_HIGH,
             keep_llm_findings: false,
+            repo_root: None,
+            client_code_stale: Vec::new(),
         }
     }
 }
@@ -219,12 +230,101 @@ pub async fn run_lint(
         contradiction_band_min,
         contradiction_band_max,
         keep_llm_findings,
+        repo_root,
+        client_code_stale,
     } = options;
     let candidates = reader.decay_candidates(workspace_id, project_id).await?;
     let mut findings = rule_based_findings(
         &candidates,
         stale_days_for(decay.lambda_for(Tier::Episodic)),
     );
+
+    // Compiled pages whose recorded `page_sources` observations have all been
+    // pruned or purged (`ungrounded`): advisory (`info`) because compiled pages
+    // intentionally outlive observation retention, while pre-V112 and manual
+    // pages carry zero `page_sources` rows and are never flagged.
+    for ungrounded in reader.ungrounded_pages(workspace_id, project_id).await? {
+        let noun = if ungrounded.pruned_source_count == 1 {
+            "source observation"
+        } else {
+            "source observations"
+        };
+        findings.push(LintFinding {
+            kind: "ungrounded".into(),
+            severity: "info".into(),
+            message: format!(
+                "Page {} ({:?}) was compiled from {} {}, all of which have since \
+                 been pruned or purged; verify its claims against current sessions \
+                 or code",
+                ungrounded.path, ungrounded.title, ungrounded.pruned_source_count, noun,
+            ),
+            pages: vec![ungrounded.path],
+            detail: None,
+        });
+    }
+
+    // Zero-LLM `source_files` drift (`code_stale`): either computed locally from
+    // `repo_root` or supplied by a thin CLI client (`client_code_stale`) and
+    // cross-checked against `(workspace_id, project_id)`'s live `source_files`.
+    if repo_root.is_some() || !client_code_stale.is_empty() {
+        let tracked_pages = reader
+            .pages_with_source_files(workspace_id, project_id, None)
+            .await?;
+        let mut drifts = Vec::new();
+        if let Some(root) = repo_root.as_deref() {
+            drifts.extend(inspect_source_files_in_repo(root, &tracked_pages));
+        }
+        if !client_code_stale.is_empty() {
+            let valid_sources: std::collections::HashSet<(&str, &str, &str)> = tracked_pages
+                .iter()
+                .flat_map(|page| {
+                    page.source_files
+                        .iter()
+                        .map(move |sf| (page.path.as_str(), sf.path.as_str(), sf.commit.as_str()))
+                })
+                .collect();
+            for item in client_code_stale {
+                let normalized_commit = item.recorded_commit.trim().to_ascii_lowercase();
+                let source_file = item.source_file.trim();
+                let page_path = item.page_path.trim();
+                if valid_sources.contains(&(page_path, source_file, normalized_commit.as_str())) {
+                    drifts.push(CodeStaleDrift {
+                        page_path: page_path.to_owned(),
+                        source_file: source_file.to_owned(),
+                        recorded_commit: normalized_commit,
+                        status: item.status,
+                    });
+                }
+            }
+        }
+        drifts.sort();
+        drifts.dedup_by(|a, b| {
+            a.page_path == b.page_path
+                && a.source_file == b.source_file
+                && a.recorded_commit == b.recorded_commit
+        });
+        for drift in drifts {
+            let message = match drift.status {
+                CodeStaleStatus::Missing => format!(
+                    "Page {} references source file `{}` (at commit {}), which is \
+                     missing from the repository; update or supersede the page",
+                    drift.page_path, drift.source_file, drift.recorded_commit,
+                ),
+                CodeStaleStatus::Modified => format!(
+                    "Page {} references source file `{}` at commit {}, which has been \
+                     modified since that commit; re-verify the page against current code",
+                    drift.page_path, drift.source_file, drift.recorded_commit,
+                ),
+            };
+            findings.push(LintFinding {
+                kind: "code_stale".into(),
+                severity: "warning".into(),
+                message,
+                pages: vec![drift.page_path],
+                detail: None,
+            });
+        }
+    }
 
     // Dangling cross-project links: a `[[project:path]]` dependency that does
     // not resolve. A broken inter-project edge is high-signal — surface it

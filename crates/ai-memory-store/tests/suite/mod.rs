@@ -43,6 +43,7 @@ mod session_move;
 mod session_observations;
 mod session_scope_from_observations;
 mod sessions_by_agent;
+mod similar_pages;
 mod slot_visibility;
 mod stress_writer_throughput;
 mod trust_class;

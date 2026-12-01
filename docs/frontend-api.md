@@ -143,7 +143,7 @@ with one of these statuses:
 
 | Status | When |
 |---|---|
-| `400 Bad Request` | invalid query params, malformed input, partial scope (workspace without project or vice versa), too many scopes in `POST /search` (>25), empty `q`, malformed session id, unknown observation `kinds` or `order`. |
+| `400 Bad Request` | invalid query params, malformed input, partial scope (workspace without project or vice versa), too many scopes in `POST /search` (>25), malformed session id, unknown observation `kinds` or `order`. |
 | `401 Unauthorized` | human session or machine Bearer is missing, expired, revoked, or invalid. |
 | `403 Forbidden` | Host header not in allowlist; cookie mutation lacks valid CSRF; password change is pending; or the authenticated authority lacks the requested capability. |
 | `404 Not Found` | workspace, project, or page doesn't exist; page file missing on disk; or a session id that is not visible in that project for the caller. |
@@ -318,7 +318,7 @@ Content-Type: application/json
 
 Rules:
 
-- `q` is required and non-empty (400 otherwise).
+- A blank or omitted `q` validates and authorizes the requested scope first, then returns `200 []`.
 - `limit` is clamped to `1..=100`. Default `10`.
 - Partial scope is **rejected** with `400` (passing only `workspace` or
   only `project` to keep scoping unambiguous).

@@ -894,3 +894,291 @@ async fn sources_cascade_with_a_purged_session_page() {
         .unwrap();
     assert_eq!(total_rows(&f.store), 0);
 }
+
+#[tokio::test]
+async fn ungrounded_pages_flags_pruned_compiled_pages_and_skips_manual_pre_v112_and_sessions() {
+    let f = fixture().await;
+    let sibling = project(&f.store, f.ws, "sibling").await;
+
+    let s1 = session(&f.store, f.ws, f.app, None).await;
+    let obs_a = observe(&f.store, f.ws, f.app, s1, ObservationKind::UserPrompt, 10).await;
+    let obs_b = observe(&f.store, f.ws, f.app, s1, ObservationKind::PostToolUse, 20).await;
+
+    let s2 = session(&f.store, f.ws, f.app, None).await;
+    let obs_keep = observe(&f.store, f.ws, f.app, s2, ObservationKind::UserPrompt, 30).await;
+
+    // Compiled page whose two source observations will be pruned -> flagged.
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "decisions/pruned.md",
+            "compiled claim",
+            listed(s1, &[obs_a, obs_b]),
+        ))
+        .await
+        .unwrap();
+
+    // `alint/custom.md` proves `_lint/*` uses literal `_`, not a SQLite LIKE wildcard.
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "alint/custom.md",
+            "not a lint report",
+            listed(s1, &[obs_a]),
+        ))
+        .await
+        .unwrap();
+
+    // Partially grounded page (obs_a pruned, obs_keep survives) -> NOT flagged.
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "decisions/grounded.md",
+            "still grounded",
+            vec![
+                PageEvidence {
+                    kind: PageEvidenceKind::Session,
+                    source_id: s1.to_string(),
+                    observations: SourceObservations::Listed(vec![obs_a]),
+                },
+                PageEvidence {
+                    kind: PageEvidenceKind::Session,
+                    source_id: s2.to_string(),
+                    observations: SourceObservations::Listed(vec![obs_keep]),
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+
+    // Manual / pre-V112 page (0 rows in `page_sources`) -> NOT flagged.
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "decisions/manual.md",
+            "hand written",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+
+    // Session summary and `_lint/report.md` -> NOT flagged even after prune.
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            &format!("sessions/{s1}.md"),
+            "session summary",
+            listed(s1, &[obs_a]),
+        ))
+        .await
+        .unwrap();
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            f.app,
+            "_lint/report.md",
+            "lint report",
+            listed(s1, &[obs_a]),
+        ))
+        .await
+        .unwrap();
+
+    // Foreign project's pruned compiled page -> NOT returned in `f.app`.
+    let s_foreign = session(&f.store, f.ws, sibling, None).await;
+    let obs_foreign = observe(
+        &f.store,
+        f.ws,
+        sibling,
+        s_foreign,
+        ObservationKind::UserPrompt,
+        40,
+    )
+    .await;
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            sibling,
+            "decisions/foreign.md",
+            "foreign claim",
+            listed(s_foreign, &[obs_foreign]),
+        ))
+        .await
+        .unwrap();
+
+    assert!(
+        f.store
+            .reader
+            .ungrounded_pages(f.ws, f.app)
+            .await
+            .unwrap()
+            .is_empty(),
+        "while source observations survive, nothing is ungrounded"
+    );
+
+    // Simulate observation retention pruning s1 and s_foreign's observations.
+    {
+        let conn = Connection::open(f.store.db_path()).unwrap();
+        conn.execute(
+            "DELETE FROM observations WHERE session_id IN (?1, ?2)",
+            params![s1.as_bytes(), s_foreign.as_bytes()],
+        )
+        .unwrap();
+    }
+
+    let ungrounded = f.store.reader.ungrounded_pages(f.ws, f.app).await.unwrap();
+    assert_eq!(
+        ungrounded,
+        vec![
+            ai_memory_store::UngroundedPage {
+                path: "alint/custom.md".into(),
+                title: "alint/custom.md".into(),
+                pruned_source_count: 1,
+            },
+            ai_memory_store::UngroundedPage {
+                path: "decisions/pruned.md".into(),
+                title: "decisions/pruned.md".into(),
+                pruned_source_count: 2,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn pages_with_source_files_enforces_scope_expiry_and_restricted_viewer_filter() {
+    let f = fixture().await;
+    f.store
+        .writer
+        .set_new_project_mode(ai_memory_store::AccessMode::Restricted)
+        .await
+        .unwrap();
+    let restricted = project(&f.store, f.ws, "restricted-repo").await;
+    let alice = f
+        .store
+        .writer
+        .create_human_user(
+            ai_memory_core::NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            ai_memory_core::UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let bob = f
+        .store
+        .writer
+        .create_human_user(
+            ai_memory_core::NewUser {
+                username: "bob".into(),
+                name: None,
+                email: None,
+            },
+            ai_memory_core::UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    f.store
+        .writer
+        .grant_memory(alice, restricted, ai_memory_store::GrantLevel::Read, None)
+        .await
+        .unwrap();
+
+    let mut tracked = page(
+        f.ws,
+        restricted,
+        "decisions/retry.md",
+        "retry rule",
+        Vec::new(),
+    );
+    tracked.tier = Tier::Semantic;
+    tracked.frontmatter_json = serde_json::json!({
+        "kind": "decision",
+        "source_files": [
+            { "path": "src/retry.rs", "commit": "3F2A9C1" }
+        ]
+    });
+    f.store.writer.upsert_page(tracked).await.unwrap();
+
+    // Expired page and page without source_files must never surface.
+    let mut expired = page(f.ws, restricted, "decisions/expired.md", "old", Vec::new());
+    expired.expires_at = Some(jiff::Timestamp::from_microsecond(1).unwrap());
+    expired.frontmatter_json = serde_json::json!({
+        "source_files": [{ "path": "src/old.rs", "commit": "1234567" }]
+    });
+    f.store.writer.upsert_page(expired).await.unwrap();
+
+    f.store
+        .writer
+        .upsert_page(page(
+            f.ws,
+            restricted,
+            "notes/plain.md",
+            "no source_files",
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+
+    // Ungranted DB user bob sees nothing on the restricted repository.
+    assert!(
+        f.store
+            .reader
+            .pages_with_source_files(f.ws, restricted, Some(bob))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Granted reader alice and root (`None`) see the normalized entry, while `f.app` stays isolated.
+    let expected = vec![ai_memory_store::PageWithSourceFiles {
+        path: "decisions/retry.md".into(),
+        title: "decisions/retry.md".into(),
+        tier: Tier::Semantic,
+        kind: Some("decision".into()),
+        source_files: vec![ai_memory_core::PageSource {
+            path: "src/retry.rs".into(),
+            commit: "3f2a9c1".into(),
+        }],
+    }];
+    assert_eq!(
+        f.store
+            .reader
+            .pages_with_source_files(f.ws, restricted, Some(alice))
+            .await
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        f.store
+            .reader
+            .pages_with_source_files(f.ws, restricted, None)
+            .await
+            .unwrap(),
+        expected
+    );
+    assert!(
+        f.store
+            .reader
+            .pages_with_source_files(f.ws, f.app, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

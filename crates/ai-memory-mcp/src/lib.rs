@@ -33,7 +33,10 @@ pub use human_auth::{
     require_dual_auth, session_auth_router,
 };
 pub use metrics::McpMetrics;
-pub use server::{AiMemoryServer, MEMORY_INSTRUCTIONS};
+pub use server::{
+    AiMemoryServer, CORE_MCP_TOOL_NAMES, MEMORY_INSTRUCTIONS, McpToolProfile,
+    parse_request_tool_profile,
+};
 
 // Integration tests compile into this crate's test harness instead of a
 // separate binary: every test binary is another link and, on macOS and

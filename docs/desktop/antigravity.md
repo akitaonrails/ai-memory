@@ -55,12 +55,15 @@ Official: <https://antigravity.google/docs/hooks/>
   `read_file`, `write_file`, and `edit_file` with `Path`/`Content`/`Replacement`
   arguments),
   `PreInvocation`, `PostInvocation` (around each model call), `Stop`
-  (`terminationReason`, `fullyIdle`). No event marks a conversation's end, and
-  none carries the user's prompt.
+  (`terminationReason`, `fullyIdle`). No event marks a conversation's end;
+  older builds carried no prompt field at all while newer builds add
+  `lastUserInput` on hook payloads, and `ai-memory` deliberately reads prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`)
+  rather than `lastUserInput`.
 - Payload (stdin JSON, camelCase): `conversationId`, `workspacePaths`,
   **`transcriptPath`**, `artifactDirectoryPath`, `modelName`, plus
-  `toolCall`, `stepIdx`, etc. Handlers are shell commands with a `timeout`
-  (default 30s).
+  `toolCall`, `stepIdx`, `lastUserInput` (newer builds), etc. Handlers are shell
+  commands with a `timeout` (default 30s).
 - The payload names the transcript file:
   `<app_data_dir>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
   where `<app_data_dir>` = `~/.gemini/antigravity` (2.0),
@@ -71,7 +74,9 @@ Official: <https://antigravity.google/docs/hooks/>
 capture likely already extends to IDE sessions, with the IDE distinguishable
 by its `transcriptPath` prefix (`antigravity-ide/brain/...`). Differences to
 handle: no `SessionEnd` event (a finished `Stop` is a turn checkpoint
-instead), no prompt in any payload (read from the transcript), older builds
+instead), prompts read exclusively from `transcriptPath` (`USER_INPUT` steps
+keyed by `step_index`, preserving `operator_authored` `[profile]` provenance and
+per-step deduplication rather than reading `lastUserInput`), older builds
 without `SessionStart` (the first turn's `PreInvocation` stands in), and `cwd`
 comes as `workspacePaths[]` rather than a single `cwd`. Needs a live
 verification pass on the IDE. Implemented in 3.2
