@@ -74,7 +74,10 @@ JSON
 
 Verifique `error` e `result.isError` do JSON-RPC mesmo no HTTP 200. Os payloads das ferramentas são
 codificados em JSON dentro de `result.content[].text`. Uma escrita de página retorna `page_id` e
-`path`; uma consulta retorna `hits`.
+`path` (além de um array opcional `similar_existing_pages` com até três correspondências
+`{page_id, path, title, rank}` no mesmo projeto ao criar uma nova página durável que se sobrepõe
+a páginas existentes, para que os chamadores possam mesclar ou usar `memory_patch_page` em vez de
+proliferar quase-duplicatas); uma consulta retorna `hits`.
 
 As ferramentas do próprio ai-memory relatam falhas como um `error` JSON-RPC com código e
 mensagem, por exemplo `-32602` para parâmetros inválidos ou `-32603` quando um
@@ -161,6 +164,21 @@ O caminho incremental não é mantido em cache e omite páginas expiradas e subs
 Ele não tem feed de exclusões ou snapshot entre chamadas. Reconcilie remoções separadamente
 e considere atualizações concorrentes em um cache local. Detalhes de endpoints e
 erros estão em [frontend-api.md](frontend-api.md).
+
+### Leia vínculos de arquivos de origem
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Retorna um array JSON de `{path, title, tier, kind, source_files: [{path, commit}]}`
+para cada página mais recente e não expirada em `workspace/project` cujo
+frontmatter declara `source_files`. Ambos `workspace` e `project` são
+obrigatórios (sem criação automática, falha fechada em escopo ausente ou parcial,
+filtrado pela permissão de leitura do chamador). Ferramentas clientes como
+`ai-memory lint` e `ai-memory check-diff` comparam os caminhos e commits
+retornados contra um checkout git local sem conceder ao servidor acesso aos
+arquivos do repositório.
 
 ## Ciclo de vida a partir do código
 

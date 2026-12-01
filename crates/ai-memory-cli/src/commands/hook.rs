@@ -442,19 +442,22 @@ fn session_id_state_path(data_dir: &Path, agent: AgentKind) -> PathBuf {
         .join(format!("{}-session-id", agent.as_str()))
 }
 
-fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
-    let path = session_id_state_path(data_dir, agent);
+fn read_session_id(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn stored_session_id(data_dir: &Path, agent: AgentKind) -> Option<String> {
+    let path = session_id_state_path(data_dir, agent);
+    let id = read_session_id(&path)?;
+    let retired = read_session_id(&path.with_extension("retired"));
+    (retired.as_deref() != Some(id.as_str())).then_some(id)
+}
+
 fn store_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
     let path = session_id_state_path(data_dir, agent);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(path, session_id);
+    let _ = ai_memory_wiki::write_atomic(&path, format!("{session_id}\n").as_bytes());
 }
 
 pub(crate) fn clear_session_id(data_dir: &Path, agent: AgentKind) {
@@ -462,10 +465,30 @@ pub(crate) fn clear_session_id(data_dir: &Path, agent: AgentKind) {
 }
 
 pub(crate) fn clear_matching_session_id(data_dir: &Path, agent: AgentKind, session_id: &str) {
-    if agent_needs_session_id_state(agent)
+    if !agent_needs_session_id_state(agent) {
+        return;
+    }
+    let path = session_id_state_path(data_dir, agent);
+    // Only finalizers take this lock. A hook can publish a new ID while a
+    // finalizer is recording an acknowledged end for the previous one.
+    // Ordering finalizers prevents an older end from replacing a newer
+    // retirement record.
+    let Ok(lock) = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("retire.lock"))
+    else {
+        return;
+    };
+    if fs2::FileExt::lock_exclusive(&lock).is_ok()
         && stored_session_id(data_dir, agent).as_deref() == Some(session_id)
     {
-        clear_session_id(data_dir, agent);
+        // Record the ID instead of unlinking the slot, which may now hold a
+        // different session. Keeping one retired ID bounds the on-disk state.
+        let _ =
+            ai_memory_wiki::write_atomic(&path.with_extension("retired"), session_id.as_bytes());
     }
 }
 
@@ -1235,10 +1258,13 @@ fn antigravity_extra_transcript_roots_with(
 }
 
 /// The `user-prompt` events for the prompts Antigravity wrote to this
-/// conversation's transcript since the last read. Antigravity puts no
-/// prompt in any hook payload; `transcriptPath` names the transcript and is
-/// read only inside the conversation's own `brain/<conversationId>/`
-/// directory under `home` or an operator-configured extra root
+/// conversation's transcript since the last read. Even when newer Antigravity
+/// hook payloads include `lastUserInput`, live capture deliberately reads
+/// prompts exclusively from `transcriptPath` (`USER_INPUT` steps keyed by
+/// `step_index`, preserving `operator_authored` `[profile]` provenance and
+/// per-step deduplication; #2164, #2523), validated inside the conversation's
+/// own `brain/<conversationId>/` directory under `home` or an
+/// operator-configured extra root
 /// ([`ai_memory_hooks::antigravity_transcript_path_with_roots`]).
 /// Each body keeps the event's conversation and workspace fields so the
 /// server scopes it like the event itself, and is capped and scrubbed like
@@ -4922,6 +4948,47 @@ mod tests {
             stored_session_id(data_dir, AgentKind::Zcode).as_deref(),
             first.strip_prefix("&session_id=")
         );
+    }
+
+    #[test]
+    fn late_session_retirement_keeps_the_new_fallback_id() {
+        for agent in [AgentKind::Devin, AgentKind::Zcode] {
+            let temp = tempfile::tempdir().unwrap();
+            let data_dir = temp.path();
+            let payload = serde_json::json!({});
+            let previous =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let current =
+                session_id_query_suffix(data_dir, agent.as_str(), "session-start", &payload, None);
+            let previous_id = previous.strip_prefix("&session_id=").unwrap();
+            let current_id = current.strip_prefix("&session_id=").unwrap();
+            assert_ne!(previous_id, current_id);
+
+            // The old finalizer matched its own ID before SessionStart
+            // published the replacement, then recorded the end afterward.
+            let slot = session_id_state_path(data_dir, agent);
+            assert_eq!(
+                fs::read_to_string(&slot).unwrap(),
+                format!("{current_id}\n")
+            );
+            let retired = slot.with_extension("retired");
+            fs::write(&retired, format!("  {previous_id}\r\n")).unwrap();
+            assert_eq!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+
+            clear_matching_session_id(data_dir, agent, current_id);
+            clear_matching_session_id(data_dir, agent, previous_id);
+            assert_eq!(fs::read_to_string(&retired).unwrap(), current_id);
+            assert!(stored_session_id(data_dir, agent).is_none());
+            fs::write(&retired, format!(" {current_id} \r\n")).unwrap();
+            assert!(stored_session_id(data_dir, agent).is_none());
+            assert_ne!(
+                session_id_query_suffix(data_dir, agent.as_str(), "post-tool-use", &payload, None),
+                current
+            );
+        }
     }
 
     #[test]

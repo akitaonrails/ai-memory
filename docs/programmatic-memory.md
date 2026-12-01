@@ -74,7 +74,10 @@ JSON
 
 Check JSON-RPC `error` and `result.isError` even on HTTP 200. Tool payloads are
 JSON encoded inside `result.content[].text`. A page write returns `page_id` and
-`path`; a query returns `hits`.
+`path` (plus an optional `similar_existing_pages` array of up to three
+`{page_id, path, title, rank}` matches in the same project when creating a new
+durable page that overlaps existing ones, so callers can merge or call
+`memory_patch_page` instead of keeping near-duplicates); a query returns `hits`.
 
 ai-memory's own tools report a failure as a JSON-RPC `error` with a code and
 message, for example `-32602` for invalid parameters or `-32603` when an
@@ -165,6 +168,20 @@ The incremental path is not cached and omits expired and superseded pages.
 It has no deletion feed or snapshot across calls. Reconcile removals separately
 and account for concurrent updates in a local cache. Endpoint details and
 errors are in [frontend-api.md](frontend-api.md).
+
+### Read source-file links
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Returns a JSON array of `{path, title, tier, kind, source_files: [{path, commit}]}`
+for every latest unexpired page in `workspace/project` whose frontmatter
+declares `source_files`. Both `workspace` and `project` are required (no-create,
+fail-closed on missing or partial scope, filtered by the caller's read grant).
+Client tools such as `ai-memory lint` and `ai-memory check-diff` compare the
+returned paths and commits against a local git checkout without granting the
+server access to repository files.
 
 ## Lifecycle from code
 

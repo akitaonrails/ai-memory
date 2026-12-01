@@ -110,6 +110,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 ai-memory-test-support.workspace = true
+git2.workspace = true
 ruzstd.workspace = true
 tempfile.workspace = true
 rstest.workspace = true

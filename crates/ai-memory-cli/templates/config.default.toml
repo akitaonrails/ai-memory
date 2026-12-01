@@ -105,15 +105,20 @@ log_level = "info"
 # gemini_safe_schemas = false
 
 # Optional final relevance pass for project/scopes memory_query calls.
-# The "llm" value requires a generative provider. Both backends add at most one
-# provider call per eligible query and send the bounded query, page titles,
-# and snippets as JSON-encoded untrusted data. Failed or invalid responses
-# keep the normal ranking. Concurrent calls are capped at four; saturated
-# queries keep local order. Env equivalent: `AI_MEMORY_RERANKER`.
+# Off by default. Failed, timed-out, or invalid responses keep the fused local
+# order; concurrent rerank calls are capped at four, and saturated queries keep
+# local order without waiting. Env equivalent: `AI_MEMORY_RERANKER`.
+#   - "local" (alias "hs-rerank-1"): runs the SHA-256-pinned MIT
+#     hindsight-ai/hs-rerank-1 114M multilingual ModernBERT cross-encoder in
+#     process on CPU (~250 MB fetched once into <data_dir>/models/hs-rerank-1/),
+#     with no API key or data egress and calibrated [0, 1] relevance scores.
+#   - "llm": scores bounded JSON-encoded candidates with the configured
+#     generative provider (one call per eligible query).
+#   - "decisions-choice": calls OpenAI Decisions directly (needs OPENAI_API_KEY
+#     and an explicit llm_model, without a generative provider; choice
+#     probabilities are relative to the pool, so leave min_relevance unset).
 # reranker = "llm"
-# The other value, "decisions-choice", uses OpenAI Decisions directly and needs
-# OPENAI_API_KEY plus an explicit llm_model, but no generative provider.
-# Choice probabilities are relative to the pool; leave min_relevance unset.
+#   reranker = "local"
 #   reranker = "decisions-choice"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
@@ -173,6 +178,17 @@ log_level = "info"
 # vLLM or llama.cpp server) to keep it busy while many repositories bootstrap.
 # Env equivalent: `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
 # bootstrap_max_concurrent = 1
+
+# Server-wide cap on concurrent LLM calls across all workloads, and per-project
+# cap on background LLM calls (`consolidation`, `auto_improve`, `bootstrap`,
+# `lint`, `profile`, `dream`, `experience`). When `llm_max_concurrent >= 2`, one
+# slot is reserved for interactive foreground calls (`query_answer`, `rerank`)
+# and queued foreground calls wake ahead of background ones. Set
+# `llm_max_concurrent = 0` to disable gating. `llm_max_background_per_project`
+# must be at least 1 when gating is enabled. Env equivalents:
+# `AI_MEMORY_LLM_MAX_CONCURRENT` and `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT`.
+# llm_max_concurrent = 4
+# llm_max_background_per_project = 2
 
 # Reasoning effort sent to the provider. Unset leaves the model default. Values:
 # none, minimal, low, medium, high, xhigh, max, ultra, persistent. Each provider
@@ -1001,7 +1017,13 @@ brief_on_project_change = false
 # "auto", means global on a single-operator server and user on a multi-user one.
 #
 # min_projects is the number of distinct projects a choice must appear in to
-# become an entry. inject_on_session_start delivers the digest at SessionStart.
+# become an entry, and min_sessions is the number of distinct corroborating
+# sessions or curated sources a project-scoped statement needs (useful with a
+# single-repo min_projects floor of 1 so one-off comments wait for a second
+# session). do_not_record lists server-wide topics or phrases that automatic
+# harvesting never classifies, stores, or converges (per-profile exclusions can
+# also live in `profile/_do_not_record.md`). inject_on_session_start delivers
+# the digest at SessionStart.
 # digest_max_bytes caps that digest (clamped to 1500 through 12000) and
 # baseline_max_bytes caps it for a project with no pages yet (clamped to 2000
 # through 20000). apply_max_lines is the most lines `ai-memory profile apply`
@@ -1017,6 +1039,8 @@ brief_on_project_change = false
 # enabled = "auto"
 # share = "auto"
 # min_projects = 2
+# min_sessions = 2
+# do_not_record = []
 # inject_on_session_start = true
 # digest_max_bytes = 3000
 # baseline_max_bytes = 6000

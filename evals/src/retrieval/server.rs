@@ -58,6 +58,10 @@ pub struct LaunchConfig<'a> {
     /// configure one, so a bare `reranker=true` with no provider is a no-op
     /// the server logs and ignores.
     pub reranker: bool,
+    /// Turn the in-process local cross-encoder reranker on
+    /// (`AI_MEMORY_RERANKER=local`, `hindsight-ai/hs-rerank-1`), seeding
+    /// `<data_dir>/models/hs-rerank-1` from `models_root`.
+    pub local_reranker: bool,
     /// Extra server env overrides, applied last so a config can set any
     /// server knob (reranker provider, retrieval flags, future toggles)
     /// without a new field here. These win over the harness defaults.
@@ -106,11 +110,16 @@ impl EvalServer {
                 .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?
                 .join("all-MiniLM-L6-v2");
             let dest = data_dir_path.join("models/all-MiniLM-L6-v2");
-            std::fs::create_dir_all(&dest)?;
-            for entry in std::fs::read_dir(&src).context("reading model dir")? {
-                let entry = entry?;
-                std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
-            }
+            seed_model_dir(&src, &dest)?;
+        }
+        if config.local_reranker {
+            let src = models_root
+                .ok_or_else(|| anyhow::anyhow!("local reranker needs a models root"))?
+                .join(ai_memory_llm::LOCAL_RERANK_DIR);
+            let dest = data_dir_path
+                .join("models")
+                .join(ai_memory_llm::LOCAL_RERANK_DIR);
+            seed_model_dir(&src, &dest)?;
         }
         let mut cmd = Command::new(server_bin);
         clear_ambient_product_env(&mut cmd, std::env::vars_os().map(|(key, _)| key));
@@ -150,9 +159,10 @@ impl EvalServer {
             None => cmd.env_remove("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR"),
         };
         if config.reranker {
-            // Only `llm` is a supported reranker; it needs a provider,
-            // which the config must supply via `env`.
+            // `llm` needs a provider, which the config must supply via `env`.
             cmd.env("AI_MEMORY_RERANKER", "llm");
+        } else if config.local_reranker {
+            cmd.env("AI_MEMORY_RERANKER", "local");
         }
         // Config env overrides win over every default above.
         for (key, value) in config.env {
@@ -240,6 +250,18 @@ impl EvalServer {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+}
+
+fn seed_model_dir(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let target = dest.join(entry.file_name());
+        if std::fs::hard_link(entry.path(), &target).is_err() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for EvalServer {

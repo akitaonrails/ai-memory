@@ -443,6 +443,25 @@ fn credential_patterns() -> &'static [CredentialRule] {
                 rule: SpanRule::new(r"(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,})"),
                 is_credential: true,
             },
+            // GitLab documented token prefixes (excluding `glimt-` so word
+            // slugs such as `bodo-glimt-…` survive), including GitLab 17.4+
+            // dot-segmented routable tails (`<prefix>-<body>.01.<tail>`).
+            CredentialRule {
+                rule: SpanRule::new(
+                    r"gl(?:pat|dt|rtr?|cbt|ptt|ft|agent|wt|oas|soat|ffct)-[0-9A-Za-z_\-]{20,}(?:\.[0-9A-Za-z_\-]+)*",
+                ),
+                is_credential: true,
+            },
+            // npm (`npm_` + 36+ base62) and PyPI (`pypi-AgE` + 50+ base64url
+            // macaroon) publish tokens.
+            CredentialRule {
+                rule: SpanRule::new(r"npm_[A-Za-z0-9]{36,}"),
+                is_credential: true,
+            },
+            CredentialRule {
+                rule: SpanRule::new(r"pypi-AgE[A-Za-z0-9_\-]{50,}"),
+                is_credential: true,
+            },
             // AWS access-key IDs, anchored like the server's `aws_key` rule:
             // a boundary or a percent-encoded byte before the exact 20-char
             // shape. A letter removed from directly before `AKIA` stays

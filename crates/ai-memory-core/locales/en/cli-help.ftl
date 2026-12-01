@@ -214,6 +214,7 @@ cli-help-root-serve-base-path-help = { "Base path the whole HTTP surface is serv
 cli-help-root-serve-web-slug-help = { "Slug the web UI is mounted at, WITHIN `--base-path`. Default `/web` (the read-only `/api/v1` API always stays at `<base>/api/v1`). Set `/` to serve the UI at the base root itself (e.g. `/wiki` instead of `/wiki/web`). The server injects a normalised `<base href>` into the served HTML so the built-in UI and a custom `--web-ui-dir` SPA both resolve their assets under the prefix without a rebuild" }
 cli-help-root-serve-http-stateful-help = { "Run the HTTP transport in stateful (session) mode: the server issues an `Mcp-Session-Id` on `initialize` and requires it on every later request, with SSE-framed responses. Off by default — the HTTP transport is stateless and returns plain JSON, so stateless clients (OpenCode `type: \"remote\"`, `curl`) work without an `mcp-remote` stdio shim (issue #3). Enable this only for clients that need session continuity or server-initiated SSE streams. No effect on `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origin allowed to call /api/v1 cross-origin (CORS). Repeat the flag for multiple origins, or set AI_MEMORY_CORS_ALLOW_ORIGINS to a comma-separated list. Must be a fully-qualified origin (e.g. https://app.example.com); `*` is rejected (CORS spec forbids credentials + wildcard). Empty = same-origin only" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
 cli-help-root-reset-about = { "Wipe the data directory's wiki/, db/, raw/ contents" }
 cli-help-root-reset-confirm-help = { "Required to actually wipe data. Without this we just dry-run" }
 cli-help-root-compact-about = { "Reclaim free database pages. Deletes nothing" }
@@ -235,7 +236,7 @@ cli-help-root-backup-agents-agents-help = { "Comma-separated list of agent names
 cli-help-root-backup-agents-scope-help = { "Scope of assets to collect: `global`, `project`, or `both`" }
 cli-help-root-backup-agents-include-secrets-help = { "Skip MCP-config redaction; other assets are always copied verbatim. Every archive is written with mode 0600 on Unix because instructions and plugins may also contain secrets" }
 cli-help-root-backup-agents-dry-run-help = { "Preview assets that would be backed up without creating an archive" }
-cli-help-root-export-okf-about = { "Export one project's wiki as an OKF v0.2 bundle tarball" }
+cli-help-root-export-okf-about = { "Export one project's wiki as an OKF v0.3 bundle tarball" }
 cli-help-root-export-okf-workspace-help = { "Workspace the project lives in" }
 cli-help-root-export-okf-project-help = { "Project to export" }
 cli-help-root-export-okf-to-help = { "Destination tarball (`.tar.gz`)" }
@@ -294,11 +295,13 @@ cli-help-root-install-mcp-apply-help = { "**Mutate** the client's config file in
 cli-help-root-install-mcp-config-file-help = { "Override the config-file path. Auto-detected per client when absent (e.g. `~/.claude.json` for Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "For Claude Code, register an ai-memory stdio bridge that forwards the current lifecycle session id to the HTTP server. This enables `[auto_scope] mode = \"per_session\"` for concurrent Claude Code sessions" }
 cli-help-root-install-mcp-flavor-help = { "Pin the tool-schema dialect in the installed MCP URL, for a client whose upstream 400s on the schemas ai-memory advertises by default. Needed when the client fronts several models and its name alone does not say which — a Command Code or OpenCode install routed to Vertex wants `gemini`. Kimi Code and Kiro already get theirs; this overrides" }
+cli-help-root-install-mcp-tool-profile-help = { "Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools)" }
 cli-help-root-mcp-bridge-about = { "Internal stdio-to-HTTP MCP bridge: session-aware for Claude Code, or session-less (`--no-session-id`) for every other stdio MCP client" }
 cli-help-root-mcp-bridge-server-url-help = { "Remote ai-memory base URL or full `/mcp` endpoint" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Run as a plain stdio-to-HTTP bridge that forwards no session identity, for MCP clients other than Claude Code and Muse Code. Without it the bridge forwards the session id of the `--agent` that launched it and refuses to start when it is missing" }
 cli-help-root-mcp-bridge-agent-help = { "The harness that launches this session-aware bridge, which names the one variable its session id is read from: `claude-code` (the default) reads `CLAUDE_CODE_SESSION_ID`, `muse` reads `MUSE_SESSION_ID`. The other variable is never consulted, so an id inherited from a different harness's terminal is not forwarded" }
 cli-help-root-mcp-bridge-channel-help = { "Opt the bridge into one push channel for the launching session. `inbox` declares Claude's experimental `claude/channel` capability and pushes a count-only pending-mail notice into the running session when the count changes. Off by default: Claude channels are a research preview, and this bridge is not on Claude's allowlist, so it only loads with `--dangerously-load-development-channels server:<name>`; the flag is explicit" }
+cli-help-root-mcp-bridge-profile-help = { "Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools)" }
 cli-help-root-commit-about = { "Stage + commit the wiki tree under git" }
 cli-help-root-commit-message-help = { "Commit message" }
 cli-help-root-checkpoints-about = { "List recent wiki git checkpoints for recovery" }
@@ -329,6 +332,13 @@ cli-help-root-lint-dry-run-help = { "Compute findings but don't write `wiki/_lin
 cli-help-root-lint-no-llm-help = { "Run only rule-based checks; skip the LLM contradiction pass. Lets you get fast results without consuming LLM tokens when a provider is configured" }
 cli-help-root-lint-workspace-help = { "Workspace name (auto-created if absent)" }
 cli-help-root-lint-project-help = { "Project name. When omitted, taken from the nearest `.ai-memory.toml` marker's `project`, then from the git remote, then from the current directory's name" }
+cli-help-root-lint-repo-help = { "Git repository checkout to inspect for `source_files` drift (defaults to discovering from the current directory)" }
+cli-help-root-check-diff-about = { "Match changed git files against memory pages that reference them in `source_files`" }
+cli-help-root-check-diff-base-help = { "Git revision (or `A..B` range) to diff from; defaults to uncommitted changes against `HEAD`, falling back to `HEAD~1..HEAD`" }
+cli-help-root-check-diff-repo-help = { "Git repository checkout to inspect (defaults to discovering from the current directory)" }
+cli-help-root-check-diff-workspace-help = { "Workspace name. Defaults to the nearest `.ai-memory.toml` marker's `workspace`, else `default`" }
+cli-help-root-check-diff-project-help = { "Project name. When omitted, taken from the nearest `.ai-memory.toml` marker's `project`, then from the git remote, then from the current directory's name" }
+cli-help-root-check-diff-json-help = { "Emit only machine-readable JSON" }
 cli-help-root-curator-about = { "Run the rule-based curator report" }
 cli-help-root-curator-dry-run-help = { "Return a report without staging a pending write. Default when no mode flag is set" }
 cli-help-root-curator-stage-help = { "Stage one pending curator report page for approval" }

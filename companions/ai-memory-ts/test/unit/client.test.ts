@@ -119,7 +119,56 @@ describe("pages", () => {
     assert.equal(result.pageId, payloads.NEXT_PAGE_ID);
     assert.equal(result.path, "notes/retries.md");
     assert.equal(result.checkpoint, "b04977fb");
+    assert.equal(result.similarExistingPages, undefined);
+    assert.equal("similarExistingPages" in result, false);
     assert.equal(result.raw["page_id"], payloads.NEXT_PAGE_ID);
+  });
+
+  it("write decodes similar_existing_pages only when present and non-empty", async () => {
+    const { server, memory } = setup();
+    const hintRaw = {
+      page_id: payloads.PAGE_ID,
+      path: "architecture/webhook-retries.md",
+      title: "Webhook Retries",
+      rank: -4.25,
+    };
+    server.tools.set("memory_write_page", () => ({
+      ...payloads.write,
+      similar_existing_pages: [hintRaw],
+    }));
+    const created = await memory.pages.write({
+      path: "notes/webhook-retry-policy.md",
+      body: "# Webhook Retry Policy",
+    });
+    assert.deepEqual(created.similarExistingPages, [
+      {
+        pageId: payloads.PAGE_ID,
+        path: "architecture/webhook-retries.md",
+        title: "Webhook Retries",
+        rank: -4.25,
+        raw: hintRaw,
+      },
+    ]);
+
+    server.tools.set("memory_write_page", () => ({
+      ...payloads.write,
+      similar_existing_pages: [],
+    }));
+    const empty = await memory.pages.write({
+      path: "notes/unique.md",
+      body: "# Unique Note",
+    });
+    assert.equal(empty.similarExistingPages, undefined);
+    assert.equal("similarExistingPages" in empty, false);
+
+    server.tools.set("memory_write_page", () => ({
+      ...payloads.write,
+      similar_existing_pages: [{ page_id: payloads.PAGE_ID, path: "a.md", title: "A" }],
+    }));
+    await assert.rejects(
+      memory.pages.write({ path: "notes/bad.md", body: "# Bad" }),
+      ProtocolError,
+    );
   });
 
   it("write with createOnly sends create_only and refuses it with expectedPageId", async () => {

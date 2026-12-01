@@ -29,13 +29,11 @@ struct Notifications {
 
 pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
+    level: Option<Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<Extension<AuthorizedViewer>>,
 ) -> Response {
-    let mut counts = match state
-        .reader
-        .pending_inbox_counts(viewer.map(|v| v.0.user()))
-        .await
-    {
+    let caller = super::caller_from_auth(level, viewer);
+    let mut counts = match state.reader.pending_inbox_counts(caller).await {
         Ok(counts) => counts,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };

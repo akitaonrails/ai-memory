@@ -5,6 +5,7 @@
 
 For OpenAI Decisions, `AI_MEMORY_RERANKER=decisions-choice` provides a [native Choice backend](llm-providers.md) with no adapter process.
 It needs `OPENAI_API_KEY` and an explicit `llm_model`, but no generative provider.
+For zero-LLM local cross-encoder reranking with no API key or network egress, set [`AI_MEMORY_RERANKER=local`](llm-providers.md) (`hindsight-ai/hs-rerank-1`).
 This guide still applies to Jev endpoints.
 
 [`AI_MEMORY_RERANKER=llm`](llm-providers.md) reorders `memory_query`

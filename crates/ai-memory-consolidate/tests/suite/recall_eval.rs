@@ -644,6 +644,241 @@ async fn profile_recall_across_projects() {
     );
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MultiEvidenceMetrics {
+    hit_at_5: f64,
+    fractional_recall_at_5: f64,
+    strict_recall_all_at_5: f64,
+}
+
+#[tokio::test]
+async fn multi_evidence_queries_report_fractional_and_strict_recall_all_at_5() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(tmp.path()).expect("open store");
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .expect("ws");
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "eval-multi", None)
+        .await
+        .expect("proj");
+    let embedder: Arc<dyn Embedder> = Arc::new(SyntheticEmbedder::new(128));
+    let wiki = Wiki::new(tmp.path(), store.writer.clone())
+        .expect("wiki")
+        .with_embedder(embedder.clone());
+
+    let pages: &[(&str, serde_json::Value, &str, Tier)] = &[
+        (
+            "sessions/2026-10-01-outbox.md",
+            serde_json::json!({"title": "Outbox relay session", "kind": "session"}),
+            "Outbox relay dispatches pending webhook rows in causal order with bounded batches.",
+            Tier::Episodic,
+        ),
+        (
+            "decisions/delivery-guarantee.md",
+            serde_json::json!({"title": "Transactional delivery table"}),
+            "Committed inside the primary SQLite transaction before network acknowledgement.",
+            Tier::Semantic,
+        ),
+        (
+            "notes/outbox-wiring.md",
+            serde_json::json!({"title": "Outbox relay wiring"}),
+            "Outbox relay reads committed rows from [[decisions/delivery-guarantee]].",
+            Tier::Semantic,
+        ),
+        (
+            "sessions/2026-10-02-lease.md",
+            serde_json::json!({"title": "Worker lease fencing", "kind": "session"}),
+            "Worker lease fencing increments epoch counters before claiming a background job.",
+            Tier::Episodic,
+        ),
+        (
+            "gotchas/lease-clock-skew.md",
+            serde_json::json!({"title": "Worker lease clock skew"}),
+            "Worker lease fencing uses monotonic SQLite generation numbers instead of wall time.",
+            Tier::Semantic,
+        ),
+        (
+            "decisions/claim-persistence.md",
+            serde_json::json!({
+                "title": "Monotonic claim persistence",
+                "entities": ["worker lease fencing", "epoch counter"],
+            }),
+            "Persists monotonic claim generations inside the writer actor transaction.",
+            Tier::Semantic,
+        ),
+        (
+            "sessions/2026-10-03-snapshot.md",
+            serde_json::json!({"title": "Backup archive stream", "kind": "session"}),
+            "Online SQLite backup copies consistent pages while concurrent readers continue.",
+            Tier::Episodic,
+        ),
+        (
+            "notes/snapshot-manifest.md",
+            serde_json::json!({"title": "Backup archive manifest"}),
+            "Online SQLite backup writes SHA256 digests into the archive manifest.",
+            Tier::Semantic,
+        ),
+    ];
+
+    for (path, frontmatter, body, tier) in pages {
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new(*path).expect("path"),
+            frontmatter: frontmatter.clone(),
+            body: (*body).to_string(),
+            tier: *tier,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .expect("write page");
+    }
+
+    let multi_probes: &[(&str, &[&str])] = &[
+        // 3 required pages: 2 match FTS directly, 1 (`decisions/delivery-guarantee.md`)
+        // has no query words in its path/title/body and is recovered by hybrid graph expansion.
+        (
+            "outbox relay",
+            &[
+                "sessions/2026-10-01-outbox.md",
+                "notes/outbox-wiring.md",
+                "decisions/delivery-guarantee.md",
+            ],
+        ),
+        // 3 required pages: 2 match FTS directly, 1 (`decisions/claim-persistence.md`)
+        // carries the probe only in frontmatter `entities` and is recovered by hybrid.
+        (
+            "worker lease fencing",
+            &[
+                "sessions/2026-10-02-lease.md",
+                "gotchas/lease-clock-skew.md",
+                "decisions/claim-persistence.md",
+            ],
+        ),
+        // 2 required pages: both match FTS5 and hybrid directly.
+        (
+            "online SQLite backup",
+            &[
+                "sessions/2026-10-03-snapshot.md",
+                "notes/snapshot-manifest.md",
+            ],
+        ),
+    ];
+
+    let fts = measure_multi_evidence(&store, ws, proj, multi_probes, None).await;
+    let hybrid =
+        measure_multi_evidence(&store, ws, proj, multi_probes, Some(embedder.clone())).await;
+
+    eprintln!(
+        "multi_evidence_eval: FTS5(hit@5={:.3}, recall@5={:.3}, recall_all@5={:.3}) \
+         hybrid(hit@5={:.3}, recall@5={:.3}, recall_all@5={:.3})",
+        fts.hit_at_5,
+        fts.fractional_recall_at_5,
+        fts.strict_recall_all_at_5,
+        hybrid.hit_at_5,
+        hybrid.fractional_recall_at_5,
+        hybrid.strict_recall_all_at_5,
+    );
+
+    // Single-hit (`hit@5`) is 1.0 on both paths because every probe finds at
+    // least one evidence page; `fractional_recall@5` and `strict_recall_all@5`
+    // expose the missing graph- and entity-bridged evidence on pure FTS5.
+    assert!((fts.hit_at_5 - 1.0).abs() < 1e-6, "fts={fts:?}");
+    assert!(
+        (fts.fractional_recall_at_5 - (2.0 / 3.0 + 2.0 / 3.0 + 1.0) / 3.0).abs() < 1e-6,
+        "fts={fts:?}"
+    );
+    assert!(
+        (fts.strict_recall_all_at_5 - 1.0 / 3.0).abs() < 1e-6,
+        "fts={fts:?}"
+    );
+
+    assert!((hybrid.hit_at_5 - 1.0).abs() < 1e-6, "hybrid={hybrid:?}");
+    assert!(
+        (hybrid.fractional_recall_at_5 - 1.0).abs() < 1e-6,
+        "hybrid={hybrid:?}"
+    );
+    assert!(
+        (hybrid.strict_recall_all_at_5 - 1.0).abs() < 1e-6,
+        "hybrid={hybrid:?}"
+    );
+    assert!(hybrid.strict_recall_all_at_5 > fts.strict_recall_all_at_5);
+}
+
+async fn measure_multi_evidence(
+    store: &Store,
+    ws: ai_memory_core::WorkspaceId,
+    proj: ai_memory_core::ProjectId,
+    probes: &[(&str, &[&str])],
+    embedder: Option<Arc<dyn Embedder>>,
+) -> MultiEvidenceMetrics {
+    let mut hit_sum = 0.0_f64;
+    let mut fractional_sum = 0.0_f64;
+    let mut strict_all_sum = 0.0_f64;
+
+    for (query, required) in probes {
+        let results = if let Some(emb) = &embedder {
+            let qv = emb.embed_query(query).await.expect("embed query");
+            store
+                .reader
+                .hybrid_search(
+                    ws,
+                    proj,
+                    (*query).to_string(),
+                    Some(qv),
+                    emb.provider().to_string(),
+                    emb.model().to_string(),
+                    emb.dim(),
+                    5,
+                    None,
+                    false,
+                )
+                .await
+                .expect("hybrid search")
+        } else {
+            store
+                .reader
+                .search_pages_for_project(ws, proj, (*query).to_string(), 5, None)
+                .await
+                .expect("fts search")
+        };
+        let top5: std::collections::HashSet<&str> =
+            results.iter().take(5).map(|r| r.path.as_str()).collect();
+        let found = required
+            .iter()
+            .filter(|expected| top5.contains(**expected))
+            .count();
+        if found > 0 {
+            hit_sum += 1.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            fractional_sum += found as f64 / required.len() as f64;
+        }
+        if found == required.len() {
+            strict_all_sum += 1.0;
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    let n = probes.len() as f64;
+    MultiEvidenceMetrics {
+        hit_at_5: hit_sum / n,
+        fractional_recall_at_5: fractional_sum / n,
+        strict_recall_all_at_5: strict_all_sum / n,
+    }
+}
+
 async fn measure_recall(
     store: &Store,
     ws: ai_memory_core::WorkspaceId,
