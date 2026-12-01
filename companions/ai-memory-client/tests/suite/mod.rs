@@ -520,3 +520,83 @@ fn overlapping_credential_and_bearer_rules_leave_no_clear_fragment() {
     let benign = "wordaim_short and ordinary prose";
     assert_eq!(sanitize_external_text(benign), benign);
 }
+
+#[test]
+fn scrubs_gitlab_npm_and_pypi_tokens_and_leaves_lookalikes_alone() {
+    let gl_tail = "FAKEfake0123456789ab";
+    for prefix in [
+        "glpat", "gldt", "glrt", "glrtr", "glcbt", "glptt", "glft", "glwt", "gloas", "glsoat",
+        "glagent", "glffct",
+    ] {
+        let raw = format!("--token {prefix}-{gl_tail}");
+        assert_eq!(
+            sanitize_external_text(&raw),
+            "--token [REDACTED CREDENTIAL]",
+            "{raw}"
+        );
+        let routable = format!("--token {prefix}-{gl_tail}.01.1a2b3c4d5");
+        assert_eq!(
+            sanitize_external_text(&routable),
+            "--token [REDACTED CREDENTIAL]",
+            "{routable}"
+        );
+    }
+
+    let glpat = format!("{}-{gl_tail}", "glpat");
+    let glpat_routable = format!("{glpat}.01.1a2b3c4d5");
+    let npm_tok = format!("{}_{}", "npm", "FAKEfake0123456789abcdefghijklmnopqr");
+    let pypi_tok = format!(
+        "{}-{}{}",
+        "pypi", "AgEIcHlwaS5vcmc", "FAKEfake0123456789FAKEfake0123456789abcdefghij"
+    );
+    let testpypi_tok = format!(
+        "{}-{}{}",
+        "pypi", "AgENdGVzdC5weXBpLm9yZw", "FAKEfake0123456789FAKEfake0123456789"
+    );
+
+    for (raw, expected) in [
+        (
+            format!("Private-Token: {glpat_routable}"),
+            "Private-Token: [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("Used {glpat} in CI."),
+            "Used [REDACTED CREDENTIAL] in CI.",
+        ),
+        (
+            format!("Used {glpat_routable}."),
+            "Used [REDACTED CREDENTIAL].",
+        ),
+        (
+            format!("npm token revoke {npm_tok}"),
+            "npm token revoke [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("uv publish --token {pypi_tok}"),
+            "uv publish --token [REDACTED CREDENTIAL]",
+        ),
+        (
+            format!("poetry config pypi-token.testpypi {testpypi_tok}"),
+            "poetry config pypi-token.testpypi [REDACTED CREDENTIAL]",
+        ),
+    ] {
+        assert_eq!(sanitize_external_text(&raw), expected, "{raw}");
+        assert!(reject_sensitive(&json!(raw)).is_err(), "{raw}");
+    }
+
+    let short_glpat = format!("replace {}-xxxx with your token", "glpat");
+    let glimt_slug = format!(
+        "https://example.com/sport/bodo-{}-{}",
+        "glimt", "wins-the-champions-league-final"
+    );
+    for control in [
+        short_glpat.as_str(),
+        glimt_slug.as_str(),
+        "npm_config_cache=/home/user/.npm npm_lifecycle_event=build",
+        "uses: pypa/gh-action-pypi-publish@release/v1",
+        "docs/pypi-trusted-publishing-with-github-actions-and-oidc-tokens.md",
+    ] {
+        assert_eq!(sanitize_external_text(control), control, "{control}");
+        assert!(reject_sensitive(&json!(control)).is_ok(), "{control}");
+    }
+}

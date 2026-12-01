@@ -28,6 +28,7 @@ import type {
   Raw,
   RelatedPage,
   SessionSummary,
+  SimilarExistingPage,
   StatusCounts,
   UntrustedText,
   WorkspaceSummary,
@@ -295,6 +296,21 @@ export function relatedPage(value: unknown, where: string): RelatedPage {
     direction: optStr(o, "direction", where),
     raw: o,
   };
+}
+
+/** Optional `similar_existing_pages` hints on a newly created page; `undefined` when absent or empty. */
+export function similarExistingPages(o: Raw, where: string): SimilarExistingPage[] | undefined {
+  const items = list(o, "similar_existing_pages", where, (value, itemWhere) => {
+    const item = record(value, itemWhere);
+    return {
+      pageId: str(item, "page_id", itemWhere),
+      path: str(item, "path", itemWhere),
+      title: untrusted(str(item, "title", itemWhere)),
+      rank: num(item, "rank", itemWhere),
+      raw: item,
+    };
+  });
+  return items.length > 0 ? items : undefined;
 }
 
 /** A handoff row from `memory_handoff_list` / `memory_handoff_accept`. */

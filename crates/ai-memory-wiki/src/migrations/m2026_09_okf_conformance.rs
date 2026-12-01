@@ -400,10 +400,12 @@ fn ensure_bundle_indexes(git: &crate::git::GitAdapter) -> WikiResult<()> {
                 })
                 .unwrap_or_default();
             families.sort();
-            let listing = crate::okf_directory_listing(&families);
-            let body =
-                format!("# Bundle index\n\nConcept files live in these directories:\n\n{listing}");
-            let content = format!("---\nokf_version: \"0.2\"\n---\n\n{body}");
+            let content = crate::render_okf_bundle_index(
+                None,
+                "# Bundle index",
+                Some("Concept files live in these directories:"),
+                &families,
+            )?;
             git.write_atomic(&index, content.as_bytes())?;
         }
     }
@@ -553,7 +555,7 @@ mod tests {
         assert_eq!(fm["type"], "Gotcha");
         assert!(ai_memory_core::okf::generated_at(&fm).is_some());
         let index = std::fs::read_to_string(proj_dir.join("index.md")).unwrap();
-        assert!(index.contains("okf_version: \"0.2\""));
+        assert!(index.contains("okf_version: \"0.3\""));
 
         // Backup exists, receipt recorded, archive present.
         let receipt = crate::backup::BackupReceipt::load(tmp.path()).unwrap();

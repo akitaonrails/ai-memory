@@ -50,6 +50,10 @@ struct StatusResponse {
     effective_share: Option<String>,
     distinguishes_operators: bool,
     min_projects: u32,
+    #[serde(default)]
+    min_sessions: Option<u32>,
+    #[serde(default)]
+    do_not_record: Vec<String>,
     inject_on_session_start: bool,
     digest_max_bytes: usize,
     baseline_max_bytes: usize,
@@ -169,6 +173,18 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
             ]
         )
     );
+    if let Some(min_sessions) = s.min_sessions {
+        println!(
+            "{}",
+            i18n.format(
+                "cli-profile-min-sessions-do-not-record",
+                &[
+                    ("value0", format!("{min_sessions}")),
+                    ("value1", format!("{}", s.do_not_record.len())),
+                ]
+            )
+        );
+    }
     if s.contribute_opt_outs.is_empty() {
         println!("{}", i18n.text("cli-profile-every-project-contributes"));
     } else {
@@ -389,6 +405,8 @@ struct WaitingGroup {
     projects: usize,
     needs: usize,
     #[serde(default)]
+    sessions_needed: usize,
+    #[serde(default)]
     contributors_needed: usize,
 }
 
@@ -400,6 +418,8 @@ struct ReviewResponse {
     pending_updates: Vec<String>,
     hand_edited: Vec<String>,
     forgotten: Vec<String>,
+    #[serde(default)]
+    blocked: Vec<String>,
 }
 
 async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
@@ -478,8 +498,16 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
             )
         );
         for group in &r.waiting {
-            let people = if group.contributors_needed > 0 {
-                format!(
+            let mut extra = String::new();
+            if group.sessions_needed > 0 {
+                extra.push_str(&format!(
+                    ", {} more session{} needed",
+                    group.sessions_needed,
+                    if group.sessions_needed == 1 { "" } else { "s" }
+                ));
+            }
+            if group.contributors_needed > 0 {
+                extra.push_str(&format!(
                     ", {} more operator{} needed for a team profile",
                     group.contributors_needed,
                     if group.contributors_needed == 1 {
@@ -487,10 +515,8 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     } else {
                         "s"
                     }
-                )
-            } else {
-                String::new()
-            };
+                ));
+            }
             println!(
                 "{}",
                 i18n.message(
@@ -500,7 +526,7 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                         ("value1", (format!("{}", group.projects)).into()),
                         ("value2", (group.projects).into()),
                         ("value3", (format!("{}", group.needs)).into()),
-                        ("value4", (people.to_string()).into())
+                        ("value4", (extra).into())
                     ]
                 )
             );
@@ -521,6 +547,15 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
             i18n.format(
                 "cli-profile-forgotten-stays-out-until-you-say-it-again",
                 &[("value0", terminal_text(&r.forgotten.join(", ")))]
+            )
+        );
+    }
+    if !r.blocked.is_empty() {
+        println!(
+            "{}",
+            i18n.format(
+                "cli-profile-blocked-by-do-not-record",
+                &[("value0", terminal_text(&r.blocked.join(", ")))]
             )
         );
     }

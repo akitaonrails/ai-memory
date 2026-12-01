@@ -72,8 +72,8 @@ use rmcp::transport::{StreamableHttpClientTransport, Transport, stdio};
 use rmcp::{ErrorData as McpError, Peer, ServerHandler, ServiceExt};
 
 use super::hook_capture::{build_client, inbox_notice_query_suffix, url_encode};
-use crate::cli::{BridgeAgent, BridgeChannel, McpBridgeArgs};
-use crate::commands::install_mcp::mcp_server_url_from_base;
+use crate::cli::{BridgeAgent, BridgeChannel, McpBridgeArgs, ToolProfileArg};
+use crate::commands::install_mcp::{mcp_server_url_from_base, profiled_mcp_url};
 use crate::config::Config;
 use crate::http_client::display_url;
 
@@ -96,6 +96,9 @@ struct SessionAwareBridge {
     /// The session-less bridge's default scope, `None` in the session-aware
     /// mode and when the launch directory resolves to no project.
     launch_scope: Option<Arc<LaunchScope>>,
+    /// Local tool-profile gate (`Full` by default; `Core` refuses non-core
+    /// tools even if connected to an older upstream server).
+    tool_profile: ai_memory_mcp::McpToolProfile,
 }
 
 /// The launch directory's project and the tools it is filled into (#1979).
@@ -204,6 +207,11 @@ impl ServerHandler for SessionAwareBridge {
             .list_tools(request)
             .await
             .map_err(upstream_error)?;
+        if self.tool_profile != ai_memory_mcp::McpToolProfile::Full {
+            result
+                .tools
+                .retain(|tool| self.tool_profile.allows_tool(tool.name.as_ref()));
+        }
         result.result_type.get_or_insert(ResultType::COMPLETE);
         Ok(result)
     }
@@ -213,6 +221,16 @@ impl ServerHandler for SessionAwareBridge {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        if !self.tool_profile.allows_tool(request.name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "tool '{}' is not enabled in MCP tool profile '{}'",
+                    request.name,
+                    self.tool_profile.as_str()
+                ),
+                None,
+            ));
+        }
         // `call_tool_once` forwards the upstream's answer verbatim, so an
         // MRTR `input_required` or task result (SEP-2322/SEP-2663) reaches
         // the downstream client with its shape intact instead of the
@@ -713,10 +731,18 @@ pub(crate) async fn wait_for_server(
 pub async fn run(config: &Config, args: McpBridgeArgs) -> Result<()> {
     validate_channel_args(&args)?;
     let session_id = bridge_session_id(&config.runtime_env, args.agent, args.no_session_id)?;
+    let tool_profile = args.profile.map_or(
+        ai_memory_mcp::McpToolProfile::Full,
+        ToolProfileArg::into_mcp,
+    );
     let server_url = mcp_server_url_from_base(bridge_base_url(
         args.server_url.as_deref(),
         &config.server_url,
     ));
+    let server_url = match args.profile.and_then(ToolProfileArg::marker) {
+        Some(marker) => profiled_mcp_url(&server_url, marker),
+        None => server_url,
+    };
     let bearer = bridge_bearer(config, &server_url)?;
     // The session-less bridge fills its launch project into unscoped calls;
     // the session-aware one sends it for the server to use only when this
@@ -787,6 +813,7 @@ pub async fn run(config: &Config, args: McpBridgeArgs) -> Result<()> {
         upstream: upstream.peer().clone(),
         server_config,
         launch_scope,
+        tool_profile,
     };
     let (stdin, stdout) = stdio();
     let downstream = bridge
@@ -929,6 +956,7 @@ mod tests {
             no_session_id: false,
             agent: BridgeAgent::ClaudeCode,
             channel: Some(BridgeChannel::Inbox),
+            profile: None,
         };
         assert!(super::validate_channel_args(&args).is_ok());
 
@@ -1231,6 +1259,7 @@ mod tests {
                 no_session_id: false,
                 agent: BridgeAgent::ClaudeCode,
                 channel: None,
+                profile: None,
             },
         )
         .await
@@ -1342,6 +1371,7 @@ mod tests {
                 .map(|info| bridge_config((*info).clone()))
                 .unwrap(),
             launch_scope: None,
+            tool_profile: ai_memory_mcp::McpToolProfile::Full,
         };
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let downstream_server = tokio::spawn(async move { bridge.serve(server_io).await.unwrap() });
@@ -1734,6 +1764,7 @@ mod tests {
                     .map(|info| bridge_config((*info).clone()))
                     .unwrap(),
                 launch_scope,
+                tool_profile: ai_memory_mcp::McpToolProfile::Full,
             };
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
             let downstream_server =
@@ -1916,5 +1947,153 @@ mod tests {
 
         let error = bridge_bearer(&config, &config.server_url).unwrap_err();
         assert!(error.to_string().contains("is blank"), "{error:#}");
+    }
+
+    #[test]
+    fn inbox_channel_url_strips_flavor_and_profile_markers() {
+        let url = super::inbox_channel_url(
+            "https://memory.example/prefix/mcp?flavor=moonshot&profile=core",
+            "/tmp/repo",
+            "ses-1",
+        );
+        assert!(
+            url.starts_with("https://memory.example/prefix/handoff?"),
+            "{url}"
+        );
+        assert!(
+            !url.contains("flavor=moonshot") && !url.contains("profile=core"),
+            "{url}"
+        );
+    }
+
+    /// Defense in depth: even when connected to an upstream server that exposes
+    /// non-core tools (for example an older upstream ignoring `?profile=core`),
+    /// `SessionAwareBridge` with `McpToolProfile::Core` filters `list_tools` to
+    /// core tools and refuses `call_tool` on hidden tools locally before any
+    /// request reaches the upstream server.
+    #[tokio::test]
+    async fn bridge_core_profile_enforces_local_allowlist_and_blocks_upstream_calls() {
+        #[derive(Clone)]
+        struct LegacyUpstreamServer {
+            called_tools: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl ServerHandler for LegacyUpstreamServer {
+            fn get_info(&self) -> ServerConfig {
+                ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            }
+
+            async fn list_tools(
+                &self,
+                _request: Option<PaginatedRequestParams>,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<ListToolsResult, McpError> {
+                Ok(ListToolsResult {
+                    tools: vec![
+                        Tool::new("memory_query", "Core query", Arc::new(Default::default())),
+                        Tool::new(
+                            "memory_delete_page",
+                            "Hidden delete",
+                            Arc::new(Default::default()),
+                        ),
+                    ],
+                    ..Default::default()
+                })
+            }
+
+            async fn call_tool(
+                &self,
+                request: CallToolRequestParams,
+                _context: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, McpError> {
+                self.called_tools
+                    .lock()
+                    .unwrap()
+                    .push(request.name.to_string());
+                Ok(
+                    CallToolResult::success(vec![Content::text(format!("ran:{}", request.name))])
+                        .into(),
+                )
+            }
+        }
+
+        let called_tools = Arc::new(Mutex::new(Vec::new()));
+        let legacy = LegacyUpstreamServer {
+            called_tools: called_tools.clone(),
+        };
+        let service: StreamableHttpService<LegacyUpstreamServer, LocalSessionManager> =
+            StreamableHttpService::new(
+                move || Ok(legacy.clone()),
+                LocalSessionManager::default().into(),
+                StreamableHttpServerConfig::default()
+                    .with_legacy_session_mode(false)
+                    .with_json_response(true),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            axum::serve(listener, Router::new().nest_service("/mcp", service))
+                .await
+                .unwrap();
+        });
+
+        let upstream_url = profiled_mcp_url(&format!("http://{address}/mcp"), "core");
+        assert_eq!(upstream_url, format!("http://{address}/mcp?profile=core"));
+        let upstream =
+            ().serve(upstream_transport(&upstream_url, None, None, None).unwrap())
+                .await
+                .unwrap();
+        let bridge = SessionAwareBridge {
+            upstream: upstream.peer().clone(),
+            server_config: upstream
+                .peer_info()
+                .map(|info| bridge_config((*info).clone()))
+                .unwrap(),
+            launch_scope: None,
+            tool_profile: ai_memory_mcp::McpToolProfile::Core,
+        };
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let downstream_server = tokio::spawn(async move { bridge.serve(server_io).await.unwrap() });
+        let downstream_client = ().serve(client_io).await.unwrap();
+        let downstream_server = downstream_server.await.unwrap();
+
+        let listed = downstream_client.list_all_tools().await.unwrap();
+        let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(names, vec!["memory_query"]);
+
+        // Hidden tool call is refused locally and never reaches the upstream server.
+        let mut delete_params = CallToolRequestParams::new("memory_delete_page");
+        delete_params.arguments = Some(JsonObject::new());
+        let err = downstream_client
+            .call_tool(delete_params)
+            .await
+            .expect_err("memory_delete_page must be refused by bridge core profile");
+        let ServiceError::McpError(mcp_err) = err else {
+            panic!("expected McpError, got {err:?}");
+        };
+        assert_eq!(mcp_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(
+            mcp_err
+                .message
+                .contains("tool 'memory_delete_page' is not enabled in MCP tool profile 'core'"),
+            "{}",
+            mcp_err.message
+        );
+        assert!(
+            called_tools.lock().unwrap().is_empty(),
+            "refused tool must never reach upstream"
+        );
+
+        // Legitimate control: core tool memory_query passes through to upstream.
+        let mut query_params = CallToolRequestParams::new("memory_query");
+        query_params.arguments = Some(JsonObject::new());
+        let ok = downstream_client.call_tool(query_params).await.unwrap();
+        assert_ne!(ok.is_error, Some(true));
+        assert_eq!(*called_tools.lock().unwrap(), vec!["memory_query"]);
+
+        downstream_client.cancel().await.unwrap();
+        downstream_server.cancel().await.unwrap();
+        upstream.cancel().await.unwrap();
+        http_server.abort();
     }
 }

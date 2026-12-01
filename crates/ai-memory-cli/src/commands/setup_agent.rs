@@ -668,6 +668,7 @@ fn emit_extension_setup_hint(config: &Config, args: &SetupAgentArgs) -> Result<(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,

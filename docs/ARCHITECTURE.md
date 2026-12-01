@@ -682,7 +682,7 @@ prunable rather than only after it ages in place.
 | `pages_fts` | FTS5 virtual table over `(title, body, path_search)` plus the `title_parts` / `body_parts` spellings that turn `-`/`_` into spaces (V100, #2013), so a hyphenated token and each of its words both match; auto-synced by triggers. |
 | `pages_cjk_fts` | Derived unigram/bigram FTS5 index over the CJK runs in page title, body, and path, plus their normalized Arabic-script runs (#2426). The writer updates it in the page transaction; startup repairs missing rows after an upgrade, and V114 drops the rows of Arabic text stored before #2426 so that repair rebuilds them with the Arabic terms (#2439). Queried only when the bounded query contains Han, Kana, Hangul, or Arabic script; quoted phrases and `AND`/`NOT`/`NEAR` queries stay on the primary FTS stream to preserve their constraints. |
 | `sessions`, `observations` | Sanitized, bounded lifecycle-hook projections. `sessions.ended_observation_count` is the stable generation watermark for resumed-session re-end eligibility; wall clocks are not used for that decision. They are an operational audit trail, not a complete native transcript. |
-| `session_consolidation_jobs` | Durable, observation-generation-idempotent queue for automatic LLM consolidation. PreCompact / PostCompaction checkpoint jobs are queued whether or not the session has ended (a resumed session keeps `ended_at`); opt-in SessionEnd jobs need an *ended* session, and observation generations order the two. One bounded server worker leases jobs, retries provider failures with backoff, and recovers expired leases after restart. The worker starts whenever a consolidator is configured; SessionEnd enqueue stays behind `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. A manual `memory_consolidate` writes its page out-of-band and then reconciles this table (flipping a `failed`/`pending`/`superseded` row for the session to `completed`, never touching a live `running` lease), so the operator does not see a `failed` job for a session that is in fact consolidated. |
+| `session_consolidation_jobs` | Durable, observation-generation-idempotent queue for automatic LLM consolidation. PreCompact / PostCompaction checkpoint jobs are queued whether or not the session has ended (a resumed session keeps `ended_at`); opt-in SessionEnd jobs need an *ended* session, and observation generations order the two. One bounded server worker leases jobs in fair per-`(workspace_id, project_id)` round-robin order (V117 `idx_session_consolidation_jobs_project_started`), retries provider failures with backoff, and recovers expired leases after restart. The worker starts whenever a consolidator is configured; SessionEnd enqueue stays behind `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. A manual `memory_consolidate` writes its page out-of-band and then reconciles this table (flipping a `failed`/`pending`/`superseded` row for the session to `completed`, never touching a live `running` lease), so the operator does not see a `failed` job for a session that is in fact consolidated. |
 | `observations_fts` | FTS5 virtual table over raw observation `(title, body)` with the same `title_parts` / `body_parts` spellings (V100, #2013). Feeds the bounded `raw_hits` fallback and, through `[retrieval] observation_stream` (on by default), the observation-evidence RRF stream that votes for session pages. |
 | `observations_cjk_fts` | Derived unigram/bigram companion for unspaced CJK observation text and its normalized Arabic-script runs; V114 rebuilds the rows of Arabic text stored before #2426 (#2439). It follows the same transactional write, scope, owner-visibility, raw fallback, timeline, and session-vote boundaries as `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
@@ -864,7 +864,15 @@ clients; `response_format` variants would enlarge each read schema while
 removing identifiers needed by follow-up calls; and compatibility-period scope
 unions would advertise both old and new shapes at once. Splitting the server
 source is an internal maintainability decision, not a token-cost feature, and
-does not need to ride on the public protocol change.
+does not need to ride on the public protocol change. Clients that load every
+tool schema eagerly can instead opt into the 8-tool `core` MCP profile via
+`/mcp?profile=core`, `ai-memory mcp-bridge --profile core`,
+`ai-memory install-mcp --tool-profile core`, or the server-wide floor
+`ai-memory serve --mcp-tool-profile core`, which filters `tools/list` to
+`CORE_MCP_TOOL_NAMES` (`memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`) and refuses non-core `tools/call`
+requests and unknown `?profile=` values with `-32602`.
 
 | Tool | Hint | Purpose |
 |---|---|---|
@@ -1080,7 +1088,9 @@ writer queue depth, the hook spool and recovery journal under the server's data
 directory (`ServeHealthProbe` in `serve.rs`), the SessionEnd consolidation queue
 (`ReaderPool::session_consolidation_queue`: counts per state, last completion,
 oldest pending request), the configured embedder and both providers' passive
-health, and the derived-index and storage figures. `ai_memory_web::health::checks`
+health (including live `llm_scheduler` slot counts and the bounded 50-entry
+content-free `recent_runs` ring when LLM traffic is configured or recorded), and
+the derived-index and storage figures. `ai_memory_web::health::checks`
 turns those into warnings with the fix commands `ai-memory status` prints
 (`ai_memory_core::fix_lines`: `ai-memory recover`, `ai-memory compact --confirm`,
 `ai-memory embed`, `ai-memory embed --force`, and the LLM provider's retry hint).
@@ -1110,6 +1120,7 @@ restore                     reindex              install-hooks
 hook                        install-mcp          commit
 checkpoints                 restore-page         llm-test
 forget-sweep                lint                 curator
+check-diff
 auto-improve-report         auto-improve         finalize-session
 recover                     pending-writes       embed
 generate-auth-token         setup-agent          bootstrap

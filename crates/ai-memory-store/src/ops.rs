@@ -197,9 +197,24 @@ pub struct EmbeddingWrite {
 ///
 /// Returns the id of the page row that should now be considered current.
 pub fn upsert_page(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, false)
+}
+
+/// [`upsert_page`], capping any explicit `page.trust_class` against the path's
+/// prior live, tombstoned, or deleted version so an unattributed MCP overwrite
+/// or delete-then-recreate cannot escalate provenance.
+pub fn upsert_page_non_escalating(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_lineage_mode(conn, page, true)
+}
+
+fn upsert_page_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<PageId> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let result_id = upsert_page_in_tx(&tx, page, now)?;
+    let result_id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(result_id)
 }
@@ -218,7 +233,7 @@ pub fn upsert_page_from_disk(conn: &mut Connection, page: &NewPage) -> StoreResu
         &page.path,
         &page.frontmatter_json,
     )?;
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, false)?;
     tx.commit()?;
     Ok(id)
 }
@@ -309,6 +324,25 @@ pub fn upsert_page_if(
     page: &NewPage,
     precondition: PagePrecondition,
 ) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, false)
+}
+
+/// [`upsert_page_if`], capping any explicit `page.trust_class` against the
+/// path's prior live, tombstoned, or deleted version.
+pub fn upsert_page_if_non_escalating(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_lineage_mode(conn, page, precondition, true)
+}
+
+fn upsert_page_if_with_lineage_mode(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+    cap_to_prior_lineage: bool,
+) -> StoreResult<ConditionalUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let current = latest_page_id_in_tx(&tx, page)?;
@@ -319,7 +353,7 @@ pub fn upsert_page_if(
     if !holds {
         return Ok(ConditionalUpsert::Mismatch { current });
     }
-    let id = upsert_page_in_tx(&tx, page, now)?;
+    let id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     tx.commit()?;
     Ok(ConditionalUpsert::Upserted(id))
 }
@@ -391,7 +425,7 @@ pub(crate) fn backfill_session_summary(
                 && page.path.as_str() == path
                 && page.frontmatter_json["session_id"].as_str() == Some(session_text.as_str()) =>
         {
-            upsert_page_in_tx(&tx, page, Timestamp::now().as_microsecond())?
+            upsert_page_in_tx(&tx, page, Timestamp::now().as_microsecond(), false)?
         }
         None if let Some(id) = current_id
             && current.as_ref().is_some_and(|(_, _, by_agent)| *by_agent) =>
@@ -433,6 +467,23 @@ pub fn upsert_pages_batch_if(
     conn: &mut Connection,
     pages: &[(NewPage, PagePrecondition)],
 ) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, false)
+}
+
+/// [`upsert_pages_batch_if`], capping each entry's explicit `trust_class`
+/// against its path's prior live, tombstoned, or deleted version.
+pub fn upsert_pages_batch_if_non_escalating(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, true)
+}
+
+fn upsert_pages_batch_if_with_lineage_mode(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+    cap_to_prior_lineage: bool,
+) -> StoreResult<ConditionalBatchUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     for (index, (page, precondition)) in pages.iter().enumerate() {
@@ -447,7 +498,7 @@ pub fn upsert_pages_batch_if(
     }
     let mut ids = Vec::with_capacity(pages.len());
     for (page, _) in pages {
-        ids.push(upsert_page_in_tx(&tx, page, now)?);
+        ids.push(upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?);
     }
     tx.commit()?;
     Ok(ConditionalBatchUpsert::Upserted(ids))
@@ -1569,7 +1620,7 @@ pub fn upsert_pages_batch(conn: &mut Connection, pages: &[NewPage]) -> StoreResu
     let tx = conn.transaction()?;
     let mut out = Vec::with_capacity(pages.len());
     for page in pages {
-        let id = upsert_page_in_tx(&tx, page, now)?;
+        let id = upsert_page_in_tx(&tx, page, now, false)?;
         out.push(id);
     }
     tx.commit()?;
@@ -2308,6 +2359,7 @@ pub(crate) fn upsert_page_in_tx(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
     now: i64,
+    cap_to_prior_lineage: bool,
 ) -> StoreResult<PageId> {
     let path_search = path_search_text(page.path.as_str());
     let body_sha256: [u8; 32] = {
@@ -2416,8 +2468,17 @@ pub(crate) fn upsert_page_in_tx(
         // Citationless rewrites (`page.trust_class == None` and no
         // `page_sources`) inherit the superseded version's trust class so a
         // patch or automated rewrite cannot launder `tool_result` into
-        // `operator_authored` (#2164).
-        let initial_trust = page.trust_class.unwrap_or(existing.trust_class);
+        // `operator_authored` (#2164). Non-escalating writes also cap any
+        // explicit `page.trust_class` against the superseded version's class
+        // so an unattributed MCP full-page overwrite cannot escalate it.
+        let initial_trust = if cap_to_prior_lineage {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(explicit, existing.trust_class),
+                None => existing.trust_class,
+            }
+        } else {
+            page.trust_class.unwrap_or(existing.trust_class)
+        };
         // The page-grain ingestion window closes in the same statement,
         // same instant (issue #656, docs/design-page-ingestion-windows.md).
         tx.execute(
@@ -2498,9 +2559,13 @@ pub(crate) fn upsert_page_in_tx(
         insert_evidence_in_tx(tx, &new_id, page, now)?;
         if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)?
         {
-            let final_trust = match page.trust_class {
-                Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
-                None => sources_trust,
+            let final_trust = if cap_to_prior_lineage {
+                TrustClass::least_trusted(sources_trust, initial_trust)
+            } else {
+                match page.trust_class {
+                    Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                    None => sources_trust,
+                }
             };
             if final_trust != initial_trust {
                 tx.execute(
@@ -2581,9 +2646,22 @@ pub(crate) fn upsert_page_in_tx(
     }
     let frontmatter_str = stamped_frontmatter(conformed, now)?;
     let new_id = PageId::new();
-    let initial_trust = page
-        .trust_class
-        .unwrap_or_else(|| tombstone_trust.unwrap_or(TrustClass::ModelGenerated));
+    let initial_trust = if cap_to_prior_lineage {
+        let prior_lineage_trust = match tombstone_trust {
+            Some(prior) => Some(prior),
+            None if has_trust_class => deleted_page_trust_at_path(tx, page)?,
+            None => None,
+        };
+        match (page.trust_class, prior_lineage_trust) {
+            (Some(explicit), Some(prior)) => TrustClass::least_trusted(explicit, prior),
+            (Some(explicit), None) => explicit,
+            (None, Some(prior)) => prior,
+            (None, None) => TrustClass::ModelGenerated,
+        }
+    } else {
+        page.trust_class
+            .unwrap_or_else(|| tombstone_trust.unwrap_or(TrustClass::ModelGenerated))
+    };
     if has_trust_class {
         tx.execute(
             "INSERT INTO pages \
@@ -2650,9 +2728,13 @@ pub(crate) fn upsert_page_in_tx(
     refresh_incoming_links_for_path(tx, page, &new_id)?;
     insert_evidence_in_tx(tx, &new_id, page, now)?;
     if has_trust_class && let Some(sources_trust) = page_sources_trust_class_in_tx(tx, &new_id)? {
-        let final_trust = match page.trust_class {
-            Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
-            None => sources_trust,
+        let final_trust = if cap_to_prior_lineage {
+            TrustClass::least_trusted(sources_trust, initial_trust)
+        } else {
+            match page.trust_class {
+                Some(explicit) => TrustClass::least_trusted(sources_trust, explicit),
+                None => sources_trust,
+            }
         };
         if final_trust != initial_trust {
             tx.execute(
@@ -2703,6 +2785,61 @@ fn most_recent_tombstone_at_path(
             |row| row.get::<_, Vec<u8>>(0),
         )
         .optional()?)
+}
+
+fn portable_key_lineage_digest(
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let portable_key = ai_memory_core::portable_page_key(path);
+    let mut hasher = Sha256::new();
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(project_id.as_bytes());
+    hasher.update(portable_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The `trust_class` recorded on the most recent hard page deletion at `page`'s
+/// path (from [`delete_page`] / [`delete_page_if_latest`] or
+/// [`hard_delete_decayed_page_chain`]), if any. Consulted only on
+/// non-escalating creates when neither a live version nor a `pages` tombstone
+/// survives, so `memory_delete_page` followed by `memory_write_page` or
+/// `memory_write_pages_batch` with `create_only: true` cannot launder a
+/// `tool_result` page into `operator_authored`, without storing plaintext page
+/// paths in `audit_log`.
+fn deleted_page_trust_at_path(
+    tx: &rusqlite::Transaction<'_>,
+    page: &NewPage,
+) -> StoreResult<Option<TrustClass>> {
+    let key_digest =
+        portable_key_lineage_digest(page.workspace_id, page.project_id, page.path.as_str());
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(detail, '$.trust_class') \
+             FROM audit_log \
+             WHERE op IN ('delete_page', 'hard_delete_decayed') \
+               AND workspace_id = ?1 \
+               AND project_id = ?2 \
+               AND json_extract(detail, '$.portable_key_sha256') = ?3 \
+             ORDER BY id DESC \
+             LIMIT 1",
+            params![
+                page.workspace_id.as_bytes(),
+                page.project_id.as_bytes(),
+                key_digest,
+            ],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw.as_deref().map(parse_trust_class_str))
 }
 
 /// The live page this create would share a file with on a case-folding or
@@ -5551,6 +5688,24 @@ fn delete_page_inner(
     {
         return Ok(false);
     }
+    let deleted_trust: Option<TrustClass> = if has_trust_class_column(&tx, "pages") {
+        tx.query_row(
+            "SELECT trust_class FROM pages \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
+             ORDER BY is_latest DESC, COALESCE(superseded_at, updated_at) DESC \
+             LIMIT 1",
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                path.as_str()
+            ],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|raw| parse_trust_class_str(&raw))
+    } else {
+        None
+    };
     let rows = tx.execute(
         "DELETE FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
         params![
@@ -5572,7 +5727,19 @@ fn delete_page_inner(
     // Only audit a real deletion — a no-op delete (0 rows) writes nothing, so
     // the trail isn't polluted with idempotent misses.
     if rows > 0 {
-        audit(
+        let detail = match deleted_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "delete_page",
             Some(workspace_id.as_bytes()),
@@ -5580,6 +5747,7 @@ fn delete_page_inner(
             page_id.as_ref(),
             author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -5620,6 +5788,18 @@ pub fn hard_delete_decayed_page_chain(
     if current_latest != expected_latest {
         return Ok(0);
     }
+    let decayed_trust: Option<TrustClass> =
+        if current_latest.is_none() && has_trust_class_column(&tx, "pages") {
+            tx.query_row(
+                "SELECT trust_class FROM pages WHERE id = ?1",
+                params![tombstone_id.as_bytes()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| parse_trust_class_str(&raw))
+        } else {
+            None
+        };
     let n = tx.execute(
         "WITH RECURSIVE decay_chain(id) AS ( \
              SELECT id FROM pages \
@@ -5657,7 +5837,19 @@ pub fn hard_delete_decayed_page_chain(
                )",
             params![workspace_id.as_bytes(), project_id.as_bytes()],
         )?;
-        audit(
+        let detail = match decayed_trust {
+            Some(tc) => serde_json::json!({
+                "portable_key_sha256": portable_key_lineage_digest(
+                    workspace_id,
+                    project_id,
+                    path.as_str(),
+                ),
+                "trust_class": tc.as_str(),
+            })
+            .to_string(),
+            None => "{}".to_owned(),
+        };
+        audit_with_detail(
             &tx,
             "hard_delete_decayed",
             Some(workspace_id.as_bytes()),
@@ -5665,6 +5857,7 @@ pub fn hard_delete_decayed_page_chain(
             Some(tombstone_id.as_bytes()),
             None,
             Timestamp::now().as_microsecond(),
+            &detail,
         )?;
     }
     tx.commit()?;
@@ -9974,7 +10167,7 @@ pub fn merge_project(
                 merged.trust_class =
                     TrustClass::least_trusted_of(heads.into_iter().chain(merged.trust_class));
             }
-            let merged_id = upsert_page_in_tx(&tx, &merged, now)?;
+            let merged_id = upsert_page_in_tx(&tx, &merged, now, false)?;
             tx.execute(
                 "UPDATE pages SET created_at = ?2 WHERE id = ?1",
                 params![merged_id.as_bytes(), created_at],

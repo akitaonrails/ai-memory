@@ -774,6 +774,11 @@ pub struct AiMemoryServer {
     /// raise it further, never lower it. Runtime validation is unchanged in
     /// every dialect.
     schema_dialect: SchemaDialect,
+    /// Operator-configured floor for the exposed MCP tool surface (`full` by
+    /// default, `core` for the compact 8-tool daily coding surface). Per-request
+    /// `?profile=` markers combine with [`Ord::max`], so a request can narrow
+    /// `full` to `core`, never widen a `core` server floor back to `full`.
+    tool_profile: McpToolProfile,
     /// Cooldown clock for the M8 access-bump reinforcement: the last
     /// instant each page's access counter was bumped. A page returned by
     /// many searches in quick succession is bumped at most once per
@@ -2054,7 +2059,10 @@ struct ReadPageArgs {
     #[serde(default)]
     workspace: Option<String>,
     /// Set to `"global"` to read from the reserved cross-project global
-    /// scope. Cannot be combined with `workspace` or `project`.
+    /// scope, or `"profile"` to read a cross-project profile entry (same
+    /// target as `memory_write_page` / `memory_delete_page` with
+    /// `scope: "profile"`; paths are placed under `profile/` if needed).
+    /// Cannot be combined with `workspace` or `project`.
     #[serde(default)]
     scope: Option<String>,
     /// Opt-in: also walk the link graph outward from this page and return the
@@ -2458,21 +2466,6 @@ impl AiMemoryServer {
         ai_memory_store::ScopeCaller::from_auth(level, viewer)
     }
 
-    /// The user whose grants apply to this request, if any do.
-    ///
-    /// Deliberately reads [`ai_memory_core::AuthorizedViewer`] rather than the
-    /// bare `UserId` alongside it. The bare id is always present for a
-    /// database user because attribution must not depend on a policy setting;
-    /// this one is stamped only when an operator has switched per-repository
-    /// authorization on, and never for root. `None` therefore means "no
-    /// per-repository check applies" — an open install, an install that has
-    /// not enabled authorization, or the operator.
-    fn viewer_from_parts(
-        parts: Option<&axum::http::request::Parts>,
-    ) -> Option<ai_memory_core::UserId> {
-        Self::caller_from_parts(parts).user_id()
-    }
-
     /// Map a scope-resolution failure to the error the caller can act on.
     ///
     /// A malformed scope argument, or a name that does not resolve to an
@@ -2533,6 +2526,7 @@ impl AiMemoryServer {
             auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: default_auto_improve_review_config(),
             schema_dialect: SchemaDialect::default(),
+            tool_profile: McpToolProfile::default(),
             access_bump_seen: Arc::new(Mutex::new(HashMap::new())),
             pending_query_signals: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxy_identity: false,
@@ -2694,6 +2688,17 @@ impl AiMemoryServer {
     #[must_use]
     pub fn with_gemini_safe_schemas(mut self, enabled: bool) -> Self {
         self.raise_schema_dialect(enabled, SchemaDialect::GeminiSafe);
+        self
+    }
+
+    /// Set the operator-configured floor for the exposed MCP tool surface.
+    ///
+    /// Per-request `?profile=` markers combine via [`Ord::max`], so a request
+    /// may narrow `Full` to `Core`, while `?profile=full` cannot widen a server
+    /// configured with [`McpToolProfile::Core`].
+    #[must_use]
+    pub fn with_tool_profile(mut self, profile: McpToolProfile) -> Self {
+        self.tool_profile = profile;
         self
     }
 
@@ -3720,7 +3725,7 @@ impl AiMemoryServer {
                     args.query.clone(),
                     limit,
                     include_expired.then_some(i64::MIN),
-                    Self::viewer_from_parts(Some(&parts)),
+                    Self::caller_from_parts(Some(&parts)),
                     filter,
                 )
                 .await
@@ -4448,7 +4453,7 @@ impl AiMemoryServer {
         if !explicit_scoping && self.active_project.default_global_for(&aps_actor) {
             let global_hits = self
                 .reader
-                .recent_pages_global_filtered(limit, Self::viewer_from_parts(Some(&parts)), filter)
+                .recent_pages_global_filtered(limit, Self::caller_from_parts(Some(&parts)), filter)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return ok_json(&MemoryRecentResponse {
@@ -4650,15 +4655,18 @@ impl AiMemoryServer {
         Ok(self.profile.effective_share(distinguishes))
     }
 
-    /// The profile scope a `scope: "profile"` write or delete targets: the
-    /// caller's profile for the project they are in. `create` makes it on first
-    /// use (a write); a delete only looks it up and then needs write access.
+    /// The profile scope a `scope: "profile"` read, write or delete targets:
+    /// the caller's profile for the project they are in. `create` makes it on
+    /// first use (a write); a read or delete only looks it up and then checks
+    /// `access`.
     async fn profile_target_ids(
         &self,
         parts: &axum::http::request::Parts,
         actor: &ai_memory_core::ActorKey,
         create: bool,
+        access: ai_memory_store::ProjectAccess,
     ) -> Result<(WorkspaceId, ProjectId), McpError> {
+        debug_assert!(!create || access == ai_memory_store::ProjectAccess::Write);
         let Some(share) = self.profile_share().await? else {
             return Err(McpError::invalid_params(
                 "the cross-project profile is off on this server: set [profile] enabled \
@@ -4690,6 +4698,15 @@ impl AiMemoryServer {
             .map(ai_memory_store::ResolvedScope::as_tuple)
             .map_err(Self::scope_error);
         }
+        if share == ai_memory_core::profile::EffectiveProfileShare::User
+            && caller.user_id().is_none()
+        {
+            return Err(Self::scope_error(
+                ai_memory_store::ScopeResolutionError::Forbidden(
+                    ai_memory_store::PRIVATE_PROFILE_NEEDS_USER.to_owned(),
+                ),
+            ));
+        }
         let scope = ai_memory_store::lookup_profile_scope(
             &self.reader,
             share,
@@ -4699,16 +4716,14 @@ impl AiMemoryServer {
         .await
         .map_err(Self::scope_error)?
         .ok_or_else(|| McpError::invalid_params("this caller has no profile yet", None))?;
-        ai_memory_store::authorize_scope_for_caller(
-            &self.reader,
-            Some(&self.writer),
-            scope,
-            caller,
-            ai_memory_store::ProjectAccess::Write,
-        )
-        .await
-        .map(ai_memory_store::ResolvedScope::as_tuple)
-        .map_err(Self::scope_error)
+        let writer = match access {
+            ai_memory_store::ProjectAccess::Read => None,
+            ai_memory_store::ProjectAccess::Write => Some(&self.writer),
+        };
+        ai_memory_store::authorize_scope_for_caller(&self.reader, writer, scope, caller, access)
+            .await
+            .map(ai_memory_store::ResolvedScope::as_tuple)
+            .map_err(Self::scope_error)
     }
 
     /// Which slots this request may see, per `[slots] per_user`.
@@ -4995,6 +5010,8 @@ impl AiMemoryServer {
                 contradiction_band_min: self.contradiction_band_min,
                 contradiction_band_max: self.contradiction_band_max,
                 keep_llm_findings: false,
+                repo_root: None,
+                client_code_stale: Vec::new(),
             },
         )
         .await
@@ -5897,6 +5914,7 @@ impl AiMemoryServer {
                 None,
             ));
         }
+        let is_direct_write = resolved.is_none();
         let resolved_scope = match resolved {
             Some(resolved) => resolved,
             None => match args.scope.as_deref().map(str::trim) {
@@ -5977,8 +5995,14 @@ impl AiMemoryServer {
                             None,
                         ));
                     }
-                    let (workspace_id, project_id) =
-                        self.profile_target_ids(&parts, &aps_actor, true).await?;
+                    let (workspace_id, project_id) = self
+                        .profile_target_ids(
+                            &parts,
+                            &aps_actor,
+                            true,
+                            ai_memory_store::ProjectAccess::Write,
+                        )
+                        .await?;
                     ai_memory_store::ResolvedWriteScope {
                         scope: ai_memory_store::ResolvedScope {
                             workspace_id,
@@ -6110,6 +6134,24 @@ impl AiMemoryServer {
             None
         };
 
+        let viewer = Self::caller_from_parts(Some(&parts));
+        let eligible_for_similar_hint = is_direct_write
+            && !profile_scope
+            && !session_page
+            && !is_ephemeral_or_internal_hint_path(&path)
+            && match precondition {
+                Some(ai_memory_store::PagePrecondition::Absent) => true,
+                Some(ai_memory_store::PagePrecondition::Latest(_)) => false,
+                None => matches!(
+                    self.reader
+                        .latest_page_id_by_ids(ws, proj, path.to_string())
+                        .await,
+                    Ok(None)
+                ),
+            };
+        let similarity_seed = eligible_for_similar_hint
+            .then(|| similarity_seed_for_new_page(title.as_deref(), &frontmatter, &body, &path));
+
         let request = WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -6134,18 +6176,28 @@ impl AiMemoryServer {
                 .into_iter()
                 .collect(),
             // Operator-authored writes without a `session_id` set
-            // `operator_authored`; writes tied to a session derive their class
-            // from the session's observations recorded in `page_sources` (#2164).
+            // `operator_authored` on fresh paths while `write_page_non_escalating`
+            // caps overwrites and tombstone/delete recreations to prior lineage;
+            // writes tied to a session derive their class from the session's
+            // observations recorded in `page_sources` (#2164).
             trust_class: session_id
                 .is_none()
                 .then_some(ai_memory_core::TrustClass::OperatorAuthored),
         };
-        let written = match precondition {
-            None => wiki
+        let written = match (session_id.is_none(), precondition) {
+            (true, None) => wiki
+                .write_page_non_escalating(request)
+                .await
+                .map(ai_memory_wiki::ConditionalWrite::Written),
+            (false, None) => wiki
                 .write_page(request)
                 .await
                 .map(ai_memory_wiki::ConditionalWrite::Written),
-            Some(precondition) => wiki.write_page_if(request, precondition).await,
+            (true, Some(precondition)) => {
+                wiki.write_page_if_non_escalating(request, precondition)
+                    .await
+            }
+            (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
             Self::with_manifest_warning(
@@ -6176,6 +6228,36 @@ impl AiMemoryServer {
         }
         if let Some(warning) = digest_warning {
             result["digest_warning"] = serde_json::Value::String(warning);
+        }
+        if let Some(seed) = similarity_seed {
+            let similar = self
+                .reader
+                .similar_existing_pages(
+                    ws,
+                    proj,
+                    page_id,
+                    path.as_str(),
+                    &seed,
+                    viewer,
+                    SIMILAR_EXISTING_PAGES_LIMIT,
+                )
+                .await
+                .unwrap_or_default();
+            if !similar.is_empty() {
+                result["similar_existing_pages"] = serde_json::Value::Array(
+                    similar
+                        .into_iter()
+                        .map(|h| {
+                            serde_json::json!({
+                                "page_id": h.page_id.to_string(),
+                                "path": h.path,
+                                "title": h.title,
+                                "rank": h.rank,
+                            })
+                        })
+                        .collect(),
+                );
+            }
         }
         ok_json(&result)
     }
@@ -6388,7 +6470,7 @@ impl AiMemoryServer {
         }
 
         let written = wiki
-            .apply_batch_if(requests)
+            .apply_batch_if_non_escalating(requests)
             .await
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         let ids = match written {
@@ -6648,7 +6730,9 @@ impl AiMemoryServer {
         even when it wasn't cut. Raise `max_chars` only when you need the \
         whole page. \
         Set `scope: \"global\"` to read the reserved cross-project global \
-        scope; do not combine it with `workspace`/`project`. \
+        scope, or `scope: \"profile\"` to read an entry under `profile/` in \
+        the caller's cross-project profile; do not combine `scope` with \
+        `workspace`/`project`. \
         For an exact existing destination, pass `workspace` + stable \
         `project_id`; it is mutually exclusive with `project`/`scope` and \
         never creates a scope. \
@@ -6735,9 +6819,39 @@ impl AiMemoryServer {
                     })?
                     .as_tuple()
             }
+            Some("profile") => {
+                if args
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(McpError::invalid_params(
+                        "scope: \"profile\" cannot be combined with workspace/project/project_id",
+                        None,
+                    ));
+                }
+                // Same target as write/delete with scope: "profile" (lookup only).
+                self.profile_target_ids(
+                    &parts,
+                    &aps_actor,
+                    false,
+                    ai_memory_store::ProjectAccess::Read,
+                )
+                .await?
+            }
             Some(other) => {
                 return Err(McpError::invalid_params(
-                    format!("unknown scope '{other}': the only supported value is \"global\""),
+                    format!(
+                        "unknown scope '{other}': the supported values are \"global\" and \"profile\""
+                    ),
                     None,
                 ));
             }
@@ -6777,12 +6891,26 @@ impl AiMemoryServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let page_path = if let Some(p) = path {
-            PagePath::new(p)
-                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?
+            let raw = PagePath::new(p)
+                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?;
+            // Mirror write/delete: scope: "profile" entries live under profile/.
+            if requested_scope == Some("profile") {
+                profile_page_path(raw)?
+            } else {
+                raw
+            }
         } else if let Some(query) = query {
+            let filter = if requested_scope == Some("profile") {
+                ai_memory_store::PageFilter {
+                    path_prefix: Some(ai_memory_core::profile::PROFILE_PATH_PREFIX),
+                    ..Default::default()
+                }
+            } else {
+                ai_memory_store::PageFilter::default()
+            };
             let hits = self
                 .reader
-                .search_pages_for_project(ws, proj, query.to_string(), 1, None)
+                .search_pages_for_project_filtered(ws, proj, query.to_string(), 1, None, filter)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             match hits.into_iter().next() {
@@ -6828,7 +6956,7 @@ impl AiMemoryServer {
                         proj,
                         page_path.to_string(),
                         depth,
-                        Self::viewer_from_parts(Some(&parts)),
+                        Self::caller_from_parts(Some(&parts)),
                     )
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?,
@@ -7446,7 +7574,13 @@ impl AiMemoryServer {
                 }
                 (
                     profile_page_path(path)?,
-                    self.profile_target_ids(&parts, &aps_actor, false).await?,
+                    self.profile_target_ids(
+                        &parts,
+                        &aps_actor,
+                        false,
+                        ai_memory_store::ProjectAccess::Write,
+                    )
+                    .await?,
                 )
             }
             Some(other) => {
@@ -9059,6 +9193,17 @@ impl ServerHandler for AiMemoryServer {
         request: rmcp::model::CallToolRequestParams,
         mut context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let profile = self.effective_tool_profile(&context)?;
+        if !profile.allows_tool(request.name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "tool '{}' is not enabled in MCP tool profile '{}'",
+                    request.name,
+                    profile.as_str()
+                ),
+                None,
+            ));
+        }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
         let request = self.fill_launch_scope_on_pointer_miss(request, &context);
@@ -9074,7 +9219,11 @@ impl ServerHandler for AiMemoryServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self.tool_router.list_all();
+        let profile = self.effective_tool_profile(&context)?;
+        let mut tools = self.tool_router.list_all();
+        if profile != McpToolProfile::Full {
+            tools.retain(|tool| profile.allows_tool(tool.name.as_ref()));
+        }
         // rmcp injects `http::request::Parts` into request extensions in
         // both stateless and stateful modes, so the flavor marker is
         // available even without peer clientInfo.
@@ -9101,7 +9250,112 @@ impl ServerHandler for AiMemoryServer {
     }
 }
 
+/// Compact 8-tool daily agent surface enabled by [`McpToolProfile::Core`].
+pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
+    "memory_query",
+    "memory_read_page",
+    "memory_recent",
+    "memory_write_page",
+    "memory_patch_page",
+    "memory_handoff_list",
+    "memory_handoff_accept",
+    "memory_feedback",
+];
+
+/// Exposed MCP tool surface profile.
+///
+/// Ordered by restrictiveness (`Full < Core`) so [`Ord::max`] combines an
+/// operator-configured floor with a per-request `?profile=` marker without ever
+/// widening the floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum McpToolProfile {
+    /// Default 27-tool surface.
+    #[default]
+    Full,
+    /// Compact 8-tool daily agent surface (~70%+ lower tool-schema context).
+    Core,
+}
+
+impl McpToolProfile {
+    /// Canonical query/CLI marker string (`"full"` or `"core"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Core => "core",
+        }
+    }
+
+    /// Parse a canonical MCP tool profile marker (`"full"` or `"core"`).
+    #[must_use]
+    pub fn parse_marker(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "core" => Some(Self::Core),
+            _ => None,
+        }
+    }
+
+    /// Return whether `tool_name` may be listed or invoked under this profile.
+    #[must_use]
+    pub fn allows_tool(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => CORE_MCP_TOOL_NAMES.contains(&tool_name),
+        }
+    }
+}
+
+/// Parse an optional MCP HTTP query string's `profile=` parameters.
+///
+/// Unrelated query pairs (`?flavor=moonshot`, `?client=kiro`) are ignored and
+/// return `Ok(None)`. Multiple `profile=` pairs combine via [`Ord::max`] so
+/// [`McpToolProfile::Core`] wins over [`McpToolProfile::Full`].
+///
+/// # Errors
+/// Fails closed with `invalid_params` (`-32602`) on any unknown, blank, or
+/// bare `profile` query parameter so a typo never falls back to [`McpToolProfile::Full`].
+pub fn parse_request_tool_profile(query: Option<&str>) -> Result<Option<McpToolProfile>, McpError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut resolved: Option<McpToolProfile> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if pair == "profile" {
+            return Err(McpError::invalid_params(
+                "unknown MCP tool profile '': expected 'full' or 'core'",
+                None,
+            ));
+        }
+        if let Some(("profile", val)) = pair.split_once('=') {
+            let Some(profile) = McpToolProfile::parse_marker(val) else {
+                return Err(McpError::invalid_params(
+                    format!("unknown MCP tool profile '{val}': expected 'full' or 'core'"),
+                    None,
+                ));
+            };
+            resolved = Some(resolved.map_or(profile, |prev| prev.max(profile)));
+        }
+    }
+    Ok(resolved)
+}
+
 impl AiMemoryServer {
+    fn effective_tool_profile(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<McpToolProfile, McpError> {
+        let query = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.uri.query());
+        Ok(self
+            .tool_profile
+            .max(parse_request_tool_profile(query)?.unwrap_or_default()))
+    }
     /// Fill a session-aware bridge's launch-directory scope into an unscoped
     /// call when the caller's own keyed active-project pointer does not
     /// resolve (#2005; see [`crate::launch_scope`]). A pointer the hooks
@@ -9911,6 +10165,146 @@ fn profile_page_path(path: PagePath) -> Result<PagePath, McpError> {
         path.as_str()
     ))
     .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))
+}
+
+const SIMILAR_EXISTING_PAGES_LIMIT: usize = 3;
+
+fn is_ephemeral_or_internal_hint_path(path: &PagePath) -> bool {
+    let s = path.as_str();
+    s.starts_with("sessions/")
+        || s.starts_with("_lint/")
+        || s.starts_with("_pending/")
+        || s.starts_with("_slots/")
+        || s.starts_with("_prompts/")
+        || s.starts_with("profile/")
+}
+
+fn step_markdown_fence(
+    current: Option<(char, usize)>,
+    line: &str,
+) -> (Option<(char, usize)>, bool) {
+    let in_fence = current.is_some();
+    let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return (current, in_fence);
+    }
+    let trimmed = &line[leading_spaces..];
+    let Some(glyph @ ('`' | '~')) = trimmed.chars().next() else {
+        return (current, in_fence);
+    };
+    let count = trimmed.chars().take_while(|&c| c == glyph).count();
+    if count < 3 {
+        return (current, in_fence);
+    }
+    let info = &trimmed[count..];
+    match current {
+        None if glyph == '`' && info.contains('`') => (None, false),
+        None => (Some((glyph, count)), true),
+        Some((open_glyph, open_len))
+            if open_glyph == glyph && count >= open_len && info.trim().is_empty() =>
+        {
+            (None, true)
+        }
+        Some(open) => (Some(open), true),
+    }
+}
+
+/// Build a lexical similarity seed for a newly created page without falling
+/// back to directory prefixes (so `notes/webhook-retry.md` seeds
+/// `"webhook retry"`, never `"notes"`).
+fn similarity_seed_for_new_page(
+    explicit_title: Option<&str>,
+    frontmatter: &serde_json::Value,
+    body: &str,
+    path: &PagePath,
+) -> String {
+    let mut fence = None;
+    let mut first_h1: Option<&str> = None;
+    let mut first_prose: Option<&str> = None;
+    for line in body.lines() {
+        let (next, in_code) = step_markdown_fence(fence, line);
+        fence = next;
+        if in_code {
+            continue;
+        }
+        if first_h1.is_none()
+            && let Some(rest) = line.strip_prefix("# ")
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                first_h1 = Some(trimmed);
+                continue;
+            }
+        }
+        if first_prose.is_none() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with("---")
+                && !trimmed.starts_with("***")
+                && !trimmed.starts_with("___")
+            {
+                first_prose = Some(trimmed);
+            }
+        }
+        if first_h1.is_some() && first_prose.is_some() {
+            break;
+        }
+    }
+
+    let primary = explicit_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            frontmatter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| first_h1.map(str::to_owned))
+        .unwrap_or_else(|| {
+            let stem = path
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or(path.as_str())
+                .trim_end_matches(".md");
+            stem.chars()
+                .map(|c| if matches!(c, '-' | '_') { ' ' } else { c })
+                .collect::<String>()
+        });
+
+    let primary_word_count = primary.split_whitespace().count();
+    let mut parts: Vec<String> = Vec::new();
+    if !primary.trim().is_empty() {
+        parts.push(primary);
+    }
+    if let Some(entities) = frontmatter
+        .get("entities")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entity in entities
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(10)
+        {
+            parts.push(entity.to_owned());
+        }
+    }
+    if primary_word_count < 3
+        && let Some(prose) = first_prose
+    {
+        let words: Vec<&str> = prose.split_whitespace().take(12).collect();
+        if !words.is_empty() {
+            parts.push(words.join(" "));
+        }
+    }
+    parts.join(" ")
 }
 
 /// The precondition a conditional page write or delete asked for, `None` for
@@ -18244,6 +18638,102 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn core_mcp_tool_names_all_exist_in_registered_27_tools() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let registered: HashSet<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        assert_eq!(
+            registered.len(),
+            27,
+            "default tool router must keep all 27 tools"
+        );
+        let mut unique_core = HashSet::new();
+        for name in CORE_MCP_TOOL_NAMES {
+            assert!(
+                unique_core.insert(name),
+                "duplicate entry in CORE_MCP_TOOL_NAMES: {name}"
+            );
+            assert!(
+                registered.contains(name),
+                "CORE_MCP_TOOL_NAMES entry '{name}' is missing from registered tools: {registered:?}"
+            );
+            assert!(McpToolProfile::Core.allows_tool(name));
+            assert!(McpToolProfile::Full.allows_tool(name));
+        }
+        assert_eq!(unique_core.len(), 8);
+        assert!(!McpToolProfile::Core.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full < McpToolProfile::Core);
+        assert_eq!(
+            McpToolProfile::Full.max(McpToolProfile::Core),
+            McpToolProfile::Core
+        );
+        assert_eq!(
+            McpToolProfile::Core.max(McpToolProfile::Full),
+            McpToolProfile::Core
+        );
+    }
+
+    #[test]
+    fn parse_request_tool_profile_parses_known_markers_and_fails_closed_on_unknown() {
+        assert_eq!(parse_request_tool_profile(None).unwrap(), None);
+        assert_eq!(parse_request_tool_profile(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=gemini")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("note=profile=unknown&client=kiro")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full")).unwrap(),
+            Some(McpToolProfile::Full)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=moonshot&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core&profile=full")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+
+        for invalid in [
+            "profile=unknown",
+            "profile=light",
+            "profile=",
+            "profile",
+            "flavor=gemini&profile=bogus",
+            "profile=core&profile=unknown",
+        ] {
+            let err = parse_request_tool_profile(Some(invalid)).unwrap_err();
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "invalid query `{invalid}` must fail closed with INVALID_PARAMS: {err:?}"
+            );
+            assert!(
+                err.message.contains("unknown MCP tool profile"),
+                "unexpected error message for `{invalid}`: {}",
+                err.message
+            );
+        }
+    }
+
     // Issue #155: the neither-arg error must teach a looping model what a
     // valid retry looks like, naming both args and a concrete example.
     #[tokio::test]
@@ -25019,6 +25509,383 @@ mod tests {
         )
         .await
         .expect_err("scope: profile is refused while the profile is off");
+    }
+
+    /// Adversarial (#2564, GHSA-v4vw-rf7v-cxgf): `memory_read_page` with
+    /// `scope: "profile"` resolves through `ProjectAccess::Read` so non-root
+    /// database users and `ProxyUser` callers can read shared team profiles
+    /// (`global`, `workspace`), enforces `PRIVATE_PROFILE_NEEDS_USER` when
+    /// `share = "user"` carries no database user (while keeping single-user
+    /// local mode working even when `share = "user"` is configured), normalizes
+    /// and validates `path` under `profile/`, and restricts `query` mode to
+    /// `profile/` so non-profile `default/_global` pages never leak.
+    #[tokio::test]
+    async fn memory_read_page_profile_scope_honours_share_modes_and_isolates_prefix() {
+        let read_profile = |path: Option<&str>, query: Option<&str>| -> Parameters<ReadPageArgs> {
+            Parameters(ReadPageArgs {
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                path: path.map(str::to_owned),
+                query: query.map(str::to_owned),
+                project: None,
+                project_id: None,
+                workspace: None,
+                scope: Some("profile".into()),
+            })
+        };
+
+        // 1. Single-user local mode (including explicit `share = "user"`, which
+        //    resolves to `EffectiveProfileShare::Global` when operators are not
+        //    distinguished): path + query modes work, and query mode never
+        //    leaks non-profile pages stored in `default/_global`.
+        let single_tmp = TempDir::new().unwrap();
+        let single_store = Store::open(single_tmp.path()).unwrap();
+        let single_ws = single_store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let single_app = single_store
+            .writer
+            .get_or_create_project(single_ws, "app", None)
+            .await
+            .unwrap();
+        let single_wiki = Wiki::new(single_tmp.path(), single_store.writer.clone()).unwrap();
+        let single_server = AiMemoryServer::new(
+            single_store.reader.clone(),
+            single_store.writer.clone(),
+            single_ws,
+            single_app,
+        )
+        .with_wiki(single_wiki)
+        .with_profile(profile_on(ai_memory_core::profile::ProfileShare::User));
+
+        single_server
+            .memory_write_page(
+                Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("single-user share=user writes profile in default/_global");
+        let mut non_profile_global = profile_entry("notes/standing.md", Some("global"));
+        non_profile_global.body = "# Standing\n\nglobalonlytoken use Postgres everywhere.".into();
+        single_server
+            .memory_write_page(
+                Parameters(non_profile_global),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+
+        for p in ["tools/pnpm.md", "profile/tools/pnpm.md"] {
+            let res = single_server
+                .memory_read_page(
+                    read_profile(Some(p), None),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("single-user path read {p} failed: {}", e.message));
+            assert_eq!(tool_json(&res)["path"], "profile/tools/pnpm.md");
+        }
+        let query_res = single_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("single-user query read finds profile entry");
+        assert_eq!(tool_json(&query_res)["path"], "profile/tools/pnpm.md");
+
+        // Adversarial: query mode with scope="profile" MUST NOT return `notes/standing.md`.
+        single_server
+            .memory_read_page(
+                read_profile(None, Some("globalonlytoken")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect_err("scope=profile query must not leak non-profile _global pages");
+        // Control: scope="global" query DOES find `notes/standing.md`.
+        let global_ctrl = single_server
+            .memory_read_page(
+                Parameters(ReadPageArgs {
+                    max_chars: None,
+                    include_related: false,
+                    related_depth: None,
+                    path: None,
+                    query: Some("globalonlytoken".into()),
+                    project: None,
+                    project_id: None,
+                    workspace: None,
+                    scope: Some("global".into()),
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("control: scope=global query finds non-profile global page");
+        assert_eq!(tool_json(&global_ctrl)["path"], "notes/standing.md");
+
+        // Adversarial: path traversal and non-profile path cannot escape `profile/`.
+        for bad_path in [
+            "../notes/standing.md",
+            "profile/../notes/standing.md",
+            "notes/standing.md",
+        ] {
+            single_server
+                .memory_read_page(
+                    read_profile(Some(bad_path), None),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .expect_err(&format!(
+                    "scope=profile path {bad_path:?} must not read outside profile/"
+                ));
+        }
+
+        // Adversarial: scope="profile" cannot be combined with workspace/project/project_id.
+        for bad_args in [
+            ReadPageArgs {
+                workspace: Some("default".into()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                project: None,
+                project_id: None,
+            },
+            ReadPageArgs {
+                project: Some("app".into()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                workspace: None,
+                project_id: None,
+            },
+            ReadPageArgs {
+                project_id: Some(single_app.to_string()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                workspace: None,
+                project: None,
+            },
+        ] {
+            single_server
+                .memory_read_page(Parameters(bad_args), OptionalParts(test_parts_default()))
+                .await
+                .expect_err("scope=profile mixed with explicit coordinates must fail");
+        }
+
+        // 2. Multi-user shared team profiles (`share = "global"` and `share = "workspace"`):
+        //    non-root DB users without write grants AND `ProxyUser` callers CAN read
+        //    shared profiles in both path and query modes, while writes/deletes stay
+        //    refused and `share = "global"` query mode never leaks non-profile pages.
+        for share in [
+            ai_memory_core::profile::ProfileShare::Global,
+            ai_memory_core::profile::ProfileShare::Workspace,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (_store, base_server, _joao, maria) = global_gate_fixture(&tmp).await;
+            let server = base_server
+                .with_trusted_proxy_identity(true)
+                .with_profile(profile_on(share));
+            let proxy_parts = || parts_with_level(ai_memory_core::AuthLevel::User);
+
+            server
+                .memory_write_page(
+                    Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                    OptionalParts(parts_with_level(ai_memory_core::AuthLevel::Root)),
+                )
+                .await
+                .expect("root seeds shared profile");
+            if share == ai_memory_core::profile::ProfileShare::Global {
+                let mut extra_global = profile_entry("conventions/db.md", Some("global"));
+                extra_global.body = "# DB\n\nteamglobalnonprofiletoken use SQLite.".into();
+                server
+                    .memory_write_page(
+                        Parameters(extra_global),
+                        OptionalParts(parts_with_level(ai_memory_core::AuthLevel::Root)),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            for (who, make_parts) in [
+                (
+                    "non-root DB user",
+                    Box::new(|| parts_as_user(maria))
+                        as Box<dyn Fn() -> axum::http::request::Parts>,
+                ),
+                ("ProxyUser", Box::new(proxy_parts)),
+            ] {
+                let by_path = server
+                    .memory_read_page(
+                        read_profile(Some("tools/pnpm.md"), None),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{who} must read shared {share:?} profile by path: {}",
+                            e.message
+                        )
+                    });
+                assert_eq!(tool_json(&by_path)["path"], "profile/tools/pnpm.md");
+
+                let by_query = server
+                    .memory_read_page(
+                        read_profile(None, Some("pnpm")),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{who} must read shared {share:?} profile by query: {}",
+                            e.message
+                        )
+                    });
+                assert_eq!(tool_json(&by_query)["path"], "profile/tools/pnpm.md");
+
+                if share == ai_memory_core::profile::ProfileShare::Global {
+                    server
+                        .memory_read_page(
+                            read_profile(None, Some("teamglobalnonprofiletoken")),
+                            OptionalParts(make_parts()),
+                        )
+                        .await
+                        .expect_err("shared global profile query must not leak non-profile pages");
+                }
+
+                // Controls: writes and deletes stay refused without a write grant.
+                server
+                    .memory_write_page(
+                        Parameters(profile_entry("tools/hijack.md", Some("profile"))),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .expect_err("ungranted caller cannot write shared profile");
+                server
+                    .memory_delete_page(
+                        Parameters(DeletePageArgs {
+                            scope: Some("profile".into()),
+                            path: "tools/pnpm.md".into(),
+                            project: None,
+                            workspace: None,
+                            expected_page_id: None,
+                        }),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .expect_err("ungranted caller cannot delete shared profile");
+            }
+        }
+
+        // 3. Multi-user private profile (`share = "user"`):
+        //    owner reads in path + query modes; another user with no profile gets
+        //    "this caller has no profile yet"; `ProxyUser` and root get
+        //    `PRIVATE_PROFILE_NEEDS_USER` consistently across read, write, and delete.
+        let priv_tmp = TempDir::new().unwrap();
+        let (_priv_store, priv_base, joao, maria) = global_gate_fixture(&priv_tmp).await;
+        let priv_server = priv_base
+            .with_trusted_proxy_identity(true)
+            .with_profile(profile_on(ai_memory_core::profile::ProfileShare::User));
+
+        priv_server
+            .memory_write_page(
+                Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao writes his private profile");
+
+        let joao_path = priv_server
+            .memory_read_page(
+                read_profile(Some("tools/pnpm.md"), None),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao reads his private profile by path");
+        assert_eq!(tool_json(&joao_path)["path"], "profile/tools/pnpm.md");
+
+        let joao_query = priv_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao reads his private profile by query");
+        assert_eq!(tool_json(&joao_query)["path"], "profile/tools/pnpm.md");
+
+        let maria_miss = priv_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(parts_as_user(maria)),
+            )
+            .await
+            .expect_err("maria has no profile yet and must not see joao's");
+        assert!(
+            maria_miss.message.contains("has no profile yet"),
+            "{}",
+            maria_miss.message
+        );
+
+        for (who, level) in [
+            ("ProxyUser", ai_memory_core::AuthLevel::User),
+            ("root", ai_memory_core::AuthLevel::Root),
+        ] {
+            let read_err = priv_server
+                .memory_read_page(
+                    read_profile(Some("tools/pnpm.md"), None),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user read"));
+            assert_eq!(
+                read_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} read error"
+            );
+
+            let write_err = priv_server
+                .memory_write_page(
+                    Parameters(profile_entry("tools/x.md", Some("profile"))),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user write"));
+            assert_eq!(
+                write_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} write error"
+            );
+
+            let del_err = priv_server
+                .memory_delete_page(
+                    Parameters(DeletePageArgs {
+                        scope: Some("profile".into()),
+                        path: "tools/pnpm.md".into(),
+                        project: None,
+                        workspace: None,
+                        expected_page_id: None,
+                    }),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user delete"));
+            assert_eq!(
+                del_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} delete error"
+            );
+        }
     }
 
     #[tokio::test]

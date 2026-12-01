@@ -2327,6 +2327,82 @@ não lê instruções de servidores MCP, portanto instale também as skills:
 `ai-memory install-skills --scope global --agent hermes` as grava em
 `~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
 
+#### Hermes em contêiner (Docker Compose)
+
+Como o Hermes executa cada comando de hook configurado diretamente em seu
+próprio namespace de processo (`shlex.split`, sem shell), o binário da CLI
+`ai-memory` precisa estar presente **dentro do contêiner do Hermes** tanto ao
+gerar o trecho quanto em cada chamada `/hook` em tempo de execução. A forma
+mais simples é um `COPY` multi-stage na imagem do Hermes (ou um contêiner de
+inicialização populando um volume compartilhado):
+
+```dockerfile
+# Dockerfile do Hermes
+FROM ghcr.io/nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
+inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
+persista tanto `~/.hermes` (para que `config.yaml`,
+`shell-hooks-allowlist.json`, qualquer estado em `~/.hermes/hooks/` e
+`skills/` sobrevivam à recriação do contêiner) quanto um
+`AI_MEMORY_DATA_DIR` de cliente para o spool local de hooks:
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/var/lib/ai-memory-client"
+    volumes:
+      - hermes-home:/root/.hermes
+      - hermes-spool:/var/lib/ai-memory-client
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+  hermes-spool:
+```
+
+Execute `install-hooks`, `install-mcp` e `install-skills` de dentro do
+contêiner do Hermes para que os comandos gerados registrem
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`, cole os blocos `hooks:`
+e `mcp_servers:` em `/root/.hermes/config.yaml` e aprove os hooks uma vez
+(`hermes --accept-hooks chat` ou `HERMES_ACCEPT_HOOKS=1`).
+
+**Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
+
+- **Escopo explícito de projeto:** Pontos de montagem genéricos como
+  `/workspace` ou `/app` são idênticos entre contêineres. Inclua um
+  `.ai-memory.toml` explícito (`workspace` + `project`) na raiz de cada
+  repositório montado (ou em `<Hermes home>/profiles/<name>/.ai-memory.toml`
+  por perfil de gateway) para que checkouts sem remote git — ou repositórios
+  distintos montados em `/workspace` — não colapsem em um único projeto
+  `workspace`.
+- **Filtragem de caminhos (`ignore_paths`):** `[capture] ignore_paths` no
+  `.ai-memory.toml` é avaliado localmente pelo cliente nativo `ai-memory hook`
+  dentro do contêiner do Hermes contra os caminhos vistos pelo Hermes; o
+  contêiner remoto do servidor `ai-memory` não inspeciona o sistema de arquivos
+  do Hermes. Mantenha `[capture] ignore_paths` no `.ai-memory.toml` visível
+  dentro do workspace do contêiner do Hermes (usando globs relativos ao
+  repositório quando o mesmo checkout também for aberto no host, e espelhando
+  quaisquer exclusões tanto na configuração visível ao contêiner do Hermes
+  quanto em checkouts locais do host/servidor).
+
 ### OpenCode
 
 ```bash
@@ -2459,6 +2535,17 @@ uniões para `"type": "integer"` mais `nullable: true` para todos os clientes, o
 `?flavor=gemini` apenas à URL MCP deste cliente. A validação em tempo de execução permanece inalterada
 de qualquer forma. O Gemini CLI e o Antigravity CLI normalizam esquemas no lado do cliente e
 não necessitam de nenhum dos dois.
+
+**Em limites rígidos de contexto, selecione o perfil compacto `core` de 8 ferramentas MCP.**
+O `/mcp` padrão expõe todas as 27 ferramentas. Passe `--tool-profile core` em
+`ai-memory install-mcp` (que anexa `?profile=core` às URLs HTTP, combina com
+`?flavor=` e passa `--profile core` nas entradas `mcp-bridge`), execute
+`ai-memory mcp-bridge --profile core` ou fixe o piso global do servidor com
+`ai-memory serve --mcp-tool-profile core`. O perfil `core` lista e permite
+somente `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept` e
+`memory_feedback`; chamar qualquer outra ferramenta ou passar um valor
+desconhecido em `?profile=` falha de forma fechada com JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
 
@@ -3491,6 +3578,58 @@ Ids de modelo usam o formato `provider/model`, por exemplo `anthropic/claude-son
 ids atuais. Chaves são criadas no
 [console do FutureInfra](https://futureinfra.ai/console/?screen=ai-router). Este
 exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Standard Compute](https://standardcompute.com) é um gateway de LLM compatível
+com a OpenAI e também usa o provedor `openai-compat` existente. Informe uma
+chave de API do Standard Compute:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.stdcmpt.com/v1
+-e AI_MEMORY_LLM_MODEL=standardcompute
+-e LLM_API_KEY="$STANDARDCOMPUTE_API_KEY"
+```
+
+O id de modelo `standardcompute` é roteado: cada requisição segue para um modelo
+capaz dentre os que você habilitou. Para fixar um modelo específico, use um id de
+`GET https://api.stdcmpt.com/v1/models`. Consulte a
+[documentação do Standard Compute](https://docs.standardcompute.com) para detalhes.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [LLMTR](https://llmtr.com) é um gateway pré-pago de LLM compatível com a OpenAI
+e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://llmtr.com/dashboard/keys e passe-a pela credencial genérica de
+compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://llmtr.com/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen3.8-flash
+-e LLM_API_KEY="$LLMTR_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `qwen/qwen3.8-flash` ou
+`anthropic/claude-sonnet-5.5`; `GET https://llmtr.com/v1/models` é público e lista
+os ids atuais. Alguns modelos dessa listagem suportam apenas a API Responses,
+portanto escolha um cujo `supported_endpoints` inclua `/v1/chat/completions`.
+Este exemplo configura apenas o LLM; configure embeddings separadamente.
+
+O [Morse](https://trymorse.ai/inference) é um gateway de LLM compatível com a
+OpenAI e também usa o provedor `openai-compat` existente. Crie uma chave em
+https://console.trymorse.ai e passe-a pela credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Ids de modelo usam o formato `vendor/model`, por exemplo `z-ai/glm-5.3` ou
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` é público e
+lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/inference/docs)
+para detalhes. Este exemplo configura apenas o LLM; configure embeddings
+separadamente.
 
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
