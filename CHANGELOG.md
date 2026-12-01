@@ -79,6 +79,10 @@ version in [`docs/changelog/`](docs/changelog/):
   Tier-3 `auth_header` and bare `token` rules now redact composite values that
   leave unredacted prefix or suffix bytes around a Tier-2 marker. (#2556, #2557)
 
+### Fixed
+
+- Followed a redirect when downloading the local embedding model only when it stays on HTTPS, so the host's CDN hop keeps working while an `http` downgrade is refused. Every downloaded file is still checked against its pinned SHA-256 before the atomic rename. ([#2535](https://github.com/akitaonrails/ai-memory/pull/2535))
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

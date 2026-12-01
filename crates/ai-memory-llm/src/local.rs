@@ -170,6 +170,26 @@ pub fn model_present(models_root: &Path) -> bool {
     model_present_for(models_root, DEFAULT_LOCAL_MODEL)
 }
 
+/// Build the client that downloads local embedding model files.
+///
+/// Bound the fetch so a stalled connection can't hang startup forever (#602).
+/// Unlike the inference clients' flat 120s, these are large model files
+/// (~87-470 MB total), so a 120s *total* cap would spuriously fail a
+/// slow-but-working download: bound the connection stall tightly and give the
+/// body a generous ceiling instead.
+///
+/// The checksum pin protects the bytes, but a redirect to a cleartext origin
+/// would put the download on the wire unprotected. Follow a redirect only when
+/// it stays on HTTPS, which keeps a model host's CDN hop working.
+pub(crate) fn model_download_client() -> LlmResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(crate::redirect::https_only_redirects())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(900))
+        .build()
+        .map_err(|e| LlmError::UnexpectedShape(e.to_string()))
+}
+
 /// Download the files for `spec` with pinned checksums (atomic: tmp +
 /// verify + rename). Skips files already present and valid; a present
 /// file with a wrong checksum is replaced.
@@ -180,16 +200,7 @@ pub fn model_present(models_root: &Path) -> bool {
 pub async fn fetch_model_for(models_root: &Path, spec: &LocalModelSpec) -> LlmResult<()> {
     let dir = model_dir_for(models_root, spec);
     std::fs::create_dir_all(&dir).map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
-    // Bound the fetch so a stalled connection can't hang startup forever
-    // (#602). Unlike the inference clients' flat 120s, these are large
-    // model files (~87-470 MB total), so a 120s *total* cap would spuriously
-    // fail a slow-but-working download: bound the connection stall tightly
-    // and give the body a generous ceiling instead.
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_secs(900))
-        .build()
-        .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+    let client = model_download_client()?;
     for (name, pinned) in spec.files {
         let dest = dir.join(name);
         if let Ok(existing) = std::fs::read(&dest)
@@ -791,5 +802,124 @@ mod tests {
             dot(&db, &storage) > dot(&db, &weather),
             "semantic neighbour must beat the unrelated sentence"
         );
+    }
+
+    #[tokio::test]
+    async fn model_download_client_refuses_a_cleartext_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Two loopback listeners: the first redirects to the second over
+        // cleartext `http`, which the policy must refuse.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere_addr = elsewhere.local_addr().unwrap();
+        let target = format!("http://{elsewhere_addr}/model.bin");
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response =
+                format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\n\r\n");
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = model_download_client().expect("client builds");
+        let error = client
+            .get(format!("http://{origin_addr}/model.bin"))
+            .send()
+            .await
+            .expect_err("a cleartext redirect must be refused");
+
+        let rendered = error.to_string();
+        assert!(
+            error.is_redirect() || rendered.contains("non-https origin"),
+            "unexpected error: {rendered}"
+        );
+        drop(elsewhere);
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_refuses_a_same_origin_cleartext_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Same-origin `http` redirect (`http://127.0.0.1:<p1>/a` ->
+        // `http://127.0.0.1:<p1>/b`): `same_origin_redirects()` would allow
+        // this hop, whereas `https_only_redirects()` must refuse it.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let target = format!("http://{origin_addr}/b");
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/a"))
+            .send()
+            .await
+            .expect_err("same-origin cleartext redirect must be refused");
+
+        assert!(
+            err.is_redirect(),
+            "expected redirect refusal error, got: {err:?}"
+        );
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_follows_a_cross_origin_https_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Cross-origin `https` redirect (`http://127.0.0.1:<p1>/model.bin` ->
+        // `https://127.0.0.1:<p2>/model.bin`): `same_origin_redirects()` would
+        // reject the port change before ever connecting to `<p2>`, whereas
+        // `https_only_redirects()` follows the hop, connects to `<p2>`, and
+        // fails only at the TLS handshake when `<p2>` closes the socket.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn.local_addr().unwrap();
+        let target = format!("https://{cdn_addr}/model.bin");
+
+        let origin_serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let cdn_serving = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(5), cdn.accept()).await;
+            let (socket, _) = accepted
+                .expect("client must connect to cross-origin HTTPS target")
+                .expect("listener accept succeeds");
+            drop(socket);
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/model.bin"))
+            .send()
+            .await
+            .expect_err("TLS handshake against plain closed socket must fail");
+
+        cdn_serving.await.unwrap();
+        assert!(
+            !err.is_redirect(),
+            "cross-origin HTTPS redirect must be followed, not refused as redirect: {err:?}"
+        );
+        origin_serving.await.unwrap();
     }
 }
