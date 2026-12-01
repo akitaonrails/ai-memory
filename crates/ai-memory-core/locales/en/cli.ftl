@@ -830,3 +830,9 @@ cli-repair-split-done = Joined: { $workspace }/{ $project } now owns { $identity
 cli-reclaim-ledger-versions-breakdown = { $value0 } superseded version(s); { $value1 } live head(s).
 cli-reclaim-ledger-versions-would-delete-total = Would delete { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
 cli-reclaim-ledger-versions-deleted-total = Deleted { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
+
+cli-http-launch-endpoint-hint = The configured endpoint { $value0 } did not return ai-memory's expected health response. Another service may be using this address, or the server URL or proxy routing may be incorrect. Check which process owns the port and verify the configured server URL (including its base path). Use a free port for ai-memory and update its clients consistently, or move the conflicting service; then run `ai-memory setup` for a local installation. The HTTP error below is the original launch failure.
+cli-http-launch-route-hint = The endpoint { $value0 } returned the expected health JSON, but rejected the managed-workstream request. Check that the server supports managed workstreams and that the proxy forwards this route and HTTP method. The HTTP error below is the original launch failure.
+cli-http-server-response-empty = { $method } { $path }: server returned { $status }
+cli-http-unexpected-json = expected a JSON response matching this command; the server returned an incompatible response
+cli-http-launch-response-hint = The endpoint { $value0 } returned the expected health JSON, but the CLI could not read the managed-workstream response. The operation may have completed. Inspect the server or proxy response before retrying. Original response details follow.

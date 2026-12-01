@@ -830,3 +830,9 @@ cli-repair-split-done = Unidos: { $workspace }/{ $project } agora é dono de { $
 cli-reclaim-ledger-versions-breakdown = { $value0 } versão(ões) substituída(s); { $value1 } linha(s) atual(is).
 cli-reclaim-ledger-versions-would-delete-total = Excluiria { $value0 } linha(s) do registro em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
 cli-reclaim-ledger-versions-deleted-total = { $value0 } linha(s) do registro excluída(s) em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
+
+cli-http-launch-endpoint-hint = O endereço configurado { $value0 } não retornou a resposta de saúde esperada do ai-memory. Outro serviço pode estar usando esse endereço, ou a URL do servidor ou o roteamento do proxy pode estar incorreto. Verifique qual processo usa a porta e confira a URL configurada (incluindo o caminho base). Use uma porta livre para o ai-memory e atualize seus clientes, ou mova o serviço conflitante; depois execute `ai-memory setup` para uma instalação local. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-launch-route-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas recusou a solicitação de workstream gerenciado. Verifique se o servidor oferece suporte a workstreams gerenciados e se o proxy encaminha essa rota e método HTTP. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-server-response-empty = { $method } { $path }: o servidor retornou { $status }
+cli-http-unexpected-json = era esperada uma resposta JSON compatível com este comando; o servidor retornou uma resposta incompatível
+cli-http-launch-response-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas a CLI não conseguiu ler a resposta do workstream gerenciado. A operação pode ter sido concluída. Inspecione a resposta do servidor ou proxy antes de tentar novamente. Os detalhes da resposta original aparecem abaixo.

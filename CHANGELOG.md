@@ -55,6 +55,14 @@ version in [`docs/changelog/`](docs/changelog/):
   and whitespace/CRLF-tolerant retirement checks across the native, shell, and
   PowerShell hook bundles. (#2568)
 
+### Fixed
+
+- Added service-neutral endpoint and proxy guidance when managed launches fail
+  against an unexpected HTTP service (including bound-project checkouts hitting
+  a foreign `404`), shared non-JSON response diagnostics across `GET`, `PATCH`,
+  and `POST` CLI requests, and prevented blank HTTP error bodies from leaving a
+  dangling colon. (#2572)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

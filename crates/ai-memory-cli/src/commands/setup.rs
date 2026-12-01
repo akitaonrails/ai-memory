@@ -1246,45 +1246,10 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
         Ok(response) => response,
         Err(error) => return SetupProbe::Unreachable(error.to_string()),
     };
-    match validate_healthz(response).await {
-        Ok(()) => SetupProbe::Healthy,
-        Err(reason) => SetupProbe::Unexpected(reason),
-    }
-}
-
-async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String> {
-    if response.status().is_redirection() {
-        return Err(format!(
-            "HTTP {} redirect, which ai-memory does not follow",
-            response.status()
-        ));
-    }
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    if !response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err("expected Content-Type application/json".to_owned());
-    }
-    // A foreign listener can return a whole page (or a stream). Bound its
-    // body and never echo it into the terminal.
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if body.len().saturating_add(chunk.len()) > 1024 {
-            return Err("health response exceeds 1024 bytes".to_owned());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value["status"] == "ok")
-    {
-        Ok(())
-    } else {
-        Err("expected JSON with status \"ok\"".to_owned())
+    match crate::http_client::validate_healthz(response).await {
+        crate::http_client::HealthzValidation::Healthy => SetupProbe::Healthy,
+        crate::http_client::HealthzValidation::Unexpected(reason) => SetupProbe::Unexpected(reason),
+        crate::http_client::HealthzValidation::Transport(error) => SetupProbe::Unreachable(error),
     }
 }
 
