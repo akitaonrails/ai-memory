@@ -1145,7 +1145,10 @@ What happens:
    verifying that it now belongs to the requested project and path. It shares
    the same-path lock with writes and watcher reindexing, including the read of
    current frontmatter used to preserve `generated.at`, then writes the content
-   and upserts a new latest page row so search, links, and `/web` agree with disk.
+   and upserts a new latest page row recording the restored version's bounded
+   `trust_class` (falling back to at most `model_generated` folded with prior
+   path/delete lineage when a git checkpoint has no matching `pages` row) so
+   search, links, provenance, and `/web` agree with disk.
 5. Server writes a post-restore checkpoint (`restore-page ...`) when the live
    tree changed.
 
@@ -1191,7 +1194,12 @@ body and frontmatter (`title`, `tier`, `tags`, `pinned`, `expires_at`, `kind`,
 `source_files`) go through the
 same path as `memory_write_page`: the sanitizer, the admission chain, write
 attribution and supersession all apply, and the version it replaces stays
-reachable. Metadata that `memory_write_page` would refuse is refused here too,
+reachable. Provenance `trust_class` matches `restore-page`: the new latest row
+records the restored version's own `trust_class` when a matching `pages` row
+survives, or at most `model_generated` folded with surviving and deleted-page
+audit lineage when none does (never upgrading a `tool_result` or unindexed git
+checkpoint into `operator_authored`). Metadata that `memory_write_page` would
+refuse is refused here too,
 before anything is written. Other frontmatter keys are not carried over.
 Scope is resolved once, without creating anything, and the listing, the read
 and the write all use that one project.

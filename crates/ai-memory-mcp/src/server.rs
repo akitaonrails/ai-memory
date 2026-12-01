@@ -5677,6 +5677,17 @@ impl AiMemoryServer {
         parts: axum::http::request::Parts,
         resolved: Option<ai_memory_store::ResolvedWriteScope>,
     ) -> Result<CallToolResult, McpError> {
+        self.write_page_in_scope_with_trust(args, parts, resolved, None)
+            .await
+    }
+
+    async fn write_page_in_scope_with_trust(
+        &self,
+        args: WritePageArgs,
+        parts: axum::http::request::Parts,
+        resolved: Option<ai_memory_store::ResolvedWriteScope>,
+        trust_override: Option<ai_memory_core::TrustClass>,
+    ) -> Result<CallToolResult, McpError> {
         let metadata = args
             .metadata
             .into_frontmatter()
@@ -5995,11 +6006,15 @@ impl AiMemoryServer {
                 .into_iter()
                 .collect(),
             // Operator-authored writes without a `session_id` set
-            // `operator_authored`; writes tied to a session derive their class
-            // from the session's observations recorded in `page_sources` (#2164).
-            trust_class: session_id
-                .is_none()
-                .then_some(ai_memory_core::TrustClass::OperatorAuthored),
+            // `operator_authored`; checkpoint restores pass their bounded
+            // `trust_override` (#2600); writes tied to a session derive their
+            // class from the session's observations recorded in `page_sources`
+            // (#2164).
+            trust_class: trust_override.or_else(|| {
+                session_id
+                    .is_none()
+                    .then_some(ai_memory_core::TrustClass::OperatorAuthored)
+            }),
         };
         let written = match precondition {
             None => wiki
@@ -7222,6 +7237,19 @@ impl AiMemoryServer {
                 }
                 _ => McpError::internal_error(e.to_string(), None),
             })?;
+        // Resolve bounded provenance before `checkpoint_write_metadata` strips
+        // `generated.at` (#2600).
+        let restored_trust = self
+            .reader
+            .checkpoint_trust_class(
+                ws,
+                proj,
+                path.clone(),
+                md.frontmatter.clone(),
+                md.body.clone(),
+            )
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         let fm = &md.frontmatter;
         let metadata = checkpoint_write_metadata(fm)?;
         let text = |key: &str| {
@@ -7267,7 +7295,7 @@ impl AiMemoryServer {
             promoted_from: None,
         };
         let result = self
-            .write_page_in_scope(write, parts, Some(resolved))
+            .write_page_in_scope_with_trust(write, parts, Some(resolved), Some(restored_trust))
             .await?;
         if result.is_error.unwrap_or(false) {
             return Ok(result);

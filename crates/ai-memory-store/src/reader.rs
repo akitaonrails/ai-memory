@@ -1876,6 +1876,8 @@ pub struct PageVersionBody {
     pub pinned: bool,
     /// ISO-8601 instant this version was written.
     pub created_at: String,
+    /// Provenance trust class stored on this version (V113, #2164, #2600).
+    pub trust_class: TrustClass,
 }
 
 /// Search hit with workspace/project names, used by the web UI to avoid
@@ -13111,6 +13113,32 @@ impl ReaderPool {
         .await
     }
 
+    /// Resolve the bounded [`TrustClass`] for a git checkpoint at
+    /// `(workspace_id, project_id, path)` (#2600).
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn checkpoint_trust_class(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: PagePath,
+        frontmatter: serde_json::Value,
+        body: String,
+    ) -> StoreResult<TrustClass> {
+        self.with_conn(move |conn| {
+            crate::ops::resolve_checkpoint_trust_class(
+                conn,
+                workspace_id,
+                project_id,
+                &path,
+                &frontmatter,
+                &body,
+            )
+        })
+        .await
+    }
+
     /// List the stored versions of one fully scoped page path, newest first.
     ///
     /// Every row at the path is listed, superseded ones included, so a
@@ -13225,12 +13253,18 @@ impl ReaderPool {
         version: PageId,
     ) -> StoreResult<Option<PageVersionBody>> {
         self.with_conn(move |conn| {
+            let trust_col = if crate::ops::has_trust_class_column(conn, "pages") {
+                "pg.trust_class"
+            } else {
+                "'model_generated'"
+            };
             let row = conn
                 .query_row(
                     &format!(
                         "SELECT pg.title, pg.body, pg.frontmatter_json, pg.tier, pg.pinned, pg.created_at, \
                                 (SELECT sp.id FROM pages sp \
-                                 WHERE sp.id = pg.supersedes{prev_visible}) \
+                                 WHERE sp.id = pg.supersedes{prev_visible}), \
+                                {trust_col} \
                          FROM pages pg \
                          WHERE pg.id = ?1 AND pg.workspace_id = ?2 AND pg.project_id = ?3 \
                            AND pg.path = ?4{visible}",
@@ -13253,11 +13287,14 @@ impl ReaderPool {
                             row.get::<_, i64>(4)?,
                             row.get::<_, i64>(5)?,
                             row.get::<_, Option<Vec<u8>>>(6)?,
+                            row.get::<_, String>(7)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((title, body, frontmatter, tier, pinned, created_us, supersedes)) = row else {
+            let Some((title, body, frontmatter, tier, pinned, created_us, supersedes, trust_str)) =
+                row
+            else {
                 return Ok(None);
             };
             Ok(Some(PageVersionBody {
@@ -13271,6 +13308,7 @@ impl ReaderPool {
                 created_at: jiff::Timestamp::from_microsecond(created_us)
                     .map(|ts| ts.to_string())
                     .unwrap_or_default(),
+                trust_class: crate::ops::parse_trust_class_str(&trust_str),
             }))
         })
         .await
