@@ -49,8 +49,9 @@ pub const MAX_ANTIGRAVITY_OUTPUT_BYTES: usize = 2048;
 ///   `ai-memory` extracts the real code from `args.CodeContent` /
 ///   `args.ReplacementContent` / `args.Content` / `args.Replacement`.
 ///   Overwriting with `tool_response` would destroy that code capture.
-/// - Unproven generic tools (`read_url_content`, `read_resource`, `call_mcp_tool`)
-///   fail closed to `ToolFamily::Unknown`.
+/// - Unproven generic tools (`read_resource`, `call_mcp_tool`) fail closed to
+///   `ToolFamily::Unknown`, and `read_url_content` is excluded from `output.txt`
+///   enrichment.
 #[must_use]
 pub fn is_output_eligible(tool_name: &str) -> bool {
     matches!(

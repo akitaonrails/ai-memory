@@ -18,6 +18,13 @@ version in [`docs/changelog/`](docs/changelog/):
   it would delete without sending a request. The default stays a delete, so
   existing scripts keep working. (#2538)
 
+- Extended Antigravity native history imports to include visible JSONL
+  responses and typed execution records, and discovered App/IDE SQLite stores
+  with verified workspace metadata. Kept existing prompt IDs and boundary
+  replay identities, including inherited prompt timestamps; unavailable
+  arguments still obey capture exclusions
+  (#2570).
+
 - Added an opt-in in-process local cross-encoder reranker (`reranker = "local"` /
   `AI_MEMORY_RERANKER=local`, alias `"hs-rerank-1"`, plus `--local-reranker` and
   `--candidate-local-reranker` in `ai-memory-eval`) and paired `recall-all@k`

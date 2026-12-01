@@ -103,6 +103,21 @@ been verified: its agent has never run on this machine.
 `conversations/<conversationId>.db` (verified 2026-10-08). A watcher/poll importer over
 `brain/*/` is therefore possible as a fallback capture path.
 
+The native reader also scans the App and IDE `conversations/` directories for
+SQLite databases with verified workspace metadata. It imports visible
+`PLANNER_RESPONSE.content` and known execution records from the selected
+database's sibling JSONL log. It never imports `thinking`, system messages or
+unknown step types. A file target can be recovered from the fixed renderer
+header before the body; other absent arguments stay unavailable and capture
+exclusions can suppress the associated output. Protobuf-only
+`.pb` histories are still unsupported. User-event IDs remain unchanged when an
+older prompts-only import is replayed. Session boundary times remain derived
+from prompts when present, preserving retained replay identities even when
+newly supported model records predate the first prompt.
+Prompts without valid timestamps keep their previous prompt-only timestamp
+inheritance as well. The step types and renderer headers are observed JSONL
+shapes, not a versioned vendor API; unrecognized records are omitted.
+
 ## Plugin/extension surface
 
 Docs list Skills, Rules, custom subagents, hooks, **Sidecars**, a
