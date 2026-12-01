@@ -51,7 +51,14 @@ fn run() -> Result<()> {
             tokio::runtime::Builder::new_current_thread()
         }
         ai_memory_cli::runtime_flavor::RuntimeFlavor::MultiThread => {
-            tokio::runtime::Builder::new_multi_thread()
+            let mut builder = tokio::runtime::Builder::new_multi_thread();
+            // These process-level scheduler bounds are read once here, before
+            // `Config::load()` in `ai_memory_cli::run()`. Current-thread
+            // commands never read them, the one config-read path is unchanged,
+            // and unset or rejected values retain Tokio's native worker and
+            // blocking-pool resolution.
+            ai_memory_cli::runtime_bounds::RuntimeBounds::from_process().apply_to(&mut builder);
+            builder
         }
     };
     let runtime = builder.enable_all().build()?;
