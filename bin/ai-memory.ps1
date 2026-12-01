@@ -1,4 +1,4 @@
-﻿# ai-memory.ps1 - Windows PowerShell wrapper for the Docker image.
+# ai-memory.ps1 - Windows PowerShell wrapper for the Docker image.
 #
 # This mirrors bin/ai-memory for Windows users who run Docker Desktop.
 # It forwards CLI commands into the Linux container with the user's home
@@ -428,7 +428,7 @@ foreach ($Name in @(
 # one of these to the empty string to deliberately clear a
 # config.toml-configured prefix without editing the file (see
 # Config::load's figment overlay), and a present-but-empty value must reach
-# the container for that to work — `IsNullOrEmpty` above would drop it,
+# the container for that to work -- `IsNullOrEmpty` above would drop it,
 # making the wrapper indistinguishable from the variable never having been
 # set at all. `GetEnvironmentVariable` returns `$null` only when the
 # variable is truly unset, and `""` when it is set-but-empty, so a `-ne
