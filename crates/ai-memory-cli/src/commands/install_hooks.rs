@@ -9998,9 +9998,10 @@ fn write_private_dsh_config(path: &Path, content: &[u8]) -> Result<()> {
 }
 
 /// The Cordis patch-list fragment that mounts the
-/// `@deepseek-ai/dsh-hooks-claude-code` bridge with `configPath` pointing at
-/// the generated `hooks.json` in `command_dir`. Shared by `install-hooks`
-/// and `setup-agent`.
+/// `@deepseek-ai/dsh-hooks-claude-code` bridge (installed into the DSH profile
+/// alongside its required `@deepseek-ai/dsh-hook-protocol@<dsh-version>` peer
+/// dependency) with `configPath` pointing at the generated `hooks.json` in
+/// `command_dir`. Shared by `install-hooks` and `setup-agent`.
 pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
     let config_path = command_dir.join("hooks.json");
     // The bridge is a Node plugin that reads this path with
@@ -10013,9 +10014,15 @@ pub(crate) fn dsh_bridge_patch_fragment(command_dir: &Path) -> String {
         super::path_util::strip_windows_verbatim_prefix(&config_path.to_string_lossy())
             .into_owned();
     let mut out = String::new();
-    out.push_str("# DeepSeek Harness (DSH) - merge the entry below into the DSH\n");
-    out.push_str("# profile patch at $DSH_HOME/profiles/<profile>/cordis.patch.yml,\n");
-    out.push_str("# then reload or restart the profile (the web profile reloads live).\n");
+    out.push_str("# DeepSeek Harness (DSH) - install the bridge and its required\n");
+    out.push_str("# peer dependency into the profile first (pinning both to your\n");
+    out.push_str("# installed DSH version or @next):\n");
+    out.push_str("#   dsh plugin --profile <profile> add \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hooks-claude-code@<dsh-version> \\\n");
+    out.push_str("#     @deepseek-ai/dsh-hook-protocol@<dsh-version>\n");
+    out.push_str("# Then merge the entry below into the DSH profile patch at\n");
+    out.push_str("# $DSH_HOME/profiles/<profile>/cordis.patch.yml and reload or\n");
+    out.push_str("# restart the profile (the web profile reloads live).\n");
     out.push_str("#\n");
     out.push_str("# The bridge runs the staged ai-memory hooks; a new top-level\n");
     out.push_str("# - insert: item is fine - patch row order carries no load semantics.\n");
@@ -12562,6 +12569,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("- insert:\n"));
         assert!(out.contains("    - id: ai-memory-hooks\n"));
         assert!(out.contains("name: '@deepseek-ai/dsh-hooks-claude-code'"));
+        assert!(out.contains("@deepseek-ai/dsh-hook-protocol@<dsh-version>"));
         // A path with spaces must stay a single quoted YAML scalar (the
         // separator follows the host platform, hence Path::join).
         let expected = Path::new("/tmp/ai memory/hooks/dsh")
