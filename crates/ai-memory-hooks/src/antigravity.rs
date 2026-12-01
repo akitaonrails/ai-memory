@@ -12,12 +12,15 @@
 //! preserving the code extraction behavior for file-editing tools (`write_to_file`,
 //! `replace_file_content`, etc.), which extract actual code changes from `args`.
 //!
-//! No Antigravity hook event carries the user's prompt, but every event names
-//! the conversation's `transcriptPath`. [`antigravity_transcript_path`] and
-//! [`read_transcript_prompts`] recover the `USER_INPUT` steps from it, with
-//! the same file safety as `output.txt` plus containment under the
-//! conversation's own `brain/<conversationId>/` directory. The transcript
-//! format is undocumented, so parsing is defensive.
+//! Even when newer Antigravity hook payloads include `lastUserInput`, live
+//! capture deliberately reads prompts exclusively from the conversation's
+//! `transcriptPath` rather than `lastUserInput`. [`antigravity_transcript_path`]
+//! and [`read_transcript_prompts`] recover the `USER_INPUT` steps keyed by
+//! `step_index` (preserving `operator_authored` `[profile]` provenance and
+//! per-step deduplication, #2164, #2523), with the same file safety as
+//! `output.txt` plus containment under the conversation's own
+//! `brain/<conversationId>/` directory. The transcript format is undocumented,
+//! so parsing is defensive.
 //! [`stop_is_turn_checkpoint`] reads the `Stop` payload the server uses to
 //! publish a turn checkpoint. Hook reference:
 //! <https://antigravity.google/docs/hooks/>.

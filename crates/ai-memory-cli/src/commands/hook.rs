@@ -1200,10 +1200,13 @@ fn run_before_deadline<T: Send + 'static>(
 }
 
 /// The `user-prompt` events for the prompts Antigravity wrote to this
-/// conversation's transcript since the last read. Antigravity puts no
-/// prompt in any hook payload; `transcriptPath` names the transcript and is
-/// read only inside the conversation's own `brain/<conversationId>/`
-/// directory under `home` ([`ai_memory_hooks::antigravity_transcript_path`]).
+/// conversation's transcript since the last read. Even when newer Antigravity
+/// hook payloads include `lastUserInput`, live capture deliberately reads
+/// prompts exclusively from `transcriptPath` (`USER_INPUT` steps keyed by
+/// `step_index`, preserving `operator_authored` `[profile]` provenance and
+/// per-step deduplication; #2164, #2523), validated inside the conversation's
+/// own `brain/<conversationId>/` directory under `home`
+/// ([`ai_memory_hooks::antigravity_transcript_path`]).
 /// Each body keeps the event's conversation and workspace fields so the
 /// server scopes it like the event itself, and is capped and scrubbed like
 /// any client-side prompt; the server sanitizes it again on ingest.
