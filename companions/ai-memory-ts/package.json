@@ -16,7 +16,7 @@
   },
   "sideEffects": false,
   "overrides": {
-    "minimatch": "11.0.3"
+    "minimatch": "^11.0.10"
   },
   "exports": {
     ".": {
