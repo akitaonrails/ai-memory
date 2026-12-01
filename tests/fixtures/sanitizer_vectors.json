@@ -16,7 +16,10 @@
     {"input": "v9sk-abcdefghijklmnopqrstuvwxyz0123", "secret": "abcdefghijklmnop", "kept": ["v9"]},
     {"input": "wordaim_ZZZZZZZZZZZZZZZZZZZ_sk-AAAAAAAAAAAAAAAAAAAA done", "secret": "ZZZZZZZZZZZZZZZZZZZ", "kept": ["word", " done"]},
     {"input": "Authorization: Bearer aim_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA.YYYYYYY end", "secret": "YYYYYYY", "kept": ["Authorization:", " end"]},
-    {"input": "\"Bearer ABCDEFGHIJ\\u200bBearer a\\u0069m_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA=YYYYYYY\"", "secret": "YYYYYYY", "kept": ["\""]}
+    {"input": "\"Bearer ABCDEFGHIJ\\u200bBearer a\\u0069m_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA=YYYYYYY\"", "secret": "YYYYYYY", "kept": ["\""]},
+    {"input": "SECRET_KEY_BASE=fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\nPORT=3000", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["PORT=3000"]},
+    {"input": "secret_key_base = 'fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000'", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000"},
+    {"input": "%{\"secret_key_base\" => \"fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\", \"port\" => 4000}", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["port"]}
   ],
   "invisibles": [
     "\u200b",
@@ -93,6 +96,8 @@
     "The file starts with -----BEGIN OPENSSH PRIVATE KEY----- and that is expected.",
     "-----BEGIN RSA PRIVATE KEY-----\nThat header marks a PKCS#1 key.",
     "const HEADER: &str = \"-----BEGIN RSA PRIVATE KEY-----\";\nparseHeaderLineFromInput(x)",
-    "background-task-indexing-after-return_disk-reclaimable-pct"
+    "background-task-indexing-after-return_disk-reclaimable-pct",
+    "RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile",
+    "sha256: 0000000000000000000000000000000000000000000000000000000000000000"
   ]
 }
