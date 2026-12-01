@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified why live Antigravity capture deliberately reads user prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`,
+  preserving `operator_authored` `[profile]` provenance and per-step
+  deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
