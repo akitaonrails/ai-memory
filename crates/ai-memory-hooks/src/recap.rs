@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ai_memory_core::compaction_recap::{ANCHOR_HEADER_PREFIX, NO_ANCHOR_SESSION_NOTICE};
 use ai_memory_core::scaffolding::{looks_like_codex_instructions, looks_like_scaffolding};
-use ai_memory_core::{HandoffState, IdentityKey, ObservationKind, OwnerFilter, SessionId, UserId};
+use ai_memory_core::{HandoffState, IdentityKey, ObservationKind, OwnerFilter, SessionId};
 use ai_memory_store::{ObservationOrder, ObservationPage, ObservationRecord, ProjectAccess};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -64,6 +64,7 @@ pub(crate) async fn handle_recap(
     State(state): State<Arc<HookState>>,
     Query(query): Query<RecapQuery>,
     actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> impl IntoResponse {
     let Some(raw) = query
@@ -85,12 +86,15 @@ pub(crate) async fn handle_recap(
         }
     };
     let actor = crate::router::actor_identity(actor_ext);
-    let viewer = viewer_ext.map(|axum::Extension(viewer)| viewer.user());
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.map(|axum::Extension(level)| level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
     let budget = match mode {
         RecapMode::Recap => clamp_budget(query.budget.as_deref()),
         RecapMode::Anchor => clamp_anchor_budget(query.budget.as_deref()),
     };
-    match build_recap(&state, raw, mode, budget, actor, viewer).await {
+    match build_recap(&state, raw, mode, budget, actor, caller).await {
         Ok(body) => (StatusCode::OK, body),
         Err(e) => {
             warn!(error = %e, agent = ?query.agent, "recap failed");
@@ -105,7 +109,7 @@ async fn build_recap(
     mode: RecapMode,
     budget: usize,
     actor: Option<IdentityKey>,
-    viewer: Option<UserId>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<String> {
     let session_id = SessionId::from_native(raw_session_id);
     let Some((ws, proj)) = state.reader.session_project_ids(session_id).await? else {
@@ -117,7 +121,7 @@ async fn build_recap(
     if let Err(e) = crate::grants::authorize_resolved(
         &state.reader,
         Some((ws, proj)),
-        ai_memory_store::ScopeCaller::from(viewer),
+        caller,
         ProjectAccess::Read,
     )
     .await
@@ -1536,6 +1540,7 @@ mod tests {
                         ..ai_memory_core::ActorContext::default()
                     })
                 }),
+                None,
                 viewer.map(|user| axum::Extension(AuthorizedViewer(user))),
             )
             .await

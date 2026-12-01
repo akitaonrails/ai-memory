@@ -1988,7 +1988,10 @@ struct ReadPageArgs {
     #[serde(default)]
     workspace: Option<String>,
     /// Set to `"global"` to read from the reserved cross-project global
-    /// scope. Cannot be combined with `workspace` or `project`.
+    /// scope, or `"profile"` to read a cross-project profile entry (same
+    /// target as `memory_write_page` / `memory_delete_page` with
+    /// `scope: "profile"`; paths are placed under `profile/` if needed).
+    /// Cannot be combined with `workspace` or `project`.
     #[serde(default)]
     scope: Option<String>,
     /// Opt-in: also walk the link graph outward from this page and return the
@@ -2390,21 +2393,6 @@ impl AiMemoryServer {
                 .copied()
         });
         ai_memory_store::ScopeCaller::from_auth(level, viewer)
-    }
-
-    /// The user whose grants apply to this request, if any do.
-    ///
-    /// Deliberately reads [`ai_memory_core::AuthorizedViewer`] rather than the
-    /// bare `UserId` alongside it. The bare id is always present for a
-    /// database user because attribution must not depend on a policy setting;
-    /// this one is stamped only when an operator has switched per-repository
-    /// authorization on, and never for root. `None` therefore means "no
-    /// per-repository check applies" — an open install, an install that has
-    /// not enabled authorization, or the operator.
-    fn viewer_from_parts(
-        parts: Option<&axum::http::request::Parts>,
-    ) -> Option<ai_memory_core::UserId> {
-        Self::caller_from_parts(parts).user_id()
     }
 
     /// Map a scope-resolution failure to the error the caller can act on.
@@ -3636,7 +3624,7 @@ impl AiMemoryServer {
                     args.query.clone(),
                     limit,
                     include_expired.then_some(i64::MIN),
-                    Self::viewer_from_parts(Some(&parts)),
+                    Self::caller_from_parts(Some(&parts)),
                     filter,
                 )
                 .await
@@ -4354,7 +4342,7 @@ impl AiMemoryServer {
         if !explicit_scoping && self.active_project.default_global_for(&aps_actor) {
             let global_hits = self
                 .reader
-                .recent_pages_global(limit, Self::viewer_from_parts(Some(&parts)))
+                .recent_pages_global(limit, Self::caller_from_parts(Some(&parts)))
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return ok_json(&MemoryRecentResponse {
@@ -4556,15 +4544,18 @@ impl AiMemoryServer {
         Ok(self.profile.effective_share(distinguishes))
     }
 
-    /// The profile scope a `scope: "profile"` write or delete targets: the
-    /// caller's profile for the project they are in. `create` makes it on first
-    /// use (a write); a delete only looks it up and then needs write access.
+    /// The profile scope a `scope: "profile"` read, write or delete targets:
+    /// the caller's profile for the project they are in. `create` makes it on
+    /// first use (a write); a read or delete only looks it up and then checks
+    /// `access`.
     async fn profile_target_ids(
         &self,
         parts: &axum::http::request::Parts,
         actor: &ai_memory_core::ActorKey,
         create: bool,
+        access: ai_memory_store::ProjectAccess,
     ) -> Result<(WorkspaceId, ProjectId), McpError> {
+        debug_assert!(!create || access == ai_memory_store::ProjectAccess::Write);
         let Some(share) = self.profile_share().await? else {
             return Err(McpError::invalid_params(
                 "the cross-project profile is off on this server: set [profile] enabled \
@@ -4596,6 +4587,15 @@ impl AiMemoryServer {
             .map(ai_memory_store::ResolvedScope::as_tuple)
             .map_err(Self::scope_error);
         }
+        if share == ai_memory_core::profile::EffectiveProfileShare::User
+            && caller.user_id().is_none()
+        {
+            return Err(Self::scope_error(
+                ai_memory_store::ScopeResolutionError::Forbidden(
+                    ai_memory_store::PRIVATE_PROFILE_NEEDS_USER.to_owned(),
+                ),
+            ));
+        }
         let scope = ai_memory_store::lookup_profile_scope(
             &self.reader,
             share,
@@ -4605,16 +4605,14 @@ impl AiMemoryServer {
         .await
         .map_err(Self::scope_error)?
         .ok_or_else(|| McpError::invalid_params("this caller has no profile yet", None))?;
-        ai_memory_store::authorize_scope_for_caller(
-            &self.reader,
-            Some(&self.writer),
-            scope,
-            caller,
-            ai_memory_store::ProjectAccess::Write,
-        )
-        .await
-        .map(ai_memory_store::ResolvedScope::as_tuple)
-        .map_err(Self::scope_error)
+        let writer = match access {
+            ai_memory_store::ProjectAccess::Read => None,
+            ai_memory_store::ProjectAccess::Write => Some(&self.writer),
+        };
+        ai_memory_store::authorize_scope_for_caller(&self.reader, writer, scope, caller, access)
+            .await
+            .map(ai_memory_store::ResolvedScope::as_tuple)
+            .map_err(Self::scope_error)
     }
 
     /// Which slots this request may see, per `[slots] per_user`.
@@ -5834,8 +5832,14 @@ impl AiMemoryServer {
                             None,
                         ));
                     }
-                    let (workspace_id, project_id) =
-                        self.profile_target_ids(&parts, &aps_actor, true).await?;
+                    let (workspace_id, project_id) = self
+                        .profile_target_ids(
+                            &parts,
+                            &aps_actor,
+                            true,
+                            ai_memory_store::ProjectAccess::Write,
+                        )
+                        .await?;
                     ai_memory_store::ResolvedWriteScope {
                         scope: ai_memory_store::ResolvedScope {
                             workspace_id,
@@ -6505,7 +6509,9 @@ impl AiMemoryServer {
         even when it wasn't cut. Raise `max_chars` only when you need the \
         whole page. \
         Set `scope: \"global\"` to read the reserved cross-project global \
-        scope; do not combine it with `workspace`/`project`. \
+        scope, or `scope: \"profile\"` to read an entry under `profile/` in \
+        the caller's cross-project profile; do not combine `scope` with \
+        `workspace`/`project`. \
         For an exact existing destination, pass `workspace` + stable \
         `project_id`; it is mutually exclusive with `project`/`scope` and \
         never creates a scope. \
@@ -6592,9 +6598,39 @@ impl AiMemoryServer {
                     })?
                     .as_tuple()
             }
+            Some("profile") => {
+                if args
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    || args
+                        .project_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                {
+                    return Err(McpError::invalid_params(
+                        "scope: \"profile\" cannot be combined with workspace/project/project_id",
+                        None,
+                    ));
+                }
+                // Same target as write/delete with scope: "profile" (lookup only).
+                self.profile_target_ids(
+                    &parts,
+                    &aps_actor,
+                    false,
+                    ai_memory_store::ProjectAccess::Read,
+                )
+                .await?
+            }
             Some(other) => {
                 return Err(McpError::invalid_params(
-                    format!("unknown scope '{other}': the only supported value is \"global\""),
+                    format!(
+                        "unknown scope '{other}': the supported values are \"global\" and \"profile\""
+                    ),
                     None,
                 ));
             }
@@ -6634,12 +6670,26 @@ impl AiMemoryServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let page_path = if let Some(p) = path {
-            PagePath::new(p)
-                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?
+            let raw = PagePath::new(p)
+                .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?;
+            // Mirror write/delete: scope: "profile" entries live under profile/.
+            if requested_scope == Some("profile") {
+                profile_page_path(raw)?
+            } else {
+                raw
+            }
         } else if let Some(query) = query {
+            let filter = if requested_scope == Some("profile") {
+                ai_memory_store::PageFilter {
+                    path_prefix: Some(ai_memory_core::profile::PROFILE_PATH_PREFIX),
+                    ..Default::default()
+                }
+            } else {
+                ai_memory_store::PageFilter::default()
+            };
             let hits = self
                 .reader
-                .search_pages_for_project(ws, proj, query.to_string(), 1, None)
+                .search_pages_for_project_filtered(ws, proj, query.to_string(), 1, None, filter)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             match hits.into_iter().next() {
@@ -6685,7 +6735,7 @@ impl AiMemoryServer {
                         proj,
                         page_path.to_string(),
                         depth,
-                        Self::viewer_from_parts(Some(&parts)),
+                        Self::caller_from_parts(Some(&parts)),
                     )
                     .await
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?,
@@ -7303,7 +7353,13 @@ impl AiMemoryServer {
                 }
                 (
                     profile_page_path(path)?,
-                    self.profile_target_ids(&parts, &aps_actor, false).await?,
+                    self.profile_target_ids(
+                        &parts,
+                        &aps_actor,
+                        false,
+                        ai_memory_store::ProjectAccess::Write,
+                    )
+                    .await?,
                 )
             }
             Some(other) => {
@@ -24646,6 +24702,383 @@ mod tests {
         )
         .await
         .expect_err("scope: profile is refused while the profile is off");
+    }
+
+    /// Adversarial (#2564, GHSA-v4vw-rf7v-cxgf): `memory_read_page` with
+    /// `scope: "profile"` resolves through `ProjectAccess::Read` so non-root
+    /// database users and `ProxyUser` callers can read shared team profiles
+    /// (`global`, `workspace`), enforces `PRIVATE_PROFILE_NEEDS_USER` when
+    /// `share = "user"` carries no database user (while keeping single-user
+    /// local mode working even when `share = "user"` is configured), normalizes
+    /// and validates `path` under `profile/`, and restricts `query` mode to
+    /// `profile/` so non-profile `default/_global` pages never leak.
+    #[tokio::test]
+    async fn memory_read_page_profile_scope_honours_share_modes_and_isolates_prefix() {
+        let read_profile = |path: Option<&str>, query: Option<&str>| -> Parameters<ReadPageArgs> {
+            Parameters(ReadPageArgs {
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                path: path.map(str::to_owned),
+                query: query.map(str::to_owned),
+                project: None,
+                project_id: None,
+                workspace: None,
+                scope: Some("profile".into()),
+            })
+        };
+
+        // 1. Single-user local mode (including explicit `share = "user"`, which
+        //    resolves to `EffectiveProfileShare::Global` when operators are not
+        //    distinguished): path + query modes work, and query mode never
+        //    leaks non-profile pages stored in `default/_global`.
+        let single_tmp = TempDir::new().unwrap();
+        let single_store = Store::open(single_tmp.path()).unwrap();
+        let single_ws = single_store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let single_app = single_store
+            .writer
+            .get_or_create_project(single_ws, "app", None)
+            .await
+            .unwrap();
+        let single_wiki = Wiki::new(single_tmp.path(), single_store.writer.clone()).unwrap();
+        let single_server = AiMemoryServer::new(
+            single_store.reader.clone(),
+            single_store.writer.clone(),
+            single_ws,
+            single_app,
+        )
+        .with_wiki(single_wiki)
+        .with_profile(profile_on(ai_memory_core::profile::ProfileShare::User));
+
+        single_server
+            .memory_write_page(
+                Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("single-user share=user writes profile in default/_global");
+        let mut non_profile_global = profile_entry("notes/standing.md", Some("global"));
+        non_profile_global.body = "# Standing\n\nglobalonlytoken use Postgres everywhere.".into();
+        single_server
+            .memory_write_page(
+                Parameters(non_profile_global),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+
+        for p in ["tools/pnpm.md", "profile/tools/pnpm.md"] {
+            let res = single_server
+                .memory_read_page(
+                    read_profile(Some(p), None),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("single-user path read {p} failed: {}", e.message));
+            assert_eq!(tool_json(&res)["path"], "profile/tools/pnpm.md");
+        }
+        let query_res = single_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("single-user query read finds profile entry");
+        assert_eq!(tool_json(&query_res)["path"], "profile/tools/pnpm.md");
+
+        // Adversarial: query mode with scope="profile" MUST NOT return `notes/standing.md`.
+        single_server
+            .memory_read_page(
+                read_profile(None, Some("globalonlytoken")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect_err("scope=profile query must not leak non-profile _global pages");
+        // Control: scope="global" query DOES find `notes/standing.md`.
+        let global_ctrl = single_server
+            .memory_read_page(
+                Parameters(ReadPageArgs {
+                    max_chars: None,
+                    include_related: false,
+                    related_depth: None,
+                    path: None,
+                    query: Some("globalonlytoken".into()),
+                    project: None,
+                    project_id: None,
+                    workspace: None,
+                    scope: Some("global".into()),
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("control: scope=global query finds non-profile global page");
+        assert_eq!(tool_json(&global_ctrl)["path"], "notes/standing.md");
+
+        // Adversarial: path traversal and non-profile path cannot escape `profile/`.
+        for bad_path in [
+            "../notes/standing.md",
+            "profile/../notes/standing.md",
+            "notes/standing.md",
+        ] {
+            single_server
+                .memory_read_page(
+                    read_profile(Some(bad_path), None),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .expect_err(&format!(
+                    "scope=profile path {bad_path:?} must not read outside profile/"
+                ));
+        }
+
+        // Adversarial: scope="profile" cannot be combined with workspace/project/project_id.
+        for bad_args in [
+            ReadPageArgs {
+                workspace: Some("default".into()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                project: None,
+                project_id: None,
+            },
+            ReadPageArgs {
+                project: Some("app".into()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                workspace: None,
+                project_id: None,
+            },
+            ReadPageArgs {
+                project_id: Some(single_app.to_string()),
+                path: Some("tools/pnpm.md".into()),
+                scope: Some("profile".into()),
+                max_chars: None,
+                include_related: false,
+                related_depth: None,
+                query: None,
+                workspace: None,
+                project: None,
+            },
+        ] {
+            single_server
+                .memory_read_page(Parameters(bad_args), OptionalParts(test_parts_default()))
+                .await
+                .expect_err("scope=profile mixed with explicit coordinates must fail");
+        }
+
+        // 2. Multi-user shared team profiles (`share = "global"` and `share = "workspace"`):
+        //    non-root DB users without write grants AND `ProxyUser` callers CAN read
+        //    shared profiles in both path and query modes, while writes/deletes stay
+        //    refused and `share = "global"` query mode never leaks non-profile pages.
+        for share in [
+            ai_memory_core::profile::ProfileShare::Global,
+            ai_memory_core::profile::ProfileShare::Workspace,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (_store, base_server, _joao, maria) = global_gate_fixture(&tmp).await;
+            let server = base_server
+                .with_trusted_proxy_identity(true)
+                .with_profile(profile_on(share));
+            let proxy_parts = || parts_with_level(ai_memory_core::AuthLevel::User);
+
+            server
+                .memory_write_page(
+                    Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                    OptionalParts(parts_with_level(ai_memory_core::AuthLevel::Root)),
+                )
+                .await
+                .expect("root seeds shared profile");
+            if share == ai_memory_core::profile::ProfileShare::Global {
+                let mut extra_global = profile_entry("conventions/db.md", Some("global"));
+                extra_global.body = "# DB\n\nteamglobalnonprofiletoken use SQLite.".into();
+                server
+                    .memory_write_page(
+                        Parameters(extra_global),
+                        OptionalParts(parts_with_level(ai_memory_core::AuthLevel::Root)),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            for (who, make_parts) in [
+                (
+                    "non-root DB user",
+                    Box::new(|| parts_as_user(maria))
+                        as Box<dyn Fn() -> axum::http::request::Parts>,
+                ),
+                ("ProxyUser", Box::new(proxy_parts)),
+            ] {
+                let by_path = server
+                    .memory_read_page(
+                        read_profile(Some("tools/pnpm.md"), None),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{who} must read shared {share:?} profile by path: {}",
+                            e.message
+                        )
+                    });
+                assert_eq!(tool_json(&by_path)["path"], "profile/tools/pnpm.md");
+
+                let by_query = server
+                    .memory_read_page(
+                        read_profile(None, Some("pnpm")),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{who} must read shared {share:?} profile by query: {}",
+                            e.message
+                        )
+                    });
+                assert_eq!(tool_json(&by_query)["path"], "profile/tools/pnpm.md");
+
+                if share == ai_memory_core::profile::ProfileShare::Global {
+                    server
+                        .memory_read_page(
+                            read_profile(None, Some("teamglobalnonprofiletoken")),
+                            OptionalParts(make_parts()),
+                        )
+                        .await
+                        .expect_err("shared global profile query must not leak non-profile pages");
+                }
+
+                // Controls: writes and deletes stay refused without a write grant.
+                server
+                    .memory_write_page(
+                        Parameters(profile_entry("tools/hijack.md", Some("profile"))),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .expect_err("ungranted caller cannot write shared profile");
+                server
+                    .memory_delete_page(
+                        Parameters(DeletePageArgs {
+                            scope: Some("profile".into()),
+                            path: "tools/pnpm.md".into(),
+                            project: None,
+                            workspace: None,
+                            expected_page_id: None,
+                        }),
+                        OptionalParts(make_parts()),
+                    )
+                    .await
+                    .expect_err("ungranted caller cannot delete shared profile");
+            }
+        }
+
+        // 3. Multi-user private profile (`share = "user"`):
+        //    owner reads in path + query modes; another user with no profile gets
+        //    "this caller has no profile yet"; `ProxyUser` and root get
+        //    `PRIVATE_PROFILE_NEEDS_USER` consistently across read, write, and delete.
+        let priv_tmp = TempDir::new().unwrap();
+        let (_priv_store, priv_base, joao, maria) = global_gate_fixture(&priv_tmp).await;
+        let priv_server = priv_base
+            .with_trusted_proxy_identity(true)
+            .with_profile(profile_on(ai_memory_core::profile::ProfileShare::User));
+
+        priv_server
+            .memory_write_page(
+                Parameters(profile_entry("tools/pnpm.md", Some("profile"))),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao writes his private profile");
+
+        let joao_path = priv_server
+            .memory_read_page(
+                read_profile(Some("tools/pnpm.md"), None),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao reads his private profile by path");
+        assert_eq!(tool_json(&joao_path)["path"], "profile/tools/pnpm.md");
+
+        let joao_query = priv_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(parts_as_user(joao)),
+            )
+            .await
+            .expect("joao reads his private profile by query");
+        assert_eq!(tool_json(&joao_query)["path"], "profile/tools/pnpm.md");
+
+        let maria_miss = priv_server
+            .memory_read_page(
+                read_profile(None, Some("pnpm")),
+                OptionalParts(parts_as_user(maria)),
+            )
+            .await
+            .expect_err("maria has no profile yet and must not see joao's");
+        assert!(
+            maria_miss.message.contains("has no profile yet"),
+            "{}",
+            maria_miss.message
+        );
+
+        for (who, level) in [
+            ("ProxyUser", ai_memory_core::AuthLevel::User),
+            ("root", ai_memory_core::AuthLevel::Root),
+        ] {
+            let read_err = priv_server
+                .memory_read_page(
+                    read_profile(Some("tools/pnpm.md"), None),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user read"));
+            assert_eq!(
+                read_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} read error"
+            );
+
+            let write_err = priv_server
+                .memory_write_page(
+                    Parameters(profile_entry("tools/x.md", Some("profile"))),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user write"));
+            assert_eq!(
+                write_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} write error"
+            );
+
+            let del_err = priv_server
+                .memory_delete_page(
+                    Parameters(DeletePageArgs {
+                        scope: Some("profile".into()),
+                        path: "tools/pnpm.md".into(),
+                        project: None,
+                        workspace: None,
+                        expected_page_id: None,
+                    }),
+                    OptionalParts(parts_with_level(level)),
+                )
+                .await
+                .expect_err(&format!("{who} has no DB user for share=user delete"));
+            assert_eq!(
+                del_err.message,
+                ai_memory_store::PRIVATE_PROFILE_NEEDS_USER,
+                "{who} delete error"
+            );
+        }
     }
 
     #[tokio::test]
