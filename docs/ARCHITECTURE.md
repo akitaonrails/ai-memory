@@ -927,7 +927,7 @@ for mistaken handoff creation. `memory_feedback` implements the
 without conflating read and write semantics, and the access counter it
 supplements cannot tell "this page answered the question" from "this page
 wasted a read". The narrow-surface discipline still holds (every new tool
-has to justify its slot), but the count is now 25, not 10.
+has to justify its slot), but the count is now 27, not 10.
 
 The managed Agent Skills are a narrow prompt-packaging exception to the
 otherwise wiki-centered architecture. They are static `SKILL.md` files that
