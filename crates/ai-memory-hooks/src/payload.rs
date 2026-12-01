@@ -4339,6 +4339,12 @@ mod tests {
             &mut raw,
             HookEvent::UserPrompt
         ));
+        let after_first = raw.clone();
+        assert!(!cap_lifecycle_body_for_client(
+            &mut raw,
+            HookEvent::UserPrompt
+        ));
+        assert_eq!(raw, after_first, "second client cap must be a no-op");
         let envelope = HookEnvelope::from_query_and_body(
             HookQuery {
                 event: "user-prompt".into(),
@@ -4417,15 +4423,26 @@ mod tests {
             prompt.replace_range(start - 1..start, " ");
             prompt.replace_range(start..start + secret.len(), &secret);
             prompt.replace_range(start + secret.len()..start + secret.len() + 1, " ");
-            let mut raw = serde_json::json!({"prompt": prompt});
-            assert!(cap_lifecycle_body_for_client(
-                &mut raw,
-                HookEvent::UserPrompt
-            ));
-            let text = raw["prompt"].as_str().unwrap();
-            assert!(!text.contains("AKIA"), "secret prefix at {start}");
-            assert!(!text.contains('Z'), "secret suffix at {start}");
-            assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
+            for (label, mut raw, pointer) in [
+                ("flat", serde_json::json!({"prompt": prompt}), "/prompt"),
+                (
+                    "cline",
+                    serde_json::json!({
+                        "taskId": "cline-task-1",
+                        "userPromptSubmit": {"prompt": prompt}
+                    }),
+                    "/userPromptSubmit/prompt",
+                ),
+            ] {
+                assert!(cap_lifecycle_body_for_client(
+                    &mut raw,
+                    HookEvent::UserPrompt
+                ));
+                let text = raw.pointer(pointer).unwrap().as_str().unwrap();
+                assert!(!text.contains("AKIA"), "{label}: secret prefix at {start}");
+                assert!(!text.contains('Z'), "{label}: secret suffix at {start}");
+                assert!(text.len() <= USER_PROMPT_EXCERPT_MAX_BYTES);
+            }
         }
     }
 
