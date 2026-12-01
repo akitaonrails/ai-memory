@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+allow_missing_base=0
+if [ "${1:-}" = "--allow-missing-base" ]; then
+  allow_missing_base=1
+  shift
+fi
+
 base_ref=${1:-origin/main}
 if ! git rev-parse --verify --quiet "$base_ref^{commit}" >/dev/null; then
-  echo "check-migrations-immutable: base ref '$base_ref' not found; skipping" >&2
-  exit 0
+  if [ "$allow_missing_base" -eq 1 ]; then
+    echo "check-migrations-immutable: base ref '$base_ref' not found; skipping (--allow-missing-base)" >&2
+    exit 0
+  fi
+  echo "check-migrations-immutable: base ref '$base_ref' not found; fetch it (git fetch <remote> <branch>) or pass --allow-missing-base to skip deliberately" >&2
+  exit 1
 fi
 
 merge_base=$(git merge-base "$base_ref" HEAD)
