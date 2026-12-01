@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.6.6] - 2026-12-01
+
 ### Fixed
 
 - Stopped the session recap from saying `Earlier rows of this window were not
@@ -6691,7 +6693,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.5...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.6...HEAD
+[3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
 [3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
 [3.6.4]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.4
 [3.6.3]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.3
