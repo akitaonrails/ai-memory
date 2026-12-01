@@ -3403,6 +3403,12 @@ async fn api_search_empty_query_returns_empty_array() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
 
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await

@@ -485,7 +485,9 @@ async fn search_with_request(
     // same way with or without a search term.
     let mode = scoped_search_mode(state, &request, viewer).await?;
     if term.is_empty() {
-        return Ok(Json(Vec::<ApiSearchHit>::new()).into_response());
+        return Ok(with_no_store(
+            Json(Vec::<ApiSearchHit>::new()).into_response(),
+        ));
     }
     let hits = match mode {
         SearchMode::Global => state.reader.search_pages(term, limit, viewer).await,
