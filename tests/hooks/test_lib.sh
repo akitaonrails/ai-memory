@@ -426,7 +426,10 @@ assert_eq "powershell marker helper avoids read-only HOME" "ok" "$PS_HOME_STATIC
 # #2180: the launcher's automation stamp must reach the server from both
 # bundles, or a Windows automation session's prompts are harvested into the
 # operator's cross-project profile. Static, like the other PowerShell pins.
-PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \n    && grep -Fq 'AI_MEMORY_SESSION_ORIGIN' hooks/lib/ai-memory-hook.ps1 \n    && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \n    && printf 'ok' || printf 'missing')
+PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \
+    && grep -Fq 'AI_MEMORY_SESSION_ORIGIN' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
 assert_eq "both hook bundles forward an automation session origin" "ok" "$PS_SESSION_ORIGIN_STATIC"
 # The guard's own behaviour is exercised by the Windows-only Rust test
 # (`powershell_server_routed.rs`); this pins that the hook entry point calls
