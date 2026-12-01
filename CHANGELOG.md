@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Loaded the web search scope selector from readable project names without
+  recomputing activity statistics for every project on each search.
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed

@@ -12328,6 +12328,29 @@ impl ReaderPool {
         .await
     }
 
+    /// List the workspace and project names the caller can read, in no
+    /// particular order. Used by the web search scope selector.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_readable_project_names(
+        &self,
+        caller: crate::ScopeCaller,
+    ) -> StoreResult<Vec<(String, String)>> {
+        self.with_conn(move |conn| {
+            let (visible, bound) = readable_repository_filter("p.id", caller, 1);
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT w.name, p.name FROM projects p \
+                 JOIN workspaces w ON w.id = p.workspace_id WHERE 1=1{visible}"
+            ))?;
+            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+    }
+
     /// Return one row per (workspace, project) with page-count and
     /// last-updated aggregates. Used by the web UI project-list view.
     ///

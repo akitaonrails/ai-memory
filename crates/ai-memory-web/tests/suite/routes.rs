@@ -7268,12 +7268,17 @@ async fn header_search_carries_the_current_project() {
     }
 }
 
-/// Projects come back newest first; the selector still shows one group per
-/// workspace, in name order, even when recency interleaves the workspaces.
+/// The selector groups and orders projects by name, including projects
+/// with no activity.
 #[tokio::test]
 async fn search_page_scope_selector_groups_each_workspace_once() {
     let (_tmp, store, wiki) = setup().await;
-    for (workspace, project) in [("aaa", "one"), ("zzz", "two"), ("aaa", "three")] {
+    for (workspace, project, has_page) in [
+        ("aaa", "one", true),
+        ("zzz", "two", true),
+        ("aaa", "two", false),
+        ("aaa", "three", true),
+    ] {
         let ws = store
             .writer
             .get_or_create_workspace(workspace)
@@ -7284,9 +7289,11 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
             .get_or_create_project(ws, project, None)
             .await
             .unwrap();
-        wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
-            .await
-            .unwrap();
+        if has_page {
+            wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
+                .await
+                .unwrap();
+        }
     }
     let app = router(store.reader.clone(), wiki.clone());
 
@@ -7308,7 +7315,8 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
     };
     assert!(pos(r#"label="aaa""#) < pos(r#"label="zzz""#));
     assert!(pos(r#"value="aaa/one""#) < pos(r#"value="aaa/three""#));
-    assert!(pos(r#"value="aaa/three""#) < pos(r#"label="zzz""#));
+    assert!(pos(r#"value="aaa/three""#) < pos(r#"value="aaa/two""#));
+    assert!(pos(r#"value="aaa/two""#) < pos(r#"label="zzz""#));
 }
 
 #[tokio::test]
