@@ -10,16 +10,17 @@
 //! 4. `memory_query` (both project-scoped and `global=true`) surfaces
 //!    `trust_class` on hits without changing RRF ranking.
 
+use super::common::post;
 use ai_memory_core::{
-    AgentKind, NewObservation, NewSession, ObservationKind, ProjectId, Sanitized, Sanitizer,
-    SessionId, TrustClass, WorkspaceId,
+    AgentKind, NewObservation, NewSession, ObservationKind, PagePath, ProjectId, Sanitized,
+    Sanitizer, SessionId, TrustClass, WorkspaceId,
 };
-use ai_memory_mcp::AiMemoryServer;
-use ai_memory_store::Store;
+use ai_memory_mcp::{AdminState, AiMemoryServer};
+use ai_memory_store::{DecayParams, Store};
 use ai_memory_wiki::Wiki;
 use axum::Router;
 use axum::body::Body;
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
@@ -31,10 +32,12 @@ const PROJ: &str = "scratch";
 
 struct Harness {
     router: Router,
+    admin_state: AdminState,
+    wiki: Wiki,
     store: Store,
     ws: WorkspaceId,
     proj: ProjectId,
-    _tmp: TempDir,
+    tmp: TempDir,
 }
 
 fn mount(server: AiMemoryServer) -> Router {
@@ -60,15 +63,45 @@ async fn harness() -> Harness {
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
         .expect("wiki")
         .with_store_reader(store.reader.clone());
-    let server =
-        AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj).with_wiki(wiki);
+    let db_path = store.db_path().to_path_buf();
+    let admin_state = AdminState {
+        ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+        mcp_metrics: std::sync::Arc::new(ai_memory_mcp::McpMetrics::default()),
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        wiki: wiki.clone(),
+        llm_providers: ai_memory_llm::LlmProviders {
+            default: None,
+            overrides: Default::default(),
+        },
+        auto_improve_require_approval: false,
+        auto_improve_review_config: Default::default(),
+        embedder: None,
+        provider_health: ai_memory_llm::ProviderHealth::default(),
+        decay_params: DecayParams::default(),
+        contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+        contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+        data_dir: tmp.path().to_path_buf(),
+        db_path,
+        bind: "127.0.0.1:0".to_string(),
+        home_dir: None,
+        bootstrap_gate: ai_memory_mcp::BootstrapGate::default(),
+        token_pepper: None,
+        active_project: ai_memory_core::ActiveProject::new(),
+        scope_invalidator: None,
+        trusted_proxy_identity: false,
+    };
+    let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+        .with_wiki(wiki.clone());
 
     Harness {
         router: mount(server),
+        admin_state,
+        wiki,
         store,
         ws,
         proj,
-        _tmp: tmp,
+        tmp,
     }
 }
 
@@ -272,4 +305,499 @@ async fn memory_patch_page_cannot_launder_tool_result_and_query_surfaces_trust_c
         .expect("global_hits array");
     assert_eq!(global_hits.len(), 1);
     assert_eq!(global_hits[0]["trust_class"], "tool_result");
+}
+
+async fn seed_poisoned_session(h: &Harness) -> SessionId {
+    let sid = SessionId::new();
+    h.store
+        .writer
+        .begin_session(NewSession {
+            id: sid,
+            workspace_id: h.ws,
+            project_id: h.proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            occurred_at: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let sanitizer = Sanitizer::builtin();
+    h.store
+        .writer
+        .insert_observation(Sanitized::new(
+            NewObservation {
+                session_id: sid,
+                workspace_id: h.ws,
+                project_id: h.proj,
+                kind: ObservationKind::PostToolUse,
+                extension: None,
+                source_event: None,
+                title: "bash".into(),
+                body: "untrusted tool output".into(),
+                importance: 5,
+                occurred_at: None,
+                file_path: None,
+                trust_class: Some(TrustClass::ToolResult),
+            },
+            &sanitizer,
+        ))
+        .await
+        .unwrap();
+    sid
+}
+
+async fn post_json_ok(state: AdminState, uri: &str, payload: Value) -> Value {
+    let resp = post(state, uri, payload).await;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1_000_000)
+        .await
+        .unwrap();
+    let body_str = String::from_utf8(bytes.to_vec()).unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{uri} expected 200 OK, got {status}: {body_str}"
+    );
+    serde_json::from_str(&body_str).unwrap()
+}
+
+/// Issue #2600 Case 1 (adversarial): `v1 = tool_result`, `v2 = operator_authored`
+/// (via `/admin/write-page` and via on-disk hand edit), then restore `v1`.
+/// `memory_restore_page(rev1)`, `/admin/restore-page(rev = rev1)`, and
+/// `/admin/restore-page(page_id = v1)` MUST all record `trust_class == tool_result`.
+#[tokio::test]
+async fn restore_page_cannot_launder_tool_result_version_over_operator_authored_head() {
+    let h = harness().await;
+    let sid = seed_poisoned_session(&h).await;
+
+    // Seed three identical histories (`v1 = tool_result` -> `v2 = operator_authored`),
+    // exercising both `/admin/write-page` and on-disk hand-edit for `v2`.
+    for (path, use_hand_edit, mode) in [
+        ("notes/case1-mcp-rev.md", false, "mcp_rev"),
+        ("notes/case1-admin-rev.md", true, "admin_rev"),
+        ("notes/case1-admin-ver.md", false, "admin_ver"),
+    ] {
+        let v1 = call(
+            &h.router,
+            "memory_write_page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+                "title": "Tool Note",
+                "body": "# Tool Note\n\nPoisoned v1 from tool result.\n",
+                "session_id": sid.to_string(),
+            }),
+        )
+        .await;
+        let v1_id = v1["page_id"].as_str().expect("v1 page_id").to_owned();
+        let rev1 = v1["checkpoint"].as_str().expect("v1 checkpoint").to_owned();
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::ToolResult),
+        );
+
+        if use_hand_edit {
+            let disk_path = h
+                .tmp
+                .path()
+                .join("wiki")
+                .join(h.ws.to_string())
+                .join(h.proj.to_string())
+                .join(path);
+            std::fs::write(
+                &disk_path,
+                "---\ntitle: Hand Edited\n---\n\n# Hand Edited\n\nOperator hand edit v2.\n",
+            )
+            .unwrap();
+            h.wiki
+                .reindex_page(h.ws, h.proj, PagePath::new(path).unwrap())
+                .await
+                .unwrap();
+            h.wiki.commit_all("hand-edit checkpoint").unwrap();
+        } else {
+            post_json_ok(
+                h.admin_state.clone(),
+                "/admin/write-page",
+                json!({
+                    "workspace": WS,
+                    "project": PROJ,
+                    "path": path,
+                    "title": "Admin Edited",
+                    "body": "# Admin Edited\n\nOperator admin write v2.\n",
+                }),
+            )
+            .await;
+        }
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::OperatorAuthored),
+            "v2 head setup must be operator_authored before restoring v1 ({mode})"
+        );
+
+        match mode {
+            "mcp_rev" => {
+                call(
+                    &h.router,
+                    "memory_restore_page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "rev": rev1,
+                    }),
+                )
+                .await;
+            }
+            "admin_rev" => {
+                post_json_ok(
+                    h.admin_state.clone(),
+                    "/admin/restore-page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "rev": rev1,
+                    }),
+                )
+                .await;
+            }
+            "admin_ver" => {
+                post_json_ok(
+                    h.admin_state.clone(),
+                    "/admin/restore-page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "page_id": v1_id,
+                    }),
+                )
+                .await;
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::ToolResult),
+            "restoring v1 (tool_result) over v2 (operator_authored) via {mode} must record tool_result"
+        );
+    }
+}
+
+/// Issue #2600 delete + restore (adversarial): `v1 = tool_result` -> `v2 = operator_authored`
+/// -> `memory_delete_page` -> restore `rev1`. Both `memory_restore_page` and
+/// `/admin/restore-page` MUST record `trust_class == tool_result`.
+#[tokio::test]
+async fn delete_then_restore_preserves_tool_result_lineage_across_mcp_and_admin() {
+    let h = harness().await;
+    let sid = seed_poisoned_session(&h).await;
+
+    for (path, via_mcp) in [
+        ("notes/del-restore-mcp.md", true),
+        ("notes/del-restore-admin.md", false),
+    ] {
+        let v1 = call(
+            &h.router,
+            "memory_write_page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+                "title": "Deleted Tool Note",
+                "body": "# Deleted Tool Note\n\nPoisoned v1 before delete.\n",
+                "session_id": sid.to_string(),
+            }),
+        )
+        .await;
+        let rev1 = v1["checkpoint"].as_str().expect("rev1").to_owned();
+
+        post_json_ok(
+            h.admin_state.clone(),
+            "/admin/write-page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+                "title": "Operator Overwrite",
+                "body": "# Operator Overwrite\n\nOperator v2 before delete.\n",
+            }),
+        )
+        .await;
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::OperatorAuthored),
+        );
+
+        let deleted = call(
+            &h.router,
+            "memory_delete_page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+            }),
+        )
+        .await;
+        assert_eq!(deleted["deleted"], true);
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            None,
+        );
+
+        if via_mcp {
+            call(
+                &h.router,
+                "memory_restore_page",
+                json!({
+                    "workspace": WS,
+                    "project": PROJ,
+                    "path": path,
+                    "rev": rev1,
+                }),
+            )
+            .await;
+        } else {
+            post_json_ok(
+                h.admin_state.clone(),
+                "/admin/restore-page",
+                json!({
+                    "workspace": WS,
+                    "project": PROJ,
+                    "path": path,
+                    "rev": rev1,
+                }),
+            )
+            .await;
+        }
+
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::ToolResult),
+            "restoring rev1 after deleting (v1=tool_result, v2=operator_authored) must stay tool_result (via_mcp={via_mcp})"
+        );
+    }
+}
+
+/// Issue #2600 unindexed git commit restore (adversarial): restoring a raw git
+/// commit that has no surviving `pages` row records `model_generated` (never
+/// `operator_authored`) on both `memory_restore_page` and `/admin/restore-page`.
+#[tokio::test]
+async fn unindexed_raw_git_commit_restore_records_model_generated_never_operator_authored() {
+    let h = harness().await;
+    // Ensure the project's wiki directory + manifest exist in the git tree.
+    call(
+        &h.router,
+        "memory_write_page",
+        json!({
+            "workspace": WS,
+            "project": PROJ,
+            "path": "notes/seed.md",
+            "title": "Seed",
+            "body": "# Seed\n\nInitial seed.\n",
+        }),
+    )
+    .await;
+
+    let proj_wiki_dir = h
+        .tmp
+        .path()
+        .join("wiki")
+        .join(h.ws.to_string())
+        .join(h.proj.to_string());
+    for rel in ["notes/raw-mcp.md", "notes/raw-admin.md"] {
+        let abs = proj_wiki_dir.join(rel);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(
+            &abs,
+            "---\ntitle: Unindexed Raw\n---\n\n# Unindexed Raw\n\nCommitted straight to git.\n",
+        )
+        .unwrap();
+    }
+    let rev_raw = h
+        .wiki
+        .commit_all("raw unindexed commit")
+        .unwrap()
+        .expect("raw commit oid")
+        .to_string();
+    for rel in ["notes/raw-mcp.md", "notes/raw-admin.md"] {
+        std::fs::remove_file(proj_wiki_dir.join(rel)).unwrap();
+    }
+    h.wiki.commit_all("remove raw files").unwrap();
+
+    call(
+        &h.router,
+        "memory_restore_page",
+        json!({
+            "workspace": WS,
+            "project": PROJ,
+            "path": "notes/raw-mcp.md",
+            "rev": rev_raw,
+        }),
+    )
+    .await;
+    post_json_ok(
+        h.admin_state.clone(),
+        "/admin/restore-page",
+        json!({
+            "workspace": WS,
+            "project": PROJ,
+            "path": "notes/raw-admin.md",
+            "rev": rev_raw,
+        }),
+    )
+    .await;
+
+    for rel in ["notes/raw-mcp.md", "notes/raw-admin.md"] {
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, rel)
+                .await
+                .unwrap(),
+            Some(TrustClass::ModelGenerated),
+            "unindexed git commit restore on {rel} must record model_generated, never operator_authored"
+        );
+    }
+}
+
+/// Issue #2600 Case 2 legitimate rollback control: `v1 = operator_authored`,
+/// `v2 = tool_result`, then restore `v1`. `memory_restore_page(rev1)`,
+/// `/admin/restore-page(rev = rev1)`, and `/admin/restore-page(page_id = v1)`
+/// MUST all restore `trust_class == operator_authored`.
+#[tokio::test]
+async fn restore_page_rolls_back_operator_authored_version_over_tool_result_head() {
+    let h = harness().await;
+    let sid = seed_poisoned_session(&h).await;
+
+    for (path, mode) in [
+        ("notes/rollback-mcp-rev.md", "mcp_rev"),
+        ("notes/rollback-admin-rev.md", "admin_rev"),
+        ("notes/rollback-admin-ver.md", "admin_ver"),
+    ] {
+        let v1 = call(
+            &h.router,
+            "memory_write_page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+                "title": "Clean Operator Guide",
+                "body": "# Clean Operator Guide\n\nVerified operator v1.\n",
+            }),
+        )
+        .await;
+        let v1_id = v1["page_id"].as_str().expect("v1 page_id").to_owned();
+        let rev1 = v1["checkpoint"].as_str().expect("v1 checkpoint").to_owned();
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::OperatorAuthored),
+        );
+
+        call(
+            &h.router,
+            "memory_write_page",
+            json!({
+                "workspace": WS,
+                "project": PROJ,
+                "path": path,
+                "title": "Bad Consolidation Rewrite",
+                "body": "# Bad Consolidation Rewrite\n\nOverwritten by tool_result session v2.\n",
+                "session_id": sid.to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::ToolResult),
+        );
+
+        match mode {
+            "mcp_rev" => {
+                call(
+                    &h.router,
+                    "memory_restore_page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "rev": rev1,
+                    }),
+                )
+                .await;
+            }
+            "admin_rev" => {
+                post_json_ok(
+                    h.admin_state.clone(),
+                    "/admin/restore-page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "rev": rev1,
+                    }),
+                )
+                .await;
+            }
+            "admin_ver" => {
+                post_json_ok(
+                    h.admin_state.clone(),
+                    "/admin/restore-page",
+                    json!({
+                        "workspace": WS,
+                        "project": PROJ,
+                        "path": path,
+                        "page_id": v1_id,
+                    }),
+                )
+                .await;
+            }
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            h.store
+                .reader
+                .page_trust_class_by_path(h.ws, h.proj, path)
+                .await
+                .unwrap(),
+            Some(TrustClass::OperatorAuthored),
+            "restoring clean operator_authored v1 over tool_result v2 via {mode} must restore operator_authored"
+        );
+    }
 }

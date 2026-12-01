@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved the restored version's `trust_class` provenance across MCP
+  `memory_restore_page` and `/admin/restore-page` (`ai-memory restore-page`),
+  with a non-escalating `model_generated` and deleted-lineage floor when a git
+  checkpoint has no surviving `pages` row, so restoring a `tool_result` or
+  unindexed checkpoint cannot launder provenance to `operator_authored` and
+  restoring an `operator_authored` version rolls back cleanly. (#2600)
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed
