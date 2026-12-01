@@ -13865,8 +13865,7 @@ mod tests {
         fs::write(
             &payload,
             format!(
-                "{}
-",
+                "{}\n",
                 json!({"type":"session","version":3,"id":id,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
             ),
         )
@@ -13885,8 +13884,7 @@ mod tests {
         fs::write(
             &control,
             format!(
-                "{}
-",
+                "{}\n",
                 json!({"type":"session","version":3,"id":control_id,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
             ),
         )
@@ -13912,15 +13910,7 @@ mod tests {
         let dir = temp.path().join(id);
         fs::create_dir_all(&dir).unwrap();
         let payload = temp.path().join("payload.jsonl");
-        fs::write(
-            &payload,
-            format!(
-                "{}
-",
-                copilot_session_start(id, &cwd)
-            ),
-        )
-        .unwrap();
+        fs::write(&payload, format!("{}\n", copilot_session_start(id, &cwd))).unwrap();
         symlink(&payload, dir.join("events.jsonl")).unwrap();
 
         assert_eq!(
@@ -13934,11 +13924,7 @@ mod tests {
         fs::create_dir_all(&control).unwrap();
         fs::write(
             control.join("events.jsonl"),
-            format!(
-                "{}
-",
-                copilot_session_start(control_id, &cwd)
-            ),
+            format!("{}\n", copilot_session_start(control_id, &cwd)),
         )
         .unwrap();
         assert_eq!(
