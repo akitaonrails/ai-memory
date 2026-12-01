@@ -108,7 +108,7 @@ jobs:
       # cores; `cargo test` ran the binaries one after another, which was most
       # of this job's wall clock. Profile `ci` (.config/nextest.toml) runs every
       # tier, including slow::/stress::, with no retries.
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-targets --profile ci
