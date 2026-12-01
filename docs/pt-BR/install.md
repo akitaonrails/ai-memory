@@ -2321,6 +2321,82 @@ não lê instruções de servidores MCP, portanto instale também as skills:
 `ai-memory install-skills --scope global --agent hermes` as grava em
 `~/.hermes/skills`. Nenhum workstream gerenciado (`ai-memory run hermes`) é reivindicado.
 
+#### Hermes em contêiner (Docker Compose)
+
+Como o Hermes executa cada comando de hook configurado diretamente em seu
+próprio namespace de processo (`shlex.split`, sem shell), o binário da CLI
+`ai-memory` precisa estar presente **dentro do contêiner do Hermes** tanto ao
+gerar o trecho quanto em cada chamada `/hook` em tempo de execução. A forma
+mais simples é um `COPY` multi-stage na imagem do Hermes (ou um contêiner de
+inicialização populando um volume compartilhado):
+
+```dockerfile
+# Dockerfile do Hermes
+FROM ghcr.io/nousresearch/hermes-agent:latest
+COPY --from=akitaonrails/ai-memory:latest /usr/local/bin/ai-memory /usr/local/bin/ai-memory
+```
+
+Aponte o serviço do Hermes para o serviço `ai-memory` na rede do Compose,
+inclua o hostname `ai-memory` em `AI_MEMORY_ALLOWED_HOSTS` no servidor e
+persista tanto `~/.hermes` (para que `config.yaml`,
+`shell-hooks-allowlist.json`, qualquer estado em `~/.hermes/hooks/` e
+`skills/` sobrevivam à recriação do contêiner) quanto um
+`AI_MEMORY_DATA_DIR` de cliente para o spool local de hooks:
+
+```yaml
+services:
+  ai-memory:
+    image: akitaonrails/ai-memory:latest
+    environment:
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_ALLOWED_HOSTS: "localhost,127.0.0.1,::1,host.docker.internal,ai-memory"
+    volumes:
+      - ai-memory-data:/data
+
+  hermes:
+    build: ./hermes
+    depends_on:
+      - ai-memory
+    environment:
+      AI_MEMORY_SERVER_URL: "http://ai-memory:49374"
+      AI_MEMORY_AUTH_TOKEN: "${AI_MEMORY_AUTH_TOKEN}"
+      AI_MEMORY_DATA_DIR: "/var/lib/ai-memory-client"
+    volumes:
+      - hermes-home:/root/.hermes
+      - hermes-spool:/var/lib/ai-memory-client
+      - ./my-repo:/workspace
+
+volumes:
+  ai-memory-data:
+  hermes-home:
+  hermes-spool:
+```
+
+Execute `install-hooks`, `install-mcp` e `install-skills` de dentro do
+contêiner do Hermes para que os comandos gerados registrem
+`/usr/local/bin/ai-memory` e `http://ai-memory:49374`, cole os blocos `hooks:`
+e `mcp_servers:` em `/root/.hermes/config.yaml` e aprove os hooks uma vez
+(`hermes --accept-hooks chat` ou `HERMES_ACCEPT_HOOKS=1`).
+
+**Trade-offs de escopo em servidor remoto e `ignore_paths` em contêineres:**
+
+- **Escopo explícito de projeto:** Pontos de montagem genéricos como
+  `/workspace` ou `/app` são idênticos entre contêineres. Inclua um
+  `.ai-memory.toml` explícito (`workspace` + `project`) na raiz de cada
+  repositório montado (ou em `<Hermes home>/profiles/<name>/.ai-memory.toml`
+  por perfil de gateway) para que checkouts sem remote git — ou repositórios
+  distintos montados em `/workspace` — não colapsem em um único projeto
+  `workspace`.
+- **Filtragem de caminhos (`ignore_paths`):** `[capture] ignore_paths` no
+  `.ai-memory.toml` é avaliado localmente pelo cliente nativo `ai-memory hook`
+  dentro do contêiner do Hermes contra os caminhos vistos pelo Hermes; o
+  contêiner remoto do servidor `ai-memory` não inspeciona o sistema de arquivos
+  do Hermes. Mantenha `[capture] ignore_paths` no `.ai-memory.toml` visível
+  dentro do workspace do contêiner do Hermes (usando globs relativos ao
+  repositório quando o mesmo checkout também for aberto no host, e espelhando
+  quaisquer exclusões tanto na configuração visível ao contêiner do Hermes
+  quanto em checkouts locais do host/servidor).
+
 ### OpenCode
 
 ```bash

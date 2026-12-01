@@ -102,6 +102,14 @@ version in [`docs/changelog/`](docs/changelog/):
   preserving `operator_authored` `[profile]` provenance and per-step
   deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
 
+### Fixed
+
+- Documented how to wire containerized Hermes Agent deployments (Docker
+  Compose) to `ai-memory`, including staging the `ai-memory` CLI binary inside
+  the Hermes image, persisting `~/.hermes` and the hook spool, and configuring
+  explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
+  container mounts. (#2183)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
