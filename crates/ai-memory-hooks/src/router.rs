@@ -950,6 +950,7 @@ pub fn hook_router(state: HookState) -> Router {
             post(handle_hook_batch).route_layer(from_fn(repair_hook_json)),
         )
         .route("/handoff", get(handle_handoff))
+        .route("/hook/attach/poll", post(handle_attach_poll))
         .route("/brief", get(handle_brief))
         .route("/recap", get(crate::recap::handle_recap))
         .with_state(Arc::new(state))
@@ -2119,6 +2120,70 @@ pub struct HandoffQuery {
     /// marker, the project differs from the session's own and this session was
     /// not already briefed in it.
     pub project_change: Option<String>,
+    /// `[workstream] attach_direct_launches` opt-in (#2113): a truthy value on
+    /// a SessionStart with no `managed_run` id lets a directly launched session
+    /// join a managed workstream using only its hooks. Paired with `ws_select`,
+    /// `ws_idle`, `ws_repo_fp`, `ws_worktree_fp`. Claude Code only for now.
+    pub ws_attach: Option<String>,
+    /// Which workstream a hook attach targets (`newest` / `new` / name).
+    pub ws_select: Option<String>,
+    /// Idle lease seconds for a hook attach, clamped server-side.
+    pub ws_idle: Option<String>,
+    /// Repository fingerprint the host hook computed for this checkout, required
+    /// to key the attached workstream. The server has no checkout of its own, so
+    /// attach fails closed unless the host forwards a well-formed sha256 here.
+    pub ws_repo_fp: Option<String>,
+    /// Worktree fingerprint the host hook computed for this checkout. Same
+    /// contract as `ws_repo_fp`.
+    pub ws_worktree_fp: Option<String>,
+}
+
+impl HandoffQuery {
+    /// The hook-driven attach request on this SessionStart, with the host-side
+    /// repository fingerprints, or `None` when the project did not opt in or the
+    /// fingerprints are missing/malformed (fail closed — the server never
+    /// derives them). Never returns a request for a non-Claude agent or when
+    /// `claim=0` suppresses destructive session-start claims.
+    fn workstream_attach(&self, agent: AgentKind) -> Option<HookAttachRequest> {
+        if agent != AgentKind::ClaudeCode || crate::payload::query_flag_falsy(self.claim.as_deref())
+        {
+            return None;
+        }
+        let params = crate::payload::AttachParams::parse(
+            self.ws_attach.as_deref(),
+            self.ws_select.as_deref(),
+            self.ws_idle.as_deref(),
+        )?;
+        let repo_fingerprint = accept_fingerprint(self.ws_repo_fp.as_deref())?;
+        let worktree_fingerprint = accept_fingerprint(self.ws_worktree_fp.as_deref())?;
+        Some(HookAttachRequest {
+            params,
+            repo_fingerprint,
+            worktree_fingerprint,
+        })
+    }
+}
+
+/// A validated hook-driven attach request: the parsed marker intent plus the
+/// host-computed repository fingerprints needed to key the workstream (#2113).
+#[derive(Debug, Clone)]
+struct HookAttachRequest {
+    params: crate::payload::AttachParams,
+    repo_fingerprint: String,
+    worktree_fingerprint: String,
+}
+
+/// Accept a forwarded repository/worktree fingerprint only when it is a lowercase
+/// hex sha256 (64 hex chars) — the exact shape `inspect_repository_fingerprints`
+/// produces. Anything else is a malformed or hostile value and attach fails
+/// closed rather than keying a workstream off attacker-chosen bytes.
+pub(crate) fn accept_fingerprint(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| value.to_string())
 }
 
 impl HandoffQuery {
@@ -2274,17 +2339,26 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // authorize the request's repository before interpreting the run id: a
     // shared Codex daemon may carry a terminal id from another checkout, and
     // recovery must select only inside the current, authorized boundary.
-    let managed =
-        match fetch_managed_context(state, &query, agent, ws, proj, actor.as_ref()).await? {
-            // A managed startup we cannot bind to a single eligible run must not
-            // fall through to the legacy project-wide handoff/recovery path and
-            // consume an unrelated task's baton. Refuse the whole start before any
-            // read, claim or pointer publish; the handoff stays open for an
-            // explicit `memory_handoff_accept` (#2194).
-            ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
-            ManagedStartup::Resolved(context) => Some(context),
-            ManagedStartup::Absent => None,
-        };
+    let managed = match fetch_managed_context(
+        state,
+        &query,
+        agent,
+        ws,
+        proj,
+        actor.as_ref(),
+        caller,
+    )
+    .await?
+    {
+        // A managed startup we cannot bind to a single eligible run must not
+        // fall through to the legacy project-wide handoff/recovery path and
+        // consume an unrelated task's baton. Refuse the whole start before any
+        // read, claim or pointer publish; the handoff stays open for an
+        // explicit `memory_handoff_accept` (#2194).
+        ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
+        ManagedStartup::Resolved(context) => Some(context),
+        ManagedStartup::Absent => None,
+    };
     // Session-start handoff delivery is a foreground action. Publish it so
     // static MCP callers resolve to the directory that is opening now. The
     // query carries no recall preference; the main capture path publishes
@@ -3400,8 +3474,24 @@ async fn fetch_managed_context(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<ManagedStartup> {
     let Some(raw_run_id) = query.managed_run.as_deref() else {
+        // No wrapper run id. A directly launched session may still opt into a
+        // managed workstream through its hooks (#2113); the attach path derives
+        // the run from the native session id and the host-forwarded fingerprints.
+        if let Some(attach) = query.workstream_attach(agent) {
+            return fetch_attached_context(
+                state,
+                query,
+                agent,
+                (workspace_id, project_id),
+                actor,
+                caller,
+                attach,
+            )
+            .await;
+        }
         return Ok(ManagedStartup::Absent);
     };
     let Ok(run_id) = ManagedRunId::from_str(raw_run_id) else {
@@ -3514,6 +3604,398 @@ async fn fetch_managed_context(
         run_id: selected_run_id,
         markdown: rendered,
     }))
+}
+
+/// Open or resume a hook-driven managed-workstream attach for a directly
+/// launched session (#2113), and render its start packet.
+///
+/// A re-delivered SessionStart is idempotent: when this native session already
+/// owns an active attached run in its own scope, the lease is renewed and that
+/// run's (still-undelivered) context is returned, never a second run. Only a
+/// genuinely new session opens a run, keyed by the host-forwarded fingerprints,
+/// and never steals another session's live workstream lease — a busy `newest`
+/// falls back to a fresh workstream instead.
+fn query_names_reserved_scope(query: &HandoffQuery) -> bool {
+    if query
+        .project
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+    {
+        return true;
+    }
+    query.project.is_none()
+        && query
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::path::Path::new(cwd).file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+}
+
+async fn fetch_attached_context(
+    state: &HookState,
+    query: &HandoffQuery,
+    agent: AgentKind,
+    (workspace_id, project_id): (WorkspaceId, ProjectId),
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+    attach: HookAttachRequest,
+) -> anyhow::Result<ManagedStartup> {
+    if query_names_reserved_scope(query) {
+        warn!("hook attach refused on reserved scope");
+        return Ok(ManagedStartup::Absent);
+    }
+    if let Err(error) = crate::grants::authorize_resolved(
+        &state.reader,
+        Some((workspace_id, project_id)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await
+    {
+        warn!(error = %error, "hook attach refused without project write authorization");
+        return Ok(ManagedStartup::Absent);
+    }
+    let Some(native_session_id) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no native session id");
+        return Ok(ManagedStartup::Absent);
+    };
+    let native_identity =
+        match ai_memory_core::NativeSessionIdentity::parse(native_session_id, &state.sanitizer) {
+            Ok(id) => id.into_string(),
+            Err(_) => {
+                warn!("hook attach SessionStart native identity is UNKNOWN; attach refused");
+                return Ok(ManagedStartup::Absent);
+            }
+        };
+    let Some(cwd) = query
+        .cwd
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no checkout cwd");
+        return Ok(ManagedStartup::Absent);
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let idle_micros = attach.params.lease_idle_secs.saturating_mul(1_000_000);
+
+    // Idempotent re-delivery: a native session already attached in this scope
+    // renews its own lease and returns that run's context. The owner+scope
+    // filter in `renew_attached_lease` fails a foreign operator closed.
+    if let Some(renewed) = state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity.clone(),
+            owner_user.clone(),
+            idle_micros,
+        )
+        .await?
+    {
+        return attached_run_packet(state, renewed.run_id, agent, false).await;
+    }
+
+    // Fresh attach. The run is created with the wrapper's 90s bootstrap lease,
+    // the native session is linked, then the lease is extended to the project's
+    // idle budget in the same way every later event will renew it.
+    let lease_owner = format!("hook-attach:{}", short_id(&native_identity));
+    let generated_name = attach_workstream_name(&native_identity);
+    let selection = match &attach.params.select {
+        crate::payload::AttachSelect::New => {
+            ai_memory_store::WorkstreamSelection::New(generated_name.clone())
+        }
+        crate::payload::AttachSelect::Named(name) => {
+            ai_memory_store::WorkstreamSelection::Named(name.clone())
+        }
+        crate::payload::AttachSelect::Newest => ai_memory_store::WorkstreamSelection::Current,
+    };
+    let make_input = |selection| ai_memory_store::PrepareWorkstreamRun {
+        workspace_id,
+        project_id,
+        scope_by_id: false,
+        repo_fingerprint: attach.repo_fingerprint.clone(),
+        worktree_fingerprint: attach.worktree_fingerprint.clone(),
+        cwd: cwd.to_owned(),
+        agent,
+        automatic_harness: false,
+        available_agents: Vec::new(),
+        selection,
+        lease_owner: lease_owner.clone(),
+    };
+    let mut busy_fallback = false;
+    let prepared = match state
+        .writer
+        .prepare_workstream_run_owned(make_input(selection), owner_user.clone())
+        .await
+    {
+        Ok(prepared) => prepared,
+        // `newest` must never steal a live workstream lease held by a parallel
+        // session: fall back to a fresh workstream (the baton stays owned, #16).
+        Err(ai_memory_store::StoreError::WorkstreamBusy(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Newest) =>
+        {
+            busy_fallback = true;
+            open_fresh_attach_workstream(state, make_input, &generated_name, owner_user.clone())
+                .await?
+        }
+        // A named workstream that does not exist yet is created, matching
+        // `run --new NAME` by-name semantics.
+        Err(ai_memory_store::StoreError::NotFound(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Named(_)) =>
+        {
+            let name = match &attach.params.select {
+                crate::payload::AttachSelect::Named(name) => name.clone(),
+                _ => unreachable!("guarded by the matches! above"),
+            };
+            match state
+                .writer
+                .prepare_workstream_run_owned(
+                    make_input(ai_memory_store::WorkstreamSelection::New(name.clone())),
+                    owner_user.clone(),
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    warn!(error = %error, "hook attach could not create named workstream");
+                    return Ok(ManagedStartup::Absent);
+                }
+            }
+        }
+        Err(error) => {
+            warn!(error = %error, "hook attach could not open a run");
+            return Ok(ManagedStartup::Absent);
+        }
+    };
+
+    let linked = state
+        .writer
+        .link_or_adopt_managed_run_session(ai_memory_store::LinkOrAdoptManagedRunSession {
+            supplied_run_id: prepared.run_id,
+            workspace_id,
+            project_id,
+            cwd: cwd.to_owned(),
+            agent,
+            native_session_id: native_identity.clone(),
+            owner_user: owner_user.clone(),
+        })
+        .await?;
+    if !matches!(linked, ai_memory_store::ManagedRunSessionLink::Exact(_)) {
+        warn!(run = %prepared.run_id, link = ?linked, "hook attach could not link its native session");
+        return Ok(ManagedStartup::Absent);
+    }
+    // Extend the bootstrap lease to the project's idle budget.
+    state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity,
+            owner_user,
+            idle_micros,
+        )
+        .await?;
+    attached_run_packet(state, prepared.run_id, agent, busy_fallback).await
+}
+
+/// Create a fresh attach workstream when `newest` found the current one busy.
+/// A name collision (a prior run of this same session that never linked) is
+/// resolved by selecting that existing workstream rather than failing.
+async fn open_fresh_attach_workstream(
+    state: &HookState,
+    make_input: impl Fn(ai_memory_store::WorkstreamSelection) -> ai_memory_store::PrepareWorkstreamRun,
+    generated_name: &str,
+    owner_user: Option<String>,
+) -> anyhow::Result<ai_memory_store::PreparedWorkstreamRun> {
+    match state
+        .writer
+        .prepare_workstream_run_owned(
+            make_input(ai_memory_store::WorkstreamSelection::New(
+                generated_name.to_owned(),
+            )),
+            owner_user.clone(),
+        )
+        .await
+    {
+        Ok(prepared) => Ok(prepared),
+        Err(ai_memory_store::StoreError::Duplicate(_)) => Ok(state
+            .writer
+            .prepare_workstream_run_owned(
+                make_input(ai_memory_store::WorkstreamSelection::Named(
+                    generated_name.to_owned(),
+                )),
+                owner_user,
+            )
+            .await?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A shape-valid, per-session workstream name for an auto-created attach
+/// (`select = "new"`, or a `newest` no-steal fallback). Derived from the native
+/// session id so two sessions never collide and a retry of one reuses its name.
+fn attach_workstream_name(native_session_id: &str) -> String {
+    let token: String = native_session_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    if token.is_empty() {
+        "attach".to_string()
+    } else {
+        format!("attach-{token}")
+    }
+}
+
+/// Render the start packet for an attached run, or [`ManagedStartup::Absent`]
+/// when its context was already delivered or the run is no longer active.
+async fn attached_run_packet(
+    state: &HookState,
+    run_id: ManagedRunId,
+    agent: AgentKind,
+    busy_fallback: bool,
+) -> anyhow::Result<ManagedStartup> {
+    let Some(context) = state.reader.managed_run_context(run_id, 256).await? else {
+        return Ok(ManagedStartup::Absent);
+    };
+    if context.agent != agent || context.context_delivered {
+        return Ok(ManagedStartup::Absent);
+    }
+    let rendered = render_managed_context(
+        &context.events,
+        &context.workstream_name,
+        context.workstream_id,
+        context.sync_after,
+        context.previous_native_session.as_ref(),
+    );
+    let notice = busy_fallback.then(|| {
+        format!(
+            "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
+            context.workstream_name,
+        )
+    });
+    let markdown = match (notice, rendered) {
+        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
+        (Some(notice), None) => Some(notice),
+        (None, body) => body,
+    };
+    Ok(ManagedStartup::Resolved(PendingManagedContext {
+        run_id,
+        markdown,
+    }))
+}
+
+/// `POST /hook/attach/poll`: inspect and renew the hook-attached managed run
+/// for a directly launched Claude session (#2113).
+///
+/// Enforces the exact same `ProjectAccess::Write` and `ScopeCaller` boundary as
+/// `fetch_attached_context` on `SessionStart` (`403` on forbidden project or
+/// reserved-scope access), returning [`ai_memory_core::PollAttachedSessionResponse`].
+async fn handle_attach_poll(
+    State(state): State<Arc<HookState>>,
+    Query(query): Query<HandoffQuery>,
+    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> Response {
+    let level = level_ext.map_or(ai_memory_core::AuthLevel::Anonymous, |ext| ext.0);
+    if let Err(failure) = level.authorize(ai_memory_core::Capability::NormalWrite, true) {
+        let status = if failure.is_authentication_required() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (status, failure.message()).into_response();
+    }
+    let actor = actor_identity(actor_ext);
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        Some(level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match poll_attached_session_for_caller(&state, &query, actor.as_ref(), caller).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => match error.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
+            Some(refusal) if refusal.is_forbidden() => {
+                (StatusCode::FORBIDDEN, refusal.to_string()).into_response()
+            }
+            _ => {
+                warn!(error = %error, "hook attach poll failed");
+                Json(ai_memory_core::PollAttachedSessionResponse::unattached()).into_response()
+            }
+        },
+    }
+}
+
+async fn poll_attached_session_for_caller(
+    state: &HookState,
+    query: &HandoffQuery,
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<ai_memory_core::PollAttachedSessionResponse> {
+    if query_names_reserved_scope(query) {
+        return Err(ai_memory_store::ScopeResolutionError::Forbidden(
+            ai_memory_store::GLOBAL_SCOPE_WRITE_FORBIDDEN.to_owned(),
+        )
+        .into());
+    }
+    let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
+    let (ws, proj) =
+        resolve_authorized_startup_scope_for_caller(state, query, actor, caller).await?;
+    crate::grants::authorize_resolved(
+        &state.reader,
+        Some((ws, proj)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await?;
+    let Some(attach) = query.workstream_attach(agent) else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Some(raw_session) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Ok(native_identity) =
+        ai_memory_core::NativeSessionIdentity::parse(raw_session, &state.sanitizer)
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let response = state
+        .writer
+        .poll_attached_session(ai_memory_store::PollAttachedSession {
+            workspace_id: ws,
+            project_id: proj,
+            repo_fingerprint: attach.repo_fingerprint,
+            worktree_fingerprint: attach.worktree_fingerprint,
+            agent,
+            native_session_id: native_identity.into_string(),
+            owner_user,
+            lease_micros: attach.params.lease_idle_secs.saturating_mul(1_000_000),
+        })
+        .await?;
+    Ok(response)
 }
 
 /// The `[briefing]` brief the query opted into, or `None`. `budget_ceiling`
@@ -5915,8 +6397,9 @@ async fn process_authorized(
 
     // `AI_MEMORY_RUN_ID` is invocation-scoped. A valid active run links the
     // native session and switches only this hook invocation to managed
-    // workstream semantics; direct harness launches keep the legacy path.
-    let managed = env.managed_run.is_some();
+    // workstream semantics; direct harness launches keep the legacy path unless
+    // hook-driven workstream attach (#2113) owns a live run for this session.
+    let mut managed = env.managed_run.is_some();
     let managed_run = env.managed_run.as_deref().and_then(|raw| {
         ManagedRunId::from_str(raw)
             .map_err(|error| {
@@ -6027,6 +6510,42 @@ async fn process_authorized(
                 event = ?env.event,
                 "hook event outside its managed run's project or operator; link refused"
             );
+        }
+    } else if managed_run.is_none()
+        && env.agent == AgentKind::ClaudeCode
+        && let Some(attach) = &env.attach
+        && let Some(native_session_id) = env.session_id.as_deref().and_then(|value| {
+            ai_memory_core::NativeSessionIdentity::parse(value, &state.sanitizer).ok()
+        })
+    {
+        if env.event == HookEvent::SessionEnd {
+            if state
+                .writer
+                .release_attached_lease(
+                    ws,
+                    proj,
+                    env.agent,
+                    native_session_id.into_string(),
+                    owner_stamp.clone(),
+                )
+                .await?
+            {
+                managed = true;
+            }
+        } else if state
+            .writer
+            .renew_attached_lease(
+                ws,
+                proj,
+                env.agent,
+                native_session_id.into_string(),
+                owner_stamp.clone(),
+                attach.lease_idle_secs.saturating_mul(1_000_000),
+            )
+            .await?
+            .is_some()
+        {
+            managed = true;
         }
     }
     if publishable_scope {
@@ -7395,6 +7914,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 
@@ -19402,6 +19922,7 @@ pub(crate) mod tests {
             }),
             None,
             None,
+            None,
         )
         .await
         .into_response();
@@ -22758,6 +23279,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 Some(axum::Extension(ai_memory_core::ActorContext {
                     issuer: Some("https://idp.example".into()),
@@ -23392,6 +23914,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let state = Arc::new(state);
         let session_start = |viewer: Option<ai_memory_core::UserId>| {
@@ -23489,6 +24012,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let state = Arc::new(state);
@@ -23605,6 +24129,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let (status, body) = read_handoff_response(
             handle_handoff(
@@ -23808,6 +24333,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 None,
                 None,
@@ -25322,6 +25848,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -25414,6 +25941,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -25497,6 +26025,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let empty_sid = "empty-native-session";
         let rendered = fetch_and_accept_handoff(&state, query(empty_sid), None, Vec::new(), None)
@@ -25663,6 +26192,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let rendered = fetch_and_accept_handoff(&state, query.clone(), None, Vec::new(), None)
             .await
@@ -25705,6 +26235,433 @@ pub(crate) mod tests {
                 .is_none(),
             "the combined handoff and managed packet must be delivered only once"
         );
+    }
+
+    // ── #2113: hook-driven managed-workstream attach (SessionStart branch) ──
+
+    /// Build a Claude SessionStart handoff query that opts into hook attach, with
+    /// valid host-side fingerprints. `repo`/`tree` are the forwarded sha256s.
+    fn attach_query(
+        cwd: &str,
+        session_id: &str,
+        select: Option<&str>,
+        repo: &str,
+        tree: &str,
+    ) -> HandoffQuery {
+        HandoffQuery {
+            agent: Some("claude-code".into()),
+            cwd: Some(cwd.into()),
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            session_id: Some(session_id.into()),
+            ws_attach: Some("1".into()),
+            ws_select: select.map(Into::into),
+            ws_idle: Some("900".into()),
+            ws_repo_fp: Some(repo.into()),
+            ws_worktree_fp: Some(tree.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_attach_opens_and_links_a_workstream_for_a_direct_launch() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "a".repeat(64);
+        let tree = "b".repeat(64);
+
+        // No managed_run id (a direct launch), but the marker opted in: a brand
+        // new managed run is created and the native session linked to it.
+        let _ = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-fresh", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-fresh".to_string()],
+            "a hook attach must open and link exactly one managed run"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_is_idempotent_across_redelivery() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "c".repeat(64);
+        let tree = "d".repeat(64);
+
+        for _ in 0..3 {
+            let _ = fetch_and_accept_handoff(
+                &state,
+                attach_query(&cwd, "claude-dup", Some("newest"), &repo, &tree),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-dup".to_string()],
+            "a re-delivered SessionStart must renew, never fork a second run"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_without_fingerprints_does_not_attach() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        // Opted in, but the host forwarded no (or malformed) fingerprints. The
+        // server cannot key a workstream and must fail closed — no run.
+        let mut query = attach_query(&cwd, "claude-nofp", Some("newest"), "", "");
+        query.ws_repo_fp = None;
+        query.ws_worktree_fp = Some("NOT-A-SHA".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "attach must fail closed without well-formed host fingerprints"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_refuses_a_non_claude_agent() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "e".repeat(64);
+        let tree = "f".repeat(64);
+
+        let mut query = attach_query(&cwd, "codex-nope", Some("newest"), &repo, &tree);
+        query.agent = Some("codex".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "hook attach is Claude-only for now; a non-Claude agent must not attach"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_newest_never_steals_a_busy_workstream() {
+        use ai_memory_store::{PrepareWorkstreamRun, WorkstreamSelection};
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "1".repeat(64);
+        let tree = "2".repeat(64);
+
+        // A parallel session already holds the current workstream for this exact
+        // checkout, with a live lease.
+        let busy = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: repo.clone(),
+                worktree_fingerprint: tree.clone(),
+                cwd: cwd.clone(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "busy:1".into(),
+            })
+            .await
+            .unwrap();
+
+        // `newest` finds the current workstream busy and must open a fresh one
+        // rather than steal the live lease (#16: batons are owned), surfacing a
+        // startup notice naming the fresh workstream.
+        let startup = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-newest", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("busy fallback emits startup notice");
+        assert!(
+            startup.contains("attach-claudenewest"),
+            "startup notice must name the fresh fallback workstream: {startup}"
+        );
+
+        let attached = state
+            .reader
+            .managed_run_status(busy.run_id)
+            .await
+            .unwrap()
+            .expect("the busy run must still exist");
+        assert_eq!(
+            attached.state, "active",
+            "the pre-existing live lease must not be stolen by a hook attach"
+        );
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-newest".to_string()],
+            "the attach must link its own fresh workstream, leaving the busy one untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_enforces_write_grants_and_refuses_proxy_reserved_scopes() {
+        use ai_memory_core::{
+            ActorContext, AttachedSessionState, AuthLevel, AuthorizedViewer, NewUser,
+            PollAttachedSessionResponse, UserRole,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "7".repeat(64);
+        let tree = "8".repeat(64);
+
+        // 1. Default-off: without `ws_attach=1`, a direct launch opens zero runs.
+        let mut default_off = attach_query(&cwd, "claude-plain", None, &repo, &tree);
+        default_off.ws_attach = None;
+        let _ = fetch_and_accept_handoff(&state, default_off, None, Vec::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "direct launch without ws_attach must open zero managed runs"
+        );
+
+        // 2. Restricted project: Read-only viewer cannot attach via GET /handoff
+        // or poll via POST /hook/attach/poll; Write-granted viewer succeeds.
+        state
+            .writer
+            .set_access_mode(state.project_id, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let make_user = |name: &'static str, level: ai_memory_store::GrantLevel| {
+            let writer = state.writer.clone();
+            let project_id = state.project_id;
+            async move {
+                let user = writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                writer
+                    .grant_memory(user, project_id, level, None)
+                    .await
+                    .unwrap();
+                user
+            }
+        };
+        let reader_user = make_user("attach-reader", ai_memory_store::GrantLevel::Read).await;
+        let writer_user = make_user("attach-writer", ai_memory_store::GrantLevel::Write).await;
+        let state = Arc::new(state);
+
+        let reader_actor = ActorContext {
+            user: Some("attach-reader".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-reader",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(reader_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(reader_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a Read-only viewer on a restricted project must never open a managed run"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-reader",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(reader_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(reader_user))),
+        )
+        .await;
+        assert_eq!(
+            poll_resp.status(),
+            StatusCode::FORBIDDEN,
+            "POST /hook/attach/poll must refuse a Read-only viewer with 403"
+        );
+
+        // 3. `ScopeCaller::ProxyUser` (`AuthLevel::User` without `AuthorizedViewer`)
+        // cannot attach or poll in reserved `_global` or `_profile` scopes.
+        let proxy_actor = ActorContext {
+            user: Some("proxy-alice".into()),
+            ..Default::default()
+        };
+        for reserved in ["_global", "_profile"] {
+            let mut q = attach_query(&cwd, "claude-proxy", Some("newest"), &repo, &tree);
+            q.project = Some(reserved.into());
+            let _ = handle_handoff(
+                State(state.clone()),
+                Query(q.clone()),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+                HeaderMap::new(),
+            )
+            .await;
+            let poll_resp = handle_attach_poll(
+                State(state.clone()),
+                Query(q),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+            )
+            .await;
+            assert_eq!(
+                poll_resp.status(),
+                StatusCode::FORBIDDEN,
+                "ProxyUser must be refused on reserved scope {reserved}"
+            );
+        }
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "ProxyUser reserved-scope attempts must open zero managed runs"
+        );
+
+        // 4. Positive control (bite check): Write-granted viewer attaches and polls Active.
+        let writer_actor = ActorContext {
+            user: Some("attach-writer".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-writer",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(writer_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(writer_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap(),
+            vec!["claude-writer".to_string()],
+            "a Write-granted viewer must attach cleanly"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-writer",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(writer_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(writer_user))),
+        )
+        .await;
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(poll_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed: PollAttachedSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.state, AttachedSessionState::Active);
+        assert!(parsed.run_id.is_some());
     }
 
     fn brief_page(
@@ -25792,6 +26749,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let named = ai_memory_core::ActorContext {
@@ -25884,6 +26842,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -26597,6 +27556,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         // Non-truthy opt-in: no handoff pending, nothing to inject.
@@ -26771,6 +27731,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -27634,6 +28595,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -32334,7 +33296,8 @@ pub(crate) mod tests {
                             AgentKind::ClaudeCode,
                             state.workspace_id,
                             state.project_id,
-                            None
+                            None,
+                            ai_memory_store::ScopeCaller::from(None),
                         )
                         .await
                         .unwrap(),
@@ -32416,6 +33379,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 

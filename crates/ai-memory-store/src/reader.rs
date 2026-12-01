@@ -134,25 +134,31 @@ fn history_visible(table: &str, now_param: &str) -> String {
 /// tells them how much is being hidden.
 pub(crate) fn readable_repository_filter(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
     first_param: usize,
 ) -> (String, Vec<Value>) {
-    let Some(viewer) = viewer else {
-        return (String::new(), Vec::new());
-    };
-    let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
-    let fragment = readable_repository_sql(
-        project_column,
-        &format!("?{user}"),
-        &format!("?{workspace}"),
-        &format!("?{project}"),
-    );
-    let bound = vec![
-        Value::Blob(viewer.as_bytes().to_vec()),
-        Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
-        Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
-    ];
-    (fragment, bound)
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => (String::new(), Vec::new()),
+        crate::ScopeCaller::ProxyUser => (
+            proxy_user_readable_repository_sql(project_column),
+            Vec::new(),
+        ),
+        crate::ScopeCaller::User(viewer) => {
+            let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
+            let fragment = readable_repository_sql(
+                project_column,
+                &format!("?{user}"),
+                &format!("?{workspace}"),
+                &format!("?{project}"),
+            );
+            let bound = vec![
+                Value::Blob(viewer.as_bytes().to_vec()),
+                Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
+                Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
+            ];
+            (fragment, bound)
+        }
+    }
 }
 
 /// [`readable_repository_filter`] with its three values written into the SQL
@@ -167,8 +173,8 @@ pub(crate) fn readable_repository_filter(
 /// Nothing here comes from a caller. The user id is a 16-byte UUID the store
 /// generated, rendered as a hex blob literal, and the other two values are
 /// compile-time constants, quoted defensively all the same. Both helpers build
-/// from [`readable_repository_sql`], so they cannot disagree about who may
-/// read what.
+/// from [`readable_repository_sql`] / [`proxy_user_readable_repository_sql`],
+/// so they cannot disagree about who may read what.
 ///
 /// The cost is one distinct SQL string per user, so a `prepare_cached`
 /// statement using this caches one entry per viewer. The cache is a bounded
@@ -176,22 +182,34 @@ pub(crate) fn readable_repository_filter(
 /// query should take [`readable_repository_filter`] instead.
 pub(crate) fn readable_repository_predicate(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
 ) -> String {
-    let Some(viewer) = viewer else {
-        return String::new();
-    };
-    let hex: String = viewer
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    readable_repository_sql(
-        project_column,
-        &format!("X'{hex}'"),
-        &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
-        &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => String::new(),
+        crate::ScopeCaller::ProxyUser => proxy_user_readable_repository_sql(project_column),
+        crate::ScopeCaller::User(viewer) => {
+            let hex: String = viewer
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            readable_repository_sql(
+                project_column,
+                &format!("X'{hex}'"),
+                &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
+                &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            )
+        }
+    }
+}
+
+/// A repository a non-root trusted-proxy caller may read: any project except a
+/// private per-operator profile (`_profile.<user_id>`).
+fn proxy_user_readable_repository_sql(project_column: &str) -> String {
+    format!(
+        " AND {project_column} IN (SELECT pp.id FROM projects pp \
+                                   WHERE pp.name NOT LIKE '\\_profile.%' ESCAPE '\\')"
     )
 }
 
@@ -524,6 +542,7 @@ struct PageAuthority {
     /// (`0.0` for every other kind). A `session_recall` query gives it back.
     session_penalty: f64,
     cap: Option<f64>,
+    trust_class: TrustClass,
 }
 
 impl PageAuthority {
@@ -533,6 +552,7 @@ impl PageAuthority {
         tier: &str,
         pinned: bool,
         frontmatter_json: &str,
+        trust_class: TrustClass,
     ) -> Self {
         // Relevance remains primary: even the strongest maintained page gets
         // at most a 1.5x boost, while explicit low-authority metadata bottoms
@@ -600,6 +620,7 @@ impl PageAuthority {
             factor: cap.map_or(factor, |cap| factor.min(cap)),
             session_penalty,
             cap,
+            trust_class,
         }
     }
 
@@ -607,8 +628,21 @@ impl PageAuthority {
         self.cap.map_or(factor, |cap| factor.min(cap))
     }
 
-    fn adjust_rank(&self, rank: f64) -> f64 {
-        apply_rank_multiplier(rank, self.factor)
+    fn effective_factor_with_trust(
+        &self,
+        base_factor: f64,
+        tool_result_weight: f64,
+    ) -> (f64, Option<f64>) {
+        if self.trust_class == TrustClass::ToolResult && tool_result_weight < 1.0 {
+            (base_factor * tool_result_weight, Some(tool_result_weight))
+        } else {
+            (base_factor, None)
+        }
+    }
+
+    fn adjust_rank(&self, rank: f64, tool_result_weight: f64) -> f64 {
+        let (factor, _) = self.effective_factor_with_trust(self.factor, tool_result_weight);
+        apply_rank_multiplier(rank, factor)
     }
 
     /// Effective multiplier when the query routed to session-recall
@@ -696,11 +730,15 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
     (values_clause, sql_params)
 }
 
-fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> Vec<PageHit> {
+fn rerank_page_hits(
+    candidates: Vec<(PageHit, PageAuthority)>,
+    limit: usize,
+    tool_result_weight: f64,
+) -> Vec<PageHit> {
     let mut hits: Vec<PageHit> = candidates
         .into_iter()
         .map(|(mut hit, authority)| {
-            hit.rank = authority.adjust_rank(hit.rank);
+            hit.rank = authority.adjust_rank(hit.rank, tool_result_weight);
             hit
         })
         .collect();
@@ -708,6 +746,7 @@ fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> 
         a.rank
             .partial_cmp(&b.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
     });
     hits.truncate(limit);
     hits
@@ -716,11 +755,12 @@ fn rerank_page_hits(candidates: Vec<(PageHit, PageAuthority)>, limit: usize) -> 
 fn rerank_page_hits_with_meta(
     candidates: Vec<(PageHitWithMeta, PageAuthority)>,
     limit: usize,
+    tool_result_weight: f64,
 ) -> Vec<PageHitWithMeta> {
     let mut hits: Vec<PageHitWithMeta> = candidates
         .into_iter()
         .map(|(mut hit, authority)| {
-            hit.rank = authority.adjust_rank(hit.rank);
+            hit.rank = authority.adjust_rank(hit.rank, tool_result_weight);
             hit
         })
         .collect();
@@ -728,6 +768,7 @@ fn rerank_page_hits_with_meta(
         a.rank
             .partial_cmp(&b.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.path.as_str().cmp(b.path.as_str()))
     });
     hits.truncate(limit);
     hits
@@ -1401,6 +1442,12 @@ pub struct SearchExplain {
     /// (the default) or no stored query shares a token with the current one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query_signal_boost: Option<f64>,
+    /// Multiplier applied to `authority` because this page version's stored
+    /// `trust_class` is `tool_result` (`[retrieval] tool_result_weight`, #2164).
+    /// `None` when the hit is `operator_authored`/`model_generated` or when
+    /// `tool_result_weight >= 1.0` disables demotion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_weight: Option<f64>,
 }
 
 /// One hit returned by [`ReaderPool::search_pages`].
@@ -3601,17 +3648,19 @@ impl ReaderPool {
         &self,
         query: String,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHit>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_repository_filter("pages.project_id", caller, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -3671,8 +3720,15 @@ impl ReaderPool {
                     kind,
                     trust_class,
                 ) = row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -3682,7 +3738,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                        trust_class,
                     },
                     authority,
                 ));
@@ -3735,8 +3791,15 @@ impl ReaderPool {
                         kind,
                         trust_class,
                     ) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -3746,7 +3809,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                            trust_class,
                         },
                         authority,
                     ));
@@ -3759,6 +3822,7 @@ impl ReaderPool {
                     authority_candidate_limit(limit),
                 ),
                 limit,
+                tool_result_weight,
             ))
         })
         .await
@@ -3781,16 +3845,18 @@ impl ReaderPool {
         query: String,
         limit: usize,
         expiry_cutoff_us: Option<i64>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 4);
+        let (visible, visible_params) = readable_repository_filter("pages.project_id", caller, 4);
         let (kept, kept_params) =
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
@@ -3863,8 +3929,15 @@ impl ReaderPool {
                     kind,
                     trust_class,
                 ) = row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHitWithMeta {
                         id: PageId::from_slice(&id_bytes)?,
@@ -3874,7 +3947,7 @@ impl ReaderPool {
                         title,
                         snippet,
                         rank,
-                        trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                        trust_class,
                     },
                     authority,
                 ));
@@ -3934,8 +4007,15 @@ impl ReaderPool {
                         id,
                         trust_class,
                     ) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHitWithMeta {
                             id: PageId::from_slice(&id)?,
@@ -3945,7 +4025,7 @@ impl ReaderPool {
                             snippet: page_descriptor(&descriptor, &title),
                             title,
                             rank,
-                            trust_class: crate::ops::parse_trust_class_str(&trust_class),
+                            trust_class,
                         },
                         authority,
                     ));
@@ -3958,6 +4038,7 @@ impl ReaderPool {
                     authority_candidate_limit(limit),
                 ),
                 limit,
+                tool_result_weight,
             ))
         })
         .await
@@ -3980,9 +4061,34 @@ impl ReaderPool {
         limit: usize,
         expiry_cutoff_us: Option<i64>,
     ) -> StoreResult<Vec<PageHit>> {
+        self.search_pages_for_project_filtered(
+            workspace_id,
+            project_id,
+            query,
+            limit,
+            expiry_cutoff_us,
+            PageFilter::default(),
+        )
+        .await
+    }
+
+    /// [`Self::search_pages_for_project`] returning only pages `filter` keeps.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn search_pages_for_project_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        expiry_cutoff_us: Option<i64>,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         let candidates = self
             .search_page_candidates_for_project(
                 workspace_id,
@@ -3991,10 +4097,10 @@ impl ReaderPool {
                 authority_candidate_limit(limit),
                 expiry_cutoff_us,
                 false,
-                PageFilter::default(),
+                filter,
             )
             .await?;
-        Ok(rerank_page_hits(candidates, limit))
+        Ok(rerank_page_hits(candidates, limit, tool_result_weight))
     }
 
     /// Find up to `limit` live, unexpired, durable concept pages in the same
@@ -4020,7 +4126,7 @@ impl ReaderPool {
         exclude_page_id: PageId,
         exclude_path: &str,
         seed_query: &str,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<Vec<SimilarPageHint>> {
         let limit = limit.min(crate::MAX_RESULT_LIMIT as usize);
@@ -4206,7 +4312,7 @@ impl ReaderPool {
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 \
@@ -4237,6 +4343,7 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(6)? != 0;
                 let frontmatter_json: String = row.get(7)?;
                 let kind: String = row.get(8)?;
+                let trust_class: String = row.get(9)?;
                 Ok((
                     id_bytes,
                     path,
@@ -4247,15 +4354,33 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, tier, pinned, frontmatter_json, kind) =
-                    row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let (
+                    id_bytes,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ) = row?;
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -4265,7 +4390,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: TrustClass::ModelGenerated,
+                        trust_class,
                     },
                     authority,
                 ));
@@ -4276,7 +4401,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT pages.id, pages.path, pages.title, {descriptor}, \
                             pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      WHERE pages_cjk_fts MATCH ?1 \
@@ -4307,12 +4432,31 @@ impl ReaderPool {
                         row.get::<_, i64>(6)? != 0,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, path, title, descriptor, rank, tier, pinned, frontmatter, kind) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let (
+                        id,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        trust_class,
+                    ) = row?;
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -4322,7 +4466,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: TrustClass::ModelGenerated,
+                            trust_class,
                         },
                         authority,
                     ));
@@ -4367,7 +4511,7 @@ impl ReaderPool {
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
                  JOIN pages ON pages.rowid = pages_fts.rowid \
                  WHERE pages_fts MATCH ?1 \
@@ -4401,6 +4545,7 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(6)? != 0;
                 let frontmatter_json: String = row.get(7)?;
                 let kind: String = row.get(8)?;
+                let trust_class: String = row.get(9)?;
                 Ok((
                     id_bytes,
                     path,
@@ -4411,15 +4556,33 @@ impl ReaderPool {
                     pinned,
                     frontmatter_json,
                     kind,
+                    trust_class,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, tier, pinned, frontmatter_json, kind) =
-                    row?;
-                let authority =
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json);
+                let (
+                    id_bytes,
+                    path,
+                    title,
+                    snippet,
+                    rank,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ) = row?;
+                let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &kind,
+                    &tier,
+                    pinned,
+                    &frontmatter_json,
+                    trust_class,
+                );
                 candidates.push((
                     PageHit {
                         id: PageId::from_slice(&id_bytes)?,
@@ -4429,7 +4592,7 @@ impl ReaderPool {
                         rank,
                         superseded: false,
                         pinned: false,
-                        trust_class: TrustClass::ModelGenerated,
+                        trust_class,
                     },
                     authority,
                 ));
@@ -4440,7 +4603,7 @@ impl ReaderPool {
                 let sql = format!(
                     "SELECT pages.id, pages.path, pages.title, {descriptor}, \
                             pages_cjk_fts.rank, pages.tier, pages.pinned, \
-                            pages.frontmatter_json, {kind_expr} AS kind \
+                            pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                      FROM pages_cjk_fts \
                      JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
                      WHERE pages_cjk_fts MATCH ?1 \
@@ -4473,12 +4636,31 @@ impl ReaderPool {
                         row.get::<_, i64>(6)? != 0,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 })?;
                 for row in rows {
-                    let (id, path, title, descriptor, rank, tier, pinned, frontmatter, kind) = row?;
-                    let authority =
-                        PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter);
+                    let (
+                        id,
+                        path,
+                        title,
+                        descriptor,
+                        rank,
+                        tier,
+                        pinned,
+                        frontmatter,
+                        kind,
+                        trust_class,
+                    ) = row?;
+                    let trust_class = crate::ops::parse_trust_class_str(&trust_class);
+                    let authority = PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter,
+                        trust_class,
+                    );
                     cjk_candidates.push((
                         PageHit {
                             id: PageId::from_slice(&id)?,
@@ -4488,7 +4670,7 @@ impl ReaderPool {
                             rank,
                             superseded: false,
                             pinned: false,
-                            trust_class: TrustClass::ModelGenerated,
+                            trust_class,
                         },
                         authority,
                     ));
@@ -4664,12 +4846,18 @@ impl ReaderPool {
             })
             .collect();
         // No session-recall routing in audit mode; the plain authority
-        // factor keeps maintained pages' bounded advantage at T.
+        // factor keeps maintained pages' bounded advantage at T, plus the
+        // bounded `tool_result` trust multiplier (#2164).
+        let tool_result_weight = self.tuning.effective_tool_result_weight();
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
-                hit.rank = authority.adjust_rank(hit.rank);
+                let (factor, trust_weight) =
+                    authority.effective_factor_with_trust(authority.factor, tool_result_weight);
+                hit.rank = apply_rank_multiplier(hit.rank, factor);
+                hit.trust_class = authority.trust_class;
                 if let Some(explain) = details {
-                    explain.authority = Some(authority.factor);
+                    explain.authority = Some(factor);
+                    explain.trust_weight = trust_weight;
                 }
             }
         }
@@ -4680,15 +4868,6 @@ impl ReaderPool {
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
         });
         out.truncate(limit);
-        let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
-        let trust_classes = self
-            .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
-            .await?;
-        for (hit, _) in &mut out {
-            if let Some(&trust_class) = trust_classes.get(&hit.id) {
-                hit.trust_class = trust_class;
-            }
-        }
         Ok(out)
     }
     /// Raw-observation FTS over one project, with no owner filter: every
@@ -5481,7 +5660,7 @@ impl ReaderPool {
     pub async fn recent_pages_global(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         self.recent_pages_global_filtered(limit, viewer, PageFilter::default())
             .await
@@ -5496,7 +5675,7 @@ impl ReaderPool {
     pub async fn recent_pages_global_filtered(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 3);
@@ -9173,7 +9352,7 @@ impl ReaderPool {
             let sql = format!(
                 "WITH requested(id) AS (VALUES {values_clause}) \
                  SELECT pages.id, pages.path, pages.tier, pages.pinned, \
-                        pages.frontmatter_json, {kind_expr} AS kind \
+                        pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM requested \
                  JOIN pages ON pages.id = requested.id \
                  WHERE pages.workspace_id = ? \
@@ -9188,15 +9367,31 @@ impl ReaderPool {
                 let pinned = row.get::<_, i64>(3)? != 0;
                 let frontmatter_json: String = row.get(4)?;
                 let kind: String = row.get(5)?;
-                Ok((id_bytes, path, tier, pinned, frontmatter_json, kind))
+                let trust_class: String = row.get(6)?;
+                Ok((
+                    id_bytes,
+                    path,
+                    tier,
+                    pinned,
+                    frontmatter_json,
+                    kind,
+                    trust_class,
+                ))
             })?;
 
             let mut authorities = std::collections::HashMap::new();
             for row in rows {
-                let (id_bytes, path, tier, pinned, frontmatter_json, kind) = row?;
+                let (id_bytes, path, tier, pinned, frontmatter_json, kind, trust_class) = row?;
                 authorities.insert(
                     PageId::from_slice(&id_bytes)?,
-                    PageAuthority::from_stored(&path, &kind, &tier, pinned, &frontmatter_json),
+                    PageAuthority::from_stored(
+                        &path,
+                        &kind,
+                        &tier,
+                        pinned,
+                        &frontmatter_json,
+                        crate::ops::parse_trust_class_str(&trust_class),
+                    ),
                 );
             }
             Ok(authorities)
@@ -9965,6 +10160,7 @@ impl ReaderPool {
         } else {
             std::collections::HashMap::new()
         };
+        let tool_result_weight = tuning.effective_tool_result_weight();
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -10004,7 +10200,10 @@ impl ReaderPool {
                         .clamp(0.55, 1.50),
                     ),
                 };
+                let (factor, trust_weight) =
+                    authority.effective_factor_with_trust(factor, tool_result_weight);
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
+                hit.trust_class = authority.trust_class;
                 // `fused` stays the raw RRF sum; without the multiplier
                 // beside it the explain could not account for the rank it
                 // returns, which is the whole point of the surface.
@@ -10017,6 +10216,7 @@ impl ReaderPool {
                     }
                     details.feedback_demotion = feedback_pen;
                     details.query_signal_boost = signal_add;
+                    details.trust_weight = trust_weight;
                     if session_recall {
                         details.intent = Some("session_recall");
                         // Report the routing lift over the pre-belief base so
@@ -10049,61 +10249,7 @@ impl ReaderPool {
                 hit.superseded = superseded.contains(&hit.id);
             }
         }
-        // Populate `trust_class` on the final bounded hits in one batch lookup
-        // (V113, #2164) without altering RRF ranking weights.
-        if !out.is_empty() {
-            let result_ids: Vec<PageId> = out.iter().map(|(hit, _)| hit.id).collect();
-            let trust_classes = self
-                .page_trust_classes_for_ids(workspace_id, project_id, result_ids)
-                .await?;
-            for (hit, _) in &mut out {
-                if let Some(&trust_class) = trust_classes.get(&hit.id) {
-                    hit.trust_class = trust_class;
-                }
-            }
-        }
         Ok((out, timings, lexical_match))
-    }
-
-    /// Batch-fetch `pages.trust_class` for a bounded set of page version ids
-    /// inside `(workspace_id, project_id)` (V113, #2164).
-    async fn page_trust_classes_for_ids(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        page_ids: Vec<PageId>,
-    ) -> StoreResult<std::collections::HashMap<PageId, TrustClass>> {
-        if page_ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-        self.with_conn(move |conn| {
-            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
-            sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
-            sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
-
-            let sql = format!(
-                "WITH requested(id) AS (VALUES {values_clause}) \
-                 SELECT pages.id, pages.trust_class \
-                 FROM requested \
-                 JOIN pages ON pages.id = requested.id \
-                 WHERE pages.workspace_id = ? \
-                   AND pages.project_id = ?"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
-            })?;
-            let mut out = std::collections::HashMap::with_capacity(page_ids.len());
-            for row in rows {
-                let (id_bytes, trust_str) = row?;
-                out.insert(
-                    PageId::from_slice(&id_bytes)?,
-                    crate::ops::parse_trust_class_str(&trust_str),
-                );
-            }
-            Ok(out)
-        })
-        .await
     }
 
     /// Read the stored `trust_class` for one page version id (V113, #2164).
@@ -10512,10 +10658,11 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn pending_inbox_counts(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<InboxCount>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = readable_repository_predicate("p.id", viewer);
+            let visible = readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name, p.name, COUNT(*) \
                  FROM agent_messages m \
@@ -10555,12 +10702,13 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<Vec<InboxEntry>> {
+        let caller = viewer.into();
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
-            let sender_visible = readable_repository_predicate("sp.id", viewer);
+            let sender_visible = readable_repository_predicate("sp.id", caller);
             let columns = crate::ops::MESSAGE_COLUMNS;
             // The sender names follow the message columns.
             let sender_at = columns.split(',').count();
@@ -11402,7 +11550,7 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<Handoff>> {
         let visible = readable_repository_predicate("project_id", viewer);
         self.with_conn(move |conn| {
@@ -11507,7 +11655,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         self.briefing_for_workspace_with_slot_visibility(
             workspace_id,
@@ -11527,7 +11675,7 @@ impl ReaderPool {
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
         slot_visibility: &ai_memory_core::SlotVisibility,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         let recent_limit = recent_pages_limit.clamp(1, 100) as i64;
         let slot_visibility = slot_visibility.clone();
@@ -11709,9 +11857,10 @@ impl ReaderPool {
     pub async fn memory_health_for_workspace(
         &self,
         workspace_id: WorkspaceId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<(u64, u64, u64)> {
-        self.memory_health_scoped(workspace_id, None, viewer).await
+        self.memory_health_scoped(workspace_id, None, viewer.into())
+            .await
     }
 
     /// Per-project variant of [`ReaderPool::memory_health_for_workspace`]:
@@ -11725,15 +11874,19 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<(u64, u64, u64)> {
         // A single project is already authorized by whoever resolved it.
-        self.memory_health_scoped(workspace_id, Some(project_id), None)
-            .await
+        self.memory_health_scoped(
+            workspace_id,
+            Some(project_id),
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn memory_health_scoped(
         &self,
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<(u64, u64, u64)> {
         self.with_conn(move |conn| {
             let now_us = jiff::Timestamp::now().as_microsecond();
@@ -11854,9 +12007,9 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<HealthDetail> {
-        self.health_detail_scoped(workspace_id, None, limit, viewer)
+        self.health_detail_scoped(workspace_id, None, limit, viewer.into())
             .await
     }
 
@@ -11871,8 +12024,13 @@ impl ReaderPool {
         limit: usize,
     ) -> StoreResult<HealthDetail> {
         // A single project is already authorized by whoever resolved it.
-        self.health_detail_scoped(workspace_id, Some(project_id), limit, None)
-            .await
+        self.health_detail_scoped(
+            workspace_id,
+            Some(project_id),
+            limit,
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn health_detail_scoped(
@@ -11880,7 +12038,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<HealthDetail> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_conn(move |conn| {
@@ -12013,12 +12171,13 @@ impl ReaderPool {
     pub async fn page_meta_by_id(
         &self,
         page_id: PageId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
-            let (visible, visible_params) = readable_repository_filter("pg.project_id", viewer, 2);
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -12056,13 +12215,14 @@ impl ReaderPool {
     pub async fn page_meta_by_path(
         &self,
         path: &str,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         let path = path.to_owned();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
-            let (visible, visible_params) = readable_repository_filter("pg.project_id", viewer, 2);
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -12107,10 +12267,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<PageLinks> {
         let preview = self
-            .page_links_rows(workspace_id, project_id, path, viewer, None)
+            .page_links_rows(workspace_id, project_id, path, viewer.into(), None)
             .await?;
         Ok(PageLinks {
             links: preview.links,
@@ -12129,10 +12289,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<PageLinksPreview> {
-        self.page_links_rows(workspace_id, project_id, path, viewer, Some(limit))
+        self.page_links_rows(workspace_id, project_id, path, viewer.into(), Some(limit))
             .await
     }
 
@@ -12141,7 +12301,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
         limit: Option<usize>,
     ) -> StoreResult<PageLinksPreview> {
         self.with_conn(move |conn| {
@@ -12264,8 +12424,9 @@ impl ReaderPool {
         project_id: ProjectId,
         path: String,
         depth: u8,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RelatedNode>> {
+        let caller = viewer.into();
         let depth = depth.clamp(1, RELATED_WALK_MAX_DEPTH);
         self.with_conn(move |conn| {
             let seed: Option<Vec<u8>> = conn
@@ -12286,7 +12447,7 @@ impl ReaderPool {
             // `pg.id` so the walk can continue from each neighbour. One
             // cutoff for every hop of this walk.
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
-            let visible = readable_repository_predicate("pg.project_id", viewer);
+            let visible = readable_repository_predicate("pg.project_id", caller);
             let ttl = not_expired("pg", "?2");
             let now = now_us();
             let outgoing = format!(
@@ -12565,11 +12726,12 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageWithSourceFiles>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let ttl = not_expired("p", "?3");
-            let (visible, visible_params) = readable_repository_filter("p.project_id", viewer, 4);
+            let (visible, visible_params) = readable_repository_filter("p.project_id", caller, 4);
             let sql = format!(
                 "SELECT p.path, p.title, p.tier, p.frontmatter_json \
                  FROM pages p \
@@ -12672,13 +12834,14 @@ impl ReaderPool {
     pub async fn cross_project_edges(
         &self,
         scope: Option<(WorkspaceId, ProjectId)>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<CrossProjectEdge>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let visible = format!(
                 "{}{}",
-                readable_repository_predicate("fp.project_id", viewer),
-                readable_repository_predicate("tp.project_id", viewer),
+                readable_repository_predicate("fp.project_id", caller),
+                readable_repository_predicate("tp.project_id", caller),
             );
             // An edge to or from an expired page is hidden like the page
             // itself (#1141); `now` is bound at the placeholder each query
@@ -12889,9 +13052,9 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_projects_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(None, None, viewer)
+        self.list_projects_with_stats_filtered(None, None, viewer.into())
             .await
     }
 
@@ -12905,9 +13068,9 @@ impl ReaderPool {
     pub async fn list_projects_with_stats_for_workspace(
         &self,
         workspace: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(Some(workspace), None, viewer)
+        self.list_projects_with_stats_filtered(Some(workspace), None, viewer.into())
             .await
     }
 
@@ -12921,13 +13084,13 @@ impl ReaderPool {
         &self,
         workspace: &str,
         project: &str,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<ProjectSummary>> {
         let mut rows = self
             .list_projects_with_stats_filtered(
                 Some(workspace.to_owned()),
                 Some(project.to_owned()),
-                viewer,
+                viewer.into(),
             )
             .await?;
         Ok(rows.pop())
@@ -12937,7 +13100,7 @@ impl ReaderPool {
         &self,
         workspace: Option<String>,
         project: Option<String>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<Vec<ProjectSummary>> {
         self.with_conn(move |conn| {
             // A repository's name is itself the leak here — client work from
@@ -13259,14 +13422,15 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_workspaces_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<WorkspaceSummary>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             // In the join, not the WHERE: unreadable projects drop out of the
             // counts while the LEFT JOIN still yields the workspace row, and
             // the HAVING then removes workspaces left with nothing readable.
-            let visible = readable_repository_predicate("p.id", viewer);
-            let only_readable = if viewer.is_some() {
+            let visible = readable_repository_predicate("p.id", caller);
+            let only_readable = if caller != crate::ScopeCaller::Unrestricted {
                 " HAVING COUNT(DISTINCT p.id) > 0"
             } else {
                 ""
@@ -19070,6 +19234,7 @@ mod tests {
     #[test]
     fn negative_tags_cap_authority_under_session_recall() {
         use super::PageAuthority;
+        use ai_memory_core::TrustClass;
 
         let bonus = crate::RetrievalTuning::default().session_recall_bonus;
         for (tag, cap) in [
@@ -19085,6 +19250,7 @@ mod tests {
                 "episodic",
                 false,
                 &frontmatter,
+                TrustClass::ModelGenerated,
             );
             assert!(
                 tagged.factor_for(true, bonus) <= cap,
@@ -19093,10 +19259,45 @@ mod tests {
             );
         }
 
-        let untagged =
-            PageAuthority::from_stored("sessions/a.md", "session", "episodic", false, "{}");
+        let untagged = PageAuthority::from_stored(
+            "sessions/a.md",
+            "session",
+            "episodic",
+            false,
+            "{}",
+            TrustClass::ModelGenerated,
+        );
         assert!(untagged.factor_for(true, bonus) > untagged.factor_for(false, bonus));
         assert_eq!(untagged.factor_for(false, bonus), untagged.factor);
+
+        // ToolResult pages scale down by `tool_result_weight` even when stuffed
+        // with `canonical` + `active` tags, while `1.0` disables demotion.
+        let canonical_fm = r#"{"tags":["canonical","active"]}"#;
+        let op_auth = PageAuthority::from_stored(
+            "gotchas/a.md",
+            "gotcha",
+            "semantic",
+            true,
+            canonical_fm,
+            TrustClass::OperatorAuthored,
+        );
+        let tool_auth = PageAuthority::from_stored(
+            "gotchas/a.md",
+            "gotcha",
+            "semantic",
+            true,
+            canonical_fm,
+            TrustClass::ToolResult,
+        );
+        assert!(
+            tool_auth.adjust_rank(-1.0, 0.85) > op_auth.adjust_rank(-1.0, 0.85),
+            "ToolResult page must receive worse (less negative) rank than OperatorAuthored"
+        );
+        assert_eq!(
+            tool_auth.adjust_rank(-1.0, 1.0),
+            op_auth.adjust_rank(-1.0, 1.0),
+            "tool_result_weight = 1.0 must disable demotion"
+        );
     }
 
     /// Build an open handoff for the pure-selection tests. `manual` toggles

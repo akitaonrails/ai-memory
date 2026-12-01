@@ -40,6 +40,7 @@ fn tuning(session_recall: bool, bonus: f64, abstract_vectors: bool) -> Retrieval
         observation_stream: false,
         feedback_demotion: 0.0,
         query_signal_weight: 0.0,
+        ..RetrievalTuning::default()
     }
 }
 

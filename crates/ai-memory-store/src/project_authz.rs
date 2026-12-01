@@ -314,6 +314,9 @@ impl ProjectAuthz {
                 Err(AuthzError::Forbidden(GLOBAL_SCOPE_WRITE_FORBIDDEN))
             };
         }
+        if self.private_profile && !self.subject_to_project_grants && !self.is_root {
+            return Err(AuthzError::Forbidden(RESTRICTED_PROJECT_FORBIDDEN));
+        }
         match self.access_mode {
             AccessMode::Open => Ok(()),
             AccessMode::Restricted => {

@@ -135,7 +135,7 @@ pub use retrieval_history::{
     RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
     RetrievalHistoryRow,
 };
-pub use retrieval_tuning::{RetrievalTuning, is_session_recall_query};
+pub use retrieval_tuning::{DEFAULT_TOOL_RESULT_WEIGHT, RetrievalTuning, is_session_recall_query};
 pub use scope::{
     PRIVATE_PROFILE_NEEDS_USER, ResolvedScope, ResolvedWriteScope, ScopeName, ScopeResolutionError,
     ScopeResolver, ScopeSource, WORKSPACE_PROJECT_PAIR_REQUIRED, authorize_scope_for,
@@ -157,9 +157,10 @@ pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
     LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
     ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun,
-    RenameWorkstream, RenamedWorkstream, StoredManagedRunStatus, StoredWorkstreamSummary,
-    WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
+    NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession, PrepareWorkstreamRun,
+    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream, RenewedAttachLease,
+    StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
+    WorkstreamSelection, WorkstreamSelector,
 };
 pub use writer::{StartupContextAcceptance, WriterHandle};
 

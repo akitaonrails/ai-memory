@@ -10,7 +10,8 @@ use ai_memory_core::{
     ProjectId,
 };
 use ai_memory_store::{
-    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded, lookup_project_id_guarded,
+    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded,
+    lookup_project_id_guarded_for_caller,
 };
 use askama::Template;
 use axum::{
@@ -46,11 +47,12 @@ fn mailbox_href(workspace: &str, project: &str, outbox: bool, offset: usize) -> 
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     legacy: Option<axum::Extension<ai_memory_core::LegacyBrowserAuth>>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    let viewer = viewer.map(|v| v.0.user());
+    let viewer = super::caller_from_auth(level, viewer);
     let (projects, counts, directory) = match tokio::try_join!(
         state.reader.list_projects_with_stats(viewer),
         state.reader.pending_inbox_counts(viewer),
@@ -122,7 +124,7 @@ pub(crate) async fn handler(
     } else {
         let resolved = match default_project_id {
             Some(id) => {
-                lookup_project_id_guarded(
+                lookup_project_id_guarded_for_caller(
                     &state.reader,
                     &workspace,
                     id,

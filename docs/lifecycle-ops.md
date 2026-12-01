@@ -1567,18 +1567,56 @@ the packing target for stages, not a per-call ceiling. Map stages split bodies
 into ordered parts of at most 12,000 characters, still naming every
 observation id, and pack those parts into blocks toward that target; a single
 larger part opens its own block. Every call is hard-capped by
-`max_input_tokens`. Every id in a block must be cited by a grounded extraction or listed as
-having no durable fact; otherwise the job fails terminally on its first
-attempt. Reduce stages merge extractions until the final page prompt fits
+`max_input_tokens`. Grounding stays strict for any reused checkpoint: an id
+cited outside its stage input, or an empty, ceiling-breaking, or out-of-range
+extraction, fails terminally. Fresh stage calls recover through bounded
+recursive halving (up to `MAX_SPLIT_DEPTH = 3`, at most eight leaves per block
+or group, and `MAX_EXTRA_SPLIT_CALLS = 64` extra split calls per session):
+
+- **Coverage holes:** a fresh map block that leaves input ids unaccounted splits
+  in halves while split budget remains; at the split limit — or in any reduce
+  group — unaccounted ids normalize into `no_durable_fact_ids` (removing
+  duplicates, already-cited ids, and foreign ids) without altering grounded
+  extractions.
+- **Output-budget truncation:** a fresh map block or reduce group cut off at the
+  provider's output budget splits in halves while split budget remains. At the
+  split limit, a truncated map block fails closed, whereas a reduce group keeps
+  its grounded input extractions unchanged without recording a checkpoint.
+- **Fresh grounding breaks:** an ungrounded fresh map or reduce reply is
+  discarded whole — never salvaging ids or extractions — and splits in halves
+  while split budget remains. At the reduce split limit, grounded inputs pass
+  through unchanged without a checkpoint (failing closed via strict-shrink if a
+  round makes no progress). At the map split limit, isolated poison-pill parts
+  may be dropped without a checkpoint only within a strict ceiling (`<= 5%` of
+  map parts and `<= 3` parts, checked immediately during the map loop so
+  systematic provider failures abort at once). If the run crashes before
+  publishing, a resume retries an uncheckpointed dropped part; once the session
+  page is published with `consolidation_marker`, checkpoints are pruned and any
+  tolerated dropped part remains omitted from the published page.
+
+Every split logs at warn level with counts only, never observation text or ids.
+Reduce stages merge extractions until the final page prompt fits
 `max_input_tokens` (at most eight levels). The published page carries a
 `consolidation_marker` in its frontmatter: a crash between publication and
 checkpoint cleanup reconciles without another LLM call, while a page written by
 the agent is never reconciled or overwritten.
 
+If planning refuses the session — more than 64 map blocks after packing or
+halving, or a single part whose estimated request exceeds the ceiling —
+consolidation falls back before any LLM call to the single-call projection,
+logging a warn with the session, cause (`too-many-blocks` or
+`part-does-not-fit`), and counts only, while leaving any prior map-reduce
+checkpoints untouched. Mid-process `ChunkDoesNotFit` failures (a non-shrinking
+reduce round or an oversized reduce group) stay terminal.
+
 Completed stages live in `consolidation_chunk_progress`, keyed by
 `(workspace_id, project_id, session_id, chunk_fingerprint)`. Fingerprints come
-from content (prompt versions, model, observation text and ids, stage position),
-never from a timestamp; rows are pruned after publication. A checkpoint from
+from content (prompt versions, model, observation text and ids, stage position,
+plus the split marker for map sub-blocks and split marker + binary path for
+reduce sub-groups), never from a timestamp; rows are pruned after publication.
+Failed parents record no checkpoint, finished split halves record their own, and
+a resume probes completed sub-block and sub-group checkpoints before calling a
+parent so already-split stages cost no extra LLM call. A checkpoint from
 another scope is invisible to a resume. The key must not exceed
 `max_input_tokens`, and a positive value must leave room for one minimal map
 part plus the fixed stage prompts at the configured safety margin.

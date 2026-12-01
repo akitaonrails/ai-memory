@@ -45,12 +45,13 @@ unless the files are pre-seeded.
 For semantic search without a cloud API key or a self-hosted inference
 server, set the embedding provider to `local`
 ([`docs/local-embeddings.md`](local-embeddings.md)). On first use it fetches
-three model files into `<data_dir>/models/<dir>/` — either the default
-`all-MiniLM-L6-v2` (~87 MB total, Apache-2.0) in `all-MiniLM-L6-v2/`, or
+three model files into `<data_dir>/models/<dir>/` — the default
+`all-MiniLM-L6-v2` (~87 MB total, Apache-2.0) in `all-MiniLM-L6-v2/`,
 `intfloat/multilingual-e5-small` (~470 MB total, MIT, for non-English
-wikis) in `multilingual-e5-small/` — each checked against a sha256 pinned
-in source so a tampered or drifted file fails with an error instead of
-loading.
+wikis) in `multilingual-e5-small/`, or `BAAI/bge-small-en-v1.5` (~128 MB
+total, MIT, higher-recall English) in `bge-small-en-v1.5/` — each checked
+against a sha256 pinned in source so a tampered or drifted file fails with
+an error instead of loading.
 
 For a fully offline install, download those three files
 (`model.safetensors`, `tokenizer.json`, `config.json`) from the pinned

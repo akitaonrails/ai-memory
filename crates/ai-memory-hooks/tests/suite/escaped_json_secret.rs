@@ -211,7 +211,11 @@ async fn stored_selected_lifecycle_body(
     requested: bool,
 ) -> (String, String) {
     let sid = SessionId::new();
-    let mut body = serde_json::json!({"session_id": sid.to_string(), "cwd": "/repo"});
+    let mut body = if agent == ai_memory_core::AgentKind::Cline {
+        serde_json::json!({"taskId": sid.to_string(), "workspaceRoots": ["/repo"]})
+    } else {
+        serde_json::json!({"session_id": sid.to_string(), "cwd": "/repo"})
+    };
     let (event_name, kind, selected) = if event == crate::payload::HookEvent::Stop {
         body["last_assistant_message"] = message.into();
         assert!(crate::assistant_capture::transform_for_client(&mut body, agent, event).captured);
@@ -220,6 +224,19 @@ async fn stored_selected_lifecycle_body(
             .unwrap()
             .to_owned();
         ("stop", ObservationKind::Stop, selected)
+    } else if agent == ai_memory_core::AgentKind::Cline {
+        body["userPromptSubmit"] = serde_json::json!({"prompt": message});
+        assert!(crate::payload::cap_lifecycle_body_for_client(
+            &mut body, event
+        ));
+        (
+            "user-prompt",
+            ObservationKind::UserPrompt,
+            body["userPromptSubmit"]["prompt"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
     } else {
         let field = if agent == ai_memory_core::AgentKind::QwenCode {
             "submitted_prompt"
@@ -277,6 +294,7 @@ async fn selected_lifecycle_ends_survive_the_unchanged_router_and_store() {
         AgentKind::OpenCode,
         AgentKind::QwenCode,
         AgentKind::KimiCode,
+        AgentKind::Cline,
     ] {
         for (event, cap) in [(HookEvent::Stop, 2_000), (HookEvent::UserPrompt, 16_384)] {
             if event == HookEvent::Stop

@@ -55,14 +55,14 @@ pub(crate) async fn handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<crate::operations::UsageQuery>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let authorized = match super::authorize_read(&state, viewer, &workspace, &project).await {
+    let caller = super::caller_from_auth(auth, viewer);
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
         Ok(authorized) => authorized,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
-        &i18n, &state, workspace, project, viewer_id, authorized, owner, query,
+        &i18n, &state, workspace, project, caller, authorized, owner, query,
     )
     .await
     .into_response()
@@ -74,7 +74,7 @@ async fn render(
     state: &WebState,
     workspace: String,
     project: String,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
     owner: ai_memory_core::OwnerFilter,
     query: crate::operations::UsageQuery,
@@ -364,7 +364,7 @@ async fn mailbox(
     state: &WebState,
     workspace: &str,
     project: &str,
-    viewer: Option<ai_memory_core::UserId>,
+    viewer: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
 ) -> Result<(Vec<MailboxRow>, u64), StatusCode> {
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {

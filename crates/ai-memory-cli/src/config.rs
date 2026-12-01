@@ -2466,6 +2466,12 @@ pub struct RetrievalSettings {
     /// to `weight * similarity` in authority. `0.0` (the default) is inert —
     /// nothing is captured and nothing is boosted.
     pub query_signal_weight: f64,
+    /// Score multiplier (`0.0..=1.0`, default `0.85`; `1.0` disables demotion)
+    /// applied to pages whose stored `trust_class` is `tool_result` (#2164).
+    /// Keeps `operator_authored` and `model_generated` pages ahead of
+    /// equally-matching `tool_result` pages while still returning a
+    /// `tool_result` page when it is the genuine match.
+    pub tool_result_weight: f64,
     /// Default number of hits `memory_query` returns when a call gives no
     /// explicit `limit` and the queried project carries no stored
     /// `default_result_limit` of its own (#2038). `None` (the default) keeps
@@ -2502,6 +2508,7 @@ impl Default for RetrievalSettings {
             observation_stream: base.observation_stream,
             feedback_demotion: base.feedback_demotion,
             query_signal_weight: base.query_signal_weight,
+            tool_result_weight: base.tool_result_weight,
             default_result_limit: None,
             min_relevance: None,
             record_history: false,
@@ -2528,6 +2535,7 @@ impl RetrievalSettings {
             // weight would penalize confirmed ones.
             feedback_demotion: self.feedback_demotion.max(0.0),
             query_signal_weight: self.query_signal_weight.max(0.0),
+            tool_result_weight: self.tool_result_weight.clamp(0.0, 1.0),
         }
     }
 }
@@ -2716,7 +2724,10 @@ fn derive_server_url_from_bind(config: &mut Config, explicit_server_url: bool) {
 /// server may bind `memory.lan:9000`, and resolving it here would both change
 /// which address the client dials and fail outright on a host this process
 /// cannot resolve but the server can.
-fn server_url_for_bind(bind: &str) -> Option<String> {
+///
+/// `healthcheck` reuses this mapping for its local probe target, so the two
+/// cannot disagree about which host a `bind` value names.
+pub(crate) fn server_url_for_bind(bind: &str) -> Option<String> {
     let bind = bind.trim();
     // Split on the LAST colon so an IPv6 literal in brackets, which contains
     // colons of its own, keeps its host in one piece.
@@ -3119,6 +3130,16 @@ impl Config {
             anyhow::bail!(
                 "retrieval.history_retention_per_session must be at least 1 (got 0); it caps how \
                  many retrieval records are kept per session when retrieval.record_history is on"
+            );
+        }
+        // `tool_result_weight` is a bounded `0.0..=1.0` demotion multiplier
+        // (`1.0` disables demotion; `> 1.0` would promote tool-origin pages
+        // above operator notes and `< 0.0` / NaN is invalid, #2164).
+        let tool_result_weight = config.retrieval.tool_result_weight;
+        if !(0.0..=1.0).contains(&tool_result_weight) {
+            anyhow::bail!(
+                "retrieval.tool_result_weight must be between 0 and 1 (got {tool_result_weight}); \
+                 it scales RRF ranking for tool_result pages (1 disables demotion)"
             );
         }
         config.ingest.drop_list = Box::new(
@@ -5842,6 +5863,39 @@ mod tests {
     }
 
     #[test]
+    fn load_validates_tool_result_weight_bounds() {
+        assert_eq!(
+            Config::default().retrieval.tool_result_weight,
+            ai_memory_store::DEFAULT_TOOL_RESULT_WEIGHT
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        for valid in [0.0, 0.5, 0.85, 1.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ntool_result_weight = {valid}\n"),
+            )
+            .unwrap();
+            let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.retrieval.tool_result_weight, valid);
+        }
+        for invalid in [-0.01, 1.01, 2.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\ntool_result_weight = {invalid}\n"),
+            )
+            .unwrap();
+            let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err("out-of-range tool_result_weight must fail closed");
+            assert!(
+                err.to_string().contains("retrieval.tool_result_weight"),
+                "unexpected error for {invalid}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
     fn retrieval_observation_stream_env_overrides_config() {
         const CHILD_MARKER: &str = "AI_MEMORY_TEST_OBSERVATION_STREAM_CHILD";
         if std::env::var_os(CHILD_MARKER).is_some() {
@@ -8179,7 +8233,15 @@ input_token_safety_margin = {margin}
         assert_eq!(default_embedder.model, "all-MiniLM-L6-v2");
         assert_eq!(default_embedder.dim, 384);
 
-        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+        for (configured, expected_id) in [
+            (
+                "intfloat/multilingual-e5-small",
+                "intfloat/multilingual-e5-small",
+            ),
+            ("multilingual-e5-small", "intfloat/multilingual-e5-small"),
+            ("BAAI/bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+            ("bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+        ] {
             let cfg = Config {
                 embedding_provider: Some("local".into()),
                 embedding_model: Some(configured.into()),
@@ -8187,7 +8249,7 @@ input_token_safety_margin = {margin}
             };
             let embedder = cfg.embedder_config().unwrap().unwrap();
             assert_eq!(embedder.provider, EmbedderChoice::Local);
-            assert_eq!(embedder.model, "intfloat/multilingual-e5-small");
+            assert_eq!(embedder.model, expected_id);
             assert_eq!(embedder.dim, 384);
         }
 
@@ -8201,6 +8263,7 @@ input_token_safety_margin = {margin}
         let msg = err.to_string();
         assert!(msg.contains("nonexistent-local-model"), "{msg}");
         assert!(msg.contains("intfloat/multilingual-e5-small"), "{msg}");
+        assert!(msg.contains("BAAI/bge-small-en-v1.5"), "{msg}");
     }
 
     #[test]
@@ -8230,9 +8293,17 @@ input_token_safety_margin = {margin}
 
     #[test]
     fn unset_provider_still_runs_the_local_model_embedding_model_names() {
-        // The documented way to pick the multilingual model needs no
+        // The documented way to pick an alternate local model needs no
         // provider line (config.default.toml, docs/local-embeddings.md).
-        for configured in ["intfloat/multilingual-e5-small", "multilingual-e5-small"] {
+        for (configured, expected_id) in [
+            (
+                "intfloat/multilingual-e5-small",
+                "intfloat/multilingual-e5-small",
+            ),
+            ("multilingual-e5-small", "intfloat/multilingual-e5-small"),
+            ("BAAI/bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+            ("bge-small-en-v1.5", "BAAI/bge-small-en-v1.5"),
+        ] {
             let cfg = Config {
                 embedding_model: Some(configured.into()),
                 ..Config::default()
@@ -8240,10 +8311,7 @@ input_token_safety_margin = {margin}
             let embedder = cfg.embedder_config().unwrap().unwrap();
             assert_eq!(embedder.provider, EmbedderChoice::Local, "{configured}");
             assert!(embedder.defaulted, "{configured}");
-            assert_eq!(
-                embedder.model, "intfloat/multilingual-e5-small",
-                "{configured}"
-            );
+            assert_eq!(embedder.model, expected_id, "{configured}");
         }
     }
 
@@ -8268,6 +8336,8 @@ input_token_safety_margin = {margin}
             (None, Some("   ")),
             (None, Some("all-MiniLM-L6-v2")),
             (None, Some("multilingual-e5-small")),
+            (None, Some("BAAI/bge-small-en-v1.5")),
+            (None, Some("bge-small-en-v1.5")),
             (Some("openai"), Some("text-embedding-3-small")),
             (Some("local"), Some("nonexistent-local-model")),
             (Some("none"), Some("text-embedding-3-small")),
