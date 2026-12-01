@@ -48,6 +48,13 @@ version in [`docs/changelog/`](docs/changelog/):
   when removing ai-memory's own hooks. Only groups, events, and maps emptied by
   the withdrawal are removed. (#2561)
 
+### Fixed
+
+- Preserved the fallback IDs of newly starting Devin and ZCode sessions
+  during concurrent `finalize-session` cleanup, using atomic session-ID writes
+  and whitespace/CRLF-tolerant retirement checks across the native, shell, and
+  PowerShell hook bundles. (#2568)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security
