@@ -19,6 +19,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Added `scripts/check-config-docs.py` (with unit tests in `tests/test_check_config_docs.py`) to the changelog CI job so every shipped and commented config key in `ai-memory-cli` and `config.default.toml` stays documented in `docs/config-properties.md`. (#2599)
 
+- Corrected the Hermes Compose recipe to use the published image and persist
+  the active Hermes home and ai-memory hook spool across container recreation.
+  (#2183, #2583)
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed
