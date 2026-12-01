@@ -34,7 +34,7 @@ CASES = [
     },
     {
         "name": "advance-usage-before-enqueue", "file": "crates/ai-memory-cli/src/commands/hook.rs",
-        "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts {",
+        "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts",
         "before": "if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err()",
         "after": "if { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }.is_err()",
         "command": ["cargo", "test", "-p", "ai-memory-cli", "--test", "suite", "native_hook_recovers_a_response_backlog_and_does_not_advance_on_spool_failure"],

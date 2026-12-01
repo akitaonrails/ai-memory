@@ -1288,7 +1288,7 @@ contradiction_band_max = 0.75      # (lower/upper cosine-similarity edge). The b
 # override (AI_MEMORY_CAPTURE_ASSISTANT / AI_MEMORY_BACKFILL_ON_START /
 # AI_MEMORY_RUN_AUTOWIRE).
 capture_assistant = false          # server-side opt-in: honor a Claude Code, Codex,
-                                   # OpenCode 2, or Pi client's sanitized
+                                   # OpenCode 2, Antigravity CLI, or Pi client's sanitized
                                    # assistant-final-message marker on Stop (#196).
                                    # Client half is baked separately by
                                    # `install-hooks --capture-assistant`.

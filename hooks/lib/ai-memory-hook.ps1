@@ -1,4 +1,4 @@
-﻿function Get-AiMemoryCwd {
+function Get-AiMemoryCwd {
     param([string] $Payload, [string] $Agent = "")
     if (-not $Payload) { return $null }
     $IsCursorAgent = ($Agent -eq "cursor")
@@ -85,7 +85,7 @@ function Test-AiMemoryMarkerDeclaresSettings {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     if ([regex]::IsMatch($text, '(?m)^\s*aliases\s*=')) { return $true }
-    if ([regex]::IsMatch($text, '(?m)^[\s﻿]*server\s*=')) { return $true }
+    if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
     foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
@@ -159,7 +159,7 @@ function Test-AiMemoryServerRouted {
             } catch {
                 return $true
             }
-            if ([regex]::IsMatch($text, '(?m)^[\s﻿]*server\s*=')) { return $true }
+            if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
         }
         if ($boundary -and $dir -eq $boundary) { return $false }
         $parent = Split-Path $dir -Parent
