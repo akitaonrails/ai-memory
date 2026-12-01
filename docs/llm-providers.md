@@ -59,7 +59,7 @@ Recommended defaults:
 | `gemini` | `gemini-3.5-flash` | Google-hosted option with a generous free tier. |
 | `vertex` | `gemini-3.5-flash` | The same Gemini models through Vertex AI, billed to a Google Cloud project (Cloud credits apply). Uses `gcloud` Application Default Credentials; no API key. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go or Zen via `OPENCODE_API_KEY`. Go is the default endpoint; `AI_MEMORY_LLM_BASE_URL` selects Zen. Set `AI_MEMORY_LLM_MODEL` to an id the chosen endpoint serves. |
-| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Ollama, vLLM, LM Studio, and other compatible endpoints. |
+| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio, and other compatible endpoints. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | no default (recommended: `anthropic/claude-haiku-4.5`) | Hosted access to a large model catalogue through one key. See [OpenRouter](#openrouter) below and the empirical comparison in [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` stores a refresh token in `<data_dir>/auth.json` and talks to
@@ -602,6 +602,8 @@ Leave `min_relevance` unset globally, in project markers and on individual calls
 The existing filter behavior is unchanged; a fixed floor can remove different hits as the pool size changes.
 For an external judge endpoint instead, see the [Jev adapter](jev-reranker-adapter.md).
 
+`reranker = "local"` (alias `"hs-rerank-1"`, or `AI_MEMORY_RERANKER=local`) runs the MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT cross-encoder (98M embedding table plus 15M 8-layer transformer across `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, and `zh`, pinned to revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) in process on CPU via safe Candle. It needs no API key, generative provider, or data egress. When enabled, `ai-memory serve` fetches the ~250 MB bundle (`model.safetensors`, `tokenizer.json`, `config.json`) once into `<data_dir>/models/hs-rerank-1/` and verifies all three SHA-256 digests in memory before constructing the model; offline hosts can place the three pinned files there directly, while default `reranker = unset` downloads nothing. Each `(query, title + snippet)` pair uses the same byte budgets as `llm` (`1,000` / `200` / `600` bytes, capped at `1,024` tokens) and produces a calibrated `[0, 1]` sigmoid relevance score compatible with `min_relevance`, matching the upstream `CrossEncoder` reference to four decimal places (`0.9647` vs `0.0003`) at `123 ms` median for 10 candidates and `208 ms` median for 20 candidates on an AMD Ryzen 9 7950X3D CPU. Calls record in the `rerank` workload row and `recent_runs` ring even when no generative provider is configured.
+
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
@@ -723,7 +725,7 @@ non-English wikis; both 384-dim), with the model fetched once into
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 See [`docs/install.md#llm-provider-tiers`](install.md#llm-provider-tiers)
-for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR
+for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse
 examples, and
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 for the empirical model comparison.

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::cli::{AuthEnableArgs, InstallMcpArgs, McpClient, SchemaFlavor};
+use crate::cli::{AuthEnableArgs, InstallMcpArgs, McpClient, SchemaFlavor, ToolProfileArg};
 use crate::commands::install_mcp::{self, mcp_server_url_from_base};
 use crate::commands::path_util::display_path;
 use crate::config::Config;
@@ -264,10 +264,21 @@ fn rewire_clients(config: &Config, locate: ConfigLocator<'_>) -> Vec<ClientWirin
             Ok(None) => continue,
             Err(e) => manual(e),
             Ok(Some(url)) if bare_endpoint(&url) != ours => Wiring::OtherServer(url),
-            Ok(Some(url)) => match rewire(config, client, &path, &ours, pinned_flavor(&url)) {
-                Ok(()) => Wiring::Rewired,
-                Err(e) => manual(e),
-            },
+            Ok(Some(url)) => {
+                let tool_profile =
+                    install_mcp::existing_entry_tool_profile(client, &path, ENTRY_NAME);
+                match rewire(
+                    config,
+                    client,
+                    &path,
+                    &ours,
+                    pinned_flavor(&url),
+                    tool_profile,
+                ) {
+                    Ok(()) => Wiring::Rewired,
+                    Err(e) => manual(e),
+                }
+            }
         };
         outcome.push(ClientWiring {
             client,
@@ -284,6 +295,7 @@ fn rewire(
     path: &Path,
     url: &str,
     flavor: Option<SchemaFlavor>,
+    tool_profile: Option<ToolProfileArg>,
 ) -> Result<()> {
     let args = InstallMcpArgs {
         client,
@@ -294,6 +306,7 @@ fn rewire(
         config_file: Some(path.to_path_buf()),
         session_aware: false,
         flavor,
+        tool_profile,
         token_env_var: false,
         stdio_bridge: false,
         bridge_data_dir: None,
@@ -431,7 +444,7 @@ mod tests {
                     "json"
                 };
                 let path = home.join(format!("{client:?}.{ext}"));
-                rewire(&open, client, &path, url, None)
+                rewire(&open, client, &path, url, None, None)
                     .unwrap_or_else(|e| panic!("pre-default {client:?} install: {e:#}"));
                 (client, path)
             })

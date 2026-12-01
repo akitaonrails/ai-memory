@@ -134,25 +134,31 @@ fn history_visible(table: &str, now_param: &str) -> String {
 /// tells them how much is being hidden.
 pub(crate) fn readable_repository_filter(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
     first_param: usize,
 ) -> (String, Vec<Value>) {
-    let Some(viewer) = viewer else {
-        return (String::new(), Vec::new());
-    };
-    let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
-    let fragment = readable_repository_sql(
-        project_column,
-        &format!("?{user}"),
-        &format!("?{workspace}"),
-        &format!("?{project}"),
-    );
-    let bound = vec![
-        Value::Blob(viewer.as_bytes().to_vec()),
-        Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
-        Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
-    ];
-    (fragment, bound)
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => (String::new(), Vec::new()),
+        crate::ScopeCaller::ProxyUser => (
+            proxy_user_readable_repository_sql(project_column),
+            Vec::new(),
+        ),
+        crate::ScopeCaller::User(viewer) => {
+            let (user, workspace, project) = (first_param, first_param + 1, first_param + 2);
+            let fragment = readable_repository_sql(
+                project_column,
+                &format!("?{user}"),
+                &format!("?{workspace}"),
+                &format!("?{project}"),
+            );
+            let bound = vec![
+                Value::Blob(viewer.as_bytes().to_vec()),
+                Value::Text(ai_memory_core::DEFAULT_WORKSPACE_NAME.to_owned()),
+                Value::Text(ai_memory_core::GLOBAL_SCOPE_PROJECT.to_owned()),
+            ];
+            (fragment, bound)
+        }
+    }
 }
 
 /// [`readable_repository_filter`] with its three values written into the SQL
@@ -167,8 +173,8 @@ pub(crate) fn readable_repository_filter(
 /// Nothing here comes from a caller. The user id is a 16-byte UUID the store
 /// generated, rendered as a hex blob literal, and the other two values are
 /// compile-time constants, quoted defensively all the same. Both helpers build
-/// from [`readable_repository_sql`], so they cannot disagree about who may
-/// read what.
+/// from [`readable_repository_sql`] / [`proxy_user_readable_repository_sql`],
+/// so they cannot disagree about who may read what.
 ///
 /// The cost is one distinct SQL string per user, so a `prepare_cached`
 /// statement using this caches one entry per viewer. The cache is a bounded
@@ -176,22 +182,34 @@ pub(crate) fn readable_repository_filter(
 /// query should take [`readable_repository_filter`] instead.
 pub(crate) fn readable_repository_predicate(
     project_column: &str,
-    viewer: Option<UserId>,
+    caller: impl Into<crate::ScopeCaller>,
 ) -> String {
-    let Some(viewer) = viewer else {
-        return String::new();
-    };
-    let hex: String = viewer
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
-    readable_repository_sql(
-        project_column,
-        &format!("X'{hex}'"),
-        &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
-        &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+    match caller.into() {
+        crate::ScopeCaller::Unrestricted => String::new(),
+        crate::ScopeCaller::ProxyUser => proxy_user_readable_repository_sql(project_column),
+        crate::ScopeCaller::User(viewer) => {
+            let hex: String = viewer
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
+            readable_repository_sql(
+                project_column,
+                &format!("X'{hex}'"),
+                &text(ai_memory_core::DEFAULT_WORKSPACE_NAME),
+                &text(ai_memory_core::GLOBAL_SCOPE_PROJECT),
+            )
+        }
+    }
+}
+
+/// A repository a non-root trusted-proxy caller may read: any project except a
+/// private per-operator profile (`_profile.<user_id>`).
+fn proxy_user_readable_repository_sql(project_column: &str) -> String {
+    format!(
+        " AND {project_column} IN (SELECT pp.id FROM projects pp \
+                                   WHERE pp.name NOT LIKE '\\_profile.%' ESCAPE '\\')"
     )
 }
 
@@ -1434,6 +1452,20 @@ pub struct PageHit {
     pub pinned: bool,
     /// Origin trust class of this page version (V113, #2164).
     pub trust_class: TrustClass,
+}
+
+/// An existing live page in the same project that lexically overlaps a newly
+/// created page (`memory_write_page` `similar_existing_pages` hint).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimilarPageHint {
+    /// Current latest version identifier of the existing page.
+    pub page_id: PageId,
+    /// Canonical wiki path of the existing page within the project.
+    pub path: String,
+    /// Stored title of the existing page.
+    pub title: String,
+    /// Weighted BM25 lexical similarity rank (lower is better, matching [`PageHit::rank`]).
+    pub rank: f64,
 }
 
 /// Completed session selected for scheduled auto-improvement.
@@ -2972,6 +3004,34 @@ pub struct DanglingCrossLink {
     pub project_exists: bool,
 }
 
+/// A compiled latest unexpired page whose recorded `page_sources` observations
+/// have all been pruned or purged from `observations`. Surfaced by `memory_lint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UngroundedPage {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Number of recorded `page_sources` rows for this page version, none of
+    /// which still match a surviving `observations` row in the same scope.
+    pub pruned_source_count: u32,
+}
+
+/// A latest unexpired page whose frontmatter carries non-empty `source_files`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageWithSourceFiles {
+    /// Relative path within the wiki tree.
+    pub path: String,
+    /// Page title.
+    pub title: String,
+    /// Memory tier.
+    pub tier: ai_memory_core::Tier,
+    /// Optional explicit frontmatter `kind` (e.g. `rule`, `decision`, `gotcha`).
+    pub kind: Option<String>,
+    /// Validated repository file references `{ path, commit }` from frontmatter.
+    pub source_files: Vec<ai_memory_core::PageSource>,
+}
+
 /// A page related to another through the link graph — used by the
 /// page-view "references / referenced by" panel. Body is omitted; just
 /// enough to render a clickable row.
@@ -3559,8 +3619,9 @@ impl ReaderPool {
         &self,
         query: String,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHit>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
@@ -3569,7 +3630,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_repository_filter("pages.project_id", caller, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -3739,16 +3800,17 @@ impl ReaderPool {
         query: String,
         limit: usize,
         expiry_cutoff_us: Option<i64>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        let caller = viewer.into();
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
         if fts_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
         let cutoff = expiry_cutoff_us.unwrap_or_else(now_us);
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 4);
+        let (visible, visible_params) = readable_repository_filter("pages.project_id", caller, 4);
         let (kept, kept_params) =
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
@@ -3938,6 +4000,30 @@ impl ReaderPool {
         limit: usize,
         expiry_cutoff_us: Option<i64>,
     ) -> StoreResult<Vec<PageHit>> {
+        self.search_pages_for_project_filtered(
+            workspace_id,
+            project_id,
+            query,
+            limit,
+            expiry_cutoff_us,
+            PageFilter::default(),
+        )
+        .await
+    }
+
+    /// [`Self::search_pages_for_project`] returning only pages `filter` keeps.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn search_pages_for_project_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        query: String,
+        limit: usize,
+        expiry_cutoff_us: Option<i64>,
+        filter: PageFilter<'_>,
+    ) -> StoreResult<Vec<PageHit>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -3949,10 +4035,195 @@ impl ReaderPool {
                 authority_candidate_limit(limit),
                 expiry_cutoff_us,
                 false,
-                PageFilter::default(),
+                filter,
             )
             .await?;
         Ok(rerank_page_hits(candidates, limit))
+    }
+
+    /// Find up to `limit` live, unexpired, durable concept pages in the same
+    /// `(workspace_id, project_id)` that lexically overlap `seed_query`.
+    ///
+    /// Used by `memory_write_page` on brand-new page creation to surface
+    /// same-project overlap hints (`similar_existing_pages`) so agents can
+    /// merge or patch an existing page instead of proliferating duplicates.
+    ///
+    /// Excludes `exclude_page_id` and `exclude_path` (the page just created),
+    /// superseded versions (`is_latest = 1`), expired pages, and internal or
+    /// ephemeral namespaces (`sessions/*`, `_lint/*`, `_pending/*`, `_slots/*`,
+    /// `_prompts/*`, `profile/*`), and applies `viewer`'s repository-read
+    /// authorization predicate before `LIMIT`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn similar_existing_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        exclude_page_id: PageId,
+        exclude_path: &str,
+        seed_query: &str,
+        viewer: impl Into<crate::ScopeCaller>,
+        limit: usize,
+    ) -> StoreResult<Vec<SimilarPageHint>> {
+        let limit = limit.min(crate::MAX_RESULT_LIMIT as usize);
+        if limit == 0 || seed_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let cleaned = sanitize_similarity_seed(seed_query);
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = normalize_fts_query(&cleaned, &self.fts_stopwords);
+        let cjk_query = prepare_cjk_fts5_query(&cleaned);
+        if fts_query.is_empty() && cjk_query.is_none() {
+            return Ok(Vec::new());
+        }
+        let cutoff = now_us();
+        let exclude_path = exclude_path.to_owned();
+        let (readable, readable_params) = readable_repository_filter("pages.project_id", viewer, 8);
+        self.with_conn(move |conn| {
+            let not_expired = not_expired("pages", "?5");
+            let mut primary = Vec::new();
+            if !fts_query.is_empty() {
+                // `pages_fts` (V100) has 5 columns:
+                // `(title, body, path_search, title_parts, body_parts)`.
+                // Weight title (5.0) and path (2.0) ahead of body prose (1.0).
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_fts, 5.0, 1.0, 2.0, 5.0, 1.0) AS score \
+                     FROM pages_fts \
+                     JOIN pages ON pages.rowid = pages_fts.rowid \
+                     WHERE pages_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(fts_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path.clone()),
+                ];
+                bound.extend(readable_params.iter().cloned());
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    primary.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            let mut cjk_hits = Vec::new();
+            if let Some(cjk_query) = cjk_query {
+                // `pages_cjk_fts` (V87) has 3 columns: `(title, body, path_search)`.
+                let sql = format!(
+                    "SELECT pages.id, pages.path, pages.title, \
+                            bm25(pages_cjk_fts, 5.0, 1.0, 2.0) AS score \
+                     FROM pages_cjk_fts \
+                     JOIN pages ON pages.rowid = pages_cjk_fts.rowid \
+                     WHERE pages_cjk_fts MATCH ?1 \
+                       AND pages.workspace_id = ?2 \
+                       AND pages.project_id = ?3 \
+                       AND pages.is_latest = 1{not_expired} \
+                       AND pages.id != ?6 \
+                       AND pages.path != ?7 \
+                       AND pages.path NOT GLOB 'sessions/*' \
+                       AND pages.path NOT GLOB '_lint/*' \
+                       AND pages.path NOT GLOB '_pending/*' \
+                       AND pages.path NOT GLOB '_slots/*' \
+                       AND pages.path NOT GLOB '_prompts/*' \
+                       AND pages.path NOT GLOB 'profile/*'{readable} \
+                     ORDER BY score ASC, pages.path ASC \
+                     LIMIT ?4"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                #[allow(clippy::cast_possible_wrap)]
+                let mut bound = vec![
+                    Value::Text(cjk_query),
+                    Value::Blob(workspace_id.as_bytes().to_vec()),
+                    Value::Blob(project_id.as_bytes().to_vec()),
+                    Value::Integer(limit as i64),
+                    Value::Integer(cutoff),
+                    Value::Blob(exclude_page_id.as_bytes().to_vec()),
+                    Value::Text(exclude_path),
+                ];
+                bound.extend(readable_params);
+                let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (id_bytes, path, title, rank) = row?;
+                    cjk_hits.push(SimilarPageHint {
+                        page_id: PageId::from_slice(&id_bytes)?,
+                        path,
+                        title,
+                        rank,
+                    });
+                }
+            }
+
+            if cjk_hits.is_empty() {
+                return Ok(primary);
+            }
+            if primary.is_empty() {
+                return Ok(cjk_hits);
+            }
+            let mut merged: std::collections::HashMap<PageId, SimilarPageHint> =
+                std::collections::HashMap::with_capacity(primary.len() + cjk_hits.len());
+            for hit in primary.into_iter().chain(cjk_hits) {
+                merged
+                    .entry(hit.page_id)
+                    .and_modify(|existing| {
+                        if hit.rank < existing.rank {
+                            existing.rank = hit.rank;
+                        }
+                    })
+                    .or_insert(hit);
+            }
+            let mut out: Vec<SimilarPageHint> = merged.into_values().collect();
+            out.sort_by(|a, b| {
+                a.rank
+                    .partial_cmp(&b.rank)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            out.truncate(limit);
+            Ok(out)
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5254,7 +5525,7 @@ impl ReaderPool {
     pub async fn recent_pages_global(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         self.recent_pages_global_filtered(limit, viewer, PageFilter::default())
             .await
@@ -5269,7 +5540,7 @@ impl ReaderPool {
     pub async fn recent_pages_global_filtered(
         &self,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 3);
@@ -10285,10 +10556,11 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn pending_inbox_counts(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<InboxCount>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = readable_repository_predicate("p.id", viewer);
+            let visible = readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name, p.name, COUNT(*) \
                  FROM agent_messages m \
@@ -10328,12 +10600,13 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<Vec<InboxEntry>> {
+        let caller = viewer.into();
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
-            let sender_visible = readable_repository_predicate("sp.id", viewer);
+            let sender_visible = readable_repository_predicate("sp.id", caller);
             let columns = crate::ops::MESSAGE_COLUMNS;
             // The sender names follow the message columns.
             let sender_at = columns.split(',').count();
@@ -11175,7 +11448,7 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<Handoff>> {
         let visible = readable_repository_predicate("project_id", viewer);
         self.with_conn(move |conn| {
@@ -11280,7 +11553,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         self.briefing_for_workspace_with_slot_visibility(
             workspace_id,
@@ -11300,7 +11573,7 @@ impl ReaderPool {
         recent_pages_limit: usize,
         owner_filter: OwnerFilter,
         slot_visibility: &ai_memory_core::SlotVisibility,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<BriefingSnapshot> {
         let recent_limit = recent_pages_limit.clamp(1, 100) as i64;
         let slot_visibility = slot_visibility.clone();
@@ -11482,9 +11755,10 @@ impl ReaderPool {
     pub async fn memory_health_for_workspace(
         &self,
         workspace_id: WorkspaceId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<(u64, u64, u64)> {
-        self.memory_health_scoped(workspace_id, None, viewer).await
+        self.memory_health_scoped(workspace_id, None, viewer.into())
+            .await
     }
 
     /// Per-project variant of [`ReaderPool::memory_health_for_workspace`]:
@@ -11498,15 +11772,19 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<(u64, u64, u64)> {
         // A single project is already authorized by whoever resolved it.
-        self.memory_health_scoped(workspace_id, Some(project_id), None)
-            .await
+        self.memory_health_scoped(
+            workspace_id,
+            Some(project_id),
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn memory_health_scoped(
         &self,
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<(u64, u64, u64)> {
         self.with_conn(move |conn| {
             let now_us = jiff::Timestamp::now().as_microsecond();
@@ -11627,9 +11905,9 @@ impl ReaderPool {
         &self,
         workspace_id: WorkspaceId,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<HealthDetail> {
-        self.health_detail_scoped(workspace_id, None, limit, viewer)
+        self.health_detail_scoped(workspace_id, None, limit, viewer.into())
             .await
     }
 
@@ -11644,8 +11922,13 @@ impl ReaderPool {
         limit: usize,
     ) -> StoreResult<HealthDetail> {
         // A single project is already authorized by whoever resolved it.
-        self.health_detail_scoped(workspace_id, Some(project_id), limit, None)
-            .await
+        self.health_detail_scoped(
+            workspace_id,
+            Some(project_id),
+            limit,
+            crate::ScopeCaller::Unrestricted,
+        )
+        .await
     }
 
     async fn health_detail_scoped(
@@ -11653,7 +11936,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: Option<ProjectId>,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<HealthDetail> {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         self.with_conn(move |conn| {
@@ -11786,12 +12069,13 @@ impl ReaderPool {
     pub async fn page_meta_by_id(
         &self,
         page_id: PageId,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
-            let (visible, visible_params) = readable_repository_filter("pg.project_id", viewer, 2);
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11829,13 +12113,14 @@ impl ReaderPool {
     pub async fn page_meta_by_path(
         &self,
         path: &str,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<PageMeta>> {
+        let caller = viewer.into();
         let path = path.to_owned();
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let created_expr = PAGE_FIRST_CREATED_EXPR;
-            let (visible, visible_params) = readable_repository_filter("pg.project_id", viewer, 2);
+            let (visible, visible_params) = readable_repository_filter("pg.project_id", caller, 2);
             let sql = format!(
                 "SELECT w.name, p.name, w.id, p.id, pg.path, pg.title, \
                         {kind_expr}, \
@@ -11880,10 +12165,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<PageLinks> {
         let preview = self
-            .page_links_rows(workspace_id, project_id, path, viewer, None)
+            .page_links_rows(workspace_id, project_id, path, viewer.into(), None)
             .await?;
         Ok(PageLinks {
             links: preview.links,
@@ -11902,10 +12187,10 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         limit: usize,
     ) -> StoreResult<PageLinksPreview> {
-        self.page_links_rows(workspace_id, project_id, path, viewer, Some(limit))
+        self.page_links_rows(workspace_id, project_id, path, viewer.into(), Some(limit))
             .await
     }
 
@@ -11914,7 +12199,7 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
         limit: Option<usize>,
     ) -> StoreResult<PageLinksPreview> {
         self.with_conn(move |conn| {
@@ -12037,8 +12322,9 @@ impl ReaderPool {
         project_id: ProjectId,
         path: String,
         depth: u8,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RelatedNode>> {
+        let caller = viewer.into();
         let depth = depth.clamp(1, RELATED_WALK_MAX_DEPTH);
         self.with_conn(move |conn| {
             let seed: Option<Vec<u8>> = conn
@@ -12059,7 +12345,7 @@ impl ReaderPool {
             // `pg.id` so the walk can continue from each neighbour. One
             // cutoff for every hop of this walk.
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
-            let visible = readable_repository_predicate("pg.project_id", viewer);
+            let visible = readable_repository_predicate("pg.project_id", caller);
             let ttl = not_expired("pg", "?2");
             let now = now_us();
             let outgoing = format!(
@@ -12257,6 +12543,179 @@ impl ReaderPool {
         .await
     }
 
+    /// Compiled latest unexpired knowledge pages in `(workspace_id, project_id)`
+    /// whose recorded `page_sources` rows (V112) no longer match any surviving
+    /// `observations` row in the same scope.
+    ///
+    /// Pre-V112 and manually written pages have zero `page_sources` rows and
+    /// are excluded (`EXISTS` requires at least one recorded source). Session
+    /// summaries (`sessions/*`) and lint reports (`_lint/*`) are excluded.
+    ///
+    /// # Errors
+    /// Propagates SQL errors from the read pool.
+    pub async fn ungrounded_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<UngroundedPage>> {
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let sql = format!(
+                "SELECT p.path, p.title, \
+                        (SELECT COUNT(*) FROM page_sources ps_cnt \
+                          WHERE ps_cnt.page_id = p.id \
+                            AND ps_cnt.workspace_id = p.workspace_id \
+                            AND ps_cnt.project_id = p.project_id) AS pruned_source_count \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl} \
+                   AND p.path NOT GLOB 'sessions/*' \
+                   AND p.path NOT GLOB '_lint/*' \
+                   AND EXISTS ( \
+                       SELECT 1 FROM page_sources ps \
+                       WHERE ps.page_id = p.id \
+                         AND ps.workspace_id = p.workspace_id \
+                         AND ps.project_id = p.project_id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM page_sources ps2 \
+                       JOIN observations o \
+                         ON o.id = ps2.observation_id \
+                        AND o.workspace_id = ps2.workspace_id \
+                        AND o.project_id = ps2.project_id \
+                       WHERE ps2.page_id = p.id \
+                         AND ps2.workspace_id = p.workspace_id \
+                         AND ps2.project_id = p.project_id \
+                   ) \
+                 ORDER BY p.path ASC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let now = now_us();
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes(), now],
+                |row| {
+                    let path: String = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    let count: i64 = row.get(2)?;
+                    Ok(UngroundedPage {
+                        path,
+                        title,
+                        pruned_source_count: u32::try_from(count.max(0)).unwrap_or(u32::MAX),
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Latest unexpired pages in `(workspace_id, project_id)` whose frontmatter
+    /// declares at least one valid `source_files` entry, filtered by `viewer`'s
+    /// repository read access (`readable_repository_filter`).
+    ///
+    /// # Errors
+    /// Propagates SQL or tier-decoding errors from the read pool.
+    pub async fn pages_with_source_files(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        viewer: impl Into<crate::ScopeCaller>,
+    ) -> StoreResult<Vec<PageWithSourceFiles>> {
+        let caller = viewer.into();
+        self.with_conn(move |conn| {
+            let ttl = not_expired("p", "?3");
+            let (visible, visible_params) = readable_repository_filter("p.project_id", caller, 4);
+            let sql = format!(
+                "SELECT p.path, p.title, p.tier, p.frontmatter_json \
+                 FROM pages p \
+                 WHERE p.workspace_id = ?1 \
+                   AND p.project_id = ?2 \
+                   AND p.is_latest = 1{ttl}{visible} \
+                   AND json_type(p.frontmatter_json, '$.source_files') = 'array' \
+                   AND json_array_length(p.frontmatter_json, '$.source_files') > 0 \
+                 ORDER BY p.path ASC"
+            );
+            let mut bound: Vec<Value> = vec![
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Integer(now_us()),
+            ];
+            bound.extend(visible_params);
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                let path: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let tier_raw: String = row.get(2)?;
+                let fm_raw: String = row.get(3)?;
+                Ok((path, title, tier_raw, fm_raw))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (path, title, tier_raw, fm_raw) = row?;
+                let tier = tier_raw
+                    .parse::<ai_memory_core::Tier>()
+                    .map_err(StoreError::from)?;
+                let Ok(fm) = serde_json::from_str::<serde_json::Value>(&fm_raw) else {
+                    continue;
+                };
+                let kind = fm
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let Some(arr) = fm.get("source_files").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                let mut source_files = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Ok(raw_source) =
+                        serde_json::from_value::<ai_memory_core::PageSource>(item.clone())
+                    else {
+                        continue;
+                    };
+                    let rel_path = raw_source.path.trim();
+                    let commit = raw_source.commit.trim().to_ascii_lowercase();
+                    if !rel_path.is_empty()
+                        && rel_path
+                            .chars()
+                            .take(ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN + 1)
+                            .count()
+                            <= ai_memory_core::MAX_PAGE_SOURCE_PATH_LEN
+                        && !rel_path.chars().any(char::is_control)
+                        && !rel_path.contains('\\')
+                        && !rel_path
+                            .split('/')
+                            .any(|seg| matches!(seg, "" | "." | ".."))
+                        && (7..=64).contains(&commit.len())
+                        && commit.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
+                        source_files.push(ai_memory_core::PageSource {
+                            path: rel_path.to_owned(),
+                            commit,
+                        });
+                    }
+                }
+                if !source_files.is_empty() {
+                    out.push(PageWithSourceFiles {
+                        path,
+                        title,
+                        tier,
+                        kind,
+                        source_files,
+                    });
+                }
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Resolved cross-project edges (links whose endpoints are in different
     /// projects). When `scope` is `Some((ws, proj))`, only edges that touch
     /// that project (as source or target) are returned; `None` returns the
@@ -12273,13 +12732,14 @@ impl ReaderPool {
     pub async fn cross_project_edges(
         &self,
         scope: Option<(WorkspaceId, ProjectId)>,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<CrossProjectEdge>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let visible = format!(
                 "{}{}",
-                readable_repository_predicate("fp.project_id", viewer),
-                readable_repository_predicate("tp.project_id", viewer),
+                readable_repository_predicate("fp.project_id", caller),
+                readable_repository_predicate("tp.project_id", caller),
             );
             // An edge to or from an expired page is hidden like the page
             // itself (#1141); `now` is bound at the placeholder each query
@@ -12490,9 +12950,9 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_projects_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(None, None, viewer)
+        self.list_projects_with_stats_filtered(None, None, viewer.into())
             .await
     }
 
@@ -12506,9 +12966,9 @@ impl ReaderPool {
     pub async fn list_projects_with_stats_for_workspace(
         &self,
         workspace: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<ProjectSummary>> {
-        self.list_projects_with_stats_filtered(Some(workspace), None, viewer)
+        self.list_projects_with_stats_filtered(Some(workspace), None, viewer.into())
             .await
     }
 
@@ -12522,13 +12982,13 @@ impl ReaderPool {
         &self,
         workspace: &str,
         project: &str,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Option<ProjectSummary>> {
         let mut rows = self
             .list_projects_with_stats_filtered(
                 Some(workspace.to_owned()),
                 Some(project.to_owned()),
-                viewer,
+                viewer.into(),
             )
             .await?;
         Ok(rows.pop())
@@ -12538,7 +12998,7 @@ impl ReaderPool {
         &self,
         workspace: Option<String>,
         project: Option<String>,
-        viewer: Option<UserId>,
+        viewer: crate::ScopeCaller,
     ) -> StoreResult<Vec<ProjectSummary>> {
         self.with_conn(move |conn| {
             // A repository's name is itself the leak here — client work from
@@ -12860,14 +13320,15 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn list_workspaces_with_stats(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<WorkspaceSummary>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             // In the join, not the WHERE: unreadable projects drop out of the
             // counts while the LEFT JOIN still yields the workspace row, and
             // the HAVING then removes workspaces left with nothing readable.
-            let visible = readable_repository_predicate("p.id", viewer);
-            let only_readable = if viewer.is_some() {
+            let visible = readable_repository_predicate("p.id", caller);
+            let only_readable = if caller != crate::ScopeCaller::Unrestricted {
                 " HAVING COUNT(DISTINCT p.id) > 0"
             } else {
                 ""
@@ -17662,6 +18123,50 @@ fn count_workspace(conn: &Connection, sql: &str, workspace_id: WorkspaceId) -> S
         .query_row(sql, params![workspace_id.as_bytes()], |row| row.get(0))
         .optional()?;
     Ok(u64::try_from(n.unwrap_or(0)).unwrap_or(0))
+}
+
+const SIMILARITY_SEED_MAX_TOKENS: usize = 16;
+const SIMILARITY_SEED_MAX_BYTES: usize = 512;
+
+/// Sanitize a similarity seed into bounded bare words so [`prepare_fts5_query`]
+/// always takes the safe stopword-filtered `OR` + BM25 path rather than
+/// interpreting prose punctuation (`"`, `(`, `)`, `:`, `*`) or uppercase `OR` /
+/// `AND` / `NOT` / `NEAR` as explicit FTS5 query syntax.
+fn sanitize_similarity_seed(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '"' | '(' | ')' | ':' | '*' | '\0' => ' ',
+            other => other,
+        })
+        .collect();
+    let mut out = String::new();
+    let mut count = 0usize;
+    for token in cleaned.split_whitespace() {
+        if matches!(token, "OR" | "AND" | "NOT" | "NEAR") {
+            continue;
+        }
+        if !token.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        if count >= SIMILARITY_SEED_MAX_TOKENS {
+            break;
+        }
+        if out.is_empty() && token.len() > SIMILARITY_SEED_MAX_BYTES {
+            out.push_str(&token[..token.floor_char_boundary(SIMILARITY_SEED_MAX_BYTES)]);
+            break;
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + token.len() > SIMILARITY_SEED_MAX_BYTES {
+            break;
+        }
+        if sep > 0 {
+            out.push(' ');
+        }
+        out.push_str(token);
+        count += 1;
+    }
+    out
 }
 
 fn normalize_fts_query(query: &str, stopwords: &FtsStopwords) -> String {

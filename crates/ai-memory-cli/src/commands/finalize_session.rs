@@ -718,6 +718,7 @@ mod tests {
 
         let temp = TempDir::new().unwrap();
         let fallback = temp.path().join("hook-state/zcode-session-id");
+        let retired = fallback.with_extension("retired");
         fs::create_dir(fallback.parent().unwrap()).unwrap();
         let older = SessionId::new();
         let active = SessionId::new();
@@ -780,12 +781,14 @@ mod tests {
         let (_, _, finalized) = finalize(&config, &args).await.unwrap();
         assert_eq!(finalized, vec![older.to_string()]);
         assert_eq!(fs::read_to_string(&fallback).unwrap(), active.to_string());
+        assert!(!retired.exists());
 
         fs::write(&fallback, refused.to_string()).unwrap();
         args.session_id = Some(refused);
         let error = finalize(&config, &args).await.unwrap_err();
         assert!(error.to_string().contains("503"), "{error:#}");
         assert_eq!(fs::read_to_string(&fallback).unwrap(), refused.to_string());
+        assert!(!retired.exists());
 
         fs::write(&fallback, dropped.to_string()).unwrap();
         args.session_id = Some(dropped);
@@ -796,13 +799,14 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(error.to_string().contains("dropped_policy"), "{error:#}");
+        assert!(!retired.exists());
 
         fs::write(&fallback, active.to_string()).unwrap();
         args.session_id = None;
         args.all = true;
         let error = finalize(&config, &args).await.unwrap_err();
         assert!(error.to_string().contains("503"), "{error:#}");
-        assert!(!fallback.exists());
+        assert_eq!(fs::read_to_string(&retired).unwrap(), active.to_string());
 
         server.abort();
     }

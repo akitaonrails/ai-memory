@@ -508,6 +508,18 @@ pub struct Config {
     /// server does, to keep it busy while many repositories bootstrap.
     /// Set with `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
     pub bootstrap_max_concurrent: usize,
+    /// Server-wide cap on concurrent LLM calls across all workloads (`0` =
+    /// unlimited). Defaults to 4 (`ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT`).
+    /// When `>= 2`, one slot is reserved for interactive foreground calls
+    /// (`QueryAnswer`, `Rerank`), and foreground waiters wake ahead of
+    /// background waiters. Set with `AI_MEMORY_LLM_MAX_CONCURRENT`.
+    pub llm_max_concurrent: usize,
+    /// Maximum concurrent background LLM calls for one `(workspace, project)`
+    /// scope. Defaults to 2
+    /// (`ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT`). Validated to
+    /// be at least 1 when `llm_max_concurrent > 0`. Set with
+    /// `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT`.
+    pub llm_max_background_per_project: usize,
     /// Optional reasoning / thinking effort. Omitted when unset so the
     /// model default applies. Env: `AI_MEMORY_LLM_REASONING_EFFORT`.
     /// Values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
@@ -688,7 +700,9 @@ pub struct Config {
     pub gemini_safe_schemas: bool,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
-    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model.
+    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model; `local`
+    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
+    /// cross-encoder in process with no API key or data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
@@ -1702,6 +1716,8 @@ impl Default for Config {
             llm_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
             llm_request_metadata_headers: false,
             bootstrap_max_concurrent: 1,
+            llm_max_concurrent: ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT,
+            llm_max_background_per_project: ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT,
             llm_reasoning_effort: None,
             llm_api_key_file: None,
             llm_headers: Vec::new(),
@@ -2802,6 +2818,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
+    Local,
 }
 
 impl Config {
@@ -2970,6 +2988,13 @@ impl Config {
         if config.profile.max_output_tokens == 0 {
             anyhow::bail!("profile.max_output_tokens must be at least 1");
         }
+        if config.profile.min_sessions == 0 {
+            anyhow::bail!("profile.min_sessions must be at least 1");
+        }
+        config
+            .profile
+            .do_not_record
+            .retain(|entry| !entry.trim().is_empty());
         drop_blank_sanitize_allowlist_entries(&mut config.sanitize);
 
         // The idle auto-end tick turns `idle_end_after_hours` into a
@@ -3278,6 +3303,12 @@ impl Config {
             anyhow::bail!(
                 "bootstrap_max_concurrent must be at least 1 (got 0); \
                  AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs"
+            );
+        }
+        if config.llm_max_concurrent > 0 && config.llm_max_background_per_project == 0 {
+            anyhow::bail!(
+                "llm_max_background_per_project must be at least 1 (got 0); \
+                 AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT caps concurrent background calls per project"
             );
         }
         // Below the transient circuit floor a quota-exhausted primary would be
@@ -3760,7 +3791,7 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice` (case-insensitive), or empty.
+    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
@@ -3768,10 +3799,16 @@ impl Config {
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
             }
+            Some(value)
+                if value.eq_ignore_ascii_case("local")
+                    || value.eq_ignore_ascii_case("hs-rerank-1") =>
+            {
+                Ok(Some(RerankerBackend::Local))
+            }
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm` or `decisions-choice`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, or `local`)"
                 )))
             }
         }
@@ -5174,6 +5211,35 @@ mod tests {
             ai_memory_core::profile::DEFAULT_MAX_OUTPUT_TOKENS,
             "the template leaves max_output_tokens unset, so the 2k default applies"
         );
+        assert_eq!(
+            cfg.llm_max_concurrent,
+            ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT
+        );
+        assert_eq!(
+            cfg.llm_max_background_per_project,
+            ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT
+        );
+    }
+
+    #[test]
+    fn llm_scheduler_limits_load_and_validate_per_project_cap() {
+        let cfg =
+            load_with_toml("llm_max_concurrent = 8\nllm_max_background_per_project = 3\n").unwrap();
+        assert_eq!(cfg.llm_max_concurrent, 8);
+        assert_eq!(cfg.llm_max_background_per_project, 3);
+
+        // Unlimited mode (llm_max_concurrent = 0) allows any per-project value.
+        let unlimited =
+            load_with_toml("llm_max_concurrent = 0\nllm_max_background_per_project = 0\n").unwrap();
+        assert_eq!(unlimited.llm_max_concurrent, 0);
+
+        let err = load_with_toml("llm_max_concurrent = 4\nllm_max_background_per_project = 0\n")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("llm_max_background_per_project must be at least 1"),
+            "{err}"
+        );
     }
 
     /// A config written for 3.4.2 or older that still sets the retired
@@ -5194,6 +5260,23 @@ mod tests {
         assert_eq!(cfg.profile.max_output_tokens, 4_000);
         let error = load_with_toml("[profile]\nmax_output_tokens = 0\n").unwrap_err();
         assert!(error.to_string().contains("must be at least 1"), "{error}");
+    }
+
+    #[test]
+    fn profile_min_sessions_and_do_not_record_are_configurable() {
+        let cfg = load_with_toml(
+            "[profile]\nmin_sessions = 3\ndo_not_record = [\"salary\", \"\", \"pnpm\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.profile.min_sessions, 3);
+        assert_eq!(cfg.profile.do_not_record, vec!["salary", "pnpm"]);
+        let error = load_with_toml("[profile]\nmin_sessions = 0\n").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("profile.min_sessions must be at least 1"),
+            "{error}"
+        );
     }
 
     /// #1506: an example table in the shipped config must not capture the
@@ -7809,12 +7892,24 @@ input_token_safety_margin = {margin}
             };
             assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Llm));
         }
+        for value in ["local", "LOCAL", " Local ", "hs-rerank-1", "HS-RERANK-1"] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Local));
+        }
         let cfg = Config {
             reranker: Some("cross-encoder".into()),
             ..Config::default()
         };
         let err = cfg.reranker_choice().unwrap_err();
         assert!(err.to_string().contains("AI_MEMORY_RERANKER=cross-encoder"));
+        assert!(
+            err.to_string()
+                .contains("only `llm`, `decisions-choice`, or `local`"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -31,6 +31,7 @@ pub mod profile;
 pub mod projection;
 mod prompt_template;
 mod slug_digest;
+pub mod source_files;
 pub mod sweep;
 pub mod types;
 
@@ -96,6 +97,10 @@ pub use lint::{
     LintOptions, LintReport, run_lint, stale_days_for,
 };
 pub use output_language::with_output_language;
+pub use source_files::{
+    CodeStaleDrift, CodeStaleStatus, RepoDiffError, changed_files_in_repo, has_git_repository,
+    inspect_source_files_in_repo,
+};
 pub use sweep::{
     ColdClusterDedup, CompactedPage, DEFAULT_OBSERVATION_PRUNE_BATCH, EmbeddingCoord, EvictedPage,
     LedgerRetention, MergedCluster, ObservationRetention, SweepError, SweepReport, run_sweep,

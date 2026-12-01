@@ -1202,7 +1202,8 @@ fn zcode_install_hooks_then_uninstall_withdraws_capture_and_keeps_user_config() 
                 "events": {
                     "SessionStart": [
                         {"hooks": [{"type": "command", "command": "printf unrelated", "statusMessage": "unrelated hook"}]}
-                    ]
+                    ],
+                    "PermissionRequest": []
                 }
             }
         }"#,
@@ -1280,6 +1281,11 @@ fn zcode_install_hooks_then_uninstall_withdraws_capture_and_keeps_user_config() 
     assert!(
         unrelated_survives,
         "the third-party hook must survive: {after}"
+    );
+    assert_eq!(
+        after["hooks"]["events"]["PermissionRequest"],
+        serde_json::json!([]),
+        "events ai-memory never wrote must survive: {after}"
     );
 }
 

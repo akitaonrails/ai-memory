@@ -217,6 +217,7 @@ cli-help-root-serve-base-path-help = { "Caminho base de toda a interface HTTP (p
 cli-help-root-serve-web-slug-help = { "Caminho da interface web DENTRO de `--base-path`. Padrão `/web` (a API `/api/v1` de leitura permanece em `<base>/api/v1`). Use `/` para servir a interface na própria raiz base (ex.: `/wiki` em vez de `/wiki/web`). O servidor injeta `<base href>` normalizado no HTML para que a interface integrada e uma SPA em `--web-ui-dir` resolvam recursos sob o prefixo sem recompilação" }
 cli-help-root-serve-http-stateful-help = { "Executar o transporte HTTP com estado de sessão: o servidor emite `Mcp-Session-Id` em `initialize` e o exige nas solicitações posteriores, com respostas SSE. Desabilitado por padrão — HTTP é sem estado e retorna JSON simples, permitindo clientes sem estado (OpenCode `type: \"remote\"`, `curl`) sem ponte stdio `mcp-remote` (issue #3). Habilite somente para clientes que precisam de continuidade de sessão ou fluxos SSE iniciados pelo servidor. Sem efeito em `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origem autorizada a chamar /api/v1 entre origens (CORS). Repita para várias origens ou defina AI_MEMORY_CORS_ALLOW_ORIGINS como lista separada por vírgulas. Exige origem completa (ex.: https://app.example.com); `*` é recusado (CORS proíbe credenciais com curinga). Vazio = somente mesma origem" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 8 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
 cli-help-root-reset-about = { "Apagar o conteúdo de wiki/, db/ e raw/ do diretório de dados" }
 cli-help-root-reset-confirm-help = { "Obrigatório para realmente apagar os dados. Sem esta opção, apenas simula" }
 cli-help-root-compact-about = { "Recuperar páginas livres do banco de dados. Não exclui nada" }
@@ -238,7 +239,7 @@ cli-help-root-backup-agents-agents-help = { "Lista de nomes de agentes separados
 cli-help-root-backup-agents-scope-help = { "Escopo dos recursos a coletar: `global`, `project` ou `both`" }
 cli-help-root-backup-agents-include-secrets-help = { "Ignorar a ocultação de dados nas configurações MCP; demais recursos são copiados sem alteração. Todo arquivo é gravado com modo 0600 no Unix porque instruções e plugins também podem conter segredos" }
 cli-help-root-backup-agents-dry-run-help = { "Exibir os recursos que seriam copiados sem criar um arquivo" }
-cli-help-root-export-okf-about = { "Exportar a wiki de um projeto como pacote tar OKF v0.2" }
+cli-help-root-export-okf-about = { "Exportar a wiki de um projeto como pacote tar OKF v0.3" }
 cli-help-root-export-okf-workspace-help = { "Espaço de trabalho do projeto" }
 cli-help-root-export-okf-project-help = { "Projeto a exportar" }
 cli-help-root-export-okf-to-help = { "Arquivo tar de destino (`.tar.gz`)" }
@@ -297,11 +298,13 @@ cli-help-root-install-mcp-apply-help = { "Modificar o arquivo de configuração 
 cli-help-root-install-mcp-config-file-help = { "Substituir o caminho do arquivo de configuração. Detectado por cliente quando ausente (ex.: `~/.claude.json` para Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "No Claude Code, registrar uma ponte stdio ai-memory que encaminha o ID da sessão de ciclo de vida atual ao servidor HTTP. Habilita `[auto_scope] mode = \"per_session\"` para sessões concorrentes do Claude Code" }
 cli-help-root-install-mcp-flavor-help = { "Fixar o dialeto de esquema das ferramentas na URL MCP instalada para clientes cujo provedor retorna HTTP 400 aos esquemas padrão. Necessário quando o cliente usa vários modelos e seu nome não identifica qual — Command Code ou OpenCode via Vertex precisam de `gemini`. Kimi Code e Kiro já recebem seus dialetos; esta opção os substitui" }
+cli-help-root-install-mcp-tool-profile-help = { "Fixar a superfície de ferramentas MCP na entrada instalada (`core` expõe o perfil diário de 8 ferramentas e recusa as demais em `tools/call`; `full` mantém as 27 ferramentas)" }
 cli-help-root-mcp-bridge-about = { "Ponte MCP interna de stdio para HTTP: com sessão para Claude Code ou sem sessão (`--no-session-id`) para demais clientes MCP stdio" }
 cli-help-root-mcp-bridge-server-url-help = { "URL base remota do ai-memory ou endpoint `/mcp` completo" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Executar como ponte stdio para HTTP sem encaminhar identidade de sessão, para clientes diferentes de Claude Code e Muse Code. Sem esta opção, encaminha o ID de sessão do `--agent` iniciador e recusa iniciar se ele estiver ausente" }
 cli-help-root-mcp-bridge-agent-help = { "Cliente que inicia esta ponte com sessão, determinando a variável lida: `claude-code` (padrão) lê `CLAUDE_CODE_SESSION_ID`; `muse` lê `MUSE_SESSION_ID`. A outra variável nunca é consultada para não encaminhar um ID herdado do terminal de outro cliente" }
 cli-help-root-mcp-bridge-channel-help = { "Ativa um canal de envio para a sessão que inicia a ponte. `inbox` declara o canal experimental `claude/channel` do Claude e envia apenas a contagem de mensagens pendentes quando ela muda. Desligado por padrão: canais do Claude são uma prévia de pesquisa e esta ponte não está na lista de permissões do Claude, então só carrega com `--dangerously-load-development-channels server:<nome>`; a flag é explícita" }
+cli-help-root-mcp-bridge-profile-help = { "Restringir a superfície de ferramentas MCP da ponte (`core` anexa `profile=core` ao servidor e aplica a lista de 8 ferramentas localmente; `full` mantém as 27 ferramentas)" }
 cli-help-root-commit-about = { "Preparar e registrar em commit a árvore da wiki no git" }
 cli-help-root-commit-message-help = { "Mensagem do commit" }
 cli-help-root-checkpoints-about = { "Listar checkpoints git recentes da wiki para recuperação" }
@@ -332,6 +335,13 @@ cli-help-root-lint-dry-run-help = { "Calcular constatações sem gravar `wiki/_l
 cli-help-root-lint-no-llm-help = { "Executar somente verificações por regras; ignorar contradições por LLM. Permite resultados rápidos sem consumir tokens mesmo com provedor configurado" }
 cli-help-root-lint-workspace-help = { "Nome do espaço de trabalho (criado automaticamente se ausente)" }
 cli-help-root-lint-project-help = { "Nome do projeto. Se omitido, obtido de `project` do marcador `.ai-memory.toml` mais próximo, depois do remoto git e, por fim, do nome do diretório atual" }
+cli-help-root-lint-repo-help = { "Checkout do repositório git a inspecionar quanto a divergências em `source_files` (por padrão, descoberto a partir do diretório atual)" }
+cli-help-root-check-diff-about = { "Cruzar arquivos git alterados com páginas de memória que os referenciam em `source_files`" }
+cli-help-root-check-diff-base-help = { "Revisão git (ou intervalo `A..B`) de base para o diff; por padrão usa alterações não confirmadas em relação a `HEAD`, recorrendo a `HEAD~1..HEAD`" }
+cli-help-root-check-diff-repo-help = { "Checkout do repositório git a inspecionar (por padrão, descoberto a partir do diretório atual)" }
+cli-help-root-check-diff-workspace-help = { "Nome do espaço de trabalho. Por padrão, usa `workspace` do marcador `.ai-memory.toml` mais próximo ou `default`" }
+cli-help-root-check-diff-project-help = { "Nome do projeto. Se omitido, obtido de `project` do marcador `.ai-memory.toml` mais próximo, depois do remoto git e, por fim, do nome do diretório atual" }
+cli-help-root-check-diff-json-help = { "Emitir somente JSON para consumo por máquina" }
 cli-help-root-curator-about = { "Executar o relatório do curador baseado em regras" }
 cli-help-root-curator-dry-run-help = { "Retornar relatório sem preparar uma gravação pendente. Padrão quando nenhum modo é selecionado" }
 cli-help-root-curator-stage-help = { "Preparar uma página pendente de relatório do curador para aprovação" }

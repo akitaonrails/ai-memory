@@ -235,7 +235,8 @@ fn enqueue_eligible_in_tx(
     Ok(inserted == 1)
 }
 
-/// Claim the oldest due job, including a running job whose lease expired.
+/// Claim the next due job in fair per-`(workspace_id, project_id)` round-robin
+/// order, including a running job whose lease expired.
 pub fn claim_next(
     conn: &mut Connection,
     now: i64,
@@ -244,14 +245,32 @@ pub fn claim_next(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Failure at the cap is terminal and records an error. A pending job at
     // the cap without an error is a released final attempt and can resume.
+    // Ordering alternates across projects by each project's latest `started_at`
+    // (0 when never started), breaking same-microsecond ties by per-project
+    // started count, then intra-project FIFO (`requested_at ASC, generation ASC`).
     let row = tx
         .query_row(
-            "SELECT session_id, workspace_id, project_id, generation, attempts, state \
-             FROM session_consolidation_jobs \
-             WHERE (state = 'pending' AND next_attempt_at <= ?2 \
-                    AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
-                OR (state = 'running' AND attempts <= ?1 AND started_at <= ?3) \
-             ORDER BY requested_at ASC, generation ASC \
+            "SELECT job.session_id, job.workspace_id, job.project_id, job.generation, job.attempts, job.state \
+             FROM session_consolidation_jobs AS job \
+             WHERE (job.state = 'pending' AND job.next_attempt_at <= ?2 \
+                    AND (job.attempts < ?1 OR (job.attempts = ?1 AND job.last_error IS NULL))) \
+                OR (job.state = 'running' AND job.attempts <= ?1 AND job.started_at <= ?3) \
+             ORDER BY COALESCE(( \
+                        SELECT MAX(prior.started_at) \
+                          FROM session_consolidation_jobs AS prior \
+                         WHERE prior.workspace_id = job.workspace_id \
+                           AND prior.project_id = job.project_id \
+                           AND prior.started_at IS NOT NULL \
+                      ), 0) ASC, \
+                      ( \
+                        SELECT COUNT(*) \
+                          FROM session_consolidation_jobs AS prior \
+                         WHERE prior.workspace_id = job.workspace_id \
+                           AND prior.project_id = job.project_id \
+                           AND prior.started_at IS NOT NULL \
+                      ) ASC, \
+                      job.requested_at ASC, \
+                      job.generation ASC \
              LIMIT 1",
             params![
                 i64::from(TRANSPORT_RECOVERY_MAX_ATTEMPTS),
@@ -1523,6 +1542,129 @@ mod tests {
             assert_eq!(
                 state, "failed",
                 "capped and non-transport failed jobs must remain untouched"
+            );
+        }
+    }
+
+    async fn enqueue_ended_session_at(
+        store: &Store,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        requested_at: i64,
+    ) -> SessionId {
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        insert_observation(store, workspace_id, project_id, session_id).await;
+        store.writer.end_session(session_id, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(workspace_id, project_id, session_id)
+                .await
+                .unwrap()
+        );
+        let db = Connection::open(store.db_path()).unwrap();
+        db.execute(
+            "UPDATE session_consolidation_jobs \
+             SET requested_at = ?1, next_attempt_at = ?1 \
+             WHERE session_id = ?2",
+            params![requested_at, session_id.as_bytes()],
+        )
+        .unwrap();
+        session_id
+    }
+
+    /// Multi-project round-robin anti-starvation: a 5-session backfill in
+    /// Project A (`requested_at = 1..=5`) must not starve Project B's newly
+    /// ended sessions (`requested_at = 6..=7`), under both advancing wall-clock
+    /// `now` and same-microsecond constant `now`.
+    #[tokio::test]
+    async fn claim_next_round_robins_fairly_across_projects_under_advancing_and_constant_now() {
+        for advance_clock in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let workspace_id = store
+                .writer
+                .get_or_create_workspace("default")
+                .await
+                .unwrap();
+            let project_a = store
+                .writer
+                .get_or_create_project(workspace_id, "project-a", None)
+                .await
+                .unwrap();
+            let project_b = store
+                .writer
+                .get_or_create_project(workspace_id, "project-b", None)
+                .await
+                .unwrap();
+
+            let mut a_sessions = Vec::new();
+            for req_at in 1..=5 {
+                a_sessions
+                    .push(enqueue_ended_session_at(&store, workspace_id, project_a, req_at).await);
+            }
+            let mut b_sessions = Vec::new();
+            for req_at in 6..=7 {
+                b_sessions
+                    .push(enqueue_ended_session_at(&store, workspace_id, project_b, req_at).await);
+            }
+
+            let expected = [
+                a_sessions[0],
+                b_sessions[0],
+                a_sessions[1],
+                b_sessions[1],
+                a_sessions[2],
+                a_sessions[3],
+                a_sessions[4],
+            ];
+
+            let mut claimed = Vec::new();
+            let base_now = 1_000_i64;
+            for step in 0..expected.len() {
+                let now = if advance_clock {
+                    base_now + i64::try_from(step).unwrap()
+                } else {
+                    base_now
+                };
+                let job = store
+                    .writer
+                    .claim_session_consolidation(now, 0)
+                    .await
+                    .unwrap()
+                    .expect("expected eligible job");
+                claimed.push(job.session_id());
+                store
+                    .writer
+                    .complete_session_consolidation(job)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                claimed, expected,
+                "advance_clock={advance_clock}: expected fair A1,B1,A2,B2,A3,A4,A5 round-robin"
+            );
+            assert!(
+                store
+                    .writer
+                    .claim_session_consolidation(base_now + 100, 0)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
         }
     }

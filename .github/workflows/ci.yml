@@ -554,11 +554,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-audit --locked
-      # zip is versioned 8.6.0 for Candle compatibility but pinned to
-      # upstream's official 8.x fix commit (507c5c76) for this GHSA.
       - run: >
           cargo audit
-          --ignore GHSA-m665-v7pm-7grj
           --ignore RUSTSEC-2025-0141
           --ignore RUSTSEC-2024-0320
           --ignore RUSTSEC-2026-0543

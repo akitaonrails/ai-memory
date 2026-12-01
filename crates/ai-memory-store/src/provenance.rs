@@ -1,7 +1,7 @@
 //! Version-specific, access-filtered knowledge evidence.
 use crate::{ReaderPool, RelatedPage, StoreResult};
 use ai_memory_core::{
-    ObservationId, ObservationKind, OwnerFilter, PageId, ProjectId, SessionId, UserId, WorkspaceId,
+    ObservationId, ObservationKind, OwnerFilter, PageId, ProjectId, SessionId, WorkspaceId,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -192,10 +192,11 @@ impl ReaderPool {
         ws: WorkspaceId,
         project: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         owner: OwnerFilter,
         offset: usize,
     ) -> StoreResult<Option<PageProvenance>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
             let id: Option<Vec<u8>> = conn
                 .query_row(
@@ -264,7 +265,7 @@ impl ReaderPool {
                     observation_id: observation_id.filter(|s| !s.is_empty()),
                 });
             }
-            let visible = crate::reader::readable_repository_predicate("pg.project_id", viewer);
+            let visible = crate::reader::readable_repository_predicate("pg.project_id", caller);
             let ttl = crate::reader::not_expired("pg", "?2");
             let edges = format!(
                 "FROM links l JOIN pages pg ON pg.id=CASE WHEN l.from_page_id=?1 \

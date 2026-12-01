@@ -262,9 +262,9 @@ pub(super) fn render(terminal: &crate::terminal::Terminal, view: View<'_>) {
     }
     if let Some(wiki) = &report.wiki_format {
         let migrated = if wiki.okf_migrated {
-            "OKF v0.2 (migrated)"
+            "OKF v0.3 (migrated)"
         } else {
-            "OKF v0.2 (native, no migration needed)"
+            "OKF v0.3 (native, no migration needed)"
         };
         match (&wiki.backup_archive, wiki.backup_archive_bytes) {
             (Some(path), Some(bytes)) => terminal.line(format_args!(

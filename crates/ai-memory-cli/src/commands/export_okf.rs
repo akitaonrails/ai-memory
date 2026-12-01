@@ -1,5 +1,5 @@
 //! `ai-memory export-okf --project <name> --to <tarball>` — download one
-//! project's wiki as an OKF v0.2 bundle from the server's
+//! project's wiki as an OKF v0.3 bundle from the server's
 //! `/admin/export-okf` endpoint (docs/okf.md).
 //!
 //! The wiki files ARE the bundle (native conformance); the server ships
