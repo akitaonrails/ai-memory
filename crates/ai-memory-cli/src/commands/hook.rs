@@ -1439,13 +1439,28 @@ fn native_tool_ingest_key(
     Some(format!("{:x}", hasher.finalize()))
 }
 
-/// Recovered Antigravity prompts ready to spool, and the cursor to store
-/// once they are.
+/// Recovered Antigravity prompts (and optional turn-final reply) ready to
+/// spool, plus the cursor to store once they are.
 struct AntigravityPromptEvents {
     /// `(ingest key, body)` of each `user-prompt` event, in transcript order.
     events: Vec<(String, String)>,
+    /// Turn-final `PLANNER_RESPONSE` reply when `include_reply` was true.
+    reply: Option<ai_memory_hooks::TranscriptReply>,
+    /// Previous `last_reply_step` before this read, so `last_reply_step` is
+    /// persisted only once the `Stop` entry itself is spooled.
+    prior_last_reply_step: Option<u64>,
+    /// Previous `reply_offset` before this read, restored if spooling `Stop` fails.
+    prior_reply_offset: Option<u64>,
     cursor_path: PathBuf,
     cursor: ai_memory_hooks::TranscriptCursor,
+}
+
+struct PendingStopCursor {
+    cursor_path: PathBuf,
+    full_cursor: ai_memory_hooks::TranscriptCursor,
+    prior_reply_step: Option<u64>,
+    prior_reply_offset: Option<u64>,
+    reply_line_offset: u64,
 }
 
 fn run_before_deadline<T: Send + 'static>(
@@ -1527,6 +1542,7 @@ fn antigravity_transcript_prompt_events(
     home: Option<&Path>,
     raw: &serde_json::Value,
     extra_roots: Vec<PathBuf>,
+    include_reply: bool,
 ) -> Option<AntigravityPromptEvents> {
     let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
     let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
@@ -1536,7 +1552,7 @@ fn antigravity_transcript_prompt_events(
     });
     let home = home?.to_owned();
     let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
-    let (cursor_path, read) =
+    let (cursor_path, prior_last_reply_step, prior_reply_offset, read) =
         run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
             let transcript = ai_memory_hooks::antigravity_transcript_path_with_roots(
                 &request,
@@ -1544,8 +1560,10 @@ fn antigravity_transcript_prompt_events(
                 &extra_roots,
             )?;
             let cursor = load_antigravity_transcript_cursor(&cursor_path);
-            let read = ai_memory_hooks::read_transcript_prompts(&transcript, &cursor)?;
-            Some((cursor_path, read))
+            let prior_last_reply_step = cursor.last_reply_step;
+            let prior_reply_offset = cursor.reply_offset;
+            let read = ai_memory_hooks::read_transcript_turn(&transcript, &cursor, include_reply)?;
+            Some((cursor_path, prior_last_reply_step, prior_reply_offset, read))
         })??;
     let mut events = Vec::with_capacity(read.prompts.len());
     for prompt in &read.prompts {
@@ -1568,6 +1586,9 @@ fn antigravity_transcript_prompt_events(
     }
     Some(AntigravityPromptEvents {
         events,
+        reply: read.reply,
+        prior_last_reply_step,
+        prior_reply_offset,
         cursor_path,
         cursor: read.cursor,
     })
@@ -2708,7 +2729,7 @@ where
     // Append the opt-in capture flag outside the marker query so the server can
     // gate on it (#196). Only present when a valid protocol was actually spliced
     // into this event's body, so the flag and the marker always travel together.
-    let capture_qs = if capture_assistant {
+    let mut capture_qs = if capture_assistant {
         "&capture_assistant=1"
     } else {
         ""
@@ -2719,20 +2740,61 @@ where
     // delivery succeeded but whose response was lost — closing the
     // conservative-retry duplication vector. Older servers ignore the param.
     if !external_capture {
-        // Antigravity's prompts exist only in its transcript. A Stop's go
-        // ahead of it, so the turn checkpoint it publishes includes them; a
-        // start's follow it. A later turn start spools only its prompts.
+        // Antigravity's prompts (and, under `--capture-assistant` on a turn
+        // checkpoint `Stop`, its final `PLANNER_RESPONSE` reply; #2581) exist
+        // only in its transcript. Reading here keeps both behind the allowlist,
+        // routing, `--check-capture`, and `--expected-profile` gates (Row 28).
+        let want_antigravity_reply = args.capture_assistant
+            && !capture_assistant
+            && agent_kind == AgentKind::AntigravityCli
+            && hook_event == HookEvent::Stop
+            && !antigravity_turn_only
+            && ai_memory_hooks::antigravity::stop_is_turn_checkpoint(&json);
         let mut antigravity_prompts = (agent_kind == AgentKind::AntigravityCli
             && (antigravity_turn_only
                 || matches!(hook_event, HookEvent::SessionStart | HookEvent::Stop)))
         .then(|| {
             let extra_roots = antigravity_extra_transcript_roots(&dd, &runtime_env);
-            antigravity_transcript_prompt_events(&dd, home.as_deref(), &json, extra_roots)
+            antigravity_transcript_prompt_events(
+                &dd,
+                home.as_deref(),
+                &json,
+                extra_roots,
+                want_antigravity_reply,
+            )
         })
         .flatten();
-        let spool_prompts = |prompts: AntigravityPromptEvents| {
+        let mut pending_stop_cursor: Option<PendingStopCursor> = None;
+        if want_antigravity_reply
+            && let Some(prompts) = antigravity_prompts.as_mut()
+            && let Some(reply) = prompts.reply.take()
+        {
+            let reply_line_offset = reply.line_offset;
+            if let Some(object) = json.as_object_mut() {
+                object.insert("last_assistant_message".into(), reply.text.into());
+            }
+            let transform =
+                ai_memory_hooks::transform_for_client(&mut json, agent_kind, hook_event);
+            if transform.changed {
+                payload = serde_json::to_string(&json)?;
+            }
+            if transform.captured {
+                capture_qs = "&capture_assistant=1";
+                pending_stop_cursor = Some(PendingStopCursor {
+                    cursor_path: prompts.cursor_path.clone(),
+                    full_cursor: prompts.cursor.clone(),
+                    prior_reply_step: prompts.prior_last_reply_step,
+                    prior_reply_offset: prompts.prior_reply_offset,
+                    reply_line_offset,
+                });
+            } else {
+                prompts.cursor.last_reply_step = prompts.prior_last_reply_step;
+                prompts.cursor.reply_offset = prompts.prior_reply_offset;
+            }
+        }
+        let spool_prompt_entries = |events: Vec<(String, String)>| -> bool {
             let mut spooled = true;
-            for (ingest_key, body) in prompts.events {
+            for (ingest_key, body) in events {
                 let url = format!(
                     "{base}/hook?event=user-prompt&agent={}{hook_qs}&ingest_key={ingest_key}",
                     args.agent
@@ -2742,11 +2804,7 @@ where
                 spooled &=
                     hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_ok();
             }
-            // Advance only past prompts that were all spooled; a re-read
-            // repeats the spooled ones under the same ingest keys.
-            if spooled {
-                store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
-            } else {
+            if !spooled {
                 eprintln!(
                     "{}",
                     crate::localization::process_diagnostic(
@@ -2754,11 +2812,19 @@ where
                     )
                 );
             }
+            spooled
         };
+        let mut stop_prompts_spooled = true;
         if hook_event == HookEvent::Stop
             && let Some(prompts) = antigravity_prompts.take()
         {
-            spool_prompts(prompts);
+            stop_prompts_spooled = spool_prompt_entries(prompts.events);
+            // When no reply marker is riding on the Stop entry, persist the
+            // prompt cursor right away; when a reply marker IS riding on Stop,
+            // defer persisting `last_reply_step` until the Stop entry spools.
+            if stop_prompts_spooled && pending_stop_cursor.is_none() {
+                store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
+            }
         }
         if !antigravity_turn_only {
             let ingest_key =
@@ -2777,12 +2843,30 @@ where
                         "ai-memory hook warning: failed to spool lifecycle event; capture for this event was skipped"
                     )
                 );
-            } else if let Some(batch) = live_batch.take() {
-                batch.commit();
+                if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
+                    let mut rollback_cursor = pending.full_cursor;
+                    rollback_cursor.last_reply_step = pending.prior_reply_step;
+                    rollback_cursor.reply_offset = Some(
+                        pending
+                            .prior_reply_offset
+                            .unwrap_or(0)
+                            .min(pending.reply_line_offset),
+                    );
+                    store_antigravity_transcript_cursor(&pending.cursor_path, &rollback_cursor);
+                }
+            } else {
+                if let Some(batch) = live_batch.take() {
+                    batch.commit();
+                }
+                if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
+                    store_antigravity_transcript_cursor(&pending.cursor_path, &pending.full_cursor);
+                }
             }
         }
-        if let Some(prompts) = antigravity_prompts {
-            spool_prompts(prompts);
+        if let Some(prompts) = antigravity_prompts
+            && spool_prompt_entries(prompts.events)
+        {
+            store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
         }
         // ZCode is intentionally absent here: it has no SessionEnd and fires Stop
         // per turn, so its stored id is cleared by `finalize-session` (or
@@ -9669,6 +9753,8 @@ mod tests {
             head: Some("0123456789abcdef".into()),
             offset: 42,
             last_step: Some(3),
+            last_reply_step: None,
+            reply_offset: None,
             resync: false,
             prompts: 2,
         };
@@ -13841,6 +13927,523 @@ mod tests {
                 .state,
             "active",
             "the superseded Claude window must leave Codex's active lease intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_captures_planner_response_under_double_opt_in_and_scrubs_secrets() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet, hook_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"agy-app\"\n",
+        )
+        .unwrap();
+
+        let start_server = |capture_assistant_enabled: bool| {
+            let server_dir = tmp
+                .path()
+                .join(format!("server-{}", uuid::Uuid::new_v4().simple()));
+            let home_for_state = home.clone();
+            async move {
+                std::fs::create_dir_all(&server_dir).unwrap();
+                let store = ai_memory_store::Store::open(&server_dir).unwrap();
+                let ws = store
+                    .writer
+                    .get_or_create_workspace("default".to_owned())
+                    .await
+                    .unwrap();
+                let proj = store
+                    .writer
+                    .get_or_create_project(ws, "agy-app", None)
+                    .await
+                    .unwrap();
+                let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone()).unwrap();
+                let sanitizer = ai_memory_core::Sanitizer::builtin();
+                let hook_state = HookState {
+                    ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+                    workspace_id: ws,
+                    project_id: proj,
+                    writer: store.writer.clone(),
+                    reader: store.reader.clone(),
+                    wiki,
+                    consolidator: None,
+                    sanitizer,
+                    project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+                    active_project: ai_memory_core::ActiveProject::new(),
+                    ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+                    )),
+                    ingest_gates: IngestGates::default(),
+                    session_agents: SessionAgents::default(),
+                    project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+                    cwd_probes: CwdProbes::default(),
+                    consolidate_on_session_end: false,
+                    session_consolidation_notify: None,
+                    profile_notify: None,
+                    capture_assistant_enabled,
+                    assistant_excerpt_max_bytes: 2_000,
+                    claim_handoff_on_session_start: true,
+                    deliver_handoff_on_session_start: true,
+                    deliver_recovery_on_session_start: true,
+                    create_handoff_on_session_end: true,
+                    per_user_slots: false,
+                    subagent_sessions: Arc::new(tokio::sync::Mutex::new(
+                        SubagentSessionSet::default(),
+                    )),
+                    ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(
+                        0.0, 1.0,
+                    ))),
+                    home_dir: Some(home_for_state.to_string_lossy().into_owned()),
+                    trusted_proxy_identity: false,
+                    mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+                    profile: ai_memory_core::profile::ProfileSettings::default(),
+                    ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+                    record_tool_names: false,
+                    skip_wiki_checkpoints: true,
+                    index_file_paths: false,
+                };
+                let app = hook_router(hook_state);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                (store, url, handle)
+            }
+        };
+
+        let fake_secret = format!("sk-ant-api03-{}", "Z8y7X6w5".repeat(6));
+        let head_pad = "A".repeat(950);
+        let mid_pad = "B".repeat(2_000);
+        let tail_pad = "C".repeat(400);
+        let reply_body =
+            format!("REPLY_HEAD {head_pad} {fake_secret} {mid_pad} {tail_pad} REPLY_TAIL");
+
+        // 1. Server ON, client `--capture-assistant` OFF -> stored Stop body is empty.
+        let (store_a, url_a, _srv_a) = start_server(true).await;
+        let data_a = tmp.path().join("client-off");
+        let conv_a = "c1111111-1111-4111-8111-111111111111";
+        let sid_a = conv_a.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_a = agy_transcript(&home, conv_a);
+        append_user_input(&tr_a, 0, "Audit the login flow");
+        std::fs::write(
+            &tr_a,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&tr_a).unwrap(),
+                serde_json::json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "thinking": "PRIVATE_THINKING_MUST_NOT_LEAK",
+                    "content": reply_body,
+                })
+            ),
+        )
+        .unwrap();
+        let mut args_off = antigravity_hook_args("stop", &url_a);
+        args_off.capture_assistant = false;
+        let mut out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_a.clone()),
+            args_off,
+            agy_event_payload(
+                conv_a,
+                &repo,
+                &tr_a,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_a),
+            &data_a,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let obs_a = store_a
+            .reader
+            .observations_for_session(sid_a)
+            .await
+            .unwrap();
+        let stop_a = obs_a
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .expect("Stop observation");
+        assert_eq!(stop_a.body, "", "client opt-in off must leave Stop empty");
+
+        // 2. Client `--capture-assistant` ON, server OFF -> stored Stop body is empty.
+        let (store_b, url_b, _srv_b) = start_server(false).await;
+        let data_b = tmp.path().join("server-off");
+        let conv_b = "c2222222-2222-4222-8222-222222222222";
+        let sid_b = conv_b.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_b = agy_transcript(&home, conv_b);
+        std::fs::copy(&tr_a, &tr_b).unwrap();
+        let mut args_on_srv_off = antigravity_hook_args("stop", &url_b);
+        args_on_srv_off.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_b.clone()),
+            args_on_srv_off,
+            agy_event_payload(
+                conv_b,
+                &repo,
+                &tr_b,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_b),
+            &data_b,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let obs_b = store_b
+            .reader
+            .observations_for_session(sid_b)
+            .await
+            .unwrap();
+        let stop_b = obs_b
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .expect("Stop observation");
+        assert_eq!(stop_b.body, "", "server opt-in off must leave Stop empty");
+
+        // 3. Both ON: first send a non-checkpoint Stop (`fullyIdle: false`), verifying it
+        //    captures no reply and does NOT advance `last_reply_step`, then send the real
+        //    checkpoint Stop and verify the sanitized 2 KB head+tail excerpt is stored!
+        let (store_c, url_c, _srv_c) = start_server(true).await;
+        let data_c = tmp.path().join("both-on");
+        let conv_c = "c3333333-3333-4333-8333-333333333333";
+        let sid_c = conv_c.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_c = agy_transcript(&home, conv_c);
+        std::fs::copy(&tr_a, &tr_c).unwrap();
+
+        let mut non_checkpoint_args = antigravity_hook_args("stop", &url_c);
+        non_checkpoint_args.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_c.clone()),
+            non_checkpoint_args,
+            agy_event_payload(
+                conv_c,
+                &repo,
+                &tr_c,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &data_c, conv_c
+            ))
+            .last_reply_step,
+            None,
+            "non-checkpoint Stop must not advance last_reply_step"
+        );
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_c),
+            &data_c,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let interim_obs = store_c
+            .reader
+            .observations_for_session(sid_c)
+            .await
+            .unwrap();
+        let interim_stop = interim_obs
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .unwrap();
+        assert_eq!(interim_stop.body, "");
+
+        // Simulate background task finishing and writing the turn's final PLANNER_RESPONSE
+        // before the checkpoint Stop fires.
+        std::fs::write(
+            &tr_c,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&tr_c).unwrap(),
+                serde_json::json!({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "thinking": "PRIVATE_THINKING_STEP_3",
+                    "content": reply_body,
+                })
+            ),
+        )
+        .unwrap();
+        let mut checkpoint_args = antigravity_hook_args("stop", &url_c);
+        checkpoint_args.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_c.clone()),
+            checkpoint_args,
+            agy_event_payload(
+                conv_c,
+                &repo,
+                &tr_c,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &data_c, conv_c
+            ))
+            .last_reply_step,
+            Some(3),
+            "checkpoint Stop must persist last_reply_step after spooling"
+        );
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_c),
+            &data_c,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let final_obs = store_c
+            .reader
+            .observations_for_session(sid_c)
+            .await
+            .unwrap();
+        let captured_stop = final_obs
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop && !o.body.is_empty())
+            .expect("checkpoint Stop observation with captured reply");
+        assert!(captured_stop.body.starts_with("REPLY_HEAD "));
+        assert!(captured_stop.body.ends_with(" REPLY_TAIL"));
+        assert!(captured_stop.body.len() <= 2_000);
+        assert!(
+            !captured_stop.body.contains("sk-ant-api03-")
+                && !captured_stop.body.contains("Z8y7X6w5"),
+            "secret straddling head cut must be redacted before truncation: {}",
+            captured_stop.body
+        );
+        assert!(captured_stop.body.contains("[REDACTED:"));
+        assert!(!captured_stop.body.contains("PRIVATE_THINKING"));
+        assert_eq!(
+            captured_stop.trust_class,
+            ai_memory_core::TrustClass::ModelGenerated
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_reply_capture_respects_transcript_containment_allowlist_and_spool_rollback()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let foreign = agy_transcript(&tmp.path().join("outside"), "agy-a");
+        std::fs::write(
+            &foreign,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"OUTSIDE_HOME_SECRET\"}\n",
+        )
+        .unwrap();
+        let other_conv = agy_transcript(&home, "agy-b");
+        std::fs::write(
+            &other_conv,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"OTHER_CONV_SECRET\"}\n",
+        )
+        .unwrap();
+        let arbitrary = home.join("planted.jsonl");
+        std::fs::write(
+            &arbitrary,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"ARBITRARY_FILE_SECRET\"}\n",
+        )
+        .unwrap();
+
+        let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+        for (case, forged_path) in [
+            ("foreign", &foreign),
+            ("other", &other_conv),
+            ("arbitrary", &arbitrary),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{case}"));
+            let mut args = antigravity_hook_args("stop", &dead_server_url());
+            args.capture_assistant = true;
+            let mut stdout = Vec::new();
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                agy_event_payload("agy-a", &workspace, forged_path, stop.clone()),
+                &mut stdout,
+                |_, _| Ok(()),
+                Some(home.clone()),
+                RuntimeEnv::from_process(),
+            )
+            .await
+            .unwrap();
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            assert_eq!(entries.len(), 1, "{case}");
+            assert!(
+                !entries[0].url.contains("capture_assistant=1"),
+                "{case}: forged transcriptPath must not set capture_assistant=1: {}",
+                entries[0].url
+            );
+            assert!(
+                !entries[0].body.contains("_ai_memory_assistant")
+                    && !entries[0].body.contains("_SECRET"),
+                "{case}: forged transcriptPath must not attach reply: {}",
+                entries[0].body
+            );
+        }
+
+        // Allowlist-excluded repository with `--capture-assistant`: emits nothing and never reads transcript.
+        let valid_tr = agy_transcript(&home, "agy-allow");
+        append_user_input(&valid_tr, 0, "unmarked prompt");
+        std::fs::write(
+            &valid_tr,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&valid_tr).unwrap(),
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"unmarked reply"}"#
+            ),
+        )
+        .unwrap();
+        let allow_data = tmp.path().join("data-allowlist");
+        let mut allow_args = antigravity_hook_args("stop", &dead_server_url());
+        allow_args.capture_assistant = true;
+        allow_args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(allow_data.clone()),
+            allow_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop.clone()),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&allow_data)),
+            0
+        );
+        assert!(
+            !antigravity_transcript_cursor_path(&allow_data, "agy-allow").exists(),
+            "allowlist-excluded repo must not touch transcript cursor"
+        );
+
+        // Spool-failure rollback: PreInvocation spools the prompt, then blocking `hook-spool`
+        // causes Stop's `enqueue_with_config` to fail; `last_reply_step` must remain `None`
+        // until `hook-spool` is unblocked and Stop succeeds on retry!
+        let rollback_data = tmp.path().join("data-rollback");
+        let rollback_spool = hook_spool::spool_dir(&rollback_data);
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            antigravity_hook_args("pre-invocation", &dead_server_url()),
+            agy_event_payload(
+                "agy-allow",
+                &workspace,
+                &valid_tr,
+                serde_json::json!({"invocationNum": 0}),
+            ),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = take_spooled_entries(&rollback_data);
+        std::fs::remove_dir_all(&rollback_spool).unwrap();
+        std::fs::write(&rollback_spool, b"blocked").unwrap();
+
+        let mut fail_args = antigravity_hook_args("stop", &dead_server_url());
+        fail_args.capture_assistant = true;
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            fail_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop.clone()),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let rolled_back = load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+            &rollback_data,
+            "agy-allow",
+        ));
+        assert_eq!(
+            rolled_back.last_reply_step, None,
+            "failed Stop spool must not persist last_reply_step"
+        );
+
+        std::fs::remove_file(&rollback_spool).unwrap();
+        let mut retry_args = antigravity_hook_args("stop", &dead_server_url());
+        retry_args.capture_assistant = true;
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            retry_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let retried_entries = read_spooled_entries(&rollback_spool);
+        assert_eq!(retried_entries.len(), 1);
+        assert!(retried_entries[0].url.contains("capture_assistant=1"));
+        assert!(retried_entries[0].body.contains("unmarked reply"));
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &rollback_data,
+                "agy-allow"
+            ))
+            .last_reply_step,
+            Some(1)
         );
     }
 }

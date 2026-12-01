@@ -1861,7 +1861,10 @@ fn baked_capture_assistant(existing: &str) -> Option<bool> {
         return Some(existing.contains("const CAPTURE_ASSISTANT = true;"));
     }
     let document: serde_json::Value = serde_json::from_str(existing).ok()?;
-    let hooks = document.get("hooks")?.as_object()?;
+    let hooks = document
+        .get("hooks")
+        .or_else(|| document.get("ai-memory"))?
+        .as_object()?;
     let mut saw_ai_memory = false;
     let mut has_marker = false;
     for entries in hooks.values().filter_map(serde_json::Value::as_array) {
@@ -2802,15 +2805,20 @@ fn overlay_kiro_cli_event_hooks(
 }
 
 /// Whether `--capture-assistant` may take effect for this agent + platform
-/// (#196, #743, #2240): Claude Code, Codex, OpenCode 2 and Pi on a native hook
-/// platform. OpenCode 2 and Pi forward completed text through the same native
-/// Stop sanitizer. Any other agent or a script-fallback
-/// platform cannot honor the opt-in, so the installer bails instead of enabling
-/// it silently.
+/// (#196, #743, #2240, #2581): Claude Code, Codex, OpenCode 2, Pi, and
+/// Antigravity CLI on a native hook platform. OpenCode 2 and Pi forward
+/// completed text through the same native Stop sanitizer, and Antigravity CLI
+/// reads the turn's final `PLANNER_RESPONSE.content` inside the native Stop
+/// hook. Any other agent or a script-fallback platform cannot honor the opt-in,
+/// so the installer bails instead of enabling it silently.
 fn capture_assistant_allowed(agent: AgentChoice) -> bool {
     matches!(
         agent,
-        AgentChoice::ClaudeCode | AgentChoice::Codex | AgentChoice::OpenCode2 | AgentChoice::Pi
+        AgentChoice::ClaudeCode
+            | AgentChoice::Codex
+            | AgentChoice::OpenCode2
+            | AgentChoice::Pi
+            | AgentChoice::AntigravityCli
     ) && local_hook_policy_v1_supported()
 }
 
@@ -3874,6 +3882,7 @@ fn apply_to_antigravity_settings(
         data_dir,
         strategy,
         &path,
+        args.capture_assistant,
         args.absolute_paths,
     )?;
     println!(
@@ -4020,6 +4029,7 @@ opt-in consolidation. To close a conversation now, hand its baton over at once\n
 and queue opt-in SessionEnd consolidation, run\n\
 `ai-memory finalize-session --agent antigravity-cli`.\n";
 
+#[allow(clippy::too_many_arguments)]
 fn merge_antigravity_hooks(
     staged: &Path,
     server_url: &str,
@@ -4027,6 +4037,7 @@ fn merge_antigravity_hooks(
     data_dir: &Path,
     project_strategy: Option<&str>,
     config_path: &Path,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> Result<ApplyOutcome> {
     let payload = build_antigravity_payload_with_data_dir(
@@ -4035,6 +4046,7 @@ fn merge_antigravity_hooks(
         auth_token,
         Some(data_dir),
         project_strategy,
+        capture_assistant,
         absolute_paths,
     );
     let our_group = payload
@@ -10842,7 +10854,6 @@ mod tests {
             OpenCode,
             Omp,
             Openclaw,
-            AntigravityCli,
             Grok,
             Zero,
             Devin,
@@ -10859,9 +10870,10 @@ mod tests {
             );
         }
         // Claude Code and Codex (#743) both carry last_assistant_message on Stop,
-        // OpenCode 2 funnels its reply through the native plugin, and Pi (#2240)
-        // funnels the session reply through the native binary — all track the
-        // native-platform gate exactly.
+        // OpenCode 2 funnels its reply through the native plugin, Pi (#2240)
+        // funnels the session reply through the native binary, and Antigravity
+        // CLI (#2581) reads the turn's final PLANNER_RESPONSE inside the native
+        // Stop hook — all track the native-platform gate exactly.
         assert_eq!(
             capture_assistant_allowed(ClaudeCode),
             local_hook_policy_v1_supported()
@@ -10876,6 +10888,10 @@ mod tests {
         );
         assert_eq!(
             capture_assistant_allowed(Pi),
+            local_hook_policy_v1_supported()
+        );
+        assert_eq!(
+            capture_assistant_allowed(AntigravityCli),
             local_hook_policy_v1_supported()
         );
     }
@@ -19710,6 +19726,7 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
 
@@ -19783,6 +19800,7 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
 
@@ -19824,6 +19842,7 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
         assert_ne!(
@@ -19840,9 +19859,88 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(second, ApplyOutcome::NoOp, "second apply must be a no-op");
+    }
+
+    #[test]
+    fn antigravity_bakes_capture_assistant_on_stop_only_and_preserves_on_bare_reapply() {
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "pre-invocation.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let config_path = config_tmp.path().join("hooks.json");
+
+        merge_antigravity_hooks(
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            None,
+            &config_path,
+            true,
+            false,
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&config_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let stop_cmd = parsed["ai-memory"]["Stop"][0]["command"].as_str().unwrap();
+        if local_hook_policy_v1_supported() {
+            assert!(
+                stop_cmd.contains("--capture-assistant"),
+                "Stop command must bake --capture-assistant: {stop_cmd}"
+            );
+            assert_eq!(baked_capture_assistant(&raw), Some(true));
+        }
+        for non_stop in ["SessionStart", "PreInvocation"] {
+            let cmd = parsed["ai-memory"][non_stop][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !cmd.contains("--capture-assistant"),
+                "{non_stop} must not carry --capture-assistant: {cmd}"
+            );
+        }
+        for tool_ev in ["PreToolUse", "PostToolUse"] {
+            let cmd = parsed["ai-memory"][tool_ev][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !cmd.contains("--capture-assistant"),
+                "{tool_ev} must not carry --capture-assistant: {cmd}"
+            );
+        }
+
+        // Turning it off produces `Some(false)` from `baked_capture_assistant`.
+        let off_path = config_tmp.path().join("hooks-off.json");
+        merge_antigravity_hooks(
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            None,
+            &off_path,
+            false,
+            false,
+        )
+        .unwrap();
+        if local_hook_policy_v1_supported() {
+            assert_eq!(
+                baked_capture_assistant(&fs::read_to_string(&off_path).unwrap()),
+                Some(false)
+            );
+        }
     }
 
     #[test]

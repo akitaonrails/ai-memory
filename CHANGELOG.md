@@ -13,6 +13,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added opt-in final assistant-reply capture on Antigravity `Stop` turn
+  checkpoints (`ai-memory install-hooks --agent antigravity --capture-assistant
+  --apply` paired with server `capture_assistant = true`, double opt-in and off
+  by default). On a normal `fullyIdle` `Stop` checkpoint (`NO_TOOL_CALL` /
+  `model_stop`), the native hook reads the turn's final `DONE`
+  `PLANNER_RESPONSE` `content` (`thinking` is never captured) from the
+  conversation's validated `transcriptPath` (resolving middle-truncated
+  `transcript.jsonl` replies from sibling `transcript_full.jsonl` when present),
+  sanitizes secrets before head+tail truncation, deduplicates across turns via
+  `last_reply_step`, and rejects non-checkpoint `Stop` events on both client and
+  server. (#2581)
+
 - Added `ai-memory delete-page --dry-run`, which validates the wiki page path,
   resolves the target scope, and prints the workspace, project, and exact path
   it would delete without sending a request. The default stays a delete, so

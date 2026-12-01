@@ -1150,14 +1150,13 @@ opt-in**: enable the server first, then the client:
 1. **Server:** set `capture_assistant = true` in the live
    `<data_dir>/config.toml` (or the service's configured TOML file), or set
    `AI_MEMORY_CAPTURE_ASSISTANT=true`, then restart `ai-memory serve`.
-2. **Client:** re-install the Claude Code (or Codex) hooks with the flag:
+2. **Client:** reinstall the hooks for your agent with the flag:
 
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
-   # Codex is supported too — its Stop payload carries last_assistant_message:
    ai-memory install-hooks --agent codex --capture-assistant --apply
-   # Pi has no raw assistant field, so its extension funnels the reply through
-   # the native binary:
+   ai-memory install-hooks --agent opencode2 --capture-assistant --apply
+   ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1166,12 +1165,16 @@ touches the spool or wire; the server re-scrubs with its `[sanitize]` patterns
 before storing. If either side is off, or the marker is malformed, the Stop
 stays empty. Re-running `install-hooks` without `--capture-assistant` preserves
 an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
---apply --yes`, then reinstall without the flag. `--capture-assistant` is Claude Code, Codex,
-OpenCode 2 (`--agent opencode2`) and Pi on a native hook platform only; on any other agent or the script fallback the
-installer refuses it rather than enabling something that cannot take effect. Pi reaches the reply
-differently from the others — it has no raw assistant field, so its extension reads the final
+--apply --yes`, then reinstall without the flag. `--capture-assistant` supports
+Claude Code, Codex, OpenCode 2 (`--agent opencode2`), Antigravity CLI
+(`--agent antigravity-cli`, alias `antigravity`), and Pi (`--agent pi`)
+on native hook platforms. The installer rejects the flag for other agents or
+when using the compatibility scripts. Pi and Antigravity CLI reach the reply
+differently from Claude Code and Codex — Pi has no raw assistant field, so its extension reads the final
 `role: "assistant"` message from the saved session and pipes it through the native `ai-memory hook`
-binary (never over the extension's own HTTP), which is the only path that runs the sanitizer.
+binary (never over the extension's own HTTP), which is the only path that runs the sanitizer, while
+Antigravity CLI reads the turn's final `DONE` `PLANNER_RESPONSE` `content` (`thinking` is never read)
+from the conversation's validated `transcriptPath` on a completed turn-checkpoint `Stop`.
 Assistant text is
 privacy-sensitive. Read the `SECURITY.md` notes on what it can contain and where
 it flows (consolidation/reviewer prompts, and out to a cloud LLM provider if one
