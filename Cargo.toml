@@ -170,7 +170,7 @@ flate2 = "1"
 # Already in the lockfile via candle-core. Keep default-features off so we
 # do not pull bzip2/`libbz2-rs-sys` (license not in deny allowlist); Deflate
 # covers PowerShell Compress-Archive release zips and Stored test fixtures.
-zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 # Native transcript reading: Codex keeps a rollout it has not written for a
 # week as `.jsonl.zst`, so the workstream adapter needs a zstd decoder to find
@@ -203,7 +203,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
 candle-transformers = "0.11.1"
-tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 futures-util = "0.3"
 async-trait = "0.1"
 

@@ -11,10 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Fixed
+### Security
 
-- Updated `zip` to 9.1.3 and the Candle crates to 0.11.1, replacing the
-  temporary git pin of `zip` with the crates.io release.
+- Updated `zip` to 9.9.0 in both the root workspace and `ai-memory-importer`
+  to remediate `zip-rs/zip2` security advisories, updated the Candle crates to
+  0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
+  0.23 across the workspace. (#2573)
 
 ## [3.6.5] - 2026-11-28
 
