@@ -751,7 +751,11 @@ pub fn claude_session_ran_in_background(
     else {
         return Ok(false);
     };
-    let reader = BufReader::new(open_regular_transcript(&path)?);
+    claude_transcript_ran_in_background(&path, native_session_id)
+}
+
+fn claude_transcript_ran_in_background(path: &Path, native_session_id: &str) -> Result<bool> {
+    let reader = BufReader::new(open_regular_transcript(path)?);
     // Split on bytes: a line that is not UTF-8 is one unreadable record, not
     // a failed scan (`lines()` would end it with an error).
     for line in reader.split(b'\n') {
@@ -4565,7 +4569,7 @@ fn session_path_matches(
     id: &str,
     cwd: &Path,
 ) -> Result<bool> {
-    if !path.is_file() {
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
         return Ok(false);
     }
     Ok(session_header_for_cwd(harness, path, cwd)?
@@ -4983,11 +4987,16 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
     if harness == ManagedHarness::Copilot {
         return copilot_session_header(path);
     }
-    // A damaged compressed rollout has no readable header, like a plain file
-    // with no parseable line; it is skipped rather than failing the store.
+    // A damaged compressed rollout or a non-regular entry has no readable
+    // header, like a plain file with no parseable line; it is skipped rather
+    // than failing store discovery.
     let mut reader = match open_transcript(harness, path) {
         Ok(reader) => reader,
-        Err(error) if is_zstd_decode_error(&error) => return Ok(None),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::InvalidInput || is_zstd_decode_error(&error) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error.into()),
     };
     for _ in 0..64 {
@@ -13959,14 +13968,20 @@ mod tests {
             ),
         )
         .unwrap();
-        symlink(&payload, project.join(format!("{id}.jsonl"))).unwrap();
+        let link = project.join(format!("{id}.jsonl"));
+        symlink(&payload, &link).unwrap();
 
-        let error = claude_session_ran_in_background(temp.path(), &cwd, None, id)
-            .expect_err("a symlinked transcript must be refused");
+        let error = claude_transcript_ran_in_background(&link, id)
+            .expect_err("a symlinked transcript reopen must be refused");
         assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(
+            !claude_session_ran_in_background(temp.path(), &cwd, None, id).unwrap(),
+            "discovery treats a symlinked candidate as absent rather than background"
+        );
 
-        fs::remove_file(project.join(format!("{id}.jsonl"))).unwrap();
-        fs::copy(&payload, project.join(format!("{id}.jsonl"))).unwrap();
+        fs::remove_file(&link).unwrap();
+        fs::copy(&payload, &link).unwrap();
+        assert!(claude_transcript_ran_in_background(&link, id).unwrap());
         assert!(
             claude_session_ran_in_background(temp.path(), &cwd, None, id).unwrap(),
             "a regular transcript stays readable"
@@ -13998,6 +14013,192 @@ mod tests {
             copilot_session_header(&dir.join("events.jsonl")).unwrap(),
             None,
             "a non-regular header must read as absent, not as an error"
+        );
+    }
+
+    #[test]
+    fn session_header_treats_a_non_regular_transcript_as_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("session.jsonl");
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            session_header(ManagedHarness::Claude, &dir).unwrap(),
+            None,
+            "a non-regular session_header target must read as absent, not as an error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_discovery_skips_symlinked_bucket_candidates_to_find_real_bucket() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let id = "claude-multi-bucket";
+        let line = format!(
+            "{}\n",
+            json!({"type": "user", "sessionId": id, "cwd": cwd, "message": {"role": "user", "content": "hi"}})
+        );
+        let payload = temp.path().join("payload.jsonl");
+        fs::write(&payload, &line).unwrap();
+
+        assert_eq!(
+            session_header(ManagedHarness::Claude, &payload)
+                .unwrap()
+                .map(|(found, _)| found),
+            Some(id.to_string())
+        );
+
+        let projects = temp.path().join(".claude/projects");
+        for planted_name in ["bucket-a-planted", "bucket-z-planted"] {
+            let bucket = projects.join(planted_name);
+            fs::create_dir_all(&bucket).unwrap();
+            let link = bucket.join(format!("{id}.jsonl"));
+            symlink(&payload, &link).unwrap();
+            assert_eq!(
+                session_header(ManagedHarness::Claude, &link).unwrap(),
+                None,
+                "a symlinked header must read as absent rather than erroring"
+            );
+        }
+
+        assert_eq!(
+            locate_session_file(ManagedHarness::Claude, temp.path(), &cwd, None, id).unwrap(),
+            None,
+            "planted symlinks alone must never satisfy Claude bucket discovery"
+        );
+
+        let real_bucket = projects.join("bucket-m-real");
+        fs::create_dir_all(&real_bucket).unwrap();
+        let real_file = real_bucket.join(format!("{id}.jsonl"));
+        fs::write(&real_file, &line).unwrap();
+
+        assert_eq!(
+            locate_session_file(ManagedHarness::Claude, temp.path(), &cwd, None, id).unwrap(),
+            Some(real_file),
+            "a symlinked bucket candidate must not abort discovery of the real bucket"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_session_file_refuses_symlinked_kimi_kiro_and_kiro_v3_journals() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let payload = temp.path().join("payload.jsonl");
+        fs::write(&payload, "{}\n").unwrap();
+
+        // 1. Kimi: regular `state.json`, symlinked `agents/main/wire.jsonl`.
+        let kimi_id = "kimi-sess-01";
+        let kimi_dir = temp
+            .path()
+            .join(".kimi-code/sessions/hash-bucket")
+            .join(kimi_id);
+        let kimi_main = kimi_dir.join("agents/main");
+        fs::create_dir_all(&kimi_main).unwrap();
+        fs::write(
+            kimi_dir.join("state.json"),
+            format!("{}\n", json!({"id": kimi_id, "cwd": cwd})),
+        )
+        .unwrap();
+        let kimi_wire = kimi_main.join("wire.jsonl");
+        symlink(&payload, &kimi_wire).unwrap();
+        assert_eq!(
+            locate_session_file(ManagedHarness::Kimi, temp.path(), &cwd, None, kimi_id).unwrap(),
+            None,
+            "a symlinked Kimi wire.jsonl must be refused even with regular state.json"
+        );
+        fs::remove_file(&kimi_wire).unwrap();
+        fs::write(&kimi_wire, "{}\n").unwrap();
+        assert_eq!(
+            locate_session_file(ManagedHarness::Kimi, temp.path(), &cwd, None, kimi_id).unwrap(),
+            Some(kimi_wire)
+        );
+
+        // 2. Kiro v2: regular `<uuid>.json`, symlinked `<uuid>.jsonl`.
+        let kiro_id = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41d";
+        let kiro_root = temp.path().join(".kiro/sessions/cli");
+        fs::create_dir_all(&kiro_root).unwrap();
+        fs::write(
+            kiro_root.join(format!("{kiro_id}.json")),
+            format!("{}\n", json!({"session_id": kiro_id, "cwd": cwd})),
+        )
+        .unwrap();
+        let kiro_journal = kiro_root.join(format!("{kiro_id}.jsonl"));
+        symlink(&payload, &kiro_journal).unwrap();
+        assert_eq!(
+            locate_session_file(ManagedHarness::Kiro, temp.path(), &cwd, None, kiro_id).unwrap(),
+            None,
+            "a symlinked Kiro <uuid>.jsonl must be refused even with regular <uuid>.json"
+        );
+        fs::remove_file(&kiro_journal).unwrap();
+        fs::write(&kiro_journal, "{}\n").unwrap();
+        assert_eq!(
+            locate_session_file(ManagedHarness::Kiro, temp.path(), &cwd, None, kiro_id).unwrap(),
+            Some(kiro_journal)
+        );
+
+        // 3. Kiro v3: regular `session.json`, symlinked `messages.jsonl` in configured_root
+        // must neither match nor shadow a real regular session in the default store.
+        let kiro_v3_id = "sess_318db77d-e19b-4750-82df-192a6b931437";
+        let configured_root = temp.path().join("custom-kiro/sessions");
+        let planted_dir = configured_root.join("bucket").join(kiro_v3_id);
+        fs::create_dir_all(&planted_dir).unwrap();
+        let session_meta = format!(
+            "{}\n",
+            json!({
+                "schemaVersion": "1.0.0",
+                "dataModelVersion": 1,
+                "id": kiro_v3_id,
+                "workspacePaths": [cwd],
+            })
+        );
+        fs::write(planted_dir.join("session.json"), &session_meta).unwrap();
+        symlink(&payload, planted_dir.join("messages.jsonl")).unwrap();
+        assert_eq!(
+            locate_session_file(
+                ManagedHarness::KiroV3,
+                temp.path(),
+                &cwd,
+                Some(&configured_root),
+                kiro_v3_id,
+            )
+            .unwrap(),
+            None,
+            "a symlinked KiroV3 messages.jsonl must be refused even with regular session.json"
+        );
+
+        let fallback_dir = temp.path().join(".kiro/sessions/bucket").join(kiro_v3_id);
+        fs::create_dir_all(&fallback_dir).unwrap();
+        fs::write(fallback_dir.join("session.json"), &session_meta).unwrap();
+        let fallback_messages = fallback_dir.join("messages.jsonl");
+        fs::write(&fallback_messages, "{}\n").unwrap();
+        assert_eq!(
+            locate_session_file(
+                ManagedHarness::KiroV3,
+                temp.path(),
+                &cwd,
+                Some(&configured_root),
+                kiro_v3_id,
+            )
+            .unwrap(),
+            Some(fallback_messages),
+            "a planted symlink in configured_root must not shadow the real fallback transcript"
+        );
+        assert!(
+            kiro_v3_resume_uses_default_store(
+                temp.path(),
+                &cwd,
+                Some(&configured_root),
+                kiro_v3_id,
+            )
+            .unwrap()
         );
     }
 }
