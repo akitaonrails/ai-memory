@@ -466,3 +466,282 @@ async fn code_stale_lint_detects_modified_and_missing_files_and_skips_clean_and_
     assert_eq!(stale[1].pages, vec!["gotchas/missing.md"]);
     assert!(stale[1].message.contains("missing"), "{}", stale[1].message);
 }
+
+fn commit_blob_entries(
+    repo: &git2::Repository,
+    entries: &[(&str, &[u8])],
+    message: &str,
+) -> String {
+    let workdir = repo.workdir().unwrap();
+    let mut index = repo.index().unwrap();
+    for (rel, bytes) in entries {
+        let full = workdir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, bytes).unwrap();
+        let oid = repo.blob(bytes).unwrap();
+        let meta = fs::metadata(&full).unwrap();
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: 0o100644,
+            uid: 0,
+            gid: 0,
+            file_size: u32::try_from(meta.len()).unwrap_or(0),
+            id: oid,
+            flags: 0,
+            flags_extended: 0,
+            path: (*rel).as_bytes().to_vec(),
+        };
+        index.add(&entry).unwrap();
+    }
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let parents: Vec<git2::Commit<'_>> = repo
+        .head()
+        .ok()
+        .and_then(|h| h.peel_to_commit().ok())
+        .into_iter()
+        .collect();
+    let parent_refs: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn code_stale_normalizes_crlf_working_tree_via_gitattributes_and_autocrlf() {
+    // Part 1: `.gitattributes` `eol=crlf` + glob-character path + binary file + `run_lint`.
+    let fx = fixture().await;
+    let attr_dir = TempDir::new().unwrap();
+    let attr_repo = git2::Repository::init(attr_dir.path()).unwrap();
+    attr_repo
+        .config()
+        .unwrap()
+        .set_bool("core.autocrlf", false)
+        .unwrap();
+
+    let commit = commit_blob_entries(
+        &attr_repo,
+        &[
+            (".gitattributes", b"*.txt text eol=crlf\n*.bin binary\n"),
+            ("example.txt", b"line one\nline two\n"),
+            ("docs/[slug].txt", b"slug line\n"),
+            ("assets/logo.bin", b"\x89PNG\r\n\x1a\n\x00\x01\x02\x03"),
+        ],
+        "commit lf blobs with eol=crlf gitattributes",
+    );
+
+    let tracked_paths = ["example.txt", "docs/[slug].txt", "assets/logo.bin"];
+    let pages = [PageWithSourceFiles {
+        path: "decisions/eol.md".into(),
+        title: "EOL normalization".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: tracked_paths
+            .into_iter()
+            .map(|path| PageSource {
+                path: path.into(),
+                commit: commit.clone(),
+            })
+            .collect(),
+    }];
+
+    fx.wiki
+        .write_page(WritePageRequest {
+            workspace_id: fx.ws,
+            project_id: fx.proj,
+            path: PagePath::new("decisions/eol.md").unwrap(),
+            frontmatter: serde_json::json!({
+                "source_files": [
+                    { "path": "example.txt", "commit": commit },
+                    { "path": "docs/[slug].txt", "commit": commit },
+                    { "path": "assets/logo.bin", "commit": commit },
+                ]
+            }),
+            body: "# EOL normalization\n\nBody.".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("EOL normalization".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+    // Write CRLF directly on disk while index stat still holds LF byte sizes (stat-mismatch path).
+    fs::write(
+        attr_dir.path().join("example.txt"),
+        b"line one\r\nline two\r\n",
+    )
+    .unwrap();
+    fs::write(attr_dir.path().join("docs/[slug].txt"), b"slug line\r\n").unwrap();
+    assert!(
+        inspect_source_files_in_repo(attr_dir.path(), &pages).is_empty(),
+        "CRLF working copy with unrefreshed LF index stat must normalize cleanly"
+    );
+
+    // Let libgit2 force-checkout HEAD and refresh index stat entries (normal git checkout path).
+    attr_repo
+        .checkout_head(Some(
+            git2::build::CheckoutBuilder::new()
+                .force()
+                .update_index(true),
+        ))
+        .unwrap();
+    assert_eq!(
+        fs::read(attr_dir.path().join("example.txt")).unwrap(),
+        b"line one\r\nline two\r\n"
+    );
+    assert!(
+        inspect_source_files_in_repo(attr_dir.path(), &pages).is_empty(),
+        "clean CRLF checkout must produce zero code_stale drifts"
+    );
+
+    let clean_report = run_lint(
+        &fx.store.reader,
+        &fx.wiki,
+        None,
+        fx.ws,
+        fx.proj,
+        LintOptions {
+            dry_run: true,
+            use_llm: false,
+            repo_root: Some(attr_dir.path().to_path_buf()),
+            ..LintOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        clean_report
+            .findings
+            .iter()
+            .filter(|f| f.severity == "warning")
+            .count(),
+        0,
+        "clean CRLF checkout must emit 0 lint warnings: {:?}",
+        clean_report.findings
+    );
+    assert!(!clean_report.findings.iter().any(|f| f.kind == "code_stale"));
+
+    // Same text written with LF on disk still normalizes to the same Git blob.
+    fs::write(attr_dir.path().join("example.txt"), b"line one\nline two\n").unwrap();
+    assert!(
+        inspect_source_files_in_repo(attr_dir.path(), &pages).is_empty(),
+        "same text with LF on disk must produce zero code_stale drifts"
+    );
+
+    // Real text edit (with CRLF) and real binary edit must both report `Modified`.
+    fs::write(
+        attr_dir.path().join("example.txt"),
+        b"line one\r\nline three\r\n",
+    )
+    .unwrap();
+    fs::write(
+        attr_dir.path().join("assets/logo.bin"),
+        b"\x89PNG\r\n\x1a\n\x00\x09\x09\x09\xff",
+    )
+    .unwrap();
+    let dirty_drifts = inspect_source_files_in_repo(attr_dir.path(), &pages);
+    let dirty_actual: Vec<_> = dirty_drifts
+        .iter()
+        .map(|d| (d.source_file.as_str(), d.status))
+        .collect();
+    assert_eq!(
+        dirty_actual,
+        [
+            ("assets/logo.bin", CodeStaleStatus::Modified),
+            ("example.txt", CodeStaleStatus::Modified),
+        ]
+    );
+
+    let dirty_report = run_lint(
+        &fx.store.reader,
+        &fx.wiki,
+        None,
+        fx.ws,
+        fx.proj,
+        LintOptions {
+            dry_run: true,
+            use_llm: false,
+            repo_root: Some(attr_dir.path().to_path_buf()),
+            ..LintOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stale: Vec<_> = dirty_report
+        .findings
+        .iter()
+        .filter(|f| f.kind == "code_stale")
+        .collect();
+    assert_eq!(stale.len(), 2, "findings: {:?}", dirty_report.findings);
+    assert_eq!(
+        dirty_report
+            .findings
+            .iter()
+            .filter(|f| f.severity == "warning")
+            .count(),
+        2
+    );
+
+    // Part 2: `core.autocrlf = true` without `.gitattributes`.
+    let auto_dir = TempDir::new().unwrap();
+    let auto_commit = {
+        let init_repo = git2::Repository::init(auto_dir.path()).unwrap();
+        init_repo
+            .config()
+            .unwrap()
+            .set_bool("core.autocrlf", true)
+            .unwrap();
+        commit_blob_entries(
+            &init_repo,
+            &[("src/lib.rs", b"pub fn answer() -> u32 {\n    42\n}\n")],
+            "commit lf source under autocrlf",
+        )
+    };
+    fs::remove_file(auto_dir.path().join("src/lib.rs")).unwrap();
+    let auto_repo = git2::Repository::open(auto_dir.path()).unwrap();
+    auto_repo
+        .checkout_head(Some(
+            git2::build::CheckoutBuilder::new()
+                .force()
+                .update_index(true),
+        ))
+        .unwrap();
+    assert_eq!(
+        fs::read(auto_dir.path().join("src/lib.rs")).unwrap(),
+        b"pub fn answer() -> u32 {\r\n    42\r\n}\r\n"
+    );
+    let auto_pages = [PageWithSourceFiles {
+        path: "decisions/autocrlf.md".into(),
+        title: "AutoCRLF".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: vec![PageSource {
+            path: "src/lib.rs".into(),
+            commit: auto_commit,
+        }],
+    }];
+    assert!(
+        inspect_source_files_in_repo(auto_dir.path(), &auto_pages).is_empty(),
+        "clean core.autocrlf=true checkout must produce zero code_stale drifts"
+    );
+    fs::write(
+        auto_dir.path().join("src/lib.rs"),
+        b"pub fn answer() -> u32 {\r\n    43\r\n}\r\n",
+    )
+    .unwrap();
+    let auto_dirty = inspect_source_files_in_repo(auto_dir.path(), &auto_pages);
+    assert_eq!(auto_dirty.len(), 1);
+    assert_eq!(auto_dirty[0].status, CodeStaleStatus::Modified);
+}

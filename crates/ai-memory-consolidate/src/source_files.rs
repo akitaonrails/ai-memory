@@ -80,6 +80,56 @@ fn is_valid_commit_hex(commit: &str) -> bool {
     (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Compute the Git blob OID of `file_path` (`rel_path` inside `repo`) after
+/// applying Git's clean (`GIT_FILTER_TO_ODB`) conversions (`core.autocrlf`,
+/// `.gitattributes` `text` / `eol`, etc.) in memory without mutating the index
+/// or object database.
+fn workdir_filtered_blob_oid(
+    repo: &git2::Repository,
+    index: Option<&git2::Index>,
+    rel_path: &str,
+    file_path: &Path,
+) -> Option<git2::Oid> {
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(rel_path)
+        .disable_pathspec_match(true)
+        .include_untracked(true)
+        .include_ignored(true)
+        .show_binary(true);
+    let Ok(diff) = repo.diff_index_to_workdir(index, Some(&mut opts)) else {
+        return git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok();
+    };
+    if diff.deltas().len() == 0 {
+        return index
+            .and_then(|idx| idx.get_path(Path::new(rel_path), 0))
+            .map(|entry| entry.id)
+            .or_else(|| git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok());
+    }
+    let target = Path::new(rel_path);
+    for idx in 0..diff.deltas().len() {
+        let Some(delta) = diff.get_delta(idx) else {
+            continue;
+        };
+        if delta.status() == git2::Delta::Deleted {
+            continue;
+        }
+        if delta.new_file().path() != Some(target) {
+            continue;
+        }
+        let mut id = delta.new_file().id();
+        if id.is_zero() {
+            let _ = git2::Patch::from_diff(&diff, idx);
+            if let Some(refreshed) = diff.get_delta(idx) {
+                id = refreshed.new_file().id();
+            }
+        }
+        if !id.is_zero() {
+            return Some(id);
+        }
+    }
+    git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok()
+}
+
 /// Inspect `pages` against the git repository discovered from `repo_root` and
 /// return every `source_files` entry whose file is missing or modified since
 /// its recorded commit.
@@ -143,7 +193,7 @@ pub fn inspect_source_files_in_repo(
                                 return None;
                             }
                         }
-                        git2::Oid::hash_file(git2::ObjectType::Blob, &file_path).ok()
+                        workdir_filtered_blob_oid(&repo, index.as_ref(), rel_path, &file_path)
                     }
                     Err(err)
                         if matches!(

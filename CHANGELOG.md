@@ -284,6 +284,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Normalized working-tree line endings through Git's clean filters when
+  checking `source_files` in `code_stale` lint, preventing false-positive
+  `modified` warnings on clean CRLF checkouts (`.gitattributes` `eol=crlf` and
+  `core.autocrlf=true`) while still flagging real text and binary edits. (#2586)
 - Reported staged Git deletions as missing `source_files` in `code_stale`
   lint while honoring paths omitted by sparse checkout. (#2588)
 - Completed the English and Brazilian Portuguese help and installer
