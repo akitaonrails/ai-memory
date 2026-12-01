@@ -13,7 +13,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Refused a symlinked or otherwise non-regular file in every managed-transcript reader, not only the primary read: the cursor prefix hash, the Claude background and continuation probes, the Codex export reopen, the Kimi/Kiro/KiroV3/Grok metadata headers, the Command Code and Copilot headers, and the Antigravity history fallback now share the opener from #2351. A non-regular header reads as absent, so one planted link cannot abort adapter discovery.
+- Refused a symlinked or otherwise non-regular file in every managed-transcript reader, not only the primary read: the cursor prefix hash, the Claude background and continuation probes, the Codex export reopen, the Kimi/Kiro/KiroV3/Grok metadata headers, the Command Code and Copilot headers, and the Antigravity history fallback now share the opener from #2351. A non-regular header reads as absent, so one planted link cannot abort adapter discovery. (#2594)
 
 ## [3.6.6] - 2026-12-01
 
