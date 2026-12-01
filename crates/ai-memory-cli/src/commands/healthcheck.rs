@@ -4,9 +4,11 @@
 //! `serve` uses, plus the same normalized base path: a wildcard address maps to
 //! loopback, and an IP literal or `localhost` keeps its host. Any other
 //! configured hostname is rejected instead of resolved. It never consults the
-//! general client `server_url`, resolves credentials, or uses environment
-//! proxies. An explicit `--url` selects the authenticated remote-client path.
-//! Neither path calls `/admin/status` or opens SQLite. Docker's own
+//! general client `server_url` or uses environment proxies. An explicit `--url`
+//! probes the supplied `http://` or `https://` base URL using normal client
+//! proxy settings. Because `/healthz` is unauthenticated by contract, neither
+//! mode resolves or sends bearer/OIDC credentials or touches `auth.json`, and
+//! neither path calls `/admin/status` or opens SQLite. Docker's own
 //! `HEALTHCHECK --timeout` remains a second, outer guard.
 
 use std::net::IpAddr;
@@ -16,36 +18,73 @@ use anyhow::{Context, Result, bail};
 
 use crate::cli::HealthcheckArgs;
 use crate::config::{Config, server_url_for_bind};
-use crate::http_client::{ServerEndpoint, display_url, http_client};
+use crate::http_client::{display_url, http_client};
 
 /// Exit successfully only when `/healthz` returns 2xx before the deadline.
 pub async fn run(config: &Config, args: HealthcheckArgs) -> Result<()> {
-    let timeout = Duration::from_millis(args.timeout_ms);
-    let response = tokio::time::timeout(timeout, async {
-        if let Some(target) = args.url {
-            let endpoint = ServerEndpoint::from_url_resolving_auth(config, target).await;
-            let url = endpoint.build_url("/healthz");
-            return endpoint
-                .authenticate(http_client().get(&url))
-                .send()
-                .await
-                .context(display_url(&url));
-        }
-
-        let url = local_url(config)?;
+    let (url, client) = if let Some(target) = args.url.as_deref() {
+        (remote_url(target, &config.base_path)?, http_client())
+    } else {
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building HTTP client")?;
-        client.get(&url).send().await.context(display_url(&url))
-    })
-    .await
-    .context("healthcheck timed out")??;
+        (local_url(config)?, client)
+    };
+    let timeout = Duration::from_millis(args.timeout_ms);
+    let response = tokio::time::timeout(timeout, client.get(&url).send())
+        .await
+        .context("healthcheck timed out")?
+        .context(display_url(&url))?;
     if !response.status().is_success() {
         bail!("GET /healthz returned {}", response.status());
     }
     Ok(())
+}
+
+fn remote_url(raw: &str, config_base_path: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let valid_prefix = trimmed.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.is_empty()
+            && !rest.starts_with(['/', '\\'])
+    });
+    if !valid_prefix || trimmed.contains("/..") || trimmed.contains('\\') {
+        bail!(
+            "healthcheck --url must be an http:// or https:// base URL with a host and no credentials"
+        );
+    }
+    let Ok(mut parsed) = reqwest::Url::parse(trimmed) else {
+        bail!(
+            "healthcheck --url must be an http:// or https:// base URL with a host and no credentials"
+        );
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!(
+            "healthcheck --url must be an http:// or https:// base URL with a host and no credentials"
+        );
+    }
+    let raw_path = parsed.path();
+    let prefix = if raw_path.is_empty() || raw_path == "/" {
+        ai_memory_web::normalize_prefix(config_base_path)
+    } else {
+        let normalized = ai_memory_web::normalize_prefix(raw_path);
+        if normalized.is_empty() {
+            bail!(
+                "healthcheck --url must be an http:// or https:// base URL with a host and no credentials"
+            );
+        }
+        normalized
+    };
+    parsed.set_path(&format!("{prefix}/healthz"));
+    Ok(parsed.into())
 }
 
 fn local_url(config: &Config) -> Result<String> {
@@ -67,7 +106,7 @@ fn local_url(config: &Config) -> Result<String> {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    if bare_host.parse::<IpAddr>().is_err() && bare_host != "localhost" {
+    if bare_host.parse::<IpAddr>().is_err() && !bare_host.eq_ignore_ascii_case("localhost") {
         bail!(
             "local healthcheck does not derive its target from a hostname in bind; use --url \
              <base-url> to probe explicitly, or set bind to an IP literal or a wildcard address"
@@ -93,6 +132,7 @@ mod tests {
             ("[::]:1234", "http://[::1]:1234/wiki/healthz"),
             ("[::1]:1234", "http://[::1]:1234/wiki/healthz"),
             ("localhost:1234", "http://localhost:1234/wiki/healthz"),
+            ("LOCALHOST:1234", "http://LOCALHOST:1234/wiki/healthz"),
             ("192.0.2.10:1234", "http://192.0.2.10:1234/wiki/healthz"),
         ] {
             config.bind = bind.to_owned();
@@ -131,6 +171,44 @@ mod tests {
                 ..Config::default()
             };
             assert!(local_url(&config).is_err(), "{bind}");
+        }
+    }
+
+    #[test]
+    fn remote_target_validates_scheme_host_and_absence_of_credentials() {
+        assert_eq!(
+            remote_url("http://127.0.0.1:49374", "").unwrap(),
+            "http://127.0.0.1:49374/healthz"
+        );
+        assert_eq!(
+            remote_url("  https://memory.example.com:8443/wiki/  ", "/ignored").unwrap(),
+            "https://memory.example.com:8443/wiki/healthz"
+        );
+        assert_eq!(
+            remote_url("http://[::1]:49374", "/sub/").unwrap(),
+            "http://[::1]:49374/sub/healthz"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "127.0.0.1:49374",
+            "ftp://127.0.0.1:49374",
+            "file:///etc/passwd",
+            "http://",
+            "http:///healthz",
+            "http://user:secret-pass@127.0.0.1:49374",
+            "http://user@127.0.0.1:49374",
+            "http://127.0.0.1:49374?token=secret-pass",
+            "http://127.0.0.1:49374#frag",
+            "http://127.0.0.1:49374/../admin",
+        ] {
+            let error = remote_url(invalid, "").unwrap_err().to_string();
+            assert!(!error.contains("secret-pass"), "leaked secret: {error}");
+            assert!(
+                error.contains("healthcheck --url must be an http:// or https:// base URL"),
+                "{invalid:?}: {error}"
+            );
         }
     }
 }

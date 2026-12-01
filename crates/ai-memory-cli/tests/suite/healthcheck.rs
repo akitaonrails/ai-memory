@@ -106,26 +106,50 @@ async fn local_probe_uses_bind_and_base_path_without_authorization_or_status() {
 }
 
 #[tokio::test]
-async fn explicit_url_uses_the_remote_target_and_configured_auth() {
+async fn explicit_url_never_sends_authorization_or_touches_oidc_state() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let handler_hits = hits.clone();
     let app = Router::new().route(
         "/healthz",
-        get(|headers: HeaderMap| async move {
-            if headers
-                .get(AUTHORIZATION)
-                .and_then(|value| value.to_str().ok())
-                == Some("Bearer synthetic-remote-token")
-            {
-                StatusCode::NO_CONTENT
-            } else {
-                StatusCode::UNAUTHORIZED
+        get(move |headers: HeaderMap| {
+            let handler_hits = handler_hits.clone();
+            async move {
+                handler_hits.fetch_add(1, Ordering::SeqCst);
+                if headers.contains_key(AUTHORIZATION) {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::NO_CONTENT
+                }
             }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let refresh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refresh_endpoint = format!("http://{}/token", refresh_listener.local_addr().unwrap());
+    let refresh_hits = Arc::new(AtomicUsize::new(0));
+    let token_hits = refresh_hits.clone();
+    let refresh_app = Router::new().route(
+        "/token",
+        post(move || {
+            let token_hits = token_hits.clone();
+            async move {
+                token_hits.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "access_token": "new-synthetic-access",
+                    "refresh_token": "rotated-synthetic-refresh",
+                    "expires_in": 300
+                }))
+            }
+        }),
+    );
+    let refresh_server =
+        tokio::spawn(async move { axum::serve(refresh_listener, refresh_app).await.unwrap() });
     let unavailable_bind = format!("127.0.0.1:{}", free_port());
 
+    // 1. Explicit AI_MEMORY_AUTH_TOKEN env var must not be transmitted.
     let output = healthcheck(
         &unavailable_bind,
         &["--url", &base],
@@ -133,6 +157,124 @@ async fn explicit_url_uses_the_remote_target_and_configured_auth() {
     )
     .await;
     assert_success(&output);
+
+    // 2. Discoverable root bearer (`<data_dir>/auth-tokens/default` with no
+    //    `config.toml` and loopback `server_url`) + expired OIDC `auth.json`
+    //    must neither send Authorization nor refresh/rewrite `auth.json`.
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let tokens_dir = data.path().join("auth-tokens");
+    std::fs::create_dir_all(&tokens_dir).unwrap();
+    std::fs::write(tokens_dir.join("default"), "discovered-root-secret\n").unwrap();
+    let auth_path = data.path().join("auth.json");
+    let oidc_fixture = serde_json::to_vec_pretty(&json!({
+        "oidc": {
+            "type": "oauth",
+            "access": "synthetic-access",
+            "refresh": "synthetic-refresh",
+            "expires": 0,
+            "issuer": "https://issuer.invalid",
+            "client_id": "synthetic-client",
+            "token_endpoint": refresh_endpoint
+        }
+    }))
+    .unwrap();
+    std::fs::write(&auth_path, &oidc_fixture).unwrap();
+
+    let data_path = data.path().to_owned();
+    let home_path = home.path().to_owned();
+    let args = vec!["--url".to_owned(), base.clone()];
+    let envs = vec![(
+        "AI_MEMORY_SERVER_URL".to_owned(),
+        "http://127.0.0.1:49374".to_owned(),
+    )];
+    let bind_copy = unavailable_bind.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        run_command(&bind_copy, &args, &envs, &data_path, &home_path)
+    })
+    .await
+    .unwrap();
+    assert_success(&output);
+    assert_eq!(refresh_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&auth_path).unwrap(), oidc_fixture);
+
+    // 3. Configured `[auth].bearer_token_file` in `config.toml` must not be sent.
+    std::fs::write(data.path().join("configured.token"), "file-bearer-secret\n").unwrap();
+    std::fs::write(
+        data.path().join("config.toml"),
+        "[auth]\nbearer_token_file = \"configured.token\"\n",
+    )
+    .unwrap();
+    let data_path = data.path().to_owned();
+    let home_path = home.path().to_owned();
+    let args = vec!["--url".to_owned(), base.clone()];
+    let bind_copy = unavailable_bind.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        run_command(&bind_copy, &args, &[], &data_path, &home_path)
+    })
+    .await
+    .unwrap();
+    assert_success(&output);
+
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+    refresh_server.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalid_url_and_zero_timeout_are_rejected_without_probing_local() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bind = listener.local_addr().unwrap().to_string();
+    let local_hits = Arc::new(AtomicUsize::new(0));
+    let handler_hits = local_hits.clone();
+    let app = Router::new().route(
+        "/healthz",
+        get(move || {
+            let handler_hits = handler_hits.clone();
+            async move {
+                handler_hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for bad_url in [
+        "",
+        "   ",
+        "ftp://127.0.0.1:49374",
+        "http://",
+        "http://user:secret-pass@127.0.0.1:49374",
+    ] {
+        let output = healthcheck(&bind, &["--url", bad_url], &[]).await;
+        assert!(
+            !output.status.success(),
+            "--url {bad_url:?} must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("secret-pass"),
+            "userinfo leaked in stderr: {stderr}"
+        );
+    }
+
+    let zero_flag = healthcheck(&bind, &["--timeout-ms", "0"], &[]).await;
+    assert!(!zero_flag.status.success(), "--timeout-ms 0 must fail");
+    let zero_env = healthcheck(&bind, &[], &[("AI_MEMORY_HEALTHCHECK_TIMEOUT_MS", "0")]).await;
+    assert!(
+        !zero_env.status.success(),
+        "AI_MEMORY_HEALTHCHECK_TIMEOUT_MS=0 must fail"
+    );
+
+    assert_eq!(
+        local_hits.load(Ordering::SeqCst),
+        0,
+        "rejected arguments must never fall back to probing the local listener"
+    );
+
+    // Control: valid local probe still succeeds and increments `local_hits`.
+    assert_success(&healthcheck(&bind, &[], &[]).await);
+    assert_eq!(local_hits.load(Ordering::SeqCst), 1);
     server.abort();
 }
 

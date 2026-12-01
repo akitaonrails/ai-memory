@@ -2264,7 +2264,8 @@ pub struct HealthcheckArgs {
     #[arg(
         long,
         env = "AI_MEMORY_HEALTHCHECK_TIMEOUT_MS",
-        default_value_t = 3_000
+        default_value_t = 3_000,
+        value_parser = clap::value_parser!(u64).range(1..)
     )]
     pub timeout_ms: u64,
 }

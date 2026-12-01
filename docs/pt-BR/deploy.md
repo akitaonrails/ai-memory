@@ -118,16 +118,19 @@ ambiente correspondente para que o processo separado da sonda veja o mesmo
 alvo. O tempo limite começa após o carregamento da configuração e cobre a
 requisição local.
 
-Para uma sonda remota explícita, execute `ai-memory healthcheck --url <url-base>`.
-Somente esse modo usa a autenticação bearer/OIDC configurada e as configurações
-normais de proxy do cliente; o tempo limite também cobre essa etapa de
-autenticação. Ambos os modos aceitam somente 2xx e nunca seguem redirecionamentos.
-Os quatro modelos Compose herdam o `HEALTHCHECK` da imagem selecionada em vez de
-substituí-lo, de modo que uma imagem antiga fixada mantenha sua própria sonda
-funcional. Aponte os clientes para `http://<nas>:49374` com o mesmo token,
-conforme descrito abaixo para qualquer servidor na LAN. Backups do dataset
-seguem [Backups](#backups): tire snapshots com `ai-memory backup`, e não uma
-cópia de um arquivo SQLite em uso.
+Para uma sonda remota explícita, execute `ai-memory healthcheck --url <url-base>`
+com uma URL base `http://` ou `https://` contendo host e sem credenciais
+embutidas. Esse modo usa as configurações normais de proxy do cliente, mantendo
+a sonda sem autenticação: nenhum dos modos resolve ou envia credenciais
+bearer/OIDC nem toca em `auth.json`. Ambos exigem `--timeout-ms` positivo,
+rodam no runtime de thread única antes da inicialização de logs em arquivo,
+aceitam somente 2xx e nunca seguem redirecionamentos. Os quatro modelos Compose
+herdam o `HEALTHCHECK` da imagem selecionada em vez de substituí-lo, de modo
+que uma imagem antiga fixada mantenha sua própria sonda funcional. Aponte os
+clientes para `http://<nas>:49374` com o mesmo token, conforme descrito abaixo
+para qualquer servidor na LAN. Backups do dataset seguem [Backups](#backups):
+tire snapshots com `ai-memory backup`, e não uma cópia de um arquivo SQLite em
+uso.
 
 ## Segurança - autenticação por bearer token + transporte criptografado
 

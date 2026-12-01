@@ -32,6 +32,7 @@ diag-healthcheck-timed-out = healthcheck timed out
 diag-local-healthcheck-requires-a-bind-address-with-a-non-zero-tcp-port = local healthcheck requires a bind address with a non-zero TCP port
 diag-local-healthcheck-does-not-derive-its-target-from-a-hostname-in-bind-use-url-base-url-to-probe-explicitly-or-set-bind-to-an-ip-literal-or-a-wildcard-address = local healthcheck does not derive its target from a hostname in bind; use --url <base-url> to probe explicitly, or set bind to an IP literal or a wildcard address
 diag-get-healthz-returned = GET /healthz returned { $status }
+diag-healthcheck-url-must-be-an-http-or-https-base-url-with-a-host-and-no-credentials = healthcheck --url must be an http:// or https:// base URL with a host and no credentials
 diag-building-http-client = building HTTP client
 diag-starting-openai-oauth-device-authorization = starting openai-oauth device authorization
 diag-openai-oauth-device-authorization-failed = openai-oauth device authorization failed ({ $status }): { $body }

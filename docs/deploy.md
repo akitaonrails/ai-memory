@@ -116,15 +116,18 @@ command-line-only `--bind` or `--base-path` override, set the corresponding
 environment variable too so the separate probe process sees the same target.
 The timeout starts after configuration loading and covers the local request.
 
-For an explicitly remote probe, run `ai-memory healthcheck --url <base-url>`.
-Only this mode uses configured bearer/OIDC authentication and normal client
-proxy settings; the timeout also covers that authentication step. Both modes
-accept only 2xx and never follow redirects. All four Compose templates inherit
-the selected image's `HEALTHCHECK` instead of overriding it, so an older pinned
-image keeps its own working probe. Point clients at `http://<nas>:49374` with
-the same token, as described below for any LAN server. Backups of the dataset
-follow [Backups](#backups): take `ai-memory backup` snapshots, not a copy of a
-live SQLite file.
+For an explicitly remote probe, run `ai-memory healthcheck --url <base-url>`
+with an `http://` or `https://` base URL carrying a host and no embedded
+credentials. This mode uses normal client proxy settings, while keeping the
+probe unauthenticated: neither mode resolves or sends bearer/OIDC credentials
+or touches `auth.json`. Both modes require a positive `--timeout-ms`, run on
+the single-threaded runtime before file logging starts, accept only 2xx, and
+never follow redirects. All four Compose templates inherit the selected image's
+`HEALTHCHECK` instead of overriding it, so an older pinned image keeps its own
+working probe. Point clients at `http://<nas>:49374` with the same token, as
+described below for any LAN server. Backups of the dataset follow
+[Backups](#backups): take `ai-memory backup` snapshots, not a copy of a live
+SQLite file.
 
 ## Security - bearer-token auth + encrypted transport
 

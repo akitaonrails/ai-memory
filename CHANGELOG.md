@@ -226,10 +226,12 @@ version in [`docs/changelog/`](docs/changelog/):
   outlasts a proxy timeout is followed instead of cut off with `524`. Both forms
   share one single-flight slot and answer `409` while a compaction runs (#2547).
 
-- Added `ai-memory healthcheck` with `--timeout-ms` and
+- Added `ai-memory healthcheck` with `--timeout-ms` (`>= 1`) and
   `AI_MEMORY_HEALTHCHECK_TIMEOUT_MS`, plus explicit remote probing via `--url`.
   The default local probe is bounded, ignores client URL and proxy settings, and
-  skips authentication resolution; the Dockerfile uses it while Compose
+  probes `/healthz` without resolving or sending bearer/OIDC credentials (as
+  does `--url`, which validates an `http(s)` base URL without credentials while
+  honoring client proxy settings); the Dockerfile uses it while Compose
   templates inherit the selected image's healthcheck. It runs on the
   current-thread runtime and avoids database-backed status diagnostics. (#2554)
 
