@@ -62,7 +62,6 @@ version in [`docs/changelog/`](docs/changelog/):
   anchor, so step 1 carries the anchor and `system` stays identical across
   steps to preserve the prompt cache. (#2551)
 
-
 ## [3.6.4] - 2026-11-27
 
 ### Fixed

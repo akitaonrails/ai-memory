@@ -19,6 +19,7 @@ const MAX_REDIRECTS: usize = 10;
 /// caller checks every byte against a pinned SHA-256 before the atomic rename.
 /// What this refuses is an `https` to `http` downgrade, which would put the
 /// request on the wire in the clear.
+#[cfg_attr(not(feature = "local-embeddings"), allow(dead_code))]
 pub(crate) fn https_only_redirects() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() > MAX_REDIRECTS {

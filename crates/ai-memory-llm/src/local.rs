@@ -181,7 +181,7 @@ pub fn model_present(models_root: &Path) -> bool {
 /// The checksum pin protects the bytes, but a redirect to a cleartext origin
 /// would put the download on the wire unprotected. Follow a redirect only when
 /// it stays on HTTPS, which keeps a model host's CDN hop working.
-fn model_download_client() -> LlmResult<reqwest::Client> {
+pub(crate) fn model_download_client() -> LlmResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(crate::redirect::https_only_redirects())
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -838,5 +838,88 @@ mod tests {
         );
         drop(elsewhere);
         serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_refuses_a_same_origin_cleartext_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Same-origin `http` redirect (`http://127.0.0.1:<p1>/a` ->
+        // `http://127.0.0.1:<p1>/b`): `same_origin_redirects()` would allow
+        // this hop, whereas `https_only_redirects()` must refuse it.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let target = format!("http://{origin_addr}/b");
+        let serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/a"))
+            .send()
+            .await
+            .expect_err("same-origin cleartext redirect must be refused");
+
+        assert!(
+            err.is_redirect(),
+            "expected redirect refusal error, got: {err:?}"
+        );
+        serving.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn model_download_client_follows_a_cross_origin_https_redirect() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // Cross-origin `https` redirect (`http://127.0.0.1:<p1>/model.bin` ->
+        // `https://127.0.0.1:<p2>/model.bin`): `same_origin_redirects()` would
+        // reject the port change before ever connecting to `<p2>`, whereas
+        // `https_only_redirects()` follows the hop, connects to `<p2>`, and
+        // fails only at the TLS handshake when `<p2>` closes the socket.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_addr = cdn.local_addr().unwrap();
+        let target = format!("https://{cdn_addr}/model.bin");
+
+        let origin_serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let cdn_serving = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(5), cdn.accept()).await;
+            let (socket, _) = accepted
+                .expect("client must connect to cross-origin HTTPS target")
+                .expect("listener accept succeeds");
+            drop(socket);
+        });
+
+        let client = model_download_client().expect("client builds");
+        let err = client
+            .get(format!("http://{origin_addr}/model.bin"))
+            .send()
+            .await
+            .expect_err("TLS handshake against plain closed socket must fail");
+
+        cdn_serving.await.unwrap();
+        assert!(
+            !err.is_redirect(),
+            "cross-origin HTTPS redirect must be followed, not refused as redirect: {err:?}"
+        );
+        origin_serving.await.unwrap();
     }
 }
