@@ -53,6 +53,12 @@
 #   KIMI_CODE_HOME          Kimi Code config root (same)
 #   KIRO_HOME               Kiro CLI config root (same)
 #   HERMES_HOME             Hermes config root (same)
+#   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
+#   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
+#   OMP_PROFILE             OMP profile name (same)
+#   PI_PROFILE              legacy OMP profile name (same)
+#   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
+#   PI_CONFIG_DIR           OMP config root name under $HOME (same)
 set -euo pipefail
 
 IMAGE="${AI_MEMORY_IMAGE:-docker.io/akitaonrails/ai-memory:latest}"
@@ -848,6 +854,12 @@ for var in \
   KIMI_CODE_HOME \
   KIRO_HOME \
   HERMES_HOME \
+  PRIME_AGENT_CODING_AGENT_DIR \
+  CLINE_MCP_SETTINGS_PATH \
+  OMP_PROFILE \
+  PI_PROFILE \
+  PI_CODING_AGENT_DIR \
+  PI_CONFIG_DIR \
   CLAUDE_CODE_SESSION_ID \
   MUSE_SESSION_ID \
   ANTHROPIC_API_KEY \
