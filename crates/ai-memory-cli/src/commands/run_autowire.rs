@@ -411,6 +411,7 @@ fn wire_installs(config: &Config, targets: WireTargets, overrides: &WireOverride
             config_file: mcp_file,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,

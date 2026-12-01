@@ -320,8 +320,37 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 116);
+        assert_eq!(version, 117);
         run(&mut conn).unwrap();
+    }
+
+    /// V117 adds the per-project `started_at` index used by round-robin
+    /// `session_consolidation::claim_next`.
+    #[test]
+    fn v117_adds_session_consolidation_project_started_index_over_v116() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 116).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' \
+                   AND name = 'idx_session_consolidation_jobs_project_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0);
+        run(&mut conn).unwrap();
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' \
+                   AND name = 'idx_session_consolidation_jobs_project_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, 1);
     }
 
     #[test]

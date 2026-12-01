@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use ai_memory_core::{AuthLevel, IngestMetrics};
-use ai_memory_llm::{ProviderHealthSnapshot, ProviderRoleHealthSnapshot};
+use ai_memory_llm::{LlmRunOutcome, ProviderHealthSnapshot, ProviderRoleHealthSnapshot};
 use askama::Template;
 use axum::Extension;
 use axum::extract::State;
@@ -440,6 +440,7 @@ fn sections(
         title: i18n.text("web-health-label-embedder-and-models"),
         rows: models,
     };
+    let llm_activity = llm_activity_section(i18n, &s.providers);
     let index = HealthSection {
         title: i18n.text("web-health-label-index-and-storage"),
         rows: vec![
@@ -474,7 +475,100 @@ fn sections(
             ),
         ],
     };
-    vec![hooks, local, consolidation, models, index]
+    let mut out = vec![hooks, local, consolidation, models];
+    if let Some(llm_section) = llm_activity {
+        out.push(llm_section);
+    }
+    out.push(index);
+    out
+}
+
+fn llm_activity_section(
+    i18n: &ai_memory_core::i18n::Localizer,
+    providers: &ProviderHealthSnapshot,
+) -> Option<HealthSection> {
+    if providers.llm_scheduler.is_none() && providers.recent_runs.is_empty() {
+        return None;
+    }
+    let mut rows = Vec::new();
+    if let Some(sched) = &providers.llm_scheduler {
+        let max_concurrent = if sched.max_concurrent == 0 {
+            i18n.text("web-health-detail-unlimited")
+        } else {
+            sched.max_concurrent.to_string()
+        };
+        rows.push(row(
+            i18n,
+            "web-health-label-llm-slots",
+            i18n.format(
+                "web-health-detail-llm-slots",
+                &[
+                    ("value0", sched.in_flight_foreground.to_string()),
+                    ("value1", sched.waiting_foreground.to_string()),
+                    ("value2", sched.in_flight_background.to_string()),
+                    ("value3", sched.waiting_background.to_string()),
+                    ("value4", max_concurrent),
+                    ("value5", sched.max_background_per_project.to_string()),
+                ],
+            ),
+        ));
+    }
+    if !providers.recent_runs.is_empty() {
+        let mut succeeded = 0usize;
+        let mut rate_limited = 0usize;
+        let mut quota_exhausted = 0usize;
+        let mut failed = 0usize;
+        for run in &providers.recent_runs {
+            match run.outcome {
+                LlmRunOutcome::Succeeded => succeeded += 1,
+                LlmRunOutcome::RateLimited => rate_limited += 1,
+                LlmRunOutcome::QuotaExhausted => quota_exhausted += 1,
+                LlmRunOutcome::Failed => failed += 1,
+            }
+        }
+        rows.push(row(
+            i18n,
+            "web-health-label-recent-llm-outcomes",
+            i18n.format(
+                "web-health-detail-recent-llm-outcomes",
+                &[
+                    ("value0", succeeded.to_string()),
+                    ("value1", rate_limited.to_string()),
+                    ("value2", quota_exhausted.to_string()),
+                    ("value3", failed.to_string()),
+                ],
+            ),
+        ));
+        let latest = providers
+            .recent_runs
+            .iter()
+            .take(5)
+            .map(|run| {
+                let outcome_key = match run.outcome {
+                    LlmRunOutcome::Succeeded => "web-health-detail-llm-outcome-succeeded",
+                    LlmRunOutcome::RateLimited => "web-health-detail-llm-outcome-rate-limited",
+                    LlmRunOutcome::QuotaExhausted => {
+                        "web-health-detail-llm-outcome-quota-exhausted"
+                    }
+                    LlmRunOutcome::Failed => "web-health-detail-llm-outcome-failed",
+                };
+                i18n.format(
+                    "web-health-detail-llm-run-entry",
+                    &[
+                        ("value0", run.workload.clone()),
+                        ("value1", i18n.text(outcome_key)),
+                        ("value2", run.duration_ms.to_string()),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        rows.push(row(i18n, "web-health-label-latest-llm-runs", latest));
+    }
+    Some(HealthSection {
+        title: i18n.text("web-health-label-llm-scheduler-and-recent-runs"),
+        rows,
+    })
 }
 
 #[cfg(test)]

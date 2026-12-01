@@ -202,6 +202,7 @@ pub(crate) enum WriteCmd {
     },
     UpsertPage {
         page: NewPage,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
     UpsertPageFromDisk {
@@ -211,6 +212,7 @@ pub(crate) enum WriteCmd {
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
     },
     /// Atomically write or attach a summary and stamp its ended session.
@@ -225,6 +227,7 @@ pub(crate) enum WriteCmd {
     },
     UpsertPageBatchIf {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalBatchUpsert>>,
     },
     DeletePage {
@@ -3454,8 +3457,33 @@ impl WriterHandle {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatchIf { pages, reply: tx })
-            .await?;
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_pages_batch_if`], capping each entry's explicit
+    /// `trust_class` against its path's prior live, tombstoned, or deleted
+    /// lineage so an unattributed MCP batch cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_pages_batch_if_non_escalating`].
+    pub async fn upsert_pages_batch_if_non_escalating(
+        &self,
+        pages: Vec<(NewPage, ops::PagePrecondition)>,
+    ) -> StoreResult<ops::ConditionalBatchUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3467,7 +3495,30 @@ impl WriterHandle {
     /// propagates the SQL error from [`ops::upsert_page`].
     pub async fn upsert_page(&self, page: NewPage) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPage { page, reply: tx }).await?;
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page`], capping any explicit `page.trust_class` against
+    /// the path's prior live, tombstoned, or deleted lineage so an
+    /// unattributed MCP overwrite or recreate cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_page_non_escalating`].
+    pub async fn upsert_page_non_escalating(&self, page: NewPage) -> StoreResult<PageId> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3500,6 +3551,28 @@ impl WriterHandle {
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page_if`], capping any explicit `page.trust_class`
+    /// against the path's prior live, tombstoned, or deleted lineage.
+    ///
+    /// # Errors
+    /// As [`Self::upsert_page_if`].
+    pub async fn upsert_page_if_non_escalating(
+        &self,
+        page: NewPage,
+        precondition: ops::PagePrecondition,
+    ) -> StoreResult<ops::ConditionalUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageIf {
+            page,
+            precondition,
+            cap_to_prior_lineage: true,
             reply: tx,
         })
         .await?;
@@ -4829,8 +4902,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
                 send_or_warn(reply, result, "clear_consolidation_chunks");
             }
-            WriteCmd::UpsertPage { page, reply } => {
-                let result = ops::upsert_page(&mut conn, &page);
+            WriteCmd::UpsertPage {
+                page,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_non_escalating(&mut conn, &page)
+                } else {
+                    ops::upsert_page(&mut conn, &page)
+                };
                 send_or_warn(reply, result, "upsert_page");
             }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
@@ -4840,9 +4921,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::UpsertPageIf {
                 page,
                 precondition,
+                cap_to_prior_lineage,
                 reply,
             } => {
-                let result = ops::upsert_page_if(&mut conn, &page, precondition);
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_if_non_escalating(&mut conn, &page, precondition)
+                } else {
+                    ops::upsert_page_if(&mut conn, &page, precondition)
+                };
                 send_or_warn(reply, result, "upsert_page_if");
             }
             WriteCmd::BackfillSessionSummary {
@@ -4886,8 +4972,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::upsert_pages_batch(&mut conn, &pages);
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
-            WriteCmd::UpsertPageBatchIf { pages, reply } => {
-                let result = ops::upsert_pages_batch_if(&mut conn, &pages);
+            WriteCmd::UpsertPageBatchIf {
+                pages,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages)
+                } else {
+                    ops::upsert_pages_batch_if(&mut conn, &pages)
+                };
                 send_or_warn(reply, result, "upsert_pages_batch_if");
             }
             WriteCmd::BeginSession { session, reply } => {

@@ -58,6 +58,10 @@ pub struct LaunchConfig<'a> {
     /// configure one, so a bare `reranker=true` with no provider is a no-op
     /// the server logs and ignores.
     pub reranker: bool,
+    /// Turn the in-process local cross-encoder reranker on
+    /// (`AI_MEMORY_RERANKER=local`, `hindsight-ai/hs-rerank-1`), seeding
+    /// `<data_dir>/models/hs-rerank-1` from `models_root`.
+    pub local_reranker: bool,
     /// Extra server env overrides, applied last so a config can set any
     /// server knob (reranker provider, retrieval flags, future toggles)
     /// without a new field here. These win over the harness defaults.
@@ -102,23 +106,37 @@ impl EvalServer {
         let bind = format!("127.0.0.1:{port}");
 
         if embeddings == EvalEmbeddings::Local {
-            // Seed every fetched model, not only the default, so a config
-            // that picks another local model through `AI_MEMORY_EMBEDDING_MODEL`
-            // starts without a download either.
+            // Seed every fetched local embedding model present under
+            // `models_root` so a config that picks another local model through
+            // `AI_MEMORY_EMBEDDING_MODEL` starts without a download, without
+            // colliding with `hs-rerank-1` or non-model subdirectories.
             let root = models_root
                 .ok_or_else(|| anyhow::anyhow!("local embeddings need a models root"))?;
-            for model in std::fs::read_dir(root).context("reading models root")? {
-                let model = model?;
-                if !model.file_type()?.is_dir() {
-                    continue;
-                }
-                let dest = data_dir_path.join("models").join(model.file_name());
-                std::fs::create_dir_all(&dest)?;
-                for entry in std::fs::read_dir(model.path()).context("reading model dir")? {
-                    let entry = entry?;
-                    std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+            let mut seeded_any = false;
+            for spec in ai_memory_llm::LOCAL_MODELS {
+                let src = ai_memory_llm::model_dir_for(root, spec);
+                if src.is_dir() {
+                    let dest = data_dir_path.join("models").join(spec.dir_name);
+                    seed_model_dir(&src, &dest)?;
+                    seeded_any = true;
                 }
             }
+            if !seeded_any {
+                let src = ai_memory_llm::model_dir(root);
+                let dest = data_dir_path
+                    .join("models")
+                    .join(ai_memory_llm::DEFAULT_LOCAL_MODEL.dir_name);
+                seed_model_dir(&src, &dest)?;
+            }
+        }
+        if config.local_reranker {
+            let src = models_root
+                .ok_or_else(|| anyhow::anyhow!("local reranker needs a models root"))?
+                .join(ai_memory_llm::LOCAL_RERANK_DIR);
+            let dest = data_dir_path
+                .join("models")
+                .join(ai_memory_llm::LOCAL_RERANK_DIR);
+            seed_model_dir(&src, &dest)?;
         }
         let mut cmd = Command::new(server_bin);
         clear_ambient_product_env(&mut cmd, std::env::vars_os().map(|(key, _)| key));
@@ -158,9 +176,10 @@ impl EvalServer {
             None => cmd.env_remove("AI_MEMORY_EVAL_EMBEDDING_CACHE_DIR"),
         };
         if config.reranker {
-            // Only `llm` is a supported reranker; it needs a provider,
-            // which the config must supply via `env`.
+            // `llm` needs a provider, which the config must supply via `env`.
             cmd.env("AI_MEMORY_RERANKER", "llm");
+        } else if config.local_reranker {
+            cmd.env("AI_MEMORY_RERANKER", "local");
         }
         // Config env overrides win over every default above.
         for (key, value) in config.env {
@@ -248,6 +267,23 @@ impl EvalServer {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
+}
+
+fn seed_model_dir(src: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_file() {
+            let target = dest.join(entry.file_name());
+            if std::fs::hard_link(entry.path(), &target).is_err() {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        } else if file_type.is_symlink() && entry.path().is_file() {
+            std::fs::copy(entry.path(), dest.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 impl Drop for EvalServer {

@@ -1045,6 +1045,13 @@ ai_memory_has_session_id_pin() {
     [ -n "$(printf '%s' "${AI_MEMORY_SESSION_ID:-}" | tr -d '[:space:]')" ]
 }
 
+ai_memory_read_session_id() {
+    [ -f "$1" ] || return 0
+    _amsid_line=""
+    IFS= read -r _amsid_line <"$1" 2>/dev/null || true
+    printf '%s\n' "$_amsid_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 ai_memory_session_id_qs() {
     agent="$1"; event="$2"; payload="${3:-}"
     if [ -n "$payload" ] && ai_memory_payload_has_session_id "$payload"; then
@@ -1056,15 +1063,22 @@ ai_memory_session_id_qs() {
     fi
     file=$(ai_memory_session_id_file "$agent")
     sid=""
-    if [ "$event" != "session-start" ] && [ -f "$file" ]; then
-        sid=$(sed -n '1p' "$file" 2>/dev/null)
-        [ -n "$(printf '%s' "$sid" | tr -d '[:space:]')" ] || sid=""
+    if [ "$event" != "session-start" ]; then
+        sid=$(ai_memory_read_session_id "$file")
+        if [ -n "$sid" ] && [ "$(ai_memory_read_session_id "$file.retired")" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
         mkdir -p "$dir" 2>/dev/null || true
-        printf '%s\n' "$sid" > "$file" 2>/dev/null || true
+        _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
+        if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
+            mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
+        else
+            rm -f "$_am_tmp" 2>/dev/null || true
+        fi
     fi
     printf '&session_id=%s' "$(ai_memory_url_encode "$sid")"
 }

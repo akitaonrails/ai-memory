@@ -34,7 +34,7 @@ pub use markdown::{
     rewrite_wikilink_targets,
 };
 pub use migrations::run_pending as run_wiki_migrations;
-pub use okf_index::okf_directory_listing;
+pub use okf_index::{okf_directory_listing, regenerate_okf_bundle_index, render_okf_bundle_index};
 pub use watcher::{DEBOUNCE_WINDOW, RECONCILE_INTERVAL, WatcherHandle};
 pub use wiki::{
     ConditionalBatchWrite, ConditionalWrite, EventLedgerFile, MergeProjectFile, MoveSessionOutcome,
