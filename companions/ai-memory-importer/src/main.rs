@@ -25,6 +25,37 @@ mod test_http;
 const IMPORT_VERSION: &str = "omc-wiki-v1";
 const CONVERSATION_IMPORT_VERSION: &str = "external-conversation-v1";
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:49374";
+/// Whether sending the bearer to `server_url` would put it on the wire in the
+/// clear.
+///
+/// `http` to loopback stays on this machine and is a normal single-host setup.
+/// Anything else carries the token in plaintext, which `SECURITY.md` tells
+/// operators to avoid behind a TLS reverse proxy. This companion warns rather
+/// than refuses, matching the relay (#2324): an operator may have a trusted
+/// network path, and the token may be one they minted for it.
+pub fn cleartext_bearer_risk(server_url: &str) -> bool {
+    let Ok(url) = Url::parse(server_url) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    !host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
 const EXTERNAL_IMPORT_EXTENSION: &str = "ai-memory-importer";
 const MAX_CONVERSATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -1337,6 +1368,14 @@ impl ImportClient {
         } else {
             base_path
         };
+        let token = std::env::var("AI_MEMORY_AUTH_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
+        if token.is_some() && cleartext_bearer_risk(server_url) {
+            eprintln!(
+                "ai-memory-importer: warning: sending AI_MEMORY_AUTH_TOKEN over plain http to {server_url}; use https or a loopback address"
+            );
+        }
         Ok(Self {
             // Never follow a redirect: a proxy or SSO portal answering 3xx
             // would get the bearer request replayed at another origin, or
@@ -1348,9 +1387,7 @@ impl ImportClient {
                 .build()?,
             origin,
             base_path,
-            token: std::env::var("AI_MEMORY_AUTH_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            token,
             mcp_session: Mutex::new(None),
             mcp_request_id: AtomicU64::new(0),
         })
@@ -2433,5 +2470,31 @@ mod tests {
             );
         }
         ai_memory_client::check_body(&clean.body).unwrap();
+    }
+    #[test]
+    fn cleartext_bearer_risk_flags_only_off_loopback_http() {
+        for risky in [
+            "http://memory.internal:49374",
+            "http://10.0.0.5:49374",
+            "http://192.168.1.20/memory",
+            "http://[2001:db8::1]:49374",
+        ] {
+            assert!(
+                cleartext_bearer_risk(risky),
+                "{risky} sends the bearer in the clear"
+            );
+        }
+        for safe in [
+            "https://memory.example.com",
+            "https://10.0.0.5",
+            "http://127.0.0.1:49374",
+            "http://localhost:49374",
+            "http://[::1]:49374",
+        ] {
+            assert!(
+                !cleartext_bearer_risk(safe),
+                "{safe} stays encrypted or on this machine"
+            );
+        }
     }
 }
