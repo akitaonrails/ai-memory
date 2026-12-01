@@ -593,6 +593,16 @@ printf '[messaging]\ninbox_notice_on_prompt = true\n' >"$TMP/inbox-scope/inner/.
 assert_eq "inbox-notice-only marker is a settings boundary" \
     "$TMP/inbox-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/inbox-scope/inner")"
+mkdir -p "$TMP/attach-scope/inner"
+printf 'workspace = "acme"\n' >"$TMP/attach-scope/.ai-memory.toml"
+printf '[workstream]\nattach_direct_launches = true\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "workstream-attach-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
+printf '[retrieval]\ndefault_result_limit = 5\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "retrieval-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
     "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
