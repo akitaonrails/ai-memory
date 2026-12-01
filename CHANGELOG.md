@@ -236,6 +236,15 @@ version in [`docs/changelog/`](docs/changelog/):
   or over-limit values independently preserve Tokio's native worker resolution
   and default blocking cap. (#2555)
 
+- Added `ai-memory healthcheck` with `--timeout-ms` (`>= 1`) and
+  `AI_MEMORY_HEALTHCHECK_TIMEOUT_MS`, plus explicit remote probing via `--url`.
+  The default local probe is bounded, ignores client URL and proxy settings, and
+  probes `/healthz` without resolving or sending bearer/OIDC credentials (as
+  does `--url`, which validates an `http(s)` base URL without credentials while
+  honoring client proxy settings); the Dockerfile uses it while Compose
+  templates inherit the selected image's healthcheck. It runs on the
+  current-thread runtime and avoids database-backed status diagnostics. (#2554)
+
 ### Fixed
 
 - Completed the English and Brazilian Portuguese help and installer
