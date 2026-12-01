@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the secret scrubber in `ai-memory-core` letting Rails' and Phoenix's
+  `secret_key_base` reach storage verbatim. The name ends in `_BASE`, a suffix
+  no environment-variable rule accepts, so `SECRET_KEY_BASE=…` in a `.env`
+  file, `SECRET_KEY_BASE: …` in `heroku config` output, `secret_key_base: …`
+  in decrypted Rails credentials and a Phoenix endpoint's
+  `secret_key_base: "…"` were stored intact, although both frameworks derive
+  their cookie keys from it. Each form is now redacted as `env_secret`; Rails'
+  `SECRET_KEY_BASE_DUMMY=1` build flag stays as written. (#2589)
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed
