@@ -1069,12 +1069,13 @@ dupla**: ative primeiro no servidor e depois no cliente:
 1. **Servidor:** defina `capture_assistant = true` no
    `<data_dir>/config.toml` ativo (ou no arquivo TOML configurado do serviço), ou defina
    `AI_MEMORY_CAPTURE_ASSISTANT=true`, reiniciando em seguida o `ai-memory serve`.
-2. **Cliente:** reinstale os hooks do Claude Code (ou Codex) com a flag:
+2. **Cliente:** reinstale os hooks do seu agente com a flag:
 
    ```bash
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
-   # Codex is supported too — its Stop payload carries last_assistant_message:
    ai-memory install-hooks --agent codex --capture-assistant --apply
+   ai-memory install-hooks --agent opencode2 --capture-assistant --apply
+   ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
 O cliente higieniza (padrões embutidos) e trunca o trecho antes que ele
@@ -1082,12 +1083,12 @@ toque o spool ou a rede; o servidor limpa novamente com seus padrões `[sanitize
 antes de armazenar. Se qualquer um dos lados estiver desligado, ou o marcador estiver malformado, o Stop
 permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` preserva
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
---apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito apenas para Claude Code, Codex e
-OpenCode 2 (`--agent opencode2`) em uma plataforma de hook nativa; em qualquer outro agente ou no fallback em script, o
-instalador o recusa em vez de ativar algo que não surtirá efeito. O texto do assistente é
-sensível em termos de privacidade. Leia as notas em `SECURITY.md` sobre o que ele pode conter e para onde
-ele flui (prompts de consolidação/revisão e para fora, para um provedor LLM em nuvem, se houver um
-configurado) antes de ativá-lo.
+--apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
+nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode2`) e Pi (`--agent pi`).
+O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
+O texto do assistente é sensível em termos de privacidade. Leia as notas em
+`SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
+revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.
 
 A atualização do binário é suficiente para instalações nativas do Claude Code, e eventos
 pendentes em spool são drenados com o campo bruto removido também. O wrapper Docker

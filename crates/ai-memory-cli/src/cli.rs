@@ -3627,8 +3627,8 @@ pub struct InstallHooksArgs {
     #[arg(long, value_enum)]
     pub project_strategy: Option<ProjectStrategyArg>,
     /// Capture a sanitized excerpt of the assistant's final turn through the
-    /// native Stop hook. Supported for Claude Code, Codex and OpenCode 2 on a
-    /// native platform; the server must also set `capture_assistant = true`.
+    /// native Stop hook. Supported for Claude Code, Codex, OpenCode 2, and Pi
+    /// on a native platform. The server must also set `capture_assistant = true`.
     /// A bare re-apply preserves an existing opt-in. Default off.
     #[arg(long)]
     pub capture_assistant: bool,
