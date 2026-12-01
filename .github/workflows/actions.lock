@@ -25,7 +25,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
     '.github/workflows/nix.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24'
+        - 'cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877'
     '.github/workflows/plugins.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
@@ -77,9 +77,9 @@ dependencies:
         commit: 'sha1-68559e99cc807c1eb7e9238fd43a15bba460eec2'
         owner_id: 115962839
         repo_id: 846733598
-    'cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24':
-        ref: 'v31.11.1'
-        commit: 'sha1-13d8dd58da0234aa297dedd986986ccb8e7f3e24'
+    'cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877':
+        ref: 'v32.1.0'
+        commit: 'sha1-382a9ed9481c7c1f94f68b72ef105b3417c73877'
         owner_id: 36824654
         repo_id: 212301524
     'docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc':
