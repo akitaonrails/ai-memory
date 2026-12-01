@@ -284,6 +284,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Reduced SQLite work when claiming session consolidation jobs from a large
+  backlog by calculating the fairness order once per eligible project. (#2587)
 - Completed the English and Brazilian Portuguese help and installer
   diagnostics for Antigravity CLI status line setup. (#2486)
 - Fixed Windows command rendering for the Antigravity CLI status line token
