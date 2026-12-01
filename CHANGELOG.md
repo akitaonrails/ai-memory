@@ -240,6 +240,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed a false `code_stale` warning for cited files that Git checks out with
+  CRLF line endings. (#2586)
 - Completed the English and Brazilian Portuguese help and installer
   diagnostics for Antigravity CLI status line setup. (#2486)
 - Fixed Windows command rendering for the Antigravity CLI status line token

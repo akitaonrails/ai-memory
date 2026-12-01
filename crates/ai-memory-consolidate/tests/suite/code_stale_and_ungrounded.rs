@@ -261,6 +261,56 @@ async fn ungrounded_lint_flags_pruned_compiled_page_and_skips_manual_and_session
     );
 }
 
+#[test]
+fn code_stale_crlf_checkout_reports_only_real_edits() {
+    let dir = TempDir::new().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let name = "example.txt";
+    let commit = commit_files(
+        &repo,
+        &[
+            (".gitattributes", "*.txt text eol=crlf\n"),
+            (name, "original\n"),
+        ],
+        "initial",
+    );
+    let file = dir.path().join(name);
+    fs::remove_file(&file).unwrap();
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force().path(name)))
+        .unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"original\r\n");
+    assert_eq!(
+        repo.status_file(Path::new(name)).unwrap(),
+        git2::Status::CURRENT
+    );
+
+    let pages = [ai_memory_store::PageWithSourceFiles {
+        path: "notes/example.md".into(),
+        title: "Example".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: vec![ai_memory_core::PageSource {
+            path: name.into(),
+            commit,
+        }],
+    }];
+    let drift = || {
+        ai_memory_consolidate::inspect_source_files_in_repo(dir.path(), &pages)
+            .into_iter()
+            .map(|finding| finding.status)
+            .collect::<Vec<_>>()
+    };
+    assert!(drift().is_empty(), "Git-clean CRLF checkout");
+
+    fs::write(&file, b"edited\r\n").unwrap();
+    assert_eq!(drift(), [CodeStaleStatus::Modified], "unstaged edit");
+
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new(name)).unwrap();
+    index.write().unwrap();
+    assert_eq!(drift(), [CodeStaleStatus::Modified], "staged edit");
+}
+
 #[tokio::test]
 async fn code_stale_lint_detects_modified_and_missing_files_and_skips_clean_and_unknown_commits() {
     let fx = fixture().await;

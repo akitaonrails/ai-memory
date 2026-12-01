@@ -67,8 +67,10 @@ pub fn has_git_repository(start: &Path) -> bool {
 }
 
 fn is_safe_repo_rel_path(rel_path: &str) -> bool {
-    !rel_path.is_empty()
-        && rel_path.chars().take(MAX_PAGE_SOURCE_PATH_LEN + 1).count() <= MAX_PAGE_SOURCE_PATH_LEN
+    matches!(
+        Path::new(rel_path).components().next(),
+        Some(Component::Normal(_))
+    ) && rel_path.chars().take(MAX_PAGE_SOURCE_PATH_LEN + 1).count() <= MAX_PAGE_SOURCE_PATH_LEN
         && !rel_path.chars().any(char::is_control)
         && !rel_path.contains('\\')
         && !rel_path
@@ -78,6 +80,39 @@ fn is_safe_repo_rel_path(rel_path: &str) -> bool {
 
 fn is_valid_commit_hex(commit: &str) -> bool {
     (7..=64).contains(&commit.len()) && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn workdir_blob_id(
+    repo: &git2::Repository,
+    index: Option<&git2::Index>,
+    rel_path: &Path,
+    file_path: &Path,
+) -> Option<git2::Oid> {
+    let raw = git2::Oid::hash_file(git2::ObjectType::Blob, file_path).ok()?;
+    let Some(entry) = index.and_then(|idx| idx.get_path(rel_path, 0)) else {
+        return Some(raw);
+    };
+    if raw == entry.id
+        || entry.flags & git2::IndexEntryFlag::VALID.bits() != 0
+        || entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE != 0
+    {
+        return Some(raw);
+    }
+
+    // Checkout filters can change the bytes on disk. Use the index blob when
+    // Git considers this path clean, even if the index itself differs from HEAD.
+    let mut opts = git2::DiffOptions::new();
+    opts.pathspec(rel_path)
+        .disable_pathspec_match(true)
+        .include_unreadable(true);
+    if repo
+        .diff_index_to_workdir(index, Some(&mut opts))
+        .is_ok_and(|diff| diff.deltas().len() == 0)
+    {
+        Some(entry.id)
+    } else {
+        Some(raw)
+    }
 }
 
 /// Inspect `pages` against the git repository discovered from `repo_root` and
@@ -129,7 +164,7 @@ pub fn inspect_source_files_in_repo(
                                 return None;
                             }
                         }
-                        git2::Oid::hash_file(git2::ObjectType::Blob, &file_path).ok()
+                        workdir_blob_id(&repo, index.as_ref(), Path::new(rel_path), &file_path)
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                         if let Some(idx) = index.as_ref()
