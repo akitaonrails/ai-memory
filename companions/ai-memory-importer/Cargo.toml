@@ -30,4 +30,4 @@ url = "2"
 # Stable ingest keys for agentmemory records (UUIDv5 of their ids).
 uuid = { version = "1", features = ["v5"] }
 walkdir = "2"
-zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }

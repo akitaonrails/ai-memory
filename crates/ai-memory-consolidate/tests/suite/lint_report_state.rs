@@ -136,6 +136,7 @@ fn options(use_llm: bool, keep_llm_findings: bool) -> LintOptions {
         contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
         contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
         keep_llm_findings,
+        ..LintOptions::default()
     }
 }
 

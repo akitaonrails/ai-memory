@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ backup gravado em { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = nota: nenhum .git encontrado em { $value0 }; inicializando apenas com README/documentação/regras (histórico de commits ignorado). Informe --repo-path ou execute `git init` para incluir commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- formato legível por máquina ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = nenhum checkpoint da wiki encontrado
+cli-check-diff-not-a-git-repository = `{ $value0 }` não está dentro de um repositório git
+cli-check-diff-invalid-git-revision = revisão git inválida `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` retornou 404; inicie o servidor com `--enable-api` ou `--enable-web` (ou atualize um servidor antigo)
+cli-check-diff-no-changed-files = Nenhum arquivo alterado no diff do repositório.
+cli-check-diff-no-matches = Nenhuma página de memória referencia o(s) { $value0 } arquivo(s) alterado(s).
+cli-check-diff-matches-header = { $value0 } página(s) de memória correspondem a { $value1 } arquivo(s) alterado(s):
+cli-check-diff-matched-files = arquivos: { $value0 }
 cli-commit-committed = commit criado: { $value0 }
 cli-commit-nothing-to-commit = nada para registrar em commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact reescreve todo o banco de dados com bloqueio exclusivo: todas as gravações ficam bloqueadas até o término, e é necessário espaço livre em disco aproximadamente igual ao tamanho do banco.{ "\u000A" }{ "\u000A" }Verifique primeiro o espaço recuperável em `ai-memory status`, depois execute:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -448,6 +455,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }escopo: nenhuma entrada de perfil ainda
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }resumo no início da sessão: { $value0 } (base para novos projetos: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }todos os projetos contribuem
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projetos que não contribuem ([profile] contribute = false):
 cli-profile-listing-the-profile = listando o perfil
@@ -468,6 +476,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, faltam mais { $value3 }{ $value4 })
 cli-profile-edited-by-hand-left-alone = Editada manualmente, mantida sem alterações: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Esquecida, permanece fora até ser declarada novamente: { $value0 }
+cli-profile-blocked-by-do-not-record = Bloqueada permanentemente por do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Corrija uma entrada errada: `ai-memory profile forget <path>`; reformule editando a página (assim ela permanece sob seu controle).
 cli-profile-rebuilding-the-profile = reconstruindo o perfil
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Perfil { $value0 } reconstruído: { $value1 } { $value2 ->
@@ -831,3 +840,9 @@ cli-repair-split-done = Unidos: { $workspace }/{ $project } agora é dono de { $
 cli-reclaim-ledger-versions-breakdown = { $value0 } versão(ões) substituída(s); { $value1 } linha(s) atual(is).
 cli-reclaim-ledger-versions-would-delete-total = Excluiria { $value0 } linha(s) do registro em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
 cli-reclaim-ledger-versions-deleted-total = { $value0 } linha(s) do registro excluída(s) em { $value1 } caminho(s), contendo { $value2 } de conteúdo de páginas.
+
+cli-http-launch-endpoint-hint = O endereço configurado { $value0 } não retornou a resposta de saúde esperada do ai-memory. Outro serviço pode estar usando esse endereço, ou a URL do servidor ou o roteamento do proxy pode estar incorreto. Verifique qual processo usa a porta e confira a URL configurada (incluindo o caminho base). Use uma porta livre para o ai-memory e atualize seus clientes, ou mova o serviço conflitante; depois execute `ai-memory setup` para uma instalação local. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-launch-route-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas recusou a solicitação de workstream gerenciado. Verifique se o servidor oferece suporte a workstreams gerenciados e se o proxy encaminha essa rota e método HTTP. O erro HTTP abaixo é a falha original da inicialização.
+cli-http-server-response-empty = { $method } { $path }: o servidor retornou { $status }
+cli-http-unexpected-json = era esperada uma resposta JSON compatível com este comando; o servidor retornou uma resposta incompatível
+cli-http-launch-response-hint = O endereço { $value0 } retornou o JSON de saúde esperado, mas a CLI não conseguiu ler a resposta do workstream gerenciado. A operação pode ter sido concluída. Inspecione a resposta do servidor ou proxy antes de tentar novamente. Os detalhes da resposta original aparecem abaixo.

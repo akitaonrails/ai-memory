@@ -49,6 +49,7 @@ pub(super) fn is_missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ServerResponseError>()
         .is_some_and(|error| error.status() == reqwest::StatusCode::NOT_FOUND)
+        && !crate::http_client::is_missing_route(error)
 }
 
 pub(super) async fn choose(
@@ -232,5 +233,34 @@ mod tests {
             .unwrap(),
             scope
         );
+    }
+
+    #[test]
+    fn is_missing_matches_structured_domain_404_and_rejects_foreign_404s() {
+        let domain_missing = crate::http_client::server_response_error_for_test(
+            reqwest::Method::POST,
+            "/workstream/runs",
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":"managed project no longer exists"}"#.into(),
+        );
+        assert!(is_missing(&domain_missing));
+
+        for body in [
+            "",
+            "404 Not Found",
+            "<html>not found</html>",
+            r#"{"detail":"missing"}"#,
+        ] {
+            let foreign = crate::http_client::server_response_error_for_test(
+                reqwest::Method::POST,
+                "/workstream/runs",
+                reqwest::StatusCode::NOT_FOUND,
+                body.into(),
+            );
+            assert!(
+                !is_missing(&foreign),
+                "foreign 404 body {body:?} must not trigger candidate fallback"
+            );
+        }
     }
 }

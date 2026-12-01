@@ -226,7 +226,12 @@ baseline-vs-baseline determinism check is clean (all accuracy/token deltas `0.00
   does not block the release: the numbers are published and an issue opens
   for the next release to decide whether it is a regression. To see which
   questions moved, run `ai-memory-eval retrieval-compare` on the two runs'
-  saved reports ([evals/README.md](../../evals/README.md)).
+  saved reports ([evals/README.md](../../evals/README.md)); when both saved
+  reports include `recall_all_at`, `retrieval-compare` pairs `recall-all@k`
+  columns (`base recall-all`, `cand recall-all`, `Δ recall-all`, `all +/−`)
+  alongside `hit@k` and fractional `recall@k` and lists multi-session
+  completion flips (`0.0 <-> 1.0`) even when a question's first hit stayed at
+  the same cutoff.
 - **Pre-registration.** Before the release-candidate run, write down in the
   release's tracking issue what the run is meant to show: the question, the
   slices that matter for the change, and the expected direction for each.

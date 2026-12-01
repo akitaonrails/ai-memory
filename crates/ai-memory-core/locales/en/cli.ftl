@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ wrote backup to { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = note: no .git found at { $value0 }; bootstrapping from README/docs/rules only (git-commit history skipped). Pass --repo-path or `git init` to include commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- machine-readable ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = no wiki checkpoints found
+cli-check-diff-not-a-git-repository = `{ $value0 }` is not inside a git repository
+cli-check-diff-invalid-git-revision = invalid git revision `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` returned 404; start the server with `--enable-api` or `--enable-web` (or upgrade an older server)
+cli-check-diff-no-changed-files = No changed files in repository diff.
+cli-check-diff-no-matches = No memory pages reference the { $value0 } changed file(s).
+cli-check-diff-matches-header = { $value0 } memory page(s) match { $value1 } changed file(s):
+cli-check-diff-matched-files = files: { $value0 }
 cli-commit-committed = committed: { $value0 }
 cli-commit-nothing-to-commit = nothing to commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact rewrites the whole database under an exclusive lock: every write blocks until it finishes, and it needs free disk space of roughly the database's own size.{ "\u000A" }{ "\u000A" }Check `ai-memory status` for the reclaimable figure first, then:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -448,6 +455,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }scope: no profile entries yet
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }digest at session start: { $value0 } (baseline for new projects: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }every project contributes
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projects that opted out ([profile] contribute = false):
 cli-profile-listing-the-profile = listing the profile
@@ -468,6 +476,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, { $value3 } more needed{ $value4 })
 cli-profile-edited-by-hand-left-alone = Edited by hand, left alone: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Forgotten, stays out until you say it again: { $value0 }
+cli-profile-blocked-by-do-not-record = Permanently blocked by do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Fix a wrong entry: `ai-memory profile forget <path>`; reword it by editing the page (it then stays yours).
 cli-profile-rebuilding-the-profile = rebuilding the profile
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Rebuilt the { $value0 } profile: read { $value1 } { $value2 ->
@@ -831,3 +840,9 @@ cli-repair-split-done = Joined: { $workspace }/{ $project } now owns { $identity
 cli-reclaim-ledger-versions-breakdown = { $value0 } superseded version(s); { $value1 } live head(s).
 cli-reclaim-ledger-versions-would-delete-total = Would delete { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
 cli-reclaim-ledger-versions-deleted-total = Deleted { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
+
+cli-http-launch-endpoint-hint = The configured endpoint { $value0 } did not return ai-memory's expected health response. Another service may be using this address, or the server URL or proxy routing may be incorrect. Check which process owns the port and verify the configured server URL (including its base path). Use a free port for ai-memory and update its clients consistently, or move the conflicting service; then run `ai-memory setup` for a local installation. The HTTP error below is the original launch failure.
+cli-http-launch-route-hint = The endpoint { $value0 } returned the expected health JSON, but rejected the managed-workstream request. Check that the server supports managed workstreams and that the proxy forwards this route and HTTP method. The HTTP error below is the original launch failure.
+cli-http-server-response-empty = { $method } { $path }: server returned { $status }
+cli-http-unexpected-json = expected a JSON response matching this command; the server returned an incompatible response
+cli-http-launch-response-hint = The endpoint { $value0 } returned the expected health JSON, but the CLI could not read the managed-workstream response. The operation may have completed. Inspect the server or proxy response before retrying. Original response details follow.

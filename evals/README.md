@@ -573,12 +573,15 @@ table (markdown + JSON). A/B mode turns on with `--candidate` or any
 
 Baseline knobs: `--embeddings none|local` (also = vectors off/on),
 `--reranker` (sets `AI_MEMORY_RERANKER=llm`; needs a provider via
-`--server-env`), `--server-env KEY=VALUE` (any server env, repeatable),
+`--server-env`), `--local-reranker` (sets `AI_MEMORY_RERANKER=local`, seeding
+the pinned `hindsight-ai/hs-rerank-1` cross-encoder from `evals/models/`),
+`--server-env KEY=VALUE` (any server env, repeatable),
 `--query-arg KEY=JSON` (extra `memory_query` args, repeatable — so future
 knobs like `pin_first` / `include_superseded` can be A/B'd;
 `query`/`workspace`/`project`/`limit` are reserved). Each has a
 `--candidate-*` twin (`--candidate-embeddings`, `--candidate-reranker`,
-`--candidate-server-env`, `--candidate-query-arg`). Without
+`--candidate-local-reranker`, `--candidate-server-env`,
+`--candidate-query-arg`). Without
 `--candidate-embeddings`, the candidate inherits the baseline embedding mode.
 Set the reranker, server environment, and query arguments independently for
 each side. The report's config line names every `--server-env` variable and
@@ -632,11 +635,16 @@ averages say how much moved, not which questions moved or how.
 `retrieval-compare` reads the `report.json` of two single-config runs (the
 run directory or the file), pairs questions by id, and prints:
 
-- hit@k and recall@k over the questions both runs scored, with the
+- hit@k and recall@k over the questions both runs scored, plus strict
+  recall-all@k (`base recall-all`, `cand recall-all`, `Δ recall-all`,
+  `all +/−`) when both saved reports include `recall_all_at`, with the
   questions gained and lost at each k;
 - every question whose first hit moved: the cutoffs it crossed, its recall
   at the largest k and its latency on each side, widest moves and losses
   first;
+- multi-session completion flips (`recall-all@5`, or at the largest k when 5 is
+  not measured) for paired questions whose `recall_all_at` flipped between
+  `0.0` and `1.0` even when their first hit did not move;
 - per question type, how many moved earlier and how many later.
 
 Runs that share questions must use the same `--ks` cutoffs. Paired questions

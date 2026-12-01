@@ -350,3 +350,110 @@ async fn rebuild_refuses_when_the_profile_is_off() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
+
+/// `status`, `list`, `apply`, and `review` surface `min_sessions` and
+/// `do_not_record` cleanly while never leaking `profile/_do_not_record.md`
+/// into `list`, `apply`, or `review.entries`.
+#[tokio::test]
+async fn status_and_review_report_min_sessions_and_exclude_control_page() {
+    let fx = fixture().await;
+    let global = fx
+        .store
+        .writer
+        .get_or_create_project(fx.ws, "_global", None)
+        .await
+        .unwrap();
+    fx.wiki
+        .write_page(ai_memory_wiki::WritePageRequest {
+            workspace_id: fx.ws,
+            project_id: global,
+            path: ai_memory_core::PagePath::new(
+                ai_memory_core::profile::PROFILE_DO_NOT_RECORD_PATH,
+            )
+            .unwrap(),
+            frontmatter: serde_json::json!({}),
+            body: "# Do not record\n\n- yarn\n".into(),
+            tier: ai_memory_core::Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    prompt(&fx, "alpha", "In all my projects, always use yarn.").await;
+    prompt(&fx, "alpha", "Always run cargo clippy before pushing.").await;
+
+    let settings = ProfileSettings {
+        min_projects: 1,
+        min_sessions: 2,
+        do_not_record: vec!["salary".into()],
+        ..ProfileSettings::default()
+    };
+    let (_, report) = call(
+        router(&fx, settings.clone()),
+        "POST",
+        "/admin/profile/rebuild",
+        AuthLevel::Anonymous,
+    )
+    .await;
+    assert_eq!(report["entries_written"], 0, "{report}");
+
+    let (code, status_body) = call(
+        router(&fx, settings.clone()),
+        "GET",
+        "/admin/profile/status",
+        AuthLevel::Anonymous,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{status_body}");
+    assert_eq!(status_body["min_sessions"], 2);
+    assert_eq!(status_body["do_not_record_count"], 1);
+    assert_eq!(status_body["do_not_record"], serde_json::json!(["salary"]));
+    assert_eq!(status_body["entries"], 0);
+
+    let (_, list_body) = call(
+        router(&fx, settings.clone()),
+        "GET",
+        "/admin/profile/list",
+        AuthLevel::Anonymous,
+    )
+    .await;
+    assert!(
+        list_body["entries"].as_array().unwrap().is_empty(),
+        "{list_body}"
+    );
+
+    let (_, review_body) = call(
+        router(&fx, settings),
+        "GET",
+        "/admin/profile/review",
+        AuthLevel::Anonymous,
+    )
+    .await;
+    assert!(
+        review_body["entries"].as_array().unwrap().is_empty(),
+        "{review_body}"
+    );
+    assert!(
+        review_body["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b.as_str().unwrap().contains("yarn")),
+        "{review_body}"
+    );
+    assert!(
+        review_body["waiting"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["statement"].as_str().unwrap().contains("clippy")
+                && w["needs"] == 0
+                && w["sessions_needed"] == 1),
+        "{review_body}"
+    );
+}

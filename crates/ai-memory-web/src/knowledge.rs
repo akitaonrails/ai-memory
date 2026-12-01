@@ -3,8 +3,8 @@ use crate::{
     state::WebState,
     templates::{HitTrace, encode_segment, page_href, session_href},
 };
-use ai_memory_core::{OwnerFilter, Tier, UserId};
-use ai_memory_store::{PageFilter, PageMeta, PageProvenance};
+use ai_memory_core::{OwnerFilter, Tier};
+use ai_memory_store::{PageFilter, PageMeta, PageProvenance, ScopeCaller};
 use axum::http::StatusCode;
 use std::sync::Arc;
 
@@ -70,7 +70,7 @@ pub(crate) async fn view(
     meta: &PageMeta,
     workspace: &str,
     project: &str,
-    viewer: Option<UserId>,
+    viewer: ScopeCaller,
     owner: OwnerFilter,
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
