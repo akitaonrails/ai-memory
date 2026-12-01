@@ -13,7 +13,7 @@ workflows:
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
         - 'embarkstudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25'
         - 'gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e'
-        - 'swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31'
+        - 'swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266'
         - 'taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
@@ -30,7 +30,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
         - 'astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2'
-        - 'swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31'
+        - 'swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266'
     '.github/workflows/release.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -39,7 +39,7 @@ workflows:
         - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
         - 'docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069'
         - 'docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1'
-        - 'swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31'
+        - 'swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266'
     '.github/workflows/sdk-ts-publish.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
@@ -50,7 +50,7 @@ workflows:
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2'
         - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
-        - 'swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31'
+        - 'swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266'
 dependencies:
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
         ref: 'v7.0.1'
@@ -122,9 +122,9 @@ dependencies:
         commit: 'sha1-e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e'
         owner_id: 90395851
         repo_id: 242854909
-    'swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31':
+    'swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266':
         ref: 'master'
-        commit: 'sha1-c8037a86dde8214a8310e9f54a8fc61ab362aa31'
+        commit: 'sha1-eedcf2fb1c22f010a0eb66b92f378c110977f266'
         owner_id: 580492
         repo_id: 298565987
     'taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b':
