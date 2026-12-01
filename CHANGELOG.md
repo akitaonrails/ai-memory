@@ -241,7 +241,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Reported staged Git deletions as missing `source_files` in `code_stale`
-  lint while honoring paths omitted by sparse checkout.
+  lint while honoring paths omitted by sparse checkout. (#2588)
 - Completed the English and Brazilian Portuguese help and installer
   diagnostics for Antigravity CLI status line setup. (#2486)
 - Fixed Windows command rendering for the Antigravity CLI status line token
