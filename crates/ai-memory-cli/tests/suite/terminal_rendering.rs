@@ -138,6 +138,9 @@ fn assert_human(output: &Output, success: bool, replacements: usize) {
 #[case::delete_page(
     &["delete-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md"],
     "/admin/delete-page", json!({"path": TEXT, "deleted": true}), 1)]
+#[case::delete_page_dry_run(
+    &["delete-page", "--dry-run", "--workspace", TEXT, "--project", TEXT, "--path", "notes/café\u{1b}[31mforged\r.md"],
+    "/admin/delete-page", json!({}), 3)]
 #[case::write_page(
     &["write-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md", "--body", "body"],
     "/admin/write-page", json!({"page_id": "page", "path": TEXT, "manifest_warning": TEXT}), 2)]

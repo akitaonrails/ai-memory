@@ -13,7 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- Added `ai-memory delete-page --dry-run`, which resolves the target and prints the workspace, project and exact path it would delete without sending a request. The default stays a delete, so existing scripts keep working. ([#2538](https://github.com/akitaonrails/ai-memory/pull/2538))
+- Added `ai-memory delete-page --dry-run`, which validates the wiki page path,
+  resolves the target scope, and prints the workspace, project, and exact path
+  it would delete without sending a request. The default stays a delete, so
+  existing scripts keep working. (#2538)
 
 - Added an opt-in in-process local cross-encoder reranker (`reranker = "local"` /
   `AI_MEMORY_RERANKER=local`, alias `"hs-rerank-1"`, plus `--local-reranker` and

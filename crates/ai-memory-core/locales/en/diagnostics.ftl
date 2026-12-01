@@ -1079,3 +1079,4 @@ diag-decay-token-call-tool-retention-days-must-be-greater = decay.token_call_too
 diag-about-to-migrate-the-database-schema-without-a = about to migrate the database schema without a new backup: this boot did not create a pre-migration package (current schema { $current }, target schema { $target }). Run `ai-memory backup` with the previous binary before upgrading to keep a restorable snapshot
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
+diag-invalid-page-path = invalid page path: { $value0 }
