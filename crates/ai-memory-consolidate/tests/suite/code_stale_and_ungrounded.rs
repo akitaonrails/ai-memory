@@ -83,6 +83,8 @@ fn code_stale_reports_staged_and_unstaged_deletions_but_skips_sparse_paths() {
         ("sparse.txt", "sparse\n"),
         ("staged.txt", "staged\n"),
         ("unstaged.txt", "unstaged\n"),
+        ("nested/ancestor_file.txt", "ancestor\n"),
+        ("replaced_by_dir.txt", "was-file\n"),
     ];
     let commit = commit_files(&repo, &files, "Add sources");
     let pages = [PageWithSourceFiles {
@@ -100,9 +102,14 @@ fn code_stale_reports_staged_and_unstaged_deletions_but_skips_sparse_paths() {
     }];
     assert!(inspect_source_files_in_repo(dir.path(), &pages).is_empty());
 
-    // Mirror the index and worktree states after git rm, rm, and sparse checkout.
+    // Mirror the index and worktree states after git rm, rm, sparse checkout,
+    // ancestor-directory-replaced-by-file, and file-replaced-by-directory.
     let mut index = repo.index().unwrap();
     index.remove_path(Path::new("staged.txt")).unwrap();
+    index
+        .remove_path(Path::new("nested/ancestor_file.txt"))
+        .unwrap();
+    index.remove_path(Path::new("replaced_by_dir.txt")).unwrap();
     let mut sparse = index.get_path(Path::new("sparse.txt"), 0).unwrap();
     sparse.flags_extended |= 1 << 14; // GIT_IDXENTRY_SKIP_WORKTREE
     index.add(&sparse).unwrap();
@@ -110,6 +117,10 @@ fn code_stale_reports_staged_and_unstaged_deletions_but_skips_sparse_paths() {
     for path in ["staged.txt", "unstaged.txt", "sparse.txt"] {
         fs::remove_file(dir.path().join(path)).unwrap();
     }
+    fs::remove_dir_all(dir.path().join("nested")).unwrap();
+    fs::write(dir.path().join("nested"), "regular file at ancestor\n").unwrap();
+    fs::remove_file(dir.path().join("replaced_by_dir.txt")).unwrap();
+    fs::create_dir(dir.path().join("replaced_by_dir.txt")).unwrap();
 
     let drifts = inspect_source_files_in_repo(dir.path(), &pages);
     let actual: Vec<_> = drifts
@@ -119,6 +130,8 @@ fn code_stale_reports_staged_and_unstaged_deletions_but_skips_sparse_paths() {
     assert_eq!(
         actual,
         [
+            ("nested/ancestor_file.txt", CodeStaleStatus::Missing),
+            ("replaced_by_dir.txt", CodeStaleStatus::Missing),
             ("staged.txt", CodeStaleStatus::Missing),
             ("unstaged.txt", CodeStaleStatus::Missing),
         ]

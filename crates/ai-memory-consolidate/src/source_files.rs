@@ -22,7 +22,7 @@ const GIT_IDXENTRY_SKIP_WORKTREE: u16 = 0x4000;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CodeStaleStatus {
-    /// The referenced file has been removed from the checkout.
+    /// The referenced file is absent from the checkout (or `HEAD` in a bare repository).
     Missing,
     /// The file's content hash differs from the blob at its recorded commit.
     Modified,
@@ -112,6 +112,16 @@ pub fn inspect_source_files_in_repo(
                 continue;
             }
 
+            // `git rm` removes the index entry as well as the file. Only a
+            // skip-worktree entry justifies falling back to `HEAD` when a
+            // worktree path is absent or replaced by a directory/non-directory
+            // ancestor and the index is readable.
+            let missing_unless_sparse = || {
+                index.as_ref().is_some_and(|idx| {
+                    idx.get_path(Path::new(rel_path), 0)
+                        .is_none_or(|entry| entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE == 0)
+                })
+            };
             let mut workdir_missing = false;
             let workdir_oid = workdir.as_deref().and_then(|wd| {
                 let file_path = rel_path.split('/').fold(wd.to_path_buf(), |mut acc, seg| {
@@ -119,6 +129,10 @@ pub fn inspect_source_files_in_repo(
                     acc
                 });
                 match std::fs::symlink_metadata(&file_path) {
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        workdir_missing = missing_unless_sparse();
+                        None
+                    }
                     Ok(meta) => {
                         if !meta.file_type().is_file() {
                             return None;
@@ -131,15 +145,13 @@ pub fn inspect_source_files_in_repo(
                         }
                         git2::Oid::hash_file(git2::ObjectType::Blob, &file_path).ok()
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        // `git rm` removes the index entry as well as the file.
-                        // Only a skip-worktree entry justifies using HEAD for a
-                        // missing file when the index is readable.
-                        workdir_missing = index.as_ref().is_some_and(|idx| {
-                            idx.get_path(Path::new(rel_path), 0).is_none_or(|entry| {
-                                entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE == 0
-                            })
-                        });
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        workdir_missing = missing_unless_sparse();
                         None
                     }
                     Err(_) => None,
