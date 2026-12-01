@@ -147,8 +147,12 @@ version = "3.6.6"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
+ "ai-memory-hooks",
  "ai-memory-llm",
+ "ai-memory-store",
+ "ai-memory-wiki",
  "anyhow",
+ "async-trait",
  "candle-core",
  "candle-nn",
  "candle-transformers",

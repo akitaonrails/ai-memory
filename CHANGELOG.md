@@ -260,6 +260,13 @@ version in [`docs/changelog/`](docs/changelog/):
   switching re-embeds through the existing model-mismatch guard
   (`ai-memory embed --force`) (#2571).
 
+- Added the offline `ai-memory-eval poison` benchmark subcommand and deterministic
+  adversarial corpus (`evals/fixtures/poison/corpus.json`) to measure `_rules/`
+  containment, `trust_class` provenance preservation across rule-based,
+  consolidation, auto-improve, and non-escalating rewrite paths, and RRF/FTS
+  rank-hijack rate (`poison_hijack_rate`) alongside sole-match `tool_result`
+  recall (#2164).
+
 ### Fixed
 
 - Completed the English and Brazilian Portuguese help and installer
@@ -293,6 +300,15 @@ version in [`docs/changelog/`](docs/changelog/):
   MCP cannot promote it to `operator_authored`. Fresh paths still receive
   `operator_authored`, and `/admin/write-page` and on-disk hand edits still lift
   a page's trust class.
+
+- Demoted `TrustClass::ToolResult` pages during hybrid RRF and full-text ranking
+  by default (`[retrieval] tool_result_weight = 0.85`, configurable in `0.0..=1.0`
+  via `AI_MEMORY_RETRIEVAL__TOOL_RESULT_WEIGHT`, `1.0` disables demotion),
+  reporting `score_details.trust_weight` on explained queries so
+  `operator_authored` and `model_generated` pages deterministically outrank
+  equally-matching tool-output pages (`poison_hijack_rate == 0.0` on
+  `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
+  retrievable (#2164).
 
 ## [3.6.6] - 2026-12-01
 
