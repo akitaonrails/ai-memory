@@ -90,6 +90,11 @@ version in [`docs/changelog/`](docs/changelog/):
   0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
   0.23 across the workspace. (#2573)
 
+### Fixed
+
+- Documented Morse as an endpoint for the existing `openai-compat` provider.
+  (#2574)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

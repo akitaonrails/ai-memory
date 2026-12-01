@@ -3587,6 +3587,24 @@ lists the current ids. Some models in that listing only support the Responses
 API, so pick one whose `supported_endpoints` includes `/v1/chat/completions`.
 This example configures the LLM only; configure embeddings separately.
 
+[Morse](https://trymorse.ai/inference) is an OpenAI-compatible LLM gateway and
+also uses the existing `openai-compat` provider. Create a key at
+https://console.trymorse.ai and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://inference.trymorse.ai/v1
+-e AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4.1-flash
+-e LLM_API_KEY="$MORSE_API_KEY"
+```
+
+Model ids use the `vendor/model` format, e.g. `z-ai/glm-5.3` or
+`qwen/qwen3-coder`; `GET https://inference.trymorse.ai/v1/models` is public and
+lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
+for details. This example configures the LLM only; configure embeddings
+separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash
