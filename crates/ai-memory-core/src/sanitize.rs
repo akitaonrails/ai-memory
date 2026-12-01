@@ -1295,6 +1295,44 @@ mod tests {
         }
     }
 
+    /// `secret_key_base` ends in `_BASE`, outside every suffix the env rules
+    /// accept, so the key Rails and Phoenix derive their cookie keys from
+    /// reached storage verbatim in each form they write it in.
+    #[test]
+    fn scrubs_rails_and_phoenix_secret_key_base() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "fake0000".repeat(16);
+        for input in [
+            format!("SECRET_KEY_BASE={secret}"),
+            format!("export SECRET_KEY_BASE={secret}"),
+            // `heroku config` output.
+            format!("SECRET_KEY_BASE: {secret}"),
+            // Decrypted Rails credentials.
+            format!("secret_key_base: {secret}"),
+            // A Phoenix endpoint config.
+            format!("  secret_key_base: \"{secret}\","),
+            format!(r#"{{"secret_key_base":"{secret}"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(&secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+        }
+    }
+
+    /// The control: the name with no value assigned stays readable, and so
+    /// does `SECRET_KEY_BASE_DUMMY`, the flag Rails' generated Dockerfile sets
+    /// to precompile assets without a real key.
+    #[test]
+    fn secret_key_base_without_a_value_survives() {
+        for keep in [
+            "RUN SECRET_KEY_BASE_DUMMY=1 ./bin/rails assets:precompile",
+            "Rails.application.secret_key_base",
+            "set SECRET_KEY_BASE before the first deploy",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
     #[test]
     fn scrubs_a_dotless_base64_json_token() {
         // The shape of a Cloudflare tunnel token: base64 of `{"a":"…","t":"…"}`
