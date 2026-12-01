@@ -315,23 +315,18 @@ pub(crate) async fn handler(
     let (workspace, project) = scope.unwrap_or_default();
     // Only readable projects, like the home page's cards, so the selector
     // never names a repository the viewer cannot open.
-    let summaries = match state.reader.list_projects_with_stats(viewer).await {
-        Ok(summaries) => summaries,
+    let scopes = match state.reader.list_readable_project_names(viewer).await {
+        Ok(scopes) => scopes,
         Err(error) => return internal(error),
     };
-    // The reader returns projects newest first, which interleaves
-    // workspaces; group and order by name instead.
     let mut by_workspace: BTreeMap<String, Vec<ScopeOption>> = BTreeMap::new();
-    for s in summaries {
+    for (workspace_name, project_name) in scopes {
         let option = ScopeOption {
-            value: format!("{}/{}", s.workspace_name, s.project_name),
-            selected: s.workspace_name == workspace && s.project_name == project,
-            label: s.project_name,
+            value: format!("{workspace_name}/{project_name}"),
+            selected: workspace_name == workspace && project_name == project,
+            label: project_name,
         };
-        by_workspace
-            .entry(s.workspace_name)
-            .or_default()
-            .push(option);
+        by_workspace.entry(workspace_name).or_default().push(option);
     }
     let scope_groups: Vec<ScopeGroup> = by_workspace
         .into_iter()
