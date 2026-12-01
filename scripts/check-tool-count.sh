@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Fail if a documented MCP tool count drifts from the registered tools.
+#
+# The tool surface is a deliberate budget (AGENTS.md: every new tool has to
+# justify its slot). The count appears in the architecture note's section
+# heading, tool table, and budget prose, as well as AGENTS.md, and drifted
+# apart once already (the heading and table said 27, the prose said 25). The
+# registration is the source of truth: one `#[tool(` per registered tool.
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            if [ "$#" -lt 2 ]; then
+                echo "usage: check-tool-count.sh [--root <dir>]" >&2
+                exit 2
+            fi
+            REPO_ROOT="$2"
+            shift 2
+            ;;
+        *)
+            echo "usage: check-tool-count.sh [--root <dir>]" >&2
+            exit 2
+            ;;
+    esac
+done
+cd "$REPO_ROOT"
+
+SERVER="crates/ai-memory-mcp/src/server.rs"
+DOC="docs/ARCHITECTURE.md"
+AGENTS="AGENTS.md"
+
+count=$(grep -Ec '^[[:space:]]*#\[tool\(' "$SERVER" || true)
+if [ "$count" -eq 0 ]; then
+    echo "check-tool-count: no #[tool( registrations found in $SERVER" >&2
+    exit 1
+fi
+
+status=0
+check_claim() {
+    local file="$1" label="$2" pattern="$3" matches match_count claimed
+    matches=$(grep -Eo "$pattern" "$file" || true)
+    match_count=$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d '[:space:]')
+    if [ "$match_count" -eq 0 ]; then
+        echo "check-tool-count: $label: no count found in $file" >&2
+        status=1
+        return
+    fi
+    if [ "$match_count" -gt 1 ]; then
+        echo "check-tool-count: $label: expected 1 match in $file, found $match_count" >&2
+        status=1
+        return
+    fi
+    claimed=$(printf '%s\n' "$matches" | grep -Eo '[0-9]+' | head -n 1 || true)
+    if [ "$claimed" != "$count" ]; then
+        echo "check-tool-count: $label ($file): documents $claimed tools, but $SERVER registers $count" >&2
+        status=1
+    fi
+}
+
+check_claim "$DOC" "section heading" 'MCP tool surface \([0-9]+ tools\)'
+check_claim "$DOC" "budget prose" 'count is now [0-9]+'
+check_claim "$AGENTS" "AGENTS.md prose" 'The tool count is currently [0-9]+'
+
+table_rows=$(grep -Ec '^\| `memory_[a-z_]+` \|' "$DOC" || true)
+if [ "$table_rows" -eq 0 ]; then
+    echo "check-tool-count: tool table ($DOC): no '| \`memory_...\` |' rows found" >&2
+    status=1
+elif [ "$table_rows" != "$count" ]; then
+    echo "check-tool-count: tool table ($DOC): lists $table_rows tools, but $SERVER registers $count" >&2
+    status=1
+fi
+
+if [ "$status" -ne 0 ]; then
+    echo "Update every documented tool count and table row to $count, or add the tool deliberately." >&2
+fi
+exit "$status"
