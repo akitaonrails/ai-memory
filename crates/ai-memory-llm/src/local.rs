@@ -170,7 +170,7 @@ pub fn model_present(models_root: &Path) -> bool {
     model_present_for(models_root, DEFAULT_LOCAL_MODEL)
 }
 
-/// Build the client that downloads local embedding model files.
+/// Build the client that downloads local embedding and reranker model files.
 ///
 /// Bound the fetch so a stalled connection can't hang startup forever (#602).
 /// Unlike the inference clients' flat 120s, these are large model files

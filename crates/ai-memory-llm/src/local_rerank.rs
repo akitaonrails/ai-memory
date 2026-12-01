@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use candle_core::{DType, Device, IndexOp, Tensor};
@@ -150,11 +150,7 @@ pub async fn fetch_local_rerank_model_for(
 ) -> LlmResult<()> {
     let dir = local_rerank_model_dir_for(models_root, spec);
     std::fs::create_dir_all(&dir).map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(900))
-        .build()
-        .map_err(|e| LlmError::UnexpectedShape(e.to_string()))?;
+    let client = crate::local::model_download_client()?;
     for (name, pinned) in spec.files {
         let dest = dir.join(name);
         if let Ok(existing) = std::fs::read(&dest)
@@ -990,5 +986,94 @@ mod tests {
                 "hs-rerank-1 CPU latency ({count} candidates): median={median_ms:.1} ms, mean={mean_ms:.1} ms, runs={samples_ms:.1?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_local_rerank_model_for_enforces_https_only_redirects() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Cleartext redirect (`302` -> `http://...`) is refused before
+        // connecting to the cleartext target, leaving no installed file.
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let http_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_target_addr = http_target.local_addr().unwrap();
+        let redirect_http = format!("http://{http_target_addr}/model.safetensors");
+        let origin_serving = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_http}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = LocalRerankSpec {
+            id: "test-rerank-redirect",
+            dir_name: "test-rerank-redirect",
+            base_url: Box::leak(format!("http://{origin_addr}").into_boxed_str()),
+            files: HS_RERANK_1_FILES,
+            approx_download_mb: 1,
+        };
+        let err = fetch_local_rerank_model_for(tmp.path(), &spec)
+            .await
+            .expect_err("cleartext redirect must be refused");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("non-https origin") || rendered.contains("redirect"),
+            "expected redirect refusal error, got: {rendered}"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), http_target.accept())
+                .await
+                .is_err(),
+            "cleartext redirect target must never receive a connection"
+        );
+        assert!(!local_rerank_model_present_for(tmp.path(), &spec));
+        origin_serving.await.unwrap();
+
+        // 2. Cross-origin HTTPS redirect (`302` -> `https://...`) is followed
+        // to the CDN listener (failing only at TLS handshake when closed).
+        let origin2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin2_addr = origin2.local_addr().unwrap();
+        let https_cdn = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_cdn_addr = https_cdn.local_addr().unwrap();
+        let redirect_https = format!("https://{https_cdn_addr}/model.safetensors");
+        let origin2_serving = tokio::spawn(async move {
+            let (mut socket, _) = origin2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {redirect_https}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let cdn_serving = tokio::spawn(async move {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_secs(5), https_cdn.accept())
+                    .await
+                    .expect("HTTPS CDN listener must receive redirected connection")
+                    .expect("accept succeeds");
+            drop(accepted);
+        });
+
+        let spec2 = LocalRerankSpec {
+            id: "test-rerank-https-hop",
+            dir_name: "test-rerank-https-hop",
+            base_url: Box::leak(format!("http://{origin2_addr}").into_boxed_str()),
+            files: HS_RERANK_1_FILES,
+            approx_download_mb: 1,
+        };
+        let err2 = fetch_local_rerank_model_for(tmp.path(), &spec2)
+            .await
+            .expect_err("closed TLS socket fails after following HTTPS hop");
+        assert!(
+            !err2.to_string().contains("non-https origin"),
+            "cross-origin HTTPS hop must not be rejected by redirect policy: {err2}"
+        );
+        origin2_serving.await.unwrap();
+        cdn_serving.await.unwrap();
     }
 }
