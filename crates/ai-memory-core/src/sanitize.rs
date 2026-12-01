@@ -20,8 +20,9 @@
 //! pypi-… tokens, Google AIza… and AQ.Ab… plus OAuth refresh tokens 1//…, Meta /
 //! Facebook Graph EAA…, Telegram bot tokens, GoHighLevel pit-…, Slack
 //! xoxb/xoxp…, AWS AKIA/ASIA…), PEM-bracketed private
-//! keys, URL-embedded credentials (`postgres://user:pass@host`), and
-//! dotless base64 JSON tokens (Cloudflare tunnel tokens), and anything
+//! keys, URL-embedded credentials (`postgres://user:pass@host`),
+//! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
+//! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
 //! PEPPER|SALT|…)=value` shape. Operators can extend the list via
 //! `[sanitize].extra_patterns` and exempt substrings via
@@ -701,7 +702,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
     // and so that bare `OPENAI_API_KEY=anything-at-all` still triggers
-    // even without `sk-` shape). In this rule and the two below, a quoted
+    // even without `sk-` shape). In this rule and the three below, a quoted
     // value ends at its closing quote, escapes inside it included: compact
     // JSON has no whitespace for `\S+` to stop at, so it would redact the
     // rest of the stored result and leave it unparseable. Text glued to the
@@ -725,6 +726,18 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // ordinary column and field names, and redaction is irreversible.
     (
         r#"\b[A-Z][A-Z0-9_]*_(KEY_ID|PASSPHRASE|SIGNING_KEY|PEPPER|SALT)(?:\\*")?\s*[=:]\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
+        "env_secret",
+    ),
+    // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
+    // and encrypted cookies derive from. `_BASE` is outside every suffix
+    // above, and besides the `SECRET_KEY_BASE` environment variable the name
+    // is written in lowercase: decrypted Rails credentials read
+    // `secret_key_base: …`, and a Phoenix endpoint config sets
+    // `secret_key_base: "…"`.
+    // <https://guides.rubyonrails.org/security.html#session-storage>
+    // <https://hexdocs.pm/phoenix/deployment.html#handling-of-your-application-secrets>
+    (
+        r#"(?i)\bsecret_key_base(?:\\*")?\s*[=:]\s*(?:\\*"(?:[^"\\\r\n]|\\.)+(?:"[^\s"\\,;}\]]+)*|\S+)"#,
         "env_secret",
     ),
     // Filesystem paths that commonly contain credentials. The separator
