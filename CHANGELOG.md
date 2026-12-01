@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Forwarded `AI_MEMORY_SESSION_ORIGIN=automation` from the PowerShell hook bundle, matching the native hook and the POSIX bundle, so a Windows orchestrator-launched session's generated prompts are not harvested into the cross-project profile (#2180).
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed
