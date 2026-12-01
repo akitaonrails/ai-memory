@@ -355,8 +355,8 @@ SQLite.
 `AI_MEMORY_WORKER_THREADS` e `AI_MEMORY_MAX_BLOCKING_THREADS` são controles de
 ambiente no nível do processo para comandos que usam o runtime Tokio
 multithread, incluindo `serve`. Eles são lidos uma vez antes do carregamento da
-configuração. Comandos de thread única, como `hook` e `hook-drain`, não os usam,
-e nenhuma das variáveis é uma chave de `config.toml`.
+configuração. Comandos de thread única, como `hook` e `hook-drain`, não as leem
+nem usam, e nenhuma das variáveis é uma chave de `config.toml`.
 
 Para workers, um `AI_MEMORY_WORKER_THREADS` válido substitui o
 `TOKIO_WORKER_THREADS` nativo do Tokio; sem esse override do ai-memory, o Tokio
