@@ -463,7 +463,7 @@ fn validate_transcript_cursor(
             .prefix_sha256
             .as_deref()
             .ok_or_else(|| anyhow!("native transcript cursor has no prefix identity"))?;
-        let mut file = File::open(path)?;
+        let mut file = open_regular_transcript(&path)?;
         let actual = hash_file_prefix(&mut file, cursor.offset)?
             .map(|hasher| format!("{:x}", hasher.finalize()))
             .ok_or_else(|| anyhow!("native transcript cursor prefix is incomplete"))?;
@@ -751,7 +751,7 @@ pub fn claude_session_ran_in_background(
     else {
         return Ok(false);
     };
-    let reader = BufReader::new(File::open(&path)?);
+    let reader = BufReader::new(open_regular_transcript(&path)?);
     // Split on bytes: a line that is not UTF-8 is one unreadable record, not
     // a failed scan (`lines()` would end it with an error).
     for line in reader.split(b'\n') {
@@ -888,7 +888,10 @@ pub fn claude_continued_sessions(
         if stem == native_session_id {
             continue;
         }
-        let reader = BufReader::new(File::open(&path)?);
+        let Ok(file) = open_regular_transcript(&path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
         let mut cleared = false;
         let mut cleared_in_checkout = false;
         // Other projects' live transcripts are read too: a line that is not
@@ -1284,7 +1287,7 @@ fn export_jsonl_range(
             "native transcript final cursor does not match this adapter session"
         ));
     }
-    let mut file = File::open(path)
+    let mut file = open_regular_transcript(path)
         .with_context(|| format!("opening native transcript {}", path.display()))?;
     // The file length of a compressed rollout says nothing about its content,
     // and this reader does not trust the frame's optional content size: a
@@ -4904,7 +4907,7 @@ fn is_zstd_decode_error(error: &std::io::Error) -> bool {
 }
 
 fn read_bounded_file(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    let file = File::open(path)?;
+    let file = open_regular_transcript(path)?;
     if file.metadata()?.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -5043,7 +5046,10 @@ fn command_code_session_header(path: &Path) -> Result<Option<(String, PathBuf)>>
     if Uuid::parse_str(stem).is_err() {
         return Ok(None);
     }
-    let mut reader = BufReader::new(File::open(path)?);
+    let Ok(file) = open_regular_transcript(path) else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file);
     let CappedLine::Line(line) = read_capped_line(&mut reader, MAX_EVENT_BYTES)? else {
         return Ok(None);
     };
@@ -5084,7 +5090,10 @@ fn copilot_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     else {
         return Ok(None);
     };
-    let mut reader = BufReader::new(File::open(path)?);
+    let Ok(file) = open_regular_transcript(path) else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file);
     let CappedLine::Line(line) = read_capped_line(&mut reader, MAX_EVENT_BYTES)? else {
         return Ok(None);
     };
@@ -5364,7 +5373,7 @@ fn export_antigravity(
         .parent()
         .map(|dir| dir.join("history.jsonl"));
     let opened = history.and_then(|path| {
-        let file = File::open(&path).ok()?;
+        let file = open_regular_transcript(&path).ok()?;
         let len = file.metadata().ok()?.len();
         Some((path, file, len))
     });
@@ -13822,5 +13831,187 @@ mod tests {
         for id in ["../session", "-selector", "a/b", "a\\b", ".", ".."] {
             assert!(!valid_native_session_id(id));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_file_refuses_a_symlinked_metadata_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real.json");
+        fs::write(&real, b"{\"id\":\"session\"}\n").unwrap();
+        let link = temp.path().join("state.json");
+        symlink(&real, &link).unwrap();
+
+        let error = read_bounded_file(&link, 1024).expect_err("a symlink must be refused");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert_eq!(
+            read_bounded_file(&real, 1024).unwrap(),
+            b"{\"id\":\"session\"}\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_code_header_refuses_a_symlinked_transcript() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let id = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41d";
+        let payload = temp.path().join("payload.jsonl");
+        fs::write(
+            &payload,
+            format!(
+                "{}
+",
+                json!({"type":"session","version":3,"id":id,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
+            ),
+        )
+        .unwrap();
+        let link = temp.path().join(format!("{id}.jsonl"));
+        symlink(&payload, &link).unwrap();
+
+        assert_eq!(
+            command_code_session_header(&link).unwrap(),
+            None,
+            "a symlinked Command Code header must be refused"
+        );
+
+        let control_id = "2cce5126-f57d-4ddd-8f66-e5bb409f60db";
+        let control = temp.path().join(format!("{control_id}.jsonl"));
+        fs::write(
+            &control,
+            format!(
+                "{}
+",
+                json!({"type":"session","version":3,"id":control_id,"timestamp":"2026-08-07T17:00:00Z","cwd":cwd})
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            command_code_session_header(&control)
+                .unwrap()
+                .map(|(found, _)| found),
+            Some(control_id.to_string()),
+            "a regular header stays readable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copilot_header_refuses_a_symlinked_transcript() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let id = "318db77d-e19b-4750-82df-192a6b931437";
+        let dir = temp.path().join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let payload = temp.path().join("payload.jsonl");
+        fs::write(
+            &payload,
+            format!(
+                "{}
+",
+                copilot_session_start(id, &cwd)
+            ),
+        )
+        .unwrap();
+        symlink(&payload, dir.join("events.jsonl")).unwrap();
+
+        assert_eq!(
+            copilot_session_header(&dir.join("events.jsonl")).unwrap(),
+            None,
+            "a symlinked Copilot header must be refused"
+        );
+
+        let control_id = "c79ce9b8-de85-442e-915a-1c6ec4f74719";
+        let control = temp.path().join(control_id);
+        fs::create_dir_all(&control).unwrap();
+        fs::write(
+            control.join("events.jsonl"),
+            format!(
+                "{}
+",
+                copilot_session_start(control_id, &cwd)
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            copilot_session_header(&control.join("events.jsonl"))
+                .unwrap()
+                .map(|(found, _)| found),
+            Some(control_id.to_string()),
+            "a regular header stays readable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_background_probe_refuses_a_symlinked_transcript() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let project = temp
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&project).unwrap();
+        let id = "bg";
+        let payload = temp.path().join("payload.jsonl");
+        fs::write(
+            &payload,
+            format!(
+                "{}\n",
+                json!({"type": "user", "sessionId": id, "sessionKind": "bg", "cwd": cwd})
+            ),
+        )
+        .unwrap();
+        symlink(&payload, project.join(format!("{id}.jsonl"))).unwrap();
+
+        let error = claude_session_ran_in_background(temp.path(), &cwd, None, id)
+            .expect_err("a symlinked transcript must be refused");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+
+        fs::remove_file(project.join(format!("{id}.jsonl"))).unwrap();
+        fs::copy(&payload, project.join(format!("{id}.jsonl"))).unwrap();
+        assert!(
+            claude_session_ran_in_background(temp.path(), &cwd, None, id).unwrap(),
+            "a regular transcript stays readable"
+        );
+    }
+
+    #[test]
+    fn command_code_header_treats_a_non_regular_transcript_as_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "7c1d5698-204a-4c0f-ae9c-43db7fc4e41d";
+        let dir = temp.path().join(format!("{id}.jsonl"));
+        fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            command_code_session_header(&dir).unwrap(),
+            None,
+            "a non-regular header must read as absent, not as an error"
+        );
+    }
+
+    #[test]
+    fn copilot_header_treats_a_non_regular_transcript_as_absent() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "318db77d-e19b-4750-82df-192a6b931437";
+        let dir = temp.path().join(id);
+        fs::create_dir_all(dir.join("events.jsonl")).unwrap();
+
+        assert_eq!(
+            copilot_session_header(&dir.join("events.jsonl")).unwrap(),
+            None,
+            "a non-regular header must read as absent, not as an error"
+        );
     }
 }
