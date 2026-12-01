@@ -13,6 +13,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added opt-in hook-driven managed-workstream attachment (`[workstream]
+  attach_direct_launches = true`, `select = "newest" | "new" | "<name>"`,
+  `lease_idle_secs = 900` in `.ai-memory.toml`) for direct Claude Code launches
+  such as the Claude desktop app, IDE extensions, and Remote Control (#2113).
+  When enabled and no `AI_MEMORY_RUN_ID` wrapper lease is active, `SessionStart`
+  prepares or joins an authorized checkout-local workstream without stealing an
+  active lease (opening a fresh `attach-<id>` workstream with a startup notice
+  when busy), subsequent hook events renew the idle lease, `Stop` incrementally
+  exports unseen local Claude transcript tails through `[capture] ignore_paths`
+  and the privacy scrubber into the portable workstream ledger without depending
+  on `SessionEnd`, `SessionEnd` imports any final delta and releases the lease
+  immediately, and an idle session whose workstream was claimed by another
+  session receives a one-time `UserPromptSubmit` notice and continues cleanly
+  unattached, giving bidirectional continuity with `ai-memory run` harnesses.
+
 - Added an opt-in in-process local cross-encoder reranker (`reranker = "local"` /
   `AI_MEMORY_RERANKER=local`, alias `"hs-rerank-1"`, plus `--local-reranker` and
   `--candidate-local-reranker` in `ai-memory-eval`) and paired `recall-all@k`

@@ -464,11 +464,7 @@ fn marker_requests_briefing_with_home(cwd: &str, home: Option<&Path>, key: Brief
 /// managed-workstream attach (`[workstream] attach_direct_launches`, #2113).
 /// Mirrors the `attach_on` read in [`build_marker_query_suffix`] so the
 /// fingerprint forwarding fires on exactly the checkouts that forward the flag.
-pub fn marker_requests_workstream_attach(cwd: &str) -> bool {
-    marker_requests_workstream_attach_with_home(cwd, home_dir().as_deref())
-}
-
-fn marker_requests_workstream_attach_with_home(cwd: &str, home: Option<&Path>) -> bool {
+pub(crate) fn marker_requests_workstream_attach_with_home(cwd: &str, home: Option<&Path>) -> bool {
     crate::marker::routing_selection_with_home(cwd, cwd, home, false)
         .ok()
         .flatten()
@@ -485,11 +481,9 @@ fn marker_requests_workstream_attach_with_home(cwd: &str, home: Option<&Path>) -
 /// The host-computed repository fingerprints for a hook-driven attach, as query
 /// flags (`&ws_repo_fp=…&ws_worktree_fp=…`), or empty when the checkout did not
 /// opt in or has no resolvable fingerprints. The server has no checkout, so it
-/// cannot derive these; attach fails closed without them. Computed ONLY on the
-/// Claude SessionStart handoff fetch — it shells out to git, so it must never
-/// ride the per-event hot path (bounded-hook invariant).
-pub fn attach_fingerprint_suffix(cwd: &str) -> String {
-    if !marker_requests_workstream_attach(cwd) {
+/// cannot derive these; attach fails closed without them.
+pub(crate) fn attach_fingerprint_suffix_with_home(cwd: &str, home: Option<&Path>) -> String {
+    if !marker_requests_workstream_attach_with_home(cwd, home) {
         return String::new();
     }
     match ai_memory_workstream::inspect_repository_fingerprints(Path::new(cwd)) {
@@ -1433,6 +1427,53 @@ pub async fn get_handoff(
     }
     let body = resp.text().await.ok()?;
     if body.is_empty() { None } else { Some(body) }
+}
+
+/// Best-effort `POST /hook/attach/poll` for a hook-attached session (#2113).
+/// Never warns on stderr or fails the caller so turn hooks remain quiet on
+/// offline or unauthorized targets.
+pub(crate) async fn post_attach_poll(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    timeout: Duration,
+) -> Option<ai_memory_core::PollAttachedSessionResponse> {
+    let mut req = client
+        .post(url)
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+        .timeout(timeout);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json::<ai_memory_core::PollAttachedSessionResponse>()
+        .await
+        .ok()
+}
+
+/// Best-effort `POST /workstream/runs/{id}/finish` batch upload for a
+/// hook-attached session's `Stop` or `SessionEnd` sync (#2113).
+pub(crate) async fn post_workstream_finish(
+    client: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    timeout: Duration,
+    request: &ai_memory_core::FinishManagedRunRequest,
+) -> bool {
+    let mut req = client
+        .post(url)
+        .header(CLIENT_MARKER_HEADER, NATIVE_HOOK_CLIENT_KIND)
+        .timeout(timeout)
+        .json(request);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    req.send()
+        .await
+        .is_ok_and(|resp| resp.status().is_success())
 }
 
 #[cfg(test)]

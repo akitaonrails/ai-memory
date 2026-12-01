@@ -34,11 +34,12 @@ use crate::server_profiles::{self, ProfileName, Route as HookRoute};
 use sha2::{Digest as _, Sha256};
 
 use super::hook_capture::{
-    HookScope, attach_fingerprint_suffix, build_client, canonical_context,
+    HookScope, attach_fingerprint_suffix_with_home, build_client, canonical_context,
     canonical_context_for_agent, capture_policy, extract_cwd, get_handoff, hook_scope,
     inbox_notice_query_suffix, marker_capture_policy, marker_query_suffix,
     marker_query_suffix_for_subagent_brief, marker_query_suffix_without_briefing,
     marker_requests_briefing, marker_requests_inbox_notice, marker_requests_subagent_briefing,
+    marker_requests_workstream_attach_with_home, post_attach_poll, post_workstream_finish,
     resolve_cwd_with_fallbacks, url_encode,
 };
 use super::hook_drain_process;
@@ -627,6 +628,261 @@ fn mark_inbox_notice_shown(path: &Path, notice: &str) {
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
 }
 
+/// `<data_dir>/attach-superseded/<key>` — one-shot marker recording that this
+/// native session has already been told its idle hook-attached workstream moved
+/// to another session (#2113).
+fn attach_superseded_state_path(
+    data_dir: &Path,
+    agent: &str,
+    session_id: &str,
+    workstream_id: ai_memory_core::WorkstreamId,
+) -> PathBuf {
+    data_dir.join("attach-superseded").join(format!(
+        "{}-{workstream_id}",
+        briefed_session_key(agent, Some(session_id), None)
+    ))
+}
+
+fn mark_attach_superseded_shown(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() || fs::write(path, b"1").is_err() {
+        return;
+    }
+    prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
+}
+
+fn claude_attach_session_dir(
+    runtime_env: &RuntimeEnv,
+    json: &serde_json::Value,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if let Some(config_dir) = runtime_env
+        .var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(config_dir).join("projects"));
+    }
+    let transcript_path = json.get("transcript_path")?.as_str()?;
+    let path = Path::new(transcript_path);
+    let expected_name = format!("{session_id}.jsonl");
+    if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return None;
+    }
+    path.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
+const ATTACH_BATCH_EVENTS: usize = 512;
+const ATTACH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn attach_event_batches(
+    events: Vec<ai_memory_core::NewWorkstreamEvent>,
+) -> Vec<Vec<ai_memory_core::NewWorkstreamEvent>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0_usize;
+    for event in events {
+        let event_bytes = serde_json::to_vec(&event).map_or(ATTACH_BATCH_BYTES, |raw| raw.len());
+        if !batch.is_empty()
+            && (batch.len() >= ATTACH_BATCH_EVENTS
+                || bytes.saturating_add(event_bytes) > ATTACH_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(event_bytes);
+        batch.push(event);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_attached_claude_transcript(
+    data_dir: &Path,
+    base: &str,
+    agent_wire: &str,
+    routing_qs: &str,
+    fp_qs: &str,
+    session_id: &str,
+    cwd: &str,
+    home: Option<&Path>,
+    runtime_env: &RuntimeEnv,
+    json: &serde_json::Value,
+    sanitize_config: &ai_memory_core::SanitizeConfig,
+    effective_token: Option<&str>,
+    complete: bool,
+) {
+    if fp_qs.is_empty() {
+        return;
+    }
+    let client = build_client();
+    let bearer = hook_spool::resolve_bearer(&client, data_dir, effective_token).await;
+    let poll_url = format!(
+        "{base}/hook/attach/poll?agent={agent_wire}{routing_qs}&session_id={}{fp_qs}",
+        url_encode(session_id),
+    );
+    let Some(poll) =
+        post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
+    else {
+        return;
+    };
+    if poll.state != ai_memory_core::AttachedSessionState::Active {
+        return;
+    }
+    let Some(run_id) = poll.run_id else {
+        return;
+    };
+    let sanitizer = ai_memory_core::Sanitizer::new(sanitize_config)
+        .unwrap_or_else(|_| ai_memory_core::Sanitizer::builtin());
+    let Ok(native_identity) = ai_memory_core::NativeSessionIdentity::parse(session_id, &sanitizer)
+    else {
+        return;
+    };
+    let cwd_path = Path::new(cwd);
+    let home_path = home
+        .map(Path::to_path_buf)
+        .or_else(home_dir)
+        .unwrap_or_else(|| cwd_path.to_path_buf());
+    let session_dir = claude_attach_session_dir(runtime_env, json, session_id);
+    let exported = match poll.source_cursor.as_deref() {
+        Some(cursor) => {
+            ai_memory_workstream::export_transcript_delta(
+                ai_memory_workstream::ManagedHarness::Claude,
+                &home_path,
+                cwd_path,
+                session_dir.as_deref(),
+                session_id,
+                cursor,
+            )
+            .await
+        }
+        None => {
+            ai_memory_workstream::export_transcript(
+                ai_memory_workstream::ManagedHarness::Claude,
+                &home_path,
+                cwd_path,
+                session_dir.as_deref(),
+                session_id,
+                None,
+            )
+            .await
+        }
+    };
+    let finish_url = format!("{base}/workstream/runs/{run_id}/finish");
+    let checkpoint = if complete {
+        ai_memory_workstream::inspect_repository(cwd_path)
+            .map(|repo| repo.checkpoint)
+            .unwrap_or_default()
+    } else {
+        ai_memory_core::WorkstreamCheckpoint::default()
+    };
+    match exported {
+        Ok(transcript) => {
+            if transcript.events.iter().any(|e| {
+                ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
+                    .is_err()
+            }) {
+                return;
+            }
+            let capture =
+                super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
+            let events = capture.filter_ledger_events(transcript.events);
+            if !complete && events.is_empty() && transcript.source_cursor == poll.source_cursor {
+                return;
+            }
+            let batches = attach_event_batches(events);
+            if batches.is_empty() {
+                let request = ai_memory_core::FinishManagedRunRequest {
+                    native_session_id: Some(native_identity.into_string()),
+                    source_cursor: transcript.source_cursor.or(poll.source_cursor),
+                    events: Vec::new(),
+                    complete,
+                    checkpoint,
+                    losses: if complete {
+                        transcript.losses
+                    } else {
+                        Vec::new()
+                    },
+                    exit_code: complete.then_some(0),
+                };
+                let _ = post_workstream_finish(
+                    &client,
+                    &finish_url,
+                    bearer.as_deref(),
+                    handoff_timeout(),
+                    &request,
+                )
+                .await;
+                return;
+            }
+            let mut iter = batches.into_iter().peekable();
+            while let Some(batch) = iter.next() {
+                let is_last = iter.peek().is_none();
+                let batch_complete = complete && is_last;
+                let request = ai_memory_core::FinishManagedRunRequest {
+                    native_session_id: Some(native_identity.as_str().to_owned()),
+                    source_cursor: is_last
+                        .then(|| {
+                            transcript
+                                .source_cursor
+                                .clone()
+                                .or_else(|| poll.source_cursor.clone())
+                        })
+                        .flatten(),
+                    events: batch,
+                    complete: batch_complete,
+                    checkpoint: if batch_complete {
+                        checkpoint.clone()
+                    } else {
+                        ai_memory_core::WorkstreamCheckpoint::default()
+                    },
+                    losses: if batch_complete {
+                        transcript.losses.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    exit_code: batch_complete.then_some(0),
+                };
+                if !post_workstream_finish(
+                    &client,
+                    &finish_url,
+                    bearer.as_deref(),
+                    handoff_timeout(),
+                    &request,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }
+        Err(_) if complete => {
+            let request = ai_memory_core::FinishManagedRunRequest {
+                native_session_id: Some(native_identity.into_string()),
+                source_cursor: poll.source_cursor,
+                events: Vec::new(),
+                complete: true,
+                checkpoint,
+                losses: Vec::new(),
+                exit_code: Some(0),
+            };
+            let _ = post_workstream_finish(
+                &client,
+                &finish_url,
+                bearer.as_deref(),
+                handoff_timeout(),
+                &request,
+            )
+            .await;
+        }
+        Err(_) => {}
+    }
+}
+
 /// Keep only the `keep` newest files in `dir` (plus `except`, always kept):
 /// per-session state directories are bounded so a long-lived install does
 /// not accumulate one small file per session it has ever run.
@@ -890,10 +1146,6 @@ fn managed_run_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<Stri
         .map_or_else(String::new, |value| {
             format!("&managed_run={}", url_encode(&value))
         })
-}
-
-fn managed_run_query_suffix() -> String {
-    managed_run_query_suffix_with(env_lookup)
 }
 
 /// `&session_origin=<token>` when the launcher declared a recognised origin via
@@ -2415,7 +2667,12 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix();
+    let managed_qs = managed_run_query_suffix_with(|key| {
+        runtime_env
+            .var_os(key)
+            .and_then(|value| value.into_string().ok())
+            .or_else(|| env_lookup(key))
+    });
     let session_origin_qs = session_origin_query_suffix();
     let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
@@ -2669,7 +2926,7 @@ where
             {
                 policy_cwd
                     .as_deref()
-                    .map(attach_fingerprint_suffix)
+                    .map(|cwd| attach_fingerprint_suffix_with_home(cwd, home.as_deref()))
                     .unwrap_or_default()
             } else {
                 String::new()
@@ -2874,6 +3131,51 @@ where
         // text. Empty handoff or any fetch error means print nothing at all
         // (kimi ignores empty stdout; warnings go to stderr).
         return Ok(());
+    }
+
+    // user-prompt, Claude Code only: hook-driven workstream attach (#2113)
+    // checks whether an idle attached lease was superseded by another session
+    // and surfaces a one-time notice instead of stealing the lease or failing.
+    if !external_capture
+        && managed_qs.is_empty()
+        && !subagent_payload
+        && hook_event == HookEvent::UserPrompt
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && let Some(session_id) = canonical_session_id.as_deref()
+        && marker_requests_workstream_attach_with_home(cwd, home.as_deref())
+    {
+        let routing_qs = marker_query_suffix_without_briefing(
+            cwd,
+            args.project_strategy.and_then(|s| s.baked()),
+        );
+        let fp_qs = attach_fingerprint_suffix_with_home(cwd, home.as_deref());
+        if !fp_qs.is_empty() {
+            let client = build_client();
+            let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+            let poll_url = format!(
+                "{base}/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
+                args.agent,
+                url_encode(session_id),
+            );
+            if let Some(poll) =
+                post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
+                && poll.state == ai_memory_core::AttachedSessionState::Superseded
+                && let (Some(ws_id), Some(ws_name)) =
+                    (poll.workstream_id, poll.workstream_name.as_deref())
+            {
+                let shown = attach_superseded_state_path(&dd, &args.agent, session_id, ws_id);
+                if !shown.is_file() {
+                    mark_attach_superseded_shown(&shown);
+                    let notice = format!(
+                        "> **ai-memory: managed workstream `{ws_name}` moved to another session while this session was idle** — continuing as an unattached direct session so the newer session's lease is not disturbed."
+                    );
+                    writeln!(stdout, "{}", user_prompt_context_envelope(&notice))?;
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // user-prompt, Claude Code only: `[routing] brief_on_project_change`
@@ -3089,6 +3391,42 @@ where
                 return Ok(());
             }
         }
+    }
+
+    // Hook-driven workstream attach (#2113): incrementally import the Claude
+    // transcript tail on `Stop`, and run a final import + lease release on
+    // `SessionEnd` before the spooled `session-end` event drains.
+    if !external_capture
+        && managed_qs.is_empty()
+        && ((hook_event == HookEvent::Stop && !subagent_payload)
+            || hook_event == HookEvent::SessionEnd)
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && let Some(session_id) = canonical_session_id.as_deref()
+        && marker_requests_workstream_attach_with_home(cwd, home.as_deref())
+    {
+        let routing_qs = marker_query_suffix_without_briefing(
+            cwd,
+            args.project_strategy.and_then(|s| s.baked()),
+        );
+        let fp_qs = attach_fingerprint_suffix_with_home(cwd, home.as_deref());
+        sync_attached_claude_transcript(
+            &dd,
+            base,
+            &args.agent,
+            &routing_qs,
+            &fp_qs,
+            session_id,
+            cwd,
+            home.as_deref(),
+            &runtime_env,
+            &json,
+            &spool_policy.sanitize,
+            effective_token,
+            hook_event == HookEvent::SessionEnd,
+        )
+        .await;
     }
 
     // Boundary drain trigger: enqueue first, then ask a detached native drainer
@@ -13088,5 +13426,421 @@ mod tests {
             assert_eq!(u["output_tokens"].as_u64(), Some(880));
             assert_eq!(u["model"].as_str(), Some("Gemini 3.8 Pro"));
         }
+    }
+
+    #[tokio::test]
+    async fn hook_attach_claude_stop_imports_delta_honors_ignore_paths_and_hands_off_to_codex() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet,
+            WorkstreamState, hook_router, workstream_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let server_dir = tmp.path().join("server");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+
+        // Initialize a real git repo so `inspect_repository_fingerprints` succeeds.
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"desktop-attach\"\n\n[workstream]\nattach_direct_launches = true\nlease_idle_secs = 900\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+        )
+        .unwrap();
+
+        // Spin up an in-process server combining `hook_router` and `workstream_router`.
+        let store = ai_memory_store::Store::open(&server_dir).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "desktop-attach", None)
+            .await
+            .unwrap();
+        let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let sanitizer = ai_memory_core::Sanitizer::builtin();
+        let hook_state = HookState {
+            ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+            workspace_id: ws,
+            project_id: proj,
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            consolidator: None,
+            sanitizer: sanitizer.clone(),
+            project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+            active_project: ai_memory_core::ActiveProject::new(),
+            ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+            )),
+            ingest_gates: IngestGates::default(),
+            session_agents: SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: CwdProbes::default(),
+            consolidate_on_session_end: false,
+            session_consolidation_notify: None,
+            profile_notify: None,
+            capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: 2000,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: true,
+            per_user_slots: false,
+            subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
+            ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(0.0, 1.0))),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+            mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: true,
+            index_file_paths: false,
+        };
+        let ws_state = WorkstreamState {
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            sanitizer: sanitizer.clone(),
+            wiki,
+            data_dir: server_dir.clone(),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+        };
+        let app = hook_router(hook_state).merge(workstream_router(ws_state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let claude_args = |event: &str| {
+            let mut args = antigravity_hook_args(event, &server_url);
+            args.agent = "claude-code".to_string();
+            args
+        };
+        let env = RuntimeEnv::with_process_env_for_tests(&[]);
+        let session_id = "94e41265-4001-431c-828e-1c54953e596b";
+        let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
+        let transcript_dir = home.join(".claude/projects").join(bucket);
+        fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript_path = transcript_dir.join(format!("{session_id}.jsonl"));
+
+        // 1. Direct Claude Desktop `SessionStart` attaches to `default` workstream.
+        let mut start_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut start_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap(),
+            vec![session_id.to_string()],
+            "SessionStart must attach the direct Claude session"
+        );
+
+        // 2. Write Turn 1 to Claude's JSONL transcript, including a Read of an
+        // ignored path (`secrets/api.env`) AND a visible user/assistant exchange,
+        // then fire `Stop` (NO `SessionEnd` — simulating an archived desktop tab!).
+        let secret_file = repo.join("secrets/api.env");
+        let turn1 = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "rec-1",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {"role": "user", "content": "Wire the desktop workstream bridge"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "rec-2",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_ignored_1",
+                        "name": "Read",
+                        "input": {"file_path": secret_file}
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "rec-3",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_ignored_1",
+                        "content": "TOP_SECRET_DESKTOP_ENV_VALUE"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "rec-4",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {"role": "assistant", "content": "Desktop Turn 1 checkpoint ready"}
+            }),
+        ];
+        let mut raw_jsonl = String::new();
+        for rec in &turn1 {
+            raw_jsonl.push_str(&rec.to_string());
+            raw_jsonl.push('\n');
+        }
+        fs::write(&transcript_path, &raw_jsonl).unwrap();
+
+        let mut stop_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut stop_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Append Turn 2 and fire `Stop` again to prove incremental delta cursoring.
+        let turn2 = serde_json::json!({
+            "type": "user",
+            "uuid": "rec-5",
+            "sessionId": session_id,
+            "cwd": repo,
+            "message": {"role": "user", "content": "Now hand off to Codex for the Rust tests"}
+        });
+        raw_jsonl.push_str(&turn2.to_string());
+        raw_jsonl.push('\n');
+        fs::write(&transcript_path, &raw_jsonl).unwrap();
+
+        let mut stop2_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut stop2_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 3. Simulate idle lease expiry (desktop tab archived without SessionEnd)
+        // and open a `Codex` `ai-memory run` in the same checkout!
+        let fps = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        let recent = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                fps.repo_fingerprint.clone(),
+                fps.worktree_fingerprint.clone(),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        let ws_id = recent[0].workstream_id;
+        let status = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 50, sanitizer.clone())
+            .await
+            .unwrap();
+        let all_content: String = status
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_content.contains("Wire the desktop workstream bridge"),
+            "Turn 1 prompt must be in the ledger: {all_content}"
+        );
+        assert!(
+            all_content.contains("Desktop Turn 1 checkpoint ready"),
+            "Turn 1 assistant reply must be in the ledger: {all_content}"
+        );
+        assert!(
+            all_content.contains("Now hand off to Codex for the Rust tests"),
+            "Turn 2 incremental delta must be in the ledger: {all_content}"
+        );
+        assert!(
+            !all_content.contains("TOP_SECRET_DESKTOP_ENV_VALUE")
+                && !all_content.contains("secrets/api.env"),
+            "[capture] ignore_paths must strip excluded tool calls and results before upload: {all_content}"
+        );
+
+        // Expire the desktop run and prepare a Codex run on the same workstream.
+        let codex_prep = store
+            .writer
+            .prepare_workstream_run_owned_with_unlock(
+                ai_memory_store::PrepareWorkstreamRun {
+                    scope_by_id: false,
+                    workspace_id: ws,
+                    project_id: proj,
+                    repo_fingerprint: fps.repo_fingerprint.clone(),
+                    worktree_fingerprint: fps.worktree_fingerprint.clone(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    agent: AgentKind::Codex,
+                    automatic_harness: false,
+                    available_agents: Vec::new(),
+                    selection: ai_memory_store::WorkstreamSelection::Current,
+                    lease_owner: "launcher:codex".into(),
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(codex_prep.workstream_id, ws_id);
+
+        // Codex's SessionStart receives the portable startup packet with Claude's turns!
+        let run_id_str = codex_prep.run_id.to_string();
+        let codex_env =
+            RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_RUN_ID", &run_id_str)]);
+        let mut codex_args = antigravity_hook_args("session-start", &server_url);
+        codex_args.agent = "codex".to_string();
+        let mut codex_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            codex_args,
+            serde_json::json!({
+                "session_id": "codex-session-1",
+                "cwd": repo,
+            })
+            .to_string(),
+            &mut codex_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            codex_env,
+        )
+        .await
+        .unwrap();
+        let codex_stdout = String::from_utf8(codex_out).unwrap();
+        assert!(
+            codex_stdout.contains("Now hand off to Codex for the Rust tests"),
+            "Codex startup packet must carry the Claude Desktop turns: {codex_stdout}"
+        );
+        assert!(
+            !codex_stdout.contains("TOP_SECRET_DESKTOP_ENV_VALUE"),
+            "Codex startup packet must never contain ignored-path secrets"
+        );
+
+        // 4. Now wake up the old idle Claude Desktop session with a `UserPrompt`:
+        // it must emit the one-time supersession notice and leave Codex's lease active!
+        let mut prompt_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "prompt": "One more question in the old window",
+            })
+            .to_string(),
+            &mut prompt_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let prompt_stdout = String::from_utf8(prompt_out).unwrap();
+        assert!(
+            prompt_stdout.contains("moved to another session while this session was idle"),
+            "waking an idle superseded session must surface the notice: {prompt_stdout}"
+        );
+
+        // Second prompt in the same superseded session stays quiet (one-shot dedup).
+        let mut prompt2_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir),
+            claude_args("user-prompt"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "prompt": "Follow-up in the old window",
+            })
+            .to_string(),
+            &mut prompt2_out,
+            |_, _| Ok(()),
+            Some(home),
+            env,
+        )
+        .await
+        .unwrap();
+        let prompt2_stdout = String::from_utf8(prompt2_out).unwrap();
+        assert!(
+            !prompt2_stdout.contains("moved to another session while this session was idle"),
+            "supersession notice must be emitted only once: {prompt2_stdout}"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(codex_prep.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active",
+            "the superseded Claude window must leave Codex's active lease intact"
+        );
     }
 }

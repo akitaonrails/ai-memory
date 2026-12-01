@@ -50,7 +50,7 @@ Um marcador cujo único conteúdo seja uma seção `[capture]` (veja
 [Exclusões de captura](#exclusões-de-captura) abaixo) é **transparente** para essa
 busca: `workspace`, `project`, `project_strategy` e as outras configurações
 encaminhadas (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
-chaves de `[profile]`, `[handoff]` e `[recovery]`) são resolvidas a partir do marcador ancestral
+chaves de `[profile]`, `[handoff]`, `[recovery]`, `[messaging]` e `[workstream]`) são resolvidas a partir do marcador ancestral
 mais próximo que declare ao menos uma delas, ignorando qualquer marcador
 mais próximo que declare apenas `[capture]`. Um marcador de subdiretório adicionado apenas
 para excluir alguns caminhos da captura, portanto, não redefine mais o escopo para
@@ -245,6 +245,15 @@ inbox_notice_on_prompt = "true"
 [profile]
 contribute = false
 consume = false
+
+# Opcional. Anexa inicializações diretas do Claude Code (Claude Desktop,
+# extensões de IDE, Remote Control) a workstreams gerenciados via hooks sem
+# `ai-memory run` (docs/pt-BR/managed-workstreams.md). Desativado por padrão;
+# ignorado quando `AI_MEMORY_RUN_ID` do wrapper estiver presente.
+[workstream]
+attach_direct_launches = true
+select = "newest"
+lease_idle_secs = 900
 ```
 
 A **nomenclatura** para `workspace` e `project`: o servidor armazena ambos os nomes
