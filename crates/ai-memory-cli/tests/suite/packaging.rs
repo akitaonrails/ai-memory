@@ -669,6 +669,12 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
     ] {
         assert!(
             allowlist
@@ -1248,6 +1254,12 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
+        .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+        .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("OMP_PROFILE")
+        .env_remove("PI_PROFILE")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_CONFIG_DIR")
         .env_remove("AI_MEMORY_LLM_COMPAT_STREAM")
         // Guarantees the "unset" case in
         // `posix_wrapper_forwards_embedding_prefixes_by_presence_not_non_emptiness`
@@ -3413,6 +3425,53 @@ mod slow {
                 &[],
             );
             for (var, _) in agent_homes {
+                assert!(
+                    !args_unset.contains(&format!("-e\n{var}")),
+                    "wrapper must omit unset {var} for {subcommand}; got {args_unset}"
+                );
+            }
+        }
+    }
+
+    /// `install-mcp`, `setup-agent` and `uninstall` resolve Prime Agent's,
+    /// Cline's and OMP's config paths from these variables inside the helper.
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_forwards_mcp_relocation_vars_to_helper_container() {
+        let relocations = [
+            ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
+            ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("OMP_PROFILE", "work"),
+            ("PI_PROFILE", "work"),
+            ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
+            ("PI_CONFIG_DIR", ".omp-alt"),
+        ];
+
+        for subcommand in ["install-mcp", "setup-agent", "uninstall"] {
+            let args_with_env = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &relocations,
+            );
+            for (var, _) in relocations {
+                assert!(
+                    args_with_env.contains(&format!("-e\n{var}")),
+                    "wrapper must forward {var} for {subcommand}; got {args_with_env}"
+                );
+            }
+
+            let args_unset = run_wrapper_with_fake_docker_env(
+                &[subcommand],
+                FakeInfo::Docker("[name=seccomp,profile=default]"),
+                None,
+                None,
+                None,
+                &[],
+            );
+            for (var, _) in relocations {
                 assert!(
                     !args_unset.contains(&format!("-e\n{var}")),
                     "wrapper must omit unset {var} for {subcommand}; got {args_unset}"
