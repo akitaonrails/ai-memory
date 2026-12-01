@@ -50,8 +50,9 @@ impl ServerResponseError {
 
 impl fmt::Display for ServerResponseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let detail = crate::commands::show::terminal_body(&self.body);
         formatter.write_str(&self.i18n.format(
-            if self.body.trim().is_empty() {
+            if detail.trim().is_empty() {
                 "cli-http-server-response-empty"
             } else {
                 "cli-http-server-response"
@@ -60,7 +61,7 @@ impl fmt::Display for ServerResponseError {
                 ("method", self.method.to_string()),
                 ("path", self.path.clone()),
                 ("status", self.status.to_string()),
-                ("detail", crate::commands::show::terminal_body(&self.body)),
+                ("detail", detail),
             ],
         ))
     }
@@ -542,6 +543,41 @@ pub(crate) fn http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+#[derive(Clone, Copy)]
+enum JsonMethod {
+    Get,
+    Patch,
+    Post,
+}
+
+async fn decode_json_body<T: DeserializeOwned>(
+    i18n: &ai_memory_core::i18n::Localizer,
+    method: JsonMethod,
+    url: &str,
+    resp: reqwest::Response,
+) -> Result<T> {
+    resp.json::<T>().await.map_err(|error| {
+        let is_decode = error.is_decode();
+        let url = display_url(url);
+        let error = match method {
+            JsonMethod::Get => {
+                anyhow::Error::new(error).context(format!("parsing JSON body from GET {url}"))
+            }
+            JsonMethod::Patch => {
+                anyhow::Error::new(error).context(format!("parsing JSON body from PATCH {url}"))
+            }
+            JsonMethod::Post => {
+                anyhow::Error::new(error).context(format!("parsing JSON body from POST {url}"))
+            }
+        };
+        if is_decode {
+            error.context(UnexpectedJsonResponse(i18n.clone()))
+        } else {
+            error
+        }
+    })
+}
+
 /// GET `<endpoint>{path}` with optional query params, deserialise JSON.
 ///
 /// # Errors
@@ -564,9 +600,7 @@ pub async fn get_json<T: DeserializeOwned>(
         .await
         .map_err(|e| augment_connect_error(e, endpoint, &url))?;
     let resp = require_success(&endpoint.i18n, reqwest::Method::GET, resp).await?;
-    resp.json::<T>()
-        .await
-        .with_context(|| format!("parsing JSON body from GET {}", display_url(&url)))
+    decode_json_body(&endpoint.i18n, JsonMethod::Get, &url, resp).await
 }
 
 /// PATCH JSON body to `<endpoint>{path}`, deserialise JSON response.
@@ -586,9 +620,7 @@ pub async fn patch_json<B: Serialize, T: DeserializeOwned>(
         .await
         .map_err(|e| augment_connect_error(e, endpoint, &url))?;
     let resp = require_success(&endpoint.i18n, reqwest::Method::PATCH, resp).await?;
-    resp.json::<T>()
-        .await
-        .with_context(|| format!("parsing JSON body from PATCH {}", display_url(&url)))
+    decode_json_body(&endpoint.i18n, JsonMethod::Patch, &url, resp).await
 }
 
 /// POST JSON body to `<endpoint>{path}`, deserialise JSON response.
@@ -652,16 +684,7 @@ pub async fn post_json_with_query<B: Serialize, T: DeserializeOwned>(
         .await
         .map_err(|e| augment_connect_error(e, endpoint, &url))?;
     let resp = require_success(&endpoint.i18n, reqwest::Method::POST, resp).await?;
-    resp.json::<T>().await.map_err(|error| {
-        let is_decode = error.is_decode();
-        let error = anyhow::Error::new(error)
-            .context(format!("parsing JSON body from POST {}", display_url(&url)));
-        if is_decode {
-            error.context(UnexpectedJsonResponse(endpoint.i18n.clone()))
-        } else {
-            error
-        }
-    })
+    decode_json_body(&endpoint.i18n, JsonMethod::Post, &url, resp).await
 }
 
 fn build_url_with_query(
@@ -1435,16 +1458,70 @@ mod tests {
 
     #[test]
     fn empty_response_error_has_no_dangling_colon() {
-        let error = server_response_error_for_test(
-            reqwest::Method::POST,
-            "/workstream/runs",
-            reqwest::StatusCode::METHOD_NOT_ALLOWED,
-            String::new(),
+        for body in ["", "   \n\t", "\u{00a0}\u{3000}"] {
+            let error = server_response_error_for_test(
+                reqwest::Method::POST,
+                "/workstream/runs",
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                body.to_owned(),
+            );
+            assert_eq!(
+                error.to_string(),
+                "POST /workstream/runs: server returned 405 Method Not Allowed",
+                "body={body:?}"
+            );
+        }
+        for body in ["\x1b[31m\x1b[0m", "\x07\r"] {
+            let error = server_response_error_for_test(
+                reqwest::Method::POST,
+                "/workstream/runs",
+                reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                body.to_owned(),
+            );
+            let rendered = error.to_string();
+            assert!(!rendered.ends_with(": "), "{rendered:?}");
+            assert!(!rendered.contains(['\x1b', '\x07', '\r']), "{rendered:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_and_patch_json_surface_unexpected_json_on_html_200() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/admin/status",
+            axum::routing::get(|| async { axum::response::Html("<html>foreign</html>") })
+                .patch(|| async { axum::response::Html("<html>foreign</html>") }),
         );
-        assert_eq!(
-            error.to_string(),
-            "POST /workstream/runs: server returned 405 Method Not Allowed"
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let endpoint = ServerEndpoint::from_pair(Some(format!("http://{address}")), None);
+
+        let get_err = get_json::<serde_json::Value>(&endpoint, "/admin/status", &[])
+            .await
+            .unwrap_err();
+        let get_msg = format!("{get_err:#}");
+        assert!(
+            get_msg.contains("expected a JSON response matching this command"),
+            "{get_msg}"
         );
+        assert!(get_msg.contains("parsing JSON body from GET"), "{get_msg}");
+        assert!(get_err.downcast_ref::<UnexpectedJsonResponse>().is_some());
+
+        let patch_err = patch_json::<_, serde_json::Value>(&endpoint, "/admin/status", &())
+            .await
+            .unwrap_err();
+        let patch_msg = format!("{patch_err:#}");
+        assert!(
+            patch_msg.contains("expected a JSON response matching this command"),
+            "{patch_msg}"
+        );
+        assert!(
+            patch_msg.contains("parsing JSON body from PATCH"),
+            "{patch_msg}"
+        );
+        assert!(patch_err.downcast_ref::<UnexpectedJsonResponse>().is_some());
+
+        server.abort();
     }
 
     /// The host checked must be the host a request reaches: user

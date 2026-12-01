@@ -14,9 +14,10 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Added service-neutral endpoint and proxy guidance when managed launches fail
-  against an unexpected HTTP service, preserving the original error and existing
-  lease recovery behavior. Empty HTTP error bodies no longer leave a dangling colon.
-  ([#2572](https://github.com/akitaonrails/ai-memory/pull/2572))
+  against an unexpected HTTP service (including bound-project checkouts hitting
+  a foreign `404`), shared non-JSON response diagnostics across `GET`, `PATCH`,
+  and `POST` CLI requests, and prevented blank HTTP error bodies from leaving a
+  dangling colon. (#2572)
 
 ## [3.6.5] - 2026-11-28
 
