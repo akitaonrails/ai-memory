@@ -15,9 +15,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Corrected the MCP tool count in `docs/ARCHITECTURE.md` to 27 and added `scripts/check-tool-count.sh` to the changelog CI job, so the documented counts cannot drift from the registered `#[tool(` handlers again. (#2597)
 
-### Fixed
-
 - Made `check-changelog-frozen.sh` and `check-migrations-immutable.sh` fail when their base ref cannot be resolved instead of skipping green; `--allow-missing-base` keeps the deliberate fork or shallow-clone case. `tests/check_frozen_gates.sh` covers both gates, including a real edited released section and an edited shipped migration. (#2598)
+
+- Added `scripts/check-config-docs.py` (with unit tests in `tests/test_check_config_docs.py`) to the changelog CI job so every shipped and commented config key in `ai-memory-cli` and `config.default.toml` stays documented in `docs/config-properties.md`. (#2599)
 
 ## [3.6.6] - 2026-12-01
 

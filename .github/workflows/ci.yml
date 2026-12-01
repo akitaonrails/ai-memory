@@ -475,6 +475,10 @@ jobs:
       - run: scripts/check-changelog-sections.sh
       - name: documented tool count matches the registered tools
         run: scripts/check-tool-count.sh
+      - name: every shipped config key is documented
+        run: |
+          python3 -m unittest tests/test_check_config_docs.py
+          python3 scripts/check-config-docs.py
       - name: released sections stay frozen
         run: scripts/check-changelog-frozen.sh "origin/${{ github.base_ref || github.event.repository.default_branch }}"
       - name: released database migrations stay frozen
