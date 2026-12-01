@@ -22,7 +22,7 @@ const GIT_IDXENTRY_SKIP_WORKTREE: u16 = 0x4000;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CodeStaleStatus {
-    /// The file no longer exists in either the working tree or `HEAD`.
+    /// The referenced file has been removed from the checkout.
     Missing,
     /// The file's content hash differs from the blob at its recorded commit.
     Modified,
@@ -112,7 +112,7 @@ pub fn inspect_source_files_in_repo(
                 continue;
             }
 
-            let mut workdir_missing_tracked = false;
+            let mut workdir_missing = false;
             let workdir_oid = workdir.as_deref().and_then(|wd| {
                 let file_path = rel_path.split('/').fold(wd.to_path_buf(), |mut acc, seg| {
                     acc.push(seg);
@@ -132,12 +132,14 @@ pub fn inspect_source_files_in_repo(
                         git2::Oid::hash_file(git2::ObjectType::Blob, &file_path).ok()
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        if let Some(idx) = index.as_ref()
-                            && let Some(entry) = idx.get_path(Path::new(rel_path), 0)
-                            && (entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE) == 0
-                        {
-                            workdir_missing_tracked = true;
-                        }
+                        // `git rm` removes the index entry as well as the file.
+                        // Only a skip-worktree entry justifies using HEAD for a
+                        // missing file when the index is readable.
+                        workdir_missing = index.as_ref().is_some_and(|idx| {
+                            idx.get_path(Path::new(rel_path), 0).is_none_or(|entry| {
+                                entry.flags_extended & GIT_IDXENTRY_SKIP_WORKTREE == 0
+                            })
+                        });
                         None
                     }
                     Err(_) => None,
@@ -150,7 +152,7 @@ pub fn inspect_source_files_in_repo(
                 .filter(|entry| entry.kind() == Some(git2::ObjectType::Blob))
                 .map(|entry| entry.id());
 
-            let current_oid = if workdir_missing_tracked {
+            let current_oid = if workdir_missing {
                 None
             } else {
                 workdir_oid.or(head_oid)

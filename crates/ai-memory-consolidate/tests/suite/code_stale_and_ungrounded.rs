@@ -3,13 +3,15 @@
 use std::fs;
 use std::path::Path;
 
-use ai_memory_consolidate::{CodeStaleDrift, CodeStaleStatus, LintOptions, run_lint};
+use ai_memory_consolidate::{
+    CodeStaleDrift, CodeStaleStatus, LintOptions, inspect_source_files_in_repo, run_lint,
+};
 use ai_memory_core::{
     ActorContext, AgentKind, NewObservation, NewSession, ObservationKind, PageEvidence,
-    PageEvidenceKind, PagePath, ProjectId, Sanitized, Sanitizer, SessionId, SourceObservations,
-    Tier, WorkspaceId,
+    PageEvidenceKind, PagePath, PageSource, ProjectId, Sanitized, Sanitizer, SessionId,
+    SourceObservations, Tier, WorkspaceId,
 };
-use ai_memory_store::Store;
+use ai_memory_store::{PageWithSourceFiles, Store};
 use ai_memory_wiki::{Wiki, WritePageRequest};
 use rusqlite::{Connection, params};
 use tempfile::TempDir;
@@ -70,6 +72,57 @@ fn commit_files(repo: &git2::Repository, files: &[(&str, &str)], message: &str) 
     repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parent_refs)
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn code_stale_reports_staged_and_unstaged_deletions_but_skips_sparse_paths() {
+    let dir = TempDir::new().unwrap();
+    let repo = git2::Repository::init(dir.path()).unwrap();
+    let files = [
+        ("clean.txt", "clean\n"),
+        ("sparse.txt", "sparse\n"),
+        ("staged.txt", "staged\n"),
+        ("unstaged.txt", "unstaged\n"),
+    ];
+    let commit = commit_files(&repo, &files, "Add sources");
+    let pages = [PageWithSourceFiles {
+        path: "decisions/sources.md".into(),
+        title: "Source references".into(),
+        tier: Tier::Semantic,
+        kind: None,
+        source_files: files
+            .into_iter()
+            .map(|(path, _)| PageSource {
+                path: path.into(),
+                commit: commit.clone(),
+            })
+            .collect(),
+    }];
+    assert!(inspect_source_files_in_repo(dir.path(), &pages).is_empty());
+
+    // Mirror the index and worktree states after git rm, rm, and sparse checkout.
+    let mut index = repo.index().unwrap();
+    index.remove_path(Path::new("staged.txt")).unwrap();
+    let mut sparse = index.get_path(Path::new("sparse.txt"), 0).unwrap();
+    sparse.flags_extended |= 1 << 14; // GIT_IDXENTRY_SKIP_WORKTREE
+    index.add(&sparse).unwrap();
+    index.write().unwrap();
+    for path in ["staged.txt", "unstaged.txt", "sparse.txt"] {
+        fs::remove_file(dir.path().join(path)).unwrap();
+    }
+
+    let drifts = inspect_source_files_in_repo(dir.path(), &pages);
+    let actual: Vec<_> = drifts
+        .iter()
+        .map(|drift| (drift.source_file.as_str(), drift.status))
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("staged.txt", CodeStaleStatus::Missing),
+            ("unstaged.txt", CodeStaleStatus::Missing),
+        ]
+    );
 }
 
 #[tokio::test]
