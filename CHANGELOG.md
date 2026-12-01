@@ -11,6 +11,25 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Security
+
+- Isolated private per-operator profile scopes (`_profile.<user_id>`) from
+  non-root trusted-proxy callers (`ScopeCaller::ProxyUser`) across cross-project
+  MCP reads (`memory_query` global/scopes, `memory_recent`, `memory_read_page`
+  `related_walk`), `/api/v1/*`, `/web/*`, and `GET /recap`, refusing direct
+  reads with `403` and excluding `_profile.*` from search, recent, link-graph,
+  workspace, and project listings while preserving shared-scope and ordinary
+  project access. (#2564, GHSA-v4vw-rf7v-cxgf)
+
+### Fixed
+
+- Supported `scope: "profile"` in `memory_read_page` for both `path` and
+  `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
+  operators can read shared team profiles (`[profile] share = "global"` or
+  `"workspace"`), enforcing `PRIVATE_PROFILE_NEEDS_USER` when `[profile] share =
+  "user"` has no database user, and constraining `query` mode to `profile/` so
+  non-profile pages in `default/_global` are not returned. (#2564)
+
 ## [3.6.5] - 2026-11-28
 
 ### Security

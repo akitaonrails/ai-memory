@@ -114,8 +114,10 @@ clears them. Both are refused on a page the digest does not read: one outside
 profile project.
 
 Entries are ordinary wiki pages, markdown in git: edit them by hand, and every
-change is versioned. `memory_delete_page` with `scope: "profile"` removes one
-(git keeps its history). Most entries, though, are learned on their own; see
+change is versioned. `memory_read_page` with `scope: "profile"` opens an entry
+by `path` (with or without the `profile/` prefix) or searches `profile/` by
+`query`; `memory_delete_page` with `scope: "profile"` removes one (git keeps
+its history). Most entries, though, are learned on their own; see
 the next section.
 
 From the command line (root token on a multi-user server):
@@ -494,8 +496,10 @@ everyone.
 ## Privacy and isolation
 
 - A private profile (`share = "user"`) is a restricted project: another
-  operator's read, write or delete is refused, and a query never unions it for
-  anyone but its owner.
+  operator's read, write or delete — including a non-root trusted-proxy caller
+  with no database user — is refused across MCP, `/api/v1`, `/web` and `/recap`,
+  and cross-project search, recent, link-graph and project-listing queries
+  never include it for anyone but its owner (or root).
 - The shared scopes (`global` and `workspace` profiles) are readable by every
   operator but writable only by root or a `write` grant, because they reach
   everyone's session starts.
