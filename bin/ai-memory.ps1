@@ -1,4 +1,4 @@
-# ai-memory.ps1 - Windows PowerShell wrapper for the Docker image.
+﻿# ai-memory.ps1 - Windows PowerShell wrapper for the Docker image.
 #
 # This mirrors bin/ai-memory for Windows users who run Docker Desktop.
 # It forwards CLI commands into the Linux container with the user's home
@@ -304,6 +304,25 @@ if ($env:AI_MEMORY_DATA_DIR -and (Test-Path -LiteralPath $env:AI_MEMORY_DATA_DIR
     $DockerArgs += @("-v", "${DataVolume}:/data")
 }
 
+# Path-valued agent relocation variables whose host path lies under $HomeRoot
+# must be rewritten to /host-home/... inside the Linux helper container (where
+# $HomePath is mounted at /host-home, not at C:\Users\...). Name-only relocation
+# variables (OMP_PROFILE, PI_PROFILE, PI_CONFIG_DIR, HERMES_DATA_DIR_SUFFIX) and
+# already-slash-rooted container paths stay untouched.
+$HomeMappedRelocationVars = @(
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "COPILOT_HOME",
+    "GEMINI_CLI_HOME",
+    "GROK_HOME",
+    "KIMI_CODE_HOME",
+    "KIRO_HOME",
+    "HERMES_HOME",
+    "PRIME_AGENT_CODING_AGENT_DIR",
+    "CLINE_MCP_SETTINGS_PATH",
+    "PI_CODING_AGENT_DIR"
+)
+
 foreach ($Name in @(
     "AI_MEMORY_SERVER_URL",
     "AI_MEMORY_AUTH_TOKEN",
@@ -327,6 +346,7 @@ foreach ($Name in @(
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "HERMES_HOME",
+    "HERMES_DATA_DIR_SUFFIX",
     "PRIME_AGENT_CODING_AGENT_DIR",
     "CLINE_MCP_SETTINGS_PATH",
     "OMP_PROFILE",
@@ -350,7 +370,46 @@ foreach ($Name in @(
     "OPENCODE_API_KEY",
     "RUST_LOG"
 )) {
-    if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($Name))) {
+    $Value = [Environment]::GetEnvironmentVariable($Name)
+    if (-not [string]::IsNullOrEmpty($Value)) {
+        $TrimmedValue = $Value.Trim()
+        if ($Name -in $HomeMappedRelocationVars -and
+            -not [string]::IsNullOrEmpty($TrimmedValue) -and
+            $TrimmedValue -cne "/host-home" -and
+            -not $TrimmedValue.StartsWith("/host-home/") -and
+            ($HomeRoot.StartsWith("/") -or -not $TrimmedValue.StartsWith("/"))) {
+            $NormalizedReloc = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                $TrimmedValue -replace '/', '\'
+            } else {
+                $TrimmedValue
+            }
+            if ($NormalizedReloc -match '^[A-Za-z]:[\\/]' -or
+                ($HomeRoot.StartsWith("/") -and $NormalizedReloc.StartsWith("/"))) {
+                try {
+                    $NormalizedReloc = [IO.Path]::GetFullPath($NormalizedReloc)
+                } catch {
+                    # Leave unparseable paths untouched.
+                }
+            }
+            while ($NormalizedReloc.Length -gt $HomeRoot.Length -and
+                ($NormalizedReloc.EndsWith("/") -or $NormalizedReloc.EndsWith("\"))) {
+                $NormalizedReloc = $NormalizedReloc.Substring(0, $NormalizedReloc.Length - 1)
+            }
+            $RelocComparison = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+                [StringComparison]::OrdinalIgnoreCase
+            } else {
+                [StringComparison]::Ordinal
+            }
+            if ($NormalizedReloc.Equals($HomeRoot, $RelocComparison)) {
+                $DockerArgs += @("-e", "$Name=/host-home")
+                continue
+            }
+            if ($NormalizedReloc.StartsWith($HomePrefix, $RelocComparison)) {
+                $RelocSuffix = $NormalizedReloc.Substring($HomeRoot.Length) -replace '\\', '/'
+                $DockerArgs += @("-e", "$Name=/host-home$RelocSuffix")
+                continue
+            }
+        }
         $DockerArgs += @("-e", $Name)
     }
 }

@@ -13,14 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Forwarded the OMP, Cline and Prime Agent config relocation variables
+- Forwarded the OMP, Cline, Prime Agent and Hermes config relocation variables
   (`OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`,
-  `CLINE_MCP_SETTINGS_PATH` and `PRIME_AGENT_CODING_AGENT_DIR`) through the
-  POSIX and PowerShell container wrappers. `install-mcp`, `setup-agent` and
-  `uninstall` run in the helper container, so through the wrapper
+  `CLINE_MCP_SETTINGS_PATH`, `PRIME_AGENT_CODING_AGENT_DIR` and
+  `HERMES_DATA_DIR_SUFFIX`) through the POSIX and PowerShell container
+  wrappers, and translated `$HOME`-rooted relocation paths to `/host-home/...`
+  in `bin/ai-memory.ps1`. `install-mcp`, `setup-agent`, `install-skills`,
+  `doctor` and `uninstall` run in the helper container, so through the wrapper
   `OMP_PROFILE=work ai-memory install-mcp --client omp --apply` wrote the
-  default profile's `mcp.json`, and `uninstall` searched the default paths
-  instead of the relocated ones. (#2592)
+  default profile's `mcp.json`, Windows `C:\Users\...` relocation paths missed
+  `/host-home`, and `uninstall` searched the default paths instead of the
+  relocated ones. (#2592, #2593)
 
 ## [3.6.6] - 2026-12-01
 

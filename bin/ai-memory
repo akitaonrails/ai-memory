@@ -53,6 +53,7 @@
 #   KIMI_CODE_HOME          Kimi Code config root (same)
 #   KIRO_HOME               Kiro CLI config root (same)
 #   HERMES_HOME             Hermes config root (same)
+#   HERMES_DATA_DIR_SUFFIX  Hermes default home name suffix (same)
 #   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
 #   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
 #   OMP_PROFILE             OMP profile name (same)
@@ -854,6 +855,7 @@ for var in \
   KIMI_CODE_HOME \
   KIRO_HOME \
   HERMES_HOME \
+  HERMES_DATA_DIR_SUFFIX \
   PRIME_AGENT_CODING_AGENT_DIR \
   CLINE_MCP_SETTINGS_PATH \
   OMP_PROFILE \

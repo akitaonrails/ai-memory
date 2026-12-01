@@ -669,6 +669,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "KIMI_CODE_HOME",
         "KIRO_HOME",
         "HERMES_HOME",
+        "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
         "OMP_PROFILE",
@@ -684,6 +685,130 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
             "PowerShell wrapper must list {key} in the helper env allowlist"
         );
     }
+}
+
+#[test]
+fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
+    let expected_path_relocation_vars = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIRO_HOME",
+        "HERMES_HOME",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "PI_CODING_AGENT_DIR",
+    ];
+    let expected_name_only_relocation_vars = [
+        "HERMES_DATA_DIR_SUFFIX",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CONFIG_DIR",
+    ];
+    let expected_all_relocation_vars = [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "COPILOT_HOME",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+        "KIMI_CODE_HOME",
+        "KIRO_HOME",
+        "HERMES_HOME",
+        "HERMES_DATA_DIR_SUFFIX",
+        "PRIME_AGENT_CODING_AGENT_DIR",
+        "CLINE_MCP_SETTINGS_PATH",
+        "OMP_PROFILE",
+        "PI_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
+    ];
+
+    let posix = read_repo("bin/ai-memory");
+    let posix_env_loop = posix
+        .split_once("ENV_ARGS=()\nfor var in \\\n")
+        .and_then(|(_, rest)| rest.split_once("\ndo\n"))
+        .map(|(body, _)| body)
+        .expect("POSIX wrapper ENV_ARGS loop");
+    let posix_vars: Vec<&str> = posix_env_loop
+        .lines()
+        .map(|line| line.trim().trim_end_matches('\\').trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let powershell = read_repo("bin/ai-memory.ps1");
+    let ps1_allowlist = powershell
+        .split_once("foreach ($Name in @(")
+        .and_then(|(_, rest)| rest.split_once(")) {"))
+        .map(|(body, _)| body)
+        .expect("PowerShell wrapper env allowlist");
+    let ps1_vars: Vec<&str> = ps1_allowlist
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',').trim();
+            item.strip_prefix('"')?.strip_suffix('"')
+        })
+        .collect();
+
+    // `bin/ai-memory.ps1` sets `AI_MEMORY_HOOK_PLATFORM=windows` and
+    // `AI_MEMORY_HOOKS_HOST_ROOT=...` unconditionally in `$DockerArgs`; every
+    // other variable in `ENV_ARGS` must match `bin/ai-memory.ps1` in order.
+    let posix_minus_hook_defaults: Vec<&str> = posix_vars
+        .iter()
+        .copied()
+        .filter(|name| {
+            !matches!(
+                *name,
+                "AI_MEMORY_HOOK_PLATFORM" | "AI_MEMORY_HOOKS_HOST_ROOT"
+            )
+        })
+        .collect();
+    assert_eq!(
+        posix_minus_hook_defaults, ps1_vars,
+        "POSIX and PowerShell wrapper env allowlists drifted"
+    );
+
+    // Keep host desktop XDG_CONFIG_HOME out of both wrappers so Linux helper
+    // defaults never change unexpectedly when XDG_CONFIG_HOME is exported.
+    assert!(!posix_vars.contains(&"XDG_CONFIG_HOME"));
+    assert!(!ps1_vars.contains(&"XDG_CONFIG_HOME"));
+
+    for var in expected_all_relocation_vars {
+        assert!(
+            posix_vars.contains(&var) && ps1_vars.contains(&var),
+            "both wrappers must forward relocation variable {var}"
+        );
+    }
+
+    let mapped_body = powershell
+        .split_once("$HomeMappedRelocationVars = @(")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(body, _)| body)
+        .expect("PowerShell $HomeMappedRelocationVars list");
+    let mapped_vars: Vec<&str> = mapped_body
+        .lines()
+        .filter_map(|line| {
+            let item = line.trim().trim_end_matches(',').trim();
+            item.strip_prefix('"')?.strip_suffix('"')
+        })
+        .collect();
+    assert_eq!(
+        mapped_vars, expected_path_relocation_vars,
+        "PowerShell $HomeMappedRelocationVars must list every path-valued relocation variable"
+    );
+    for var in expected_name_only_relocation_vars {
+        assert!(
+            !mapped_vars.contains(&var),
+            "name-only relocation variable {var} must not be rewritten as a path"
+        );
+    }
+    assert!(
+        powershell.contains("\"$Name=/host-home$RelocSuffix\"")
+            && powershell.contains("\"$Name=/host-home\""),
+        "PowerShell wrapper must rewrite $HOME-rooted relocation paths into /host-home"
+    );
 }
 
 #[test]
@@ -1254,6 +1379,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("KIMI_CODE_HOME")
         .env_remove("KIRO_HOME")
         .env_remove("HERMES_HOME")
+        .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
         .env_remove("OMP_PROFILE")
@@ -3433,12 +3559,14 @@ mod slow {
         }
     }
 
-    /// `install-mcp`, `setup-agent` and `uninstall` resolve Prime Agent's,
-    /// Cline's and OMP's config paths from these variables inside the helper.
+    /// `install-mcp`, `setup-agent`, `install-skills`, `doctor` and
+    /// `uninstall` resolve Prime Agent's, Cline's, Hermes's and OMP's config
+    /// paths from these variables inside the helper.
     #[cfg(unix)]
     #[test]
     fn wrapper_forwards_mcp_relocation_vars_to_helper_container() {
         let relocations = [
+            ("HERMES_DATA_DIR_SUFFIX", "-work"),
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
             ("OMP_PROFILE", "work"),
@@ -3447,7 +3575,13 @@ mod slow {
             ("PI_CONFIG_DIR", ".omp-alt"),
         ];
 
-        for subcommand in ["install-mcp", "setup-agent", "uninstall"] {
+        for subcommand in [
+            "install-mcp",
+            "setup-agent",
+            "install-skills",
+            "doctor",
+            "uninstall",
+        ] {
             let args_with_env = run_wrapper_with_fake_docker_env(
                 &[subcommand],
                 FakeInfo::Docker("[name=seccomp,profile=default]"),
@@ -4034,6 +4168,184 @@ mod slow {
             assert!(
                 !args.contains(value),
                 "PowerShell wrapper must not put the value of {name} in Docker argv"
+            );
+        }
+    }
+
+    #[test]
+    fn powershell_wrapper_maps_home_relocation_paths_to_container_home() {
+        #[cfg(windows)]
+        let ps = ai_memory_test_support::powershell_exe();
+        #[cfg(not(windows))]
+        let ps = {
+            let available = Command::new("pwsh")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "exit 0",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if !available {
+                return;
+            }
+            "pwsh"
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let docker_args = tmp.path().join("docker-args.txt");
+        #[cfg(windows)]
+        let docker = {
+            let script = tmp.path().join("docker.cmd");
+            std::fs::write(
+                &script,
+                "@echo off\r\n>\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            script
+        };
+        #[cfg(not(windows))]
+        let docker = {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script = tmp.path().join("docker");
+            std::fs::write(
+                &script,
+                "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" >\"$AI_MEMORY_TEST_DOCKER_ARGS\"\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        };
+
+        let mut home_probe = Command::new(ps);
+        home_probe.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Resolve-Path -LiteralPath $HOME).Path",
+        ]);
+        #[cfg(not(windows))]
+        {
+            let fake_home = tmp.path().join("home");
+            std::fs::create_dir_all(&fake_home).unwrap();
+            home_probe.env("HOME", &fake_home);
+        }
+        let home_out = home_probe.output().unwrap();
+        assert!(home_out.status.success());
+        let resolved_home = String::from_utf8_lossy(&home_out.stdout).trim().to_owned();
+        let resolved_home_path = std::path::Path::new(&resolved_home);
+
+        let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let cline_file = format!(
+            "{}/nested/../cline/settings.json",
+            resolved_home.replace('\\', "/")
+        );
+
+        let run_ps1 = |extra_env: &[(&str, &str)]| -> String {
+            let mut command = Command::new(ps);
+            #[cfg(windows)]
+            command.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
+            #[cfg(not(windows))]
+            command.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+            command
+                .arg(repo_root().join("bin/ai-memory.ps1"))
+                .args(["install-mcp", "--client", "prime-agent"])
+                .env("AI_MEMORY_DOCKER", &docker)
+                .env("AI_MEMORY_TEST_DOCKER_ARGS", &docker_args)
+                .env("AI_MEMORY_DATA_VOLUME", "test-ai-memory-data")
+                .env_remove("AI_MEMORY_DATA_DIR")
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .env_remove("COPILOT_HOME")
+                .env_remove("GEMINI_CLI_HOME")
+                .env_remove("GROK_HOME")
+                .env_remove("KIMI_CODE_HOME")
+                .env_remove("KIRO_HOME")
+                .env_remove("HERMES_HOME")
+                .env_remove("HERMES_DATA_DIR_SUFFIX")
+                .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
+                .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("OMP_PROFILE")
+                .env_remove("PI_PROFILE")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("PI_CONFIG_DIR");
+            #[cfg(not(windows))]
+            command.env("HOME", &resolved_home);
+            for (name, value) in extra_env {
+                command.env(name, value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "PowerShell wrapper failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::read_to_string(&docker_args).unwrap()
+        };
+
+        let mapped_args = run_ps1(&[
+            ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
+            ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("PI_CODING_AGENT_DIR", &resolved_home),
+            ("CODEX_HOME", "/host-home/.codex-already"),
+            ("OMP_PROFILE", "work"),
+            ("PI_CONFIG_DIR", ".omp-alt"),
+            ("HERMES_DATA_DIR_SUFFIX", "-dev"),
+        ]);
+        assert!(
+            mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
+            "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
+            "expected forward-slash/../ $HOME subpath normalized to /host-home/cline/settings.json; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("PI_CODING_AGENT_DIR=/host-home"),
+            "expected exact $HOME mapped to /host-home; got {mapped_args}"
+        );
+        assert!(
+            !mapped_args.contains("CODEX_HOME="),
+            "already-mapped /host-home/... path must be forwarded by name; got {mapped_args}"
+        );
+        for name_only in [
+            "CODEX_HOME",
+            "OMP_PROFILE",
+            "PI_CONFIG_DIR",
+            "HERMES_DATA_DIR_SUFFIX",
+        ] {
+            assert!(
+                mapped_args.contains(&format!("-e {name_only}"))
+                    || mapped_args.contains(&format!("-e\n{name_only}")),
+                "expected {name_only} forwarded by name; got {mapped_args}"
+            );
+            assert!(
+                !mapped_args.contains(&format!("{name_only}=")),
+                "{name_only} must not be rewritten; got {mapped_args}"
+            );
+        }
+
+        let unset_args = run_ps1(&[]);
+        for name in [
+            "PRIME_AGENT_CODING_AGENT_DIR",
+            "CLINE_MCP_SETTINGS_PATH",
+            "OMP_PROFILE",
+            "HERMES_DATA_DIR_SUFFIX",
+        ] {
+            assert!(
+                !unset_args.contains(name),
+                "unset {name} must not be forwarded; got {unset_args}"
             );
         }
     }
