@@ -71,6 +71,17 @@ version in [`docs/changelog/`](docs/changelog/):
   `/host-home`, and `uninstall` searched the default paths instead of the
   relocated ones. (#2592, #2593)
 
+### Fixed
+
+- Resolved Homebrew keg paths (`<prefix>/Cellar/ai-memory/<version>/libexec/ai-memory`)
+  through `<prefix>/opt/ai-memory/libexec/ai-memory` when rendering native
+  agent hooks and `mcp-bridge` entries (`install-hooks`, `install-mcp`, `setup`,
+  `setup-agent` and `run` auto-wire), matched custom `$HOMEBREW_PREFIX` Cellar
+  installs in `ai-memory upgrade`'s package-managed guard, and added Linuxbrew's
+  `/home/linuxbrew/.linuxbrew/bin/ai-memory` to the plugin hook launcher's GUI
+  `PATH` fallback so `brew upgrade ai-memory` and `brew cleanup` no longer
+  leave hooks pointing at deleted Cellar paths. (#2591)
+
 ## [3.6.6] - 2026-12-01
 
 ### Fixed

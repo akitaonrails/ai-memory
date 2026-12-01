@@ -72,7 +72,8 @@ if [ -z "$bin" ]; then
     else
         # A GUI-launched app may not have these on PATH.
         for candidate in "${HOME:-}/.local/bin/ai-memory" "${HOME:-}/.cargo/bin/ai-memory" \
-            /opt/homebrew/bin/ai-memory /usr/local/bin/ai-memory /usr/bin/ai-memory; do
+            /opt/homebrew/bin/ai-memory /usr/local/bin/ai-memory \
+            /home/linuxbrew/.linuxbrew/bin/ai-memory /usr/bin/ai-memory; do
             if [ -x "$candidate" ]; then
                 bin="$candidate"
                 break

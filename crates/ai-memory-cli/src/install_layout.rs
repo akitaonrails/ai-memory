@@ -82,6 +82,36 @@ fn eq_ignore_case(part: &OsStr, name: &str) -> bool {
         .is_some_and(|part| part.eq_ignore_ascii_case(name))
 }
 
+/// The index of a `Cellar` component followed by `<formula>/<version>/<rest...>`.
+pub(crate) fn cellar_index(parts: &[&OsStr]) -> Option<usize> {
+    parts
+        .iter()
+        .position(|part| *part == "Cellar")
+        .filter(|index| parts.len() > index + 3)
+}
+
+/// Homebrew's version-independent links to a `<prefix>/Cellar/<formula>/
+/// <version>/<rest>` file: `<prefix>/opt/<formula>/<rest>` (what Homebrew's
+/// own services and keg symlinks use) and `<prefix>/<rest>`.
+pub(crate) fn homebrew_links(path: &Path) -> Vec<PathBuf> {
+    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    let Some(index) = cellar_index(&parts) else {
+        return Vec::new();
+    };
+    let prefix: PathBuf = parts[..index].iter().collect();
+    let rest: PathBuf = parts[index + 3..].iter().collect();
+    vec![
+        prefix.join("opt").join(parts[index + 1]).join(&rest),
+        prefix.join(rest),
+    ]
+}
+
+/// Whether `path` names a file inside a Homebrew `<prefix>/Cellar/<formula>/<version>/...` keg.
+pub(crate) fn is_homebrew_cellar_path(path: &Path) -> bool {
+    let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
+    cellar_index(&parts).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +185,37 @@ mod tests {
                 !is_scoop_app_path(Path::new(other), SCOOP_APP_NAME),
                 "{other}"
             );
+        }
+    }
+
+    #[test]
+    fn homebrew_cellar_paths_map_to_opt_and_prefix_links() {
+        for (prefix, rest) in [
+            ("/opt/homebrew", "libexec/ai-memory"),
+            ("/usr/local", "libexec/ai-memory"),
+            ("/home/linuxbrew/.linuxbrew", "libexec/ai-memory"),
+            ("/srv/custom-brew", "bin/ai-memory"),
+        ] {
+            let cellar = PathBuf::from(format!("{prefix}/Cellar/ai-memory/3.6.6/{rest}"));
+            assert!(is_homebrew_cellar_path(&cellar), "{}", cellar.display());
+            assert_eq!(
+                homebrew_links(&cellar),
+                vec![
+                    PathBuf::from(format!("{prefix}/opt/ai-memory/{rest}")),
+                    PathBuf::from(format!("{prefix}/{rest}")),
+                ]
+            );
+        }
+
+        for non_cellar in [
+            "/opt/homebrew/opt/ai-memory/libexec/ai-memory",
+            "/opt/homebrew/bin/ai-memory",
+            "/srv/Cellar/ai-memory/3.6.6",
+            "/Users/me/.local/bin/ai-memory",
+        ] {
+            let p = Path::new(non_cellar);
+            assert!(!is_homebrew_cellar_path(p), "{non_cellar}");
+            assert!(homebrew_links(p).is_empty(), "{non_cellar}");
         }
     }
 
