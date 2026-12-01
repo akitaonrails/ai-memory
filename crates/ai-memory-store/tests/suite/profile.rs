@@ -762,7 +762,13 @@ async fn harvest_reads_past_a_batch_of_automation_prompts() {
             2_000_000,
             "Generated orchestrator brief.",
         ),
+        (
+            Some(ai_memory_core::SessionOrigin::Automation),
+            3_000_000,
+            "Co-timestamped automation brief.",
+        ),
         (None, 3_000_000, "Always use pnpm."),
+        (None, 4_000_000, "Prefer explicit imports."),
     ] {
         let session = SessionId::new();
         let new_session = NewSession {
@@ -808,7 +814,7 @@ async fn harvest_reads_past_a_batch_of_automation_prompts() {
         .profile_harvest_inputs(ws, app, mark, 50, false)
         .await
         .unwrap();
-    assert_eq!(all.len(), 2, "both prompts are stored");
+    assert_eq!(all.len(), 4, "all prompts are stored");
     let (kept, _, _) = store
         .reader
         .profile_harvest_inputs(ws, app, mark, 1, true)
@@ -818,7 +824,18 @@ async fn harvest_reads_past_a_batch_of_automation_prompts() {
     assert_eq!(
         bodies,
         vec!["Always use pnpm."],
-        "an automation prompt filled the batch window and hid the interactive one"
+        "earlier and co-timestamped automation prompts must stay excluded while the interactive prompt is kept"
+    );
+    let (kept_two, _, _) = store
+        .reader
+        .profile_harvest_inputs(ws, app, mark, 2, true)
+        .await
+        .unwrap();
+    let two_bodies: Vec<&str> = kept_two.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(
+        two_bodies,
+        vec!["Always use pnpm.", "Prefer explicit imports."],
+        "co-timestamped automation prompt must not consume a slot in the harvest cutoff window"
     );
 }
 
