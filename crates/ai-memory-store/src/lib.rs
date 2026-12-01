@@ -157,9 +157,10 @@ pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
     LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
     ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun,
-    RenameWorkstream, RenamedWorkstream, StoredManagedRunStatus, StoredWorkstreamSummary,
-    WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
+    NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession, PrepareWorkstreamRun,
+    PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream, RenewedAttachLease,
+    StoredManagedRunStatus, StoredWorkstreamSummary, WorkstreamOperationalStatus,
+    WorkstreamSelection, WorkstreamSelector,
 };
 pub use writer::{StartupContextAcceptance, WriterHandle};
 

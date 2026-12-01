@@ -120,11 +120,12 @@ pub use user::{
     validate_username,
 };
 pub use workstream::{
-    FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    AttachedSessionState, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
     ListManagedWorkstreamsRequest, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedNativeSessionReference,
     ManagedProjectCandidatesRequest, ManagedProjectCandidatesResponse, ManagedProjectScope,
     ManagedRunContextResponse, ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity,
-    NewWorkstreamEvent, PrepareManagedRunRequest, PrepareManagedRunResponse,
-    RenameManagedWorkstreamRequest, RenamedManagedWorkstream, UNTRUSTED_MEMORY_NOTICE,
-    WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind, scrub_workstream_provenance,
+    NewWorkstreamEvent, PollAttachedSessionResponse, PrepareManagedRunRequest,
+    PrepareManagedRunResponse, RenameManagedWorkstreamRequest, RenamedManagedWorkstream,
+    UNTRUSTED_MEMORY_NOTICE, WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind,
+    scrub_workstream_provenance,
 };

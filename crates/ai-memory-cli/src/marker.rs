@@ -1257,15 +1257,16 @@ impl MarkerMemo {
 /// the file. That is conservative on purpose: it can only turn a marker INTO
 /// a boundary, never wrongly make one transparent.
 fn declares_more_than_capture(text: &str) -> bool {
-    const QUOTED_KEYS: [&str; 6] = [
+    const QUOTED_KEYS: [&str; 7] = [
         "workspace",
         "project",
         "project_strategy",
         "drop_subagent_captures",
         "identity",
         "identity_style",
+        "select",
     ];
-    const FLAG_KEYS: [&str; 10] = [
+    const FLAG_KEYS: [&str; 12] = [
         "default_global",
         "inject_on_session_start",
         "inject_on_subagent_start",
@@ -1276,6 +1277,10 @@ fn declares_more_than_capture(text: &str) -> bool {
         "inbox_notice_on_prompt",
         "default_result_limit",
         "min_relevance",
+        // `[workstream]` attach opt-in (#2113): a marker that enables or tunes
+        // hook-driven attach is a resolution boundary, not capture-only.
+        "attach_direct_launches",
+        "lease_idle_secs",
     ];
     QUOTED_KEYS
         .iter()
@@ -2435,6 +2440,9 @@ project = "infra" # this is fine
             "[handoff]\ndeliver_on_session_start = false\n",
             "[retrieval]\ndefault_result_limit = 25\n",
             "[retrieval]\nmin_relevance = 0.4\n",
+            "[workstream]\nattach_direct_launches = true\n",
+            "[workstream]\nselect = \"newest\"\n",
+            "[workstream]\nlease_idle_secs = 1800\n",
         ] {
             assert!(
                 declares_more_than_capture(text),

@@ -3,7 +3,9 @@
 `ai-memory run` é um inicializador opcional que permite que uma sessão do agente de código
 se mova entre Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
 CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI e GitHub Copilot CLI. Inicializações diretas de agentes
-mantêm seu comportamento existente no ai-memory. Não há alternância global de modo nem
+mantêm seu comportamento existente no ai-memory, a menos que um repositório habilite a
+[anexação orientada por hooks para inicializações diretas do Claude](#anexação-orientada-por-hooks-para-inicializações-diretas-do-claude)
+em `.ai-memory.toml`. Não há alternância global de modo nem
 comando `switch`: usar `run` seleciona o workstream atual e cria ou retoma de forma
 transparente a sessão nativa correta para o harness solicitado.
 
@@ -77,6 +79,50 @@ como argv nativo, o que mantém o seletor de perfil próprio do OMP sem ambiguid
 ```bash
 ai-memory run --profile work omp --profile omp-work
 ```
+
+## Anexação orientada por hooks para inicializações diretas do Claude
+
+Clientes GUI e extensões de IDE que iniciam o Claude Code diretamente — o app
+Claude Desktop (aba Code), extensões VS Code / JetBrains e o Remote Control em
+`claude.ai/code` — não possuem configuração de executável wrapper para
+`ai-memory run`. Um repositório pode optar por anexar inicializações diretas do
+Claude Code a workstreams gerenciados via `.ai-memory.toml`:
+
+```toml
+[workstream]
+attach_direct_launches = true
+# select = "newest"       # "newest" (padrão) | "new" | "<nome>"
+# lease_idle_secs = 900   # limitado a 60..=86400 segundos
+```
+
+Sem `attach_direct_launches = true`, inicializações diretas permanecem não
+gerenciadas. Quando ativado (e nenhum `AI_MEMORY_RUN_ID` do wrapper estiver
+presente — `ai-memory run` sempre prevalece):
+
+- **`SessionStart` anexa e injeta contexto inédito do ledger:** o hook local
+  calcula `repo_fingerprint` e `worktree_fingerprint` do checkout e solicita
+  anexação em `GET /handoff`. Por padrão (`select = "newest"`), a sessão entra
+  no workstream mais recente daquele checkout e operador se a concessão (lease)
+  estiver livre; se outra sessão ativa detiver a concessão, o ai-memory nunca a
+  rouba — abre um novo workstream `attach-<id>` e informa isso no aviso inicial.
+- **Renovação por evento e expiração por ociosidade:** cada evento de hook
+  (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) renova a concessão
+  por `lease_idle_secs` (padrão `900`, 15 minutos). Se a sessão ficar ociosa
+  além de `lease_idle_secs` e outra sessão assumir o workstream, o próximo
+  `UserPromptSubmit` exibe um aviso único informando que o workstream avançou e
+  continua normalmente sem anexação; se ninguém assumiu o workstream durante a
+  pausa, a sessão retoma seu próprio workstream de forma transparente.
+- **Importação incremental em `Stop` e liberação opcional em `SessionEnd`:** ao
+  fim de cada turno (`Stop`), o hook exporta apenas o trecho inédito da
+  transcrição local do Claude (`source_cursor`, filtrado por `[capture]
+  ignore_paths` e sanitizado antes da gravação) para o ledger do workstream, sem
+  depender de `SessionEnd` quando abas do app desktop são arquivadas. Quando
+  `SessionEnd` dispara, importa o delta final, registra o checkpoint Git e
+  libera a concessão imediatamente.
+- **Continuidade bidirecional entre harnesses:** um `ai-memory run codex`
+  posterior no mesmo checkout recebe os turnos portáteis da sessão desktop do
+  Claude, e vice-versa. A anexação exige `ProjectAccess::Write` no projeto
+  resolvido e recusa gravações de proxy não-root em escopos reservados.
 
 **Múltiplas contas do Claude (ex.: corporativa e pessoal).** Qualquer nome de harness
 iniciado por `claude` é aceito (`claude-corp`, `claude-personal`, ...)
