@@ -13,7 +13,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Warned before `ai-memory-wikisync` and `ai-memory-importer` send a bearer token over plain http to a non-loopback host, matching the relay. Loopback and https stay silent.
+- Warned before `ai-memory-wikisync` and `ai-memory-importer` send a bearer token over plain http to a non-loopback host, matching the relay. Loopback and https stay silent. (#2596)
 
 ## [3.6.6] - 2026-12-01
 
