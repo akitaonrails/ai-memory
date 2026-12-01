@@ -18,21 +18,15 @@ version in [`docs/changelog/`](docs/changelog/):
   now compares the rows it read with the session's total, so the note appears
   only when older rows exist. (#2559)
 
-### Fixed
-
 - Stopped the profile harvester from stalling under `[profile] harvest_prompts
   = "interactive"` when one batch of prompts came only from automation
   sessions. The batch window is now counted over the prompts the filter keeps,
   so the harvest mark moves on and later interactive prompts are read. (#2560)
 
-### Fixed
-
 - Kept the ending of a long Cline prompt. The native hook's client cap, which
   keeps the beginning and ending of a long prompt, did not look inside
   Cline's `userPromptSubmit.prompt`, so the server cut the prompt to its
   beginning and a trailing correction was lost. (#2562)
-
-### Fixed
 
 - Validated the scope of a `/api/v1/search` request before answering a blank
   `q`. A blank query with only `workspace` or only `project`, with more than
@@ -40,30 +34,22 @@ version in [`docs/changelog/`](docs/changelog/):
   same `400` or `404` as a request with a search term. A blank query with a
   valid scope, or none, still answers `200 []`. (#2563)
 
-### Fixed
-
 - Stopped `ai-memory uninstall` from pruning pre-existing empty hook groups,
   untouched empty event arrays, or untouched empty parent hook maps (`hooks`,
   `ai-memory`) across JSON hook configs, ZCode, Kiro CLI v2, and Antigravity
   when removing ai-memory's own hooks. Only groups, events, and maps emptied by
   the withdrawal are removed. (#2561)
 
-### Fixed
-
 - Preserved the fallback IDs of newly starting Devin and ZCode sessions
   during concurrent `finalize-session` cleanup, using atomic session-ID writes
   and whitespace/CRLF-tolerant retirement checks across the native, shell, and
   PowerShell hook bundles. (#2568)
-
-### Fixed
 
 - Added service-neutral endpoint and proxy guidance when managed launches fail
   against an unexpected HTTP service (including bound-project checkouts hitting
   a foreign `404`), shared non-JSON response diagnostics across `GET`, `PATCH`,
   and `POST` CLI requests, and prevented blank HTTP error bodies from leaving a
   dangling colon. (#2572)
-
-### Fixed
 
 - Fixed the secret scrubber in both `ai-memory-core` and `ai-memory-client`
   letting GitLab (including GitLab 17.4+ dot-segmented routable tokens), npm
@@ -79,9 +65,28 @@ version in [`docs/changelog/`](docs/changelog/):
   Tier-3 `auth_header` and bare `token` rules now redact composite values that
   leave unredacted prefix or suffix bytes around a Tier-2 marker. (#2556, #2557)
 
-### Fixed
-
 - Followed a redirect when downloading the local embedding model only when it stays on HTTPS, so the host's CDN hop keeps working while an `http` downgrade is refused. Every downloaded file is still checked against its pinned SHA-256 before the atomic rename. ([#2535](https://github.com/akitaonrails/ai-memory/pull/2535))
+
+- Documented Morse as an endpoint for the existing `openai-compat` provider.
+  (#2574)
+
+- Clarified why live Antigravity capture deliberately reads user prompts
+  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`,
+  preserving `operator_authored` `[profile]` provenance and per-step
+  deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
+
+- Documented how to wire containerized Hermes Agent deployments (Docker
+  Compose) to `ai-memory`, including staging the `ai-memory` CLI binary inside
+  the Hermes image, persisting `~/.hermes` and the hook spool, and configuring
+  explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
+  container mounts. (#2183)
+
+- Supported `scope: "profile"` in `memory_read_page` for both `path` and
+  `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
+  operators can read shared team profiles (`[profile] share = "global"` or
+  `"workspace"`), enforcing `PRIVATE_PROFILE_NEEDS_USER` when `[profile] share =
+  "user"` has no database user, and constraining `query` mode to `profile/` so
+  non-profile pages in `default/_global` are not returned. (#2564)
 
 ### Security
 
@@ -90,28 +95,6 @@ version in [`docs/changelog/`](docs/changelog/):
   0.11.1 (removing the temporary `zip` git pin), and aligned `tokenizers` on
   0.23 across the workspace. (#2573)
 
-### Fixed
-
-- Documented Morse as an endpoint for the existing `openai-compat` provider.
-  (#2574)
-
-### Fixed
-
-- Clarified why live Antigravity capture deliberately reads user prompts
-  exclusively from `transcriptPath` (`USER_INPUT` steps keyed by `step_index`,
-  preserving `operator_authored` `[profile]` provenance and per-step
-  deduplication) even when newer hook payloads include `lastUserInput`. (#2523)
-
-### Fixed
-
-- Documented how to wire containerized Hermes Agent deployments (Docker
-  Compose) to `ai-memory`, including staging the `ai-memory` CLI binary inside
-  the Hermes image, persisting `~/.hermes` and the hook spool, and configuring
-  explicit `.ai-memory.toml` project scope and `[capture] ignore_paths` across
-  container mounts. (#2183)
-
-### Security
-
 - Isolated private per-operator profile scopes (`_profile.<user_id>`) from
   non-root trusted-proxy callers (`ScopeCaller::ProxyUser`) across cross-project
   MCP reads (`memory_query` global/scopes, `memory_recent`, `memory_read_page`
@@ -119,15 +102,6 @@ version in [`docs/changelog/`](docs/changelog/):
   reads with `403` and excluding `_profile.*` from search, recent, link-graph,
   workspace, and project listings while preserving shared-scope and ordinary
   project access. (#2564, GHSA-v4vw-rf7v-cxgf)
-
-### Fixed
-
-- Supported `scope: "profile"` in `memory_read_page` for both `path` and
-  `query` modes, authorizing reads with `ProjectAccess::Read` so non-root
-  operators can read shared team profiles (`[profile] share = "global"` or
-  `"workspace"`), enforcing `PRIVATE_PROFILE_NEEDS_USER` when `[profile] share =
-  "user"` has no database user, and constraining `query` mode to `profile/` so
-  non-profile pages in `default/_global` are not returned. (#2564)
 
 ## [3.6.5] - 2026-11-28
 
