@@ -164,6 +164,9 @@ const CWD_PROBE_COOLDOWN_MAX_ENTRIES: usize = 512;
 /// Maximum local prefix symlink hops resolved when classifying external/TCC roots.
 const CWD_PROBE_MAX_SYMLINK_HOPS: usize = 16;
 
+/// Maximum path prefix components inspected when classifying external/TCC roots.
+const CWD_PROBE_MAX_PREFIX_STEPS: usize = 64;
+
 /// How long [`SessionAgents`] trusts what it learned about a session. A
 /// session's agent never changes, so this bounds only the rare staleness of a
 /// session row deleted by a purge and recreated under another agent.
@@ -365,7 +368,7 @@ impl CwdProbeCooldowns {
 
 #[derive(Default)]
 struct CwdProbesMetrics {
-    in_flight: Vec<(u64, String)>,
+    in_flight: Vec<(u64, String, bool)>,
     next_id: u64,
     #[cfg(test)]
     started_total: usize,
@@ -388,9 +391,12 @@ impl Drop for InFlightProbeGuard {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         metrics
             .in_flight
-            .retain(|(entry_id, _)| *entry_id != self.id);
+            .retain(|(entry_id, _, _)| *entry_id != self.id);
     }
 }
+
+#[cfg(test)]
+type PrefixInspectHook = dyn Fn(&std::path::Path) + Send + Sync;
 
 /// Runs the hook resolver's filesystem probes of a caller-supplied cwd (git
 /// discovery, canonicalization) off the async workers (#1514).
@@ -414,6 +420,7 @@ impl Drop for InFlightProbeGuard {
 #[derive(Clone)]
 pub struct CwdProbes {
     permits: Arc<tokio::sync::Semaphore>,
+    prefix_permits: Arc<tokio::sync::Semaphore>,
     max_in_flight: usize,
     gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
     root_gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
@@ -423,6 +430,8 @@ pub struct CwdProbes {
     cooldown: std::time::Duration,
     home_dir: Option<String>,
     extra_roots: Arc<Vec<String>>,
+    #[cfg(test)]
+    prefix_hook: Option<Arc<PrefixInspectHook>>,
 }
 
 impl Default for CwdProbes {
@@ -443,6 +452,7 @@ impl CwdProbes {
     ) -> Self {
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
+            prefix_permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
             max_in_flight,
             gates: Arc::default(),
             root_gates: Arc::default(),
@@ -452,7 +462,16 @@ impl CwdProbes {
             cooldown,
             home_dir: None,
             extra_roots: Arc::default(),
+            #[cfg(test)]
+            prefix_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_prefix_hook(mut self, hook: impl Fn(&std::path::Path) + Send + Sync + 'static) -> Self {
+        self.prefix_hook = Some(Arc::new(hook));
+        self
     }
 
     /// Supply the operator home directory so `$HOME/{Documents,Desktop,Downloads,Library/Mobile Documents}`
@@ -512,7 +531,11 @@ impl CwdProbes {
         }
 
         let deadline = now + self.timeout;
-        let root_bucket = self.resolve_root_bucket(cwd, home_dir);
+        let effective_home = home_dir
+            .filter(|s| !s.is_empty())
+            .or(self.home_dir.as_deref());
+        let lexical_bucket = lexical_root_bucket(cwd, effective_home, &self.extra_roots);
+        let mut prefix_running = false;
         let mut started = false;
         let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completed_bg = completed.clone();
@@ -520,11 +543,53 @@ impl CwdProbes {
         let cwd_key_bg = cwd_key.clone();
 
         let finished = async {
-            // Lock order is strictly per-cwd -> per-root -> global permit:
-            // waiting events hold no global permit while serialized on their
-            // own directory or external/TCC root, and one stuck external disk
-            // can occupy at most one global permit across all its worktrees.
+            // Lock order is strictly per-cwd -> (optional blocking local-prefix
+            // classification) -> per-root -> global permit: waiting events hold
+            // no global permit while serialized on their own directory or
+            // external/TCC root, non-lexical prefix symlink inspection never
+            // runs on a tokio async worker, and one stuck external disk can
+            // occupy at most one global permit across all its worktrees.
             let turn = self.gate(&cwd_key).await.lock_owned().await;
+            if self.cooldown_active(&cwd_key, tokio::time::Instant::now()) {
+                return Some(Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                     did not finish; on macOS a server without Full Disk Access can block on a \
+                     privacy-protected folder or an external volume",
+                    self.cooldown
+                )));
+            }
+            let root_bucket = match lexical_bucket {
+                Some(bucket) => Some(bucket),
+                None if self.max_in_flight == 0 => None,
+                None => {
+                    let prefix_permit = self.prefix_permits.clone().acquire_owned().await.ok()?;
+                    let prefix_guard = self.enter_in_flight(cwd, false);
+                    prefix_running = true;
+                    let cwd_owned = cwd.to_owned();
+                    let home_owned = effective_home.map(str::to_owned);
+                    let extra_roots = self.extra_roots.clone();
+                    #[cfg(test)]
+                    let metrics = self.metrics.clone();
+                    #[cfg(test)]
+                    let prefix_hook = self.prefix_hook.clone();
+                    let resolved = tokio::task::spawn_blocking(move || {
+                        let _held = (prefix_guard, prefix_permit);
+                        resolve_non_lexical_root_bucket_sync(
+                            &cwd_owned,
+                            home_owned.as_deref(),
+                            &extra_roots,
+                            #[cfg(test)]
+                            &metrics,
+                            #[cfg(test)]
+                            prefix_hook.as_deref(),
+                        )
+                    })
+                    .await
+                    .ok()?;
+                    prefix_running = false;
+                    resolved
+                }
+            };
             let root_turn = match &root_bucket {
                 Some(bucket) => Some(self.root_gate(bucket).await.lock_owned().await),
                 None => None,
@@ -541,7 +606,7 @@ impl CwdProbes {
                 )));
             }
             let permit = self.permits.clone().acquire_owned().await.ok()?;
-            let in_flight_guard = self.enter_in_flight(cwd);
+            let in_flight_guard = self.enter_in_flight(cwd, true);
             started = true;
             tokio::task::spawn_blocking(move || {
                 let _held = (in_flight_guard, permit, root_turn, turn);
@@ -561,7 +626,7 @@ impl CwdProbes {
         match tokio::time::timeout_at(deadline, finished).await {
             Ok(Some(result)) => result,
             Ok(None) => Err(anyhow::anyhow!("inspecting cwd {cwd:?} failed")),
-            Err(_) if started => {
+            Err(_) if started || prefix_running => {
                 if !self.cooldown.is_zero() {
                     let now = tokio::time::Instant::now();
                     let until = now + self.cooldown;
@@ -600,18 +665,23 @@ impl CwdProbes {
             .is_active(cwd_key, now)
     }
 
-    fn enter_in_flight(&self, cwd: &str) -> InFlightProbeGuard {
+    fn enter_in_flight(&self, cwd: &str, count_as_probe: bool) -> InFlightProbeGuard {
         let mut metrics = self
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         metrics.next_id += 1;
         let id = metrics.next_id;
-        metrics.in_flight.push((id, cwd.to_owned()));
+        metrics.in_flight.push((id, cwd.to_owned(), count_as_probe));
         #[cfg(test)]
-        {
+        if count_as_probe {
             metrics.started_total += 1;
-            metrics.peak_in_flight = metrics.peak_in_flight.max(metrics.in_flight.len());
+            let active_probes = metrics
+                .in_flight
+                .iter()
+                .filter(|(_, _, is_probe)| *is_probe)
+                .count();
+            metrics.peak_in_flight = metrics.peak_in_flight.max(active_probes);
         }
         InFlightProbeGuard {
             id,
@@ -628,7 +698,7 @@ impl CwdProbes {
             return "none".to_string();
         }
         let mut formatted = Vec::with_capacity(metrics.in_flight.len());
-        for (_, path) in &metrics.in_flight {
+        for (_, path, _) in &metrics.in_flight {
             let item = format!("{path:?}");
             if !formatted.contains(&item) {
                 formatted.push(item);
@@ -637,12 +707,10 @@ impl CwdProbes {
         formatted.join(", ")
     }
 
-    /// Resolve whether `cwd` resides on — or traverses a local symlink into — an
-    /// external mount or macOS TCC folder. Walks local prefix components with
-    /// non-following `symlink_metadata` + `read_link` and stops immediately as
-    /// soon as the rewritten path enters an external/TCC root so it never stats
-    /// inside that root before holding its single serialization gate.
-    fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
+    /// Test helper mirroring [`Self::run_with_home`]'s off-worker root-bucket
+    /// classification without running a probe body.
+    #[cfg(test)]
+    async fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
         let effective_home = home_dir
             .filter(|s| !s.is_empty())
             .or(self.home_dir.as_deref());
@@ -652,79 +720,25 @@ impl CwdProbes {
         if self.max_in_flight == 0 {
             return None;
         }
-        let path = std::path::Path::new(cwd);
-        let mut resolved = std::path::PathBuf::new();
-        let mut root_floor = std::path::PathBuf::new();
-        let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
-        for comp in path.components() {
-            match comp {
-                std::path::Component::Prefix(p) => {
-                    resolved.push(p.as_os_str());
-                    root_floor.push(p.as_os_str());
-                }
-                std::path::Component::RootDir => {
-                    resolved.push(comp.as_os_str());
-                    root_floor.push(comp.as_os_str());
-                }
-                std::path::Component::CurDir => {}
-                std::path::Component::ParentDir => {
-                    pending.push_back(std::ffi::OsString::from(".."));
-                }
-                std::path::Component::Normal(seg) => {
-                    pending.push_back(seg.to_os_string());
-                }
-            }
-        }
-        if root_floor.as_os_str().is_empty() {
-            return None;
-        }
-        let mut hops = 0usize;
-        loop {
-            while pending.front().is_some_and(|c| c == "..") {
-                pending.pop_front();
-                if resolved != root_floor {
-                    resolved.pop();
-                }
-            }
-            let candidate = join_resolved_and_pending(&resolved, &pending);
-            if let Some(bucket) = lexical_root_bucket(&candidate, effective_home, &self.extra_roots)
-            {
-                return Some(bucket);
-            }
-            let Some(comp) = pending.pop_front() else {
-                break;
-            };
-            let next = resolved.join(&comp);
-            #[cfg(test)]
-            self.record_inspected_prefix(&next);
-            let Ok(meta) = std::fs::symlink_metadata(&next) else {
-                break;
-            };
-            if meta.file_type().is_symlink() {
-                hops += 1;
-                if hops > CWD_PROBE_MAX_SYMLINK_HOPS {
-                    return None;
-                }
-                let Ok(target) = std::fs::read_link(&next) else {
-                    return None;
-                };
-                prepend_link_target(&mut resolved, &mut root_floor, &mut pending, &target);
-            } else if meta.file_type().is_dir() {
-                resolved = next;
-            } else {
-                break;
-            }
-        }
-        None
-    }
-
-    #[cfg(test)]
-    fn record_inspected_prefix(&self, path: &std::path::Path) {
-        self.metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .inspected_prefixes
-            .push(path.to_path_buf());
+        let prefix_permit = self.prefix_permits.clone().acquire_owned().await.ok()?;
+        let cwd_owned = cwd.to_owned();
+        let home_owned = effective_home.map(str::to_owned);
+        let extra_roots = self.extra_roots.clone();
+        let metrics = self.metrics.clone();
+        let prefix_hook = self.prefix_hook.clone();
+        tokio::task::spawn_blocking(move || {
+            let _held = prefix_permit;
+            resolve_non_lexical_root_bucket_sync(
+                &cwd_owned,
+                home_owned.as_deref(),
+                &extra_roots,
+                &metrics,
+                prefix_hook.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     #[cfg(test)]
@@ -775,6 +789,100 @@ impl CwdProbes {
         gates.insert(key.to_owned(), Arc::downgrade(&gate));
         gate
     }
+}
+
+/// Blocking-pool helper: walk local prefix components with non-following
+/// `symlink_metadata` + `read_link`, stopping immediately once the rewritten
+/// path enters an external/TCC root so it never stats inside that root before
+/// holding its single serialization gate. Must only run inside
+/// `tokio::task::spawn_blocking` under a `prefix_permits` permit.
+fn resolve_non_lexical_root_bucket_sync(
+    cwd: &str,
+    effective_home: Option<&str>,
+    extra_roots: &[String],
+    #[cfg(test)] metrics: &Arc<std::sync::Mutex<CwdProbesMetrics>>,
+    #[cfg(test)] prefix_hook: Option<&PrefixInspectHook>,
+) -> Option<String> {
+    let path = std::path::Path::new(cwd);
+    let mut resolved = std::path::PathBuf::new();
+    let mut root_floor = std::path::PathBuf::new();
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                resolved.push(p.as_os_str());
+                root_floor.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                resolved.push(comp.as_os_str());
+                root_floor.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                pending.push_back(std::ffi::OsString::from(".."));
+            }
+            std::path::Component::Normal(seg) => {
+                pending.push_back(seg.to_os_string());
+            }
+        }
+        if pending.len() > CWD_PROBE_MAX_PREFIX_STEPS {
+            return None;
+        }
+    }
+    if root_floor.as_os_str().is_empty() {
+        return None;
+    }
+    let mut hops = 0usize;
+    let mut steps = 0usize;
+    loop {
+        while pending.front().is_some_and(|c| c == "..") {
+            pending.pop_front();
+            if resolved != root_floor {
+                resolved.pop();
+            }
+        }
+        let candidate = join_resolved_and_pending(&resolved, &pending);
+        if let Some(bucket) = lexical_root_bucket(&candidate, effective_home, extra_roots) {
+            return Some(bucket);
+        }
+        let Some(comp) = pending.pop_front() else {
+            break;
+        };
+        steps += 1;
+        if steps > CWD_PROBE_MAX_PREFIX_STEPS {
+            return None;
+        }
+        let next = resolved.join(&comp);
+        #[cfg(test)]
+        {
+            metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .inspected_prefixes
+                .push(next.clone());
+            if let Some(hook) = prefix_hook {
+                hook(&next);
+            }
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&next) else {
+            break;
+        };
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > CWD_PROBE_MAX_SYMLINK_HOPS {
+                return None;
+            }
+            let Ok(target) = std::fs::read_link(&next) else {
+                return None;
+            };
+            prepend_link_target(&mut resolved, &mut root_floor, &mut pending, &target);
+        } else if meta.file_type().is_dir() {
+            resolved = next;
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 fn strip_windows_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -924,6 +1032,7 @@ fn lexical_root_bucket(
                 "Desktop",
                 "Downloads",
                 "Library/Mobile Documents",
+                "Library/CloudStorage",
             ] {
                 let tcc_root = format!("{home_folded}/{suffix}");
                 if folded == tcc_root
@@ -5162,14 +5271,10 @@ async fn main_checkout_candidate_from_name(
     Ok(unclaimed.then_some(project))
 }
 
-fn canonicalize_project_path_for_cache(raw: &str) -> Option<(String, Option<String>)> {
+fn canonicalize_project_path_for_cache(raw: &str) -> Option<(String, std::path::PathBuf)> {
     let canon = std::fs::canonicalize(raw).ok()?;
     let clean = strip_windows_verbatim_path(&canon);
-    let leaf = clean
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(str::to_owned);
-    Some((normalize_project_path_key(&clean.to_string_lossy()), leaf))
+    Some((normalize_project_path_key(&clean.to_string_lossy()), clean))
 }
 
 /// Resolve the `(workspace_id, project_id)` pair for a hook event without
@@ -5261,6 +5366,7 @@ async fn resolve_project_ids_inner(
         && aliases.is_empty()
         && identity.is_some()
         && matches!(project_strategy, ProjectStrategy::Basename);
+    let has_identity = identity.is_some();
     let (project_name, repo_path, linked_main_name, canon_cache_info) =
         match (project_override, cwd_raw, cwd_norm.clone()) {
             (Some(p), Some(raw), Some(c)) => {
@@ -5273,7 +5379,9 @@ async fn resolve_project_ids_inner(
                         move || {
                             let rp =
                                 repo_path_from_project_override(&c, &project, project_strategy);
-                            let canon = canonicalize_project_path_for_cache(&raw_owned);
+                            let canon = canonicalize_project_path_for_cache(&raw_owned).and_then(
+                                |(canon_key, _)| (canon_key != c).then_some((canon_key, None)),
+                            );
                             (rp, canon)
                         }
                     })
@@ -5281,7 +5389,7 @@ async fn resolve_project_ids_inner(
                 (project, repo_path, None, canon)
             }
             (Some(p), _, None) | (Some(p), None, _) => (p.to_string(), None, None, None),
-            (None, Some(raw), Some(_)) => {
+            (None, Some(raw), Some(c)) => {
                 let owned = raw.to_string();
                 match state
                     .cwd_probes
@@ -5295,7 +5403,20 @@ async fn resolve_project_ids_inner(
                                 .and_then(|root| root.file_name()?.to_str().map(str::to_owned))
                             })
                             .flatten();
-                        let canon = canonicalize_project_path_for_cache(&owned);
+                        let canon = canonicalize_project_path_for_cache(&owned).and_then(
+                            |(canon_key, canon_path)| {
+                                if canon_key == c {
+                                    return None;
+                                }
+                                let canon_name = if has_identity {
+                                    None
+                                } else {
+                                    let canon_str = canon_path.to_string_lossy();
+                                    Some(derive_project_from_cwd(&canon_str, project_strategy)?.0)
+                                };
+                                Some((canon_key, canon_name))
+                            },
+                        );
                         Some((derived, main_name, canon))
                     })
                     .await?
@@ -5521,8 +5642,8 @@ async fn resolve_project_ids_inner(
             }
         }
     };
-    let proj = if let Some(project) = alias_match {
-        project
+    let (proj, used_parent_redirect, identity_claimed) = if let Some(project) = alias_match {
+        (project, false, true)
     } else if let Some(identity) = identity {
         // A repository identity decides the project before any name does: the
         // project already carrying it wins, whatever it is called, and the
@@ -5548,7 +5669,7 @@ async fn resolve_project_ids_inner(
                     ws,
                     identity.clone(),
                     identity_style,
-                    project_name,
+                    project_name.clone(),
                     repo_path,
                     candidate,
                     creator,
@@ -5561,7 +5682,7 @@ async fn resolve_project_ids_inner(
                     ws,
                     identity.clone(),
                     identity_style,
-                    project_name,
+                    project_name.clone(),
                     repo_path,
                     candidate,
                     creator,
@@ -5581,7 +5702,11 @@ async fn resolve_project_ids_inner(
             ?resolution,
             "hook router: resolved project by repository identity"
         );
-        proj
+        (
+            proj,
+            false,
+            resolution != ai_memory_store::IdentityResolution::Unclaimed,
+        )
     } else if let Some((parent_id, parent_name)) = parent
         && parent_name != project_name
     {
@@ -5592,46 +5717,61 @@ async fn resolve_project_ids_inner(
             "hook router: cwd inside existing project — using parent instead of \
              creating fragment"
         );
-        parent_id
+        (parent_id, true, false)
     } else {
         // `creator` is the authorized viewer, set only when per-repository
         // authorization is on. A repository this capture opens is granted to
         // them in the same transaction; without that the capture would create
         // it and then be refused on it, as would every capture after it.
-        state
+        let created = state
             .writer
-            .get_or_create_project_as(ws, project_name, repo_path, creator)
+            .get_or_create_project_as(ws, project_name.clone(), repo_path, creator)
             .await
             .map_err(|e| anyhow::anyhow!("get_or_create_project: {e}"))?
-            .0
+            .0;
+        (created, false, false)
     };
     let ids = (ws, proj);
-    let raw_leaf = cwd_raw
-        .map(std::path::Path::new)
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str());
-    let canon_cache_key = canon_cache_info
-        .as_ref()
-        .filter(|(canon, _)| Some(canon.as_str()) != cwd_norm.as_deref())
-        .filter(|(_, canon_leaf)| {
-            project_override.is_some()
-                || identity.is_some()
-                || matches!(project_strategy, ProjectStrategy::RepoRoot)
-                || (raw_leaf.is_some() && raw_leaf == canon_leaf.as_deref())
-        })
-        .map(|(canon, _)| {
-            cache_key_for(
-                Some(canon.as_str()),
-                workspace_override,
-                project_override,
-                project_strategy,
-                identity,
-                identity_style,
-                aliases,
-                project_source,
-                promote_alias,
-            )
-        });
+    let canon_cache_key = match canon_cache_info.as_ref() {
+        Some((canon, canon_name)) if Some(canon.as_str()) != cwd_norm.as_deref() => {
+            let allow_canon_cache = if project_override.is_some() || alias_match.is_some() {
+                true
+            } else if identity.is_some() {
+                identity_claimed
+            } else if canon_name.as_deref() == Some(project_name.as_str()) {
+                match state
+                    .reader
+                    .find_project_by_cwd_prefix(ws, canon.clone(), state.home_dir.as_deref())
+                    .await
+                {
+                    Ok(canon_parent) => {
+                        let canon_redirect = canon_parent
+                            .filter(|(_, cp_name)| cp_name != &project_name)
+                            .map(|(cp_id, _)| cp_id);
+                        let expected_redirect = used_parent_redirect.then_some(proj);
+                        canon_redirect == expected_redirect
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            allow_canon_cache.then(|| {
+                cache_key_for(
+                    Some(canon.as_str()),
+                    workspace_override,
+                    project_override,
+                    project_strategy,
+                    identity,
+                    identity_style,
+                    aliases,
+                    project_source,
+                    promote_alias,
+                )
+            })
+        }
+        _ => None,
+    };
     {
         let mut cache = state.project_cache.lock().await;
         cache.insert(cache_key, ids);
@@ -11346,10 +11486,12 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink("/Volumes/UnmountedTestDisk/wt-volumes", &volumes_link)
                 .unwrap();
             let probe_inspector = CwdProbes::default();
-            let bucket = probe_inspector.resolve_root_bucket(
-                volumes_link.to_str().unwrap(),
-                Some(local_home.to_str().unwrap()),
-            );
+            let bucket = probe_inspector
+                .resolve_root_bucket(
+                    volumes_link.to_str().unwrap(),
+                    Some(local_home.to_str().unwrap()),
+                )
+                .await;
             assert_eq!(bucket.as_deref(), Some("vol:/Volumes/UnmountedTestDisk"));
             for inspected in probe_inspector.inspected_prefixes() {
                 assert!(
@@ -11629,6 +11771,259 @@ pub(crate) mod tests {
             state2.cwd_probes.started_count(),
             1,
             "cold linked-worktree resolution must run 1 probe, not 2"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cwd_probes_keep_prefix_walk_off_async_worker_and_cooldown_stuck_prefix() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Zero-permit guard: non-lexical paths must not inspect the filesystem
+        // when `max_in_flight == 0`.
+        let zero_probes = CwdProbes::new(0, std::time::Duration::from_millis(20));
+        assert!(
+            zero_probes
+                .run("/non-lexical-mount/checkout", || 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            zero_probes.inspected_prefixes().is_empty(),
+            "zero-permit CwdProbes must not run prefix symlink_metadata"
+        );
+
+        // Current-thread async worker proof: a non-lexical prefix walk runs on
+        // the blocking pool (different ThreadId from the async worker), respects
+        // `deadline` when `symlink_metadata` hangs on a FUSE/NFS/TCC mount,
+        // enters cooldown so repeat calls fail fast without touching the mount,
+        // and leaves remaining `prefix_permits` free for healthy local paths.
+        let async_worker_tid = std::thread::current().id();
+        let ran_off_async_worker = Arc::new(AtomicBool::new(false));
+        let ran_off_bg = ran_off_async_worker.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let release_bg = release_rx.clone();
+
+        let probes = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_secs(10),
+        )
+        .with_prefix_hook(move |path| {
+            assert_ne!(
+                std::thread::current().id(),
+                async_worker_tid,
+                "prefix walk must never run on the tokio async worker thread ({path:?})"
+            );
+            ran_off_async_worker.store(true, Ordering::SeqCst);
+            if path.to_string_lossy().contains("hung-fuse-mount") {
+                let _ = release_bg
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = probes
+            .run("/hung-fuse-mount/project", || 1)
+            .await
+            .expect_err("hung prefix walk must time out at deadline");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "current_thread timer must fire while prefix walk is blocked: {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("did not finish within"), "{err}");
+        assert!(ran_off_bg.load(Ordering::SeqCst));
+
+        // Repeat call on the same non-lexical path fails fast during cooldown.
+        let repeat_started = std::time::Instant::now();
+        let repeat_err = probes
+            .run("/hung-fuse-mount/project/", || 2)
+            .await
+            .expect_err("repeat call must fail fast during cooldown");
+        assert!(repeat_err.to_string().contains("cooldown"), "{repeat_err}");
+        assert!(repeat_started.elapsed() < std::time::Duration::from_millis(40));
+
+        // Healthy non-lexical path still resolves on the remaining prefix/probe permit.
+        let healthy = probes
+            .run("/healthy-local-checkout/project", || 77)
+            .await
+            .expect("healthy non-lexical path resolves on free permit");
+        assert_eq!(healthy, 77);
+
+        drop(release_tx);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn canon_cache_never_crosses_project_or_renamed_non_git_symlink_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let actor = ai_memory_core::ActorKey::default();
+
+        // 1. Symlink inside Project A pointing to Project B (`repo-a/shared -> repo-b/shared`).
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        init_repo_with_commit(&repo_a);
+        init_repo_with_commit(&repo_b);
+        let repo_b_shared = repo_b.join("shared");
+        std::fs::create_dir_all(&repo_b_shared).unwrap();
+        let repo_a_shared = repo_a.join("shared");
+        if !create_test_symlink_dir(&repo_b_shared, &repo_a_shared) {
+            return;
+        }
+
+        let state = make_state(&tmp).await;
+        let (_, proj_a) = resolve_project_ids(
+            &state,
+            Some(repo_a.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        let (_, proj_b) = resolve_project_ids(
+            &state,
+            Some(repo_b.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(proj_a, proj_b);
+
+        let (_, via_a_link) = resolve_project_ids(
+            &state,
+            Some(repo_a_shared.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(via_a_link, proj_a);
+
+        let (_, direct_b_sub) = resolve_project_ids(
+            &state,
+            Some(repo_b_shared.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_b_sub, proj_b,
+            "resolving symlink inside repo-a must never poison project_cache for repo-b/shared"
+        );
+
+        // 2. External symlink pointing inside Project B (`links/sub -> repo-b/sub`).
+        let repo_b_sub = repo_b.join("sub");
+        std::fs::create_dir_all(&repo_b_sub).unwrap();
+        let links_dir = root.join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let ext_link_sub = links_dir.join("sub");
+        assert!(create_test_symlink_dir(&repo_b_sub, &ext_link_sub));
+
+        let (_, via_ext_link) = resolve_project_ids(
+            &state,
+            Some(ext_link_sub.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(via_ext_link, proj_b);
+
+        let (_, direct_b_sub2) = resolve_project_ids(
+            &state,
+            Some(repo_b_sub.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_b_sub2, proj_b,
+            "external symlink into repo-b/sub must never poison project_cache for repo-b/sub"
+        );
+
+        // 3. Non-git directory symlink with distinct basename (`links/alpha -> real/beta`)
+        // under ProjectStrategy::RepoRoot (falls back to basename) and Basename.
+        let real_beta = root.join("real/beta");
+        std::fs::create_dir_all(&real_beta).unwrap();
+        let link_alpha = links_dir.join("alpha");
+        assert!(create_test_symlink_dir(&real_beta, &link_alpha));
+
+        for strategy in [ProjectStrategy::RepoRoot, ProjectStrategy::Basename] {
+            let (_, proj_alpha) = resolve_project_ids(
+                &state,
+                Some(link_alpha.to_str().unwrap()),
+                None,
+                None,
+                strategy,
+                &actor,
+            )
+            .await
+            .unwrap();
+            let (_, proj_beta) = resolve_project_ids(
+                &state,
+                Some(real_beta.to_str().unwrap()),
+                None,
+                None,
+                strategy,
+                &actor,
+            )
+            .await
+            .unwrap();
+            assert_ne!(
+                proj_alpha, proj_beta,
+                "renamed non-git symlink must not alias alpha and beta under {strategy:?}"
+            );
+        }
+
+        // 4. Symlink inside git repo-a pointing to a non-git directory (`repo-a/plain -> plain-root/plain`)
+        // under ProjectStrategy::RepoRoot.
+        let plain_target = root.join("plain-root/plain");
+        std::fs::create_dir_all(&plain_target).unwrap();
+        let repo_a_plain = repo_a.join("plain");
+        assert!(create_test_symlink_dir(&plain_target, &repo_a_plain));
+
+        let (_, via_repo_a_plain) = resolve_project_ids(
+            &state,
+            Some(repo_a_plain.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &actor,
+        )
+        .await
+        .unwrap();
+        let (_, direct_plain) = resolve_project_ids(
+            &state,
+            Some(plain_target.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            via_repo_a_plain, direct_plain,
+            "symlink from git repo to non-git directory must not alias under RepoRoot"
         );
     }
 
