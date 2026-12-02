@@ -1037,27 +1037,61 @@ async fn build_okf_bundle_file(
         anyhow::bail!("project has no wiki directory yet");
     }
 
-    // Validate + collect: every non-reserved .md must be conformant. Keep
-    // the raw bytes read here (rather than re-reading from disk below) —
-    // the export augments a page's frontmatter/body only in the tarred
-    // copy, so the file is read exactly once.
-    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
-    let mut families: Vec<String> = Vec::new();
+    let entry_with_type = |entry: std::io::Result<std::fs::DirEntry>| {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        Ok::<_, std::io::Error>((entry, file_type))
+    };
+    // Reuse the same root entries for the index and the archive walk.
+    let root_entries = std::fs::read_dir(&bundle_dir)?
+        .map(entry_with_type)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut families: Vec<String> = root_entries
+        .iter()
+        .filter(|(entry, file_type)| file_type.is_dir() && entry.file_name() != "_pending")
+        .map(|(entry, _)| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    families.sort();
+
+    let mut tar_file = tempfile::tempfile()?;
+    let encoder = GzEncoder::new(&mut tar_file, Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
+    // Fresh bundle-root index.md: okf_version + full listing, with no
+    // prose outside the list structure (some strict OKF validators
+    // read §11.3 as rejecting a stray sentence — issue #960 item 1).
+    let listing = ai_memory_wiki::okf_directory_listing(&families);
+    let index = format!(
+        "---\nokf_version: \"0.2\"\n---\n\n# Bundle index — concept files by directory\n\n{listing}"
+    );
+    let mut header = tar::Header::new_gnu();
+    header.set_size(index.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "index.md", index.as_bytes())?;
+
+    // Read, validate and archive each page before loading the next one.
+    // The completed temporary file is returned only after every page passes.
+    let mut root_entries = root_entries.into_iter();
     let mut stack = vec![bundle_dir.clone()];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+        let nested = (dir != bundle_dir)
+            .then(|| std::fs::read_dir(&dir))
+            .transpose()?;
+        let entries = root_entries
+            .by_ref()
+            .map(Ok)
+            .chain(nested.into_iter().flatten().map(entry_with_type));
+        for entry in entries {
+            let (entry, ft) = entry?;
             let path = entry.path();
-            let ft = entry.file_type()?;
             if ft.is_dir() {
                 // Only the project's root `_pending/` is proposal staging;
                 // nested names contain ordinary pages, as in the watcher
                 // and migration walks.
                 if dir == bundle_dir && entry.file_name() == "_pending" {
                     continue;
-                }
-                if dir == bundle_dir {
-                    families.push(entry.file_name().to_string_lossy().into_owned());
                 }
                 stack.push(path);
             } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
@@ -1112,43 +1146,19 @@ async fn build_okf_bundle_file(
                             .replace('\\', "/")
                     );
                 }
-                files.push((path, raw));
+                let rel = path.strip_prefix(&bundle_dir).unwrap_or(&path);
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
             }
         }
     }
 
-    let mut tar_file = tempfile::tempfile()?;
-    {
-        let encoder = GzEncoder::new(&mut tar_file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-        // Fresh bundle-root index.md: okf_version + full listing, with no
-        // prose outside the list structure (some strict OKF validators
-        // read §11.3 as rejecting a stray sentence — issue #960 item 1).
-        families.sort();
-        let listing = ai_memory_wiki::okf_directory_listing(&families);
-        let index = format!(
-            "---\nokf_version: \"0.2\"\n---\n\n# Bundle index — concept files by directory\n\n{listing}"
-        );
-        let mut header = tar::Header::new_gnu();
-        header.set_size(index.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, "index.md", index.as_bytes())?;
-        for (path, raw) in files {
-            let rel = path.strip_prefix(&bundle_dir).unwrap_or(&path);
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
-        }
-        let encoder = tar.into_inner()?;
-        encoder.finish()?;
-    }
+    tar.into_inner()?.finish()?;
     tar_file.sync_data()?;
     tar_file.rewind()?;
     Ok(tokio::fs::File::from_std(tar_file))
@@ -11680,7 +11690,7 @@ mod tests {
             }
             names.push(name);
         }
-        assert!(names.contains(&"index.md".to_string()), "{names:?}");
+        assert_eq!(names.first().map(String::as_str), Some("index.md"));
         assert!(names.contains(&"gotchas/build.md".to_string()), "{names:?}");
         assert!(index_body.contains("okf_version: \"0.2\""));
         let fm = ai_memory_wiki::parse(&page_body).unwrap().frontmatter;

@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced OKF export memory use by validating and archiving one wiki page at a
+  time in the temporary bundle.
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
