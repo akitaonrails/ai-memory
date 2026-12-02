@@ -3160,6 +3160,18 @@ Claude exec com um `ai-memory.exe` real por padrão; o wrapper do Docker para Wi
 outros agentes de script-hook nativos do Windows por meio de comandos de fallback
 codificados em PowerShell `.ps1`.
 
+> **Suítes de segurança no Windows que reescrevem o tráfego de ferramentas de IA.**
+> Algumas suítes domésticas de segurança (como o recurso **Safe AI** do Norton 360,
+> além de produtos do mesmo fabricante como Avast e AVG) interceptam o tráfego de rede
+> de programas reconhecidos como ferramentas de IA — inclusive em `http://` puro — e
+> reescrevem respostas `Content-Length` de `POST /mcp` como `Transfer-Encoding: chunked`
+> sem enquadramento de chunks. Com isso, `ai-memory mcp-bridge`, `ai-memory call`,
+> `ai-memory setup` ou `ai-memory hook` falham com `Invalid chunk size line: missing size digit`,
+> mesmo quando `GET /healthz` e respostas vazias `202` de `POST /hook` continuam funcionando.
+> Uma exclusão de arquivo no antivírus para `ai-memory.exe` **não** desativa o **Safe AI**:
+> desligue o **Safe AI** para o aplicativo de IA na aba de ferramentas protegidas e reinicie
+> o agente. Consulte [`docs/windows.md`](windows.md#security-suites-that-rewrite-ai-tool-traffic).
+
 Quando executado a partir do fonte, `install-hooks` encontra os scripts empacotados no
 `hooks/` do repositório automaticamente. Arquivos compactados de release extraídos também
 descobrem automaticamente o pacote irmão `hooks/` ao lado do binário `ai-memory`:
