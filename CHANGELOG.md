@@ -297,8 +297,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed `check-diff --base A...B` to match memory pages against changes from
-  the branches' merge base to `B`, excluding changes made only on `A`.
-
+  the branches' merge base to `B`, excluding changes made only on `A`. (#2614)
 - Reduced SQLite work when claiming session consolidation jobs from a large
   backlog by calculating the fairness order once per eligible project. (#2587)
 - Normalized working-tree line endings through Git's clean filters when
