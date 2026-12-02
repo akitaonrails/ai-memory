@@ -224,3 +224,34 @@ uma página. Para recuperar uma página, obtenha a revisão a partir da resposta
 `/admin/checkpoints`, depois chame `/admin/restore-page` como root.
 [lifecycle-ops.md](lifecycle-ops.md) aborda o que cada expurgo exclui, os
 comandos de CLI correspondentes e os efeitos colaterais entre projetos.
+
+## Harnesses desktop sem hooks (`external-conversation`)
+
+Harnesses desktop de chat sem hooks de ciclo de vida (como o OpenBot) ainda
+podem capturar sessões e preparar handoffs entre harnesses sem adicionar
+leitores SQLite específicos de produto ao core (`docs/companion-crates.md`).
+Combine a recuperação MCP dentro do harness com um timer periódico simples
+(`systemd --user` ou `launchd`) que extraia o envelope JSON da sessão ativa e o
+envie por pipe para o
+[`ai-memory-importer`](../../companions/ai-memory-importer/README.md#generic-external-conversations):
+
+```bash
+openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
+  ai-memory-importer external-conversation --file - \
+  --workspace default --apply \
+  --manifest-out ~/.local/state/openbot-sync/manifest.json
+```
+
+- `--file -` lê até 2 MiB (e até 1.000 mensagens, entregues em blocos ordenados
+  de `/hook/batch` de até 256 eventos com `session-end` por último) a partir da
+  entrada padrão, mantendo `--manifest-out <path>` obrigatório com `--apply`.
+- Os campos opcionais RFC 3339 `started_at`, `ended_at` e `occurred_at` por
+  mensagem são validados antes de qualquer escrita de rede e encaminhados como
+  `occurred_at` nos payloads de hook.
+- Os `ingest_key`s de eventos calculam o hash sobre
+  `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
+  `ended_at`, de modo que reexecuções periódicas por timer são idempotentes nos
+  turnos de prefixo inalterados e disparam `ReEnd` (atualizando o resumo da
+  sessão e substituindo o auto-handoff anterior ainda não reivindicado) apenas
+  quando novas mensagens chegam. Passe `--no-handoff` (`auto_handoff=0`) ao
+  importar arquivos históricos que não devam deixar um bastão aberto.

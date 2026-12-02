@@ -227,3 +227,32 @@ one. To recover a page, take the revision from the delete response or from
 `/admin/checkpoints`, then call `/admin/restore-page` as root.
 [lifecycle-ops.md](lifecycle-ops.md) covers what each purge deletes, the
 matching CLI commands, and the cross-project side effects.
+
+## Hookless desktop harnesses (`external-conversation`)
+
+Desktop chat harnesses without lifecycle hooks (such as OpenBot) can still
+capture sessions and prepare cross-harness handoffs without adding
+product-specific SQLite readers to core (`docs/companion-crates.md`). Pair MCP
+retrieval inside the harness with a small periodic timer (`systemd --user` or
+`launchd`) that extracts the active session's JSON envelope and pipes it into
+[`ai-memory-importer`](../companions/ai-memory-importer/README.md#generic-external-conversations):
+
+```bash
+openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
+  ai-memory-importer external-conversation --file - \
+  --workspace default --apply \
+  --manifest-out ~/.local/state/openbot-sync/manifest.json
+```
+
+- `--file -` reads up to 2 MiB (and up to 1,000 messages, delivered in ordered
+  `/hook/batch` chunks of up to 256 events with `session-end` last) from
+  standard input while still requiring `--manifest-out <path>` with `--apply`.
+- Optional RFC 3339 `started_at`, `ended_at`, and per-message `occurred_at`
+  fields are validated before any network write and forwarded as `occurred_at`
+  in the hook payloads.
+- Event `ingest_key`s hash `(session_id, index, role, sanitized_content)`
+  without `occurred_at` or `ended_at`, so periodic timer reruns are idempotent
+  on unchanged prefix turns and trigger `ReEnd` (refreshing the session summary
+  and superseding the prior unclaimed auto-handoff) only when new messages
+  arrive. Pass `--no-handoff` (`auto_handoff=0`) when importing historical
+  archives that should not leave an open baton.
