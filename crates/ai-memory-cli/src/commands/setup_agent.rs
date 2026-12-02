@@ -51,8 +51,8 @@ use crate::config::{Config, DEFAULT_SERVER_URL};
 /// Run the `setup-agent` subcommand.
 ///
 /// # Errors
-/// Returns an error if the source bundle can't be located, the
-/// destination directory can't be created, any script copy fails,
+/// Returns an error if the source bundle can't be located or contains no hook
+/// scripts, the destination directory can't be created, any script copy fails,
 /// or the JSON config can't be serialised.
 pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
     let i18n = &config.i18n;
@@ -164,20 +164,32 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         "{}", i18n.format("cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes", &[("value0", agent_sub.to_string())]));
 
     let source = resolve_source(args.source.as_deref(), agent_sub)?;
+    let mut scripts = Vec::new();
+    for entry in fs::read_dir(&source)
+        .with_context(|| format!("reading source bundle {}", source.display()))?
+    {
+        let from = entry?.path();
+        if from.is_file() && is_hook_script_file(&from) {
+            scripts.push(from);
+        }
+    }
+    let script_count = scripts.len();
+    if script_count == 0 {
+        bail!(
+            "{}",
+            i18n.format(
+                "cli-setup-agent-empty-hook-bundle",
+                &[("value0", source.display().to_string())],
+            )
+        );
+    }
+
     let dest_dir = args.to.join(agent_sub);
 
     fs::create_dir_all(&dest_dir)
         .with_context(|| format!("creating destination {}", dest_dir.display()))?;
 
-    let mut copied = 0_usize;
-    for entry in fs::read_dir(&source)
-        .with_context(|| format!("reading source bundle {}", source.display()))?
-    {
-        let entry = entry?;
-        let from = entry.path();
-        if !from.is_file() || !is_hook_script_file(&from) {
-            continue;
-        }
+    for from in scripts {
         let file_name = from
             .file_name()
             .with_context(|| format!("invalid hook script path {}", from.display()))?;
@@ -192,7 +204,6 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
             perms.set_mode(0o755);
             fs::set_permissions(&to, perms)?;
         }
-        copied += 1;
     }
 
     copy_support_hook_scripts(&source, &dest_dir)?;
@@ -202,7 +213,7 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         i18n.format(
             "cli-setup-agent-extracted-copied-hook-script-s-from-to",
             &[
-                ("value0", format!("{}", copied)),
+                ("value0", script_count.to_string()),
                 ("value1", format!("{}", source.display())),
                 ("value2", format!("{}", dest_dir.display()))
             ]
