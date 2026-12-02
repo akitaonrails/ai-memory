@@ -11,6 +11,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped `memory_read_page` and `memory_patch_page` from reading a line that
+  opens with inline code, such as ```` ```npm ci``` installs deps. ````, as a
+  code fence. The fence never closed, so every later heading vanished from the
+  page's `sections`, an edit naming one failed with `anchor not found`, and a
+  `replace_section` on the heading above it also deleted every section after
+  it. A backtick fence's info string cannot contain a backtick, the rule the
+  other fence scanners already follow. (#2607)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
