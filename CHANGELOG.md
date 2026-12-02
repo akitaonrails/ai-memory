@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Made the document importer report the OCR hint for PDFs without extractable
+  page text, including image-only scans.
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed

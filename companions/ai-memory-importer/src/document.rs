@@ -541,13 +541,19 @@ fn extract_pdf_inner_with_limit(bytes: &[u8], max_stream_bytes: usize) -> Result
         bail!("PDF has {page_count} pages; maximum is {MAX_PDF_PAGES}");
     }
     let mut output = String::new();
+    let mut has_text = false;
     for (index, page_number) in pages.keys().enumerate() {
         let page = document
             .extract_text_with_limit(&[*page_number], max_stream_bytes)
             .with_context(|| format!("extract PDF page {}", index + 1))?;
+        has_text |= !page.trim().is_empty();
         push_bounded(&mut output, &format!("## Page {}\n\n", index + 1))?;
         push_bounded(&mut output, &page)?;
         push_bounded(&mut output, "\n\n")?;
+    }
+    // Generated page headings do not count as extractable text.
+    if !has_text {
+        output.clear();
     }
     Ok(output)
 }
@@ -1869,6 +1875,18 @@ mod tests {
         let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
         assert!(plan.body.contains("## Page 1"), "{}", plan.body);
         assert!(plan.body.contains("Quarterly result"), "{}", plan.body);
+    }
+
+    #[test]
+    fn pdf_without_text_reports_the_ocr_hint() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("blank.pdf");
+        write_pdf(&file, "  ");
+        let error = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap_err();
+        assert!(
+            error.to_string().contains("image-only PDFs need OCR"),
+            "{error:#}"
+        );
     }
 
     #[test]
