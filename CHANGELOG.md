@@ -27,24 +27,24 @@ version in [`docs/changelog/`](docs/changelog/):
   hint for image-only PDFs while preserving page, slide, and sheet ordering on
   mixed documents. (#2611)
 
-### Fixed
-
 - Reduced OKF export memory use by validating and archiving one wiki page at a
   time in the temporary bundle. (#2613)
-
-### Fixed
 
 - Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
   when `backup-agents` found no assets to back up. Genuine archive delivery
   failures still report an error. (#2610, #2616)
-
-### Fixed
 
 - Added an actionable diagnostic across `ai-memory mcp-bridge`, `ai-memory call`,
   and `ai-memory setup` when a local HTTP filter rewrites `/mcp` responses as
   malformed `Transfer-Encoding: chunked` (`Invalid chunk size line`), naming
   Norton 360 **Safe AI** / Avast / AVG on Windows and clarifying that an
   antivirus file exclusion on `ai-memory.exe` does not disable **Safe AI**. (#2605)
+
+- Forced UTF-8 without BOM on PowerShell hook stdout (`Write-AiMemoryStdout` +
+  `[Console]::OutputEncoding`), aligned `Invoke-AiMemoryDrainSpool` to
+  `application/json; charset=utf-8`, and replaced raw BOM bytes in marker
+  regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
+  substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
 
 ## [3.6.7] - 2026-12-01
 
