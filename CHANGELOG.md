@@ -13,8 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Made the document importer report the OCR hint for PDFs without extractable
-  page text, including image-only scans.
+- Made the document importer fail closed when PDF, DOCX, PPTX, or XLSX files
+  contain only synthesized headings, separator-only footnote XML, whitespace, or
+  stripped control characters rather than extractable text, and report the OCR
+  hint for image-only PDFs while preserving page, slide, and sheet ordering on
+  mixed documents. (#2611)
 
 ## [3.6.7] - 2026-12-01
 
