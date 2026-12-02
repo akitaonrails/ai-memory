@@ -48,6 +48,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Kept automated hook bursts from symlinked worktrees on one slow or privacy-blocked external disk from exhausting all four `CwdProbes` slots and stalling unrelated repositories: `CwdProbes` now serializes external mounts and macOS TCC folders behind a single per-root gate resolved via non-following local prefix symlinks without stat'ing inside the external root first, applies a bounded 10-second timeout cooldown that clears as soon as a slow probe finishes, reports in-flight paths distinctly when a probe cannot start, folds cold linked-worktree discovery and canonical dual-key `project_cache` population into one probe, and continues draining `/hook/batch` spool chunks past a `failed_index` item within the pass budget. (#2618)
 
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
