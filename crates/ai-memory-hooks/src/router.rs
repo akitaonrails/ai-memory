@@ -26270,6 +26270,7 @@ pub(crate) mod tests {
         let cwd = tmp.path().to_string_lossy().into_owned();
         let repo = "a".repeat(64);
         let tree = "b".repeat(64);
+        let min_expiry = Timestamp::now().as_microsecond() + 900 * 1_000_000;
 
         // No managed_run id (a direct launch), but the marker opted in: a brand
         // new managed run is created and the native session linked to it.
@@ -26292,6 +26293,23 @@ pub(crate) mod tests {
             active,
             vec!["claude-fresh".to_string()],
             "a hook attach must open and link exactly one managed run"
+        );
+        let (context_delivered, expiry) = state
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT context_delivered, lease_expires_at FROM managed_runs \
+                     WHERE native_session_id = 'claude-fresh'",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(context_delivered);
+        assert!(
+            expiry >= min_expiry,
+            "accepting startup context shortened the configured 900-second idle lease"
         );
     }
 

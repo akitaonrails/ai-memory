@@ -349,15 +349,25 @@ async fn prepare_run(
             "project_id and repository_identity are mutually exclusive",
         );
     }
+    let trimmed_lease_owner = request.lease_owner.trim();
     if request.workspace.trim().is_empty()
         || request.cwd.trim().is_empty()
         || request.repo_fingerprint.trim().is_empty()
         || request.worktree_fingerprint.trim().is_empty()
-        || request.lease_owner.trim().is_empty()
+        || trimmed_lease_owner.is_empty()
     {
         return error(
             StatusCode::BAD_REQUEST,
             "managed run fields cannot be empty",
+        );
+    }
+    if trimmed_lease_owner
+        .to_ascii_lowercase()
+        .starts_with("hook-attach:")
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
         );
     }
     if request.cwd.len() > MAX_CWD_BYTES {
@@ -6121,5 +6131,94 @@ mod tests {
         let events: Vec<WorkstreamEvent> = serde_json::from_slice(&body).unwrap();
         let seqs: Vec<i64> = events.iter().map(|e| e.sequence).collect();
         assert_eq!(seqs, vec![4, 3]);
+    }
+
+    #[tokio::test]
+    async fn prepare_run_refuses_reserved_hook_attach_lease_owner_prefix() {
+        use tower::ServiceExt as _;
+
+        let temp = TempDir::new().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let make_request = |lease_owner: &str| PrepareManagedRunRequest {
+            project_id: None,
+            workspace: "default".into(),
+            project: "acme-api".into(),
+            cwd: "/repo".into(),
+            repo_fingerprint: "a".repeat(64),
+            worktree_fingerprint: "b".repeat(64),
+            legacy_repo_fingerprint: None,
+            legacy_worktree_fingerprint: None,
+            agent: AgentKind::ClaudeCode,
+            automatic_harness: false,
+            available_agents: Vec::new(),
+            workstream: None,
+            new_workstream: None,
+            force_unlock: false,
+            fresh: false,
+            lease_owner: lease_owner.into(),
+            repository_identity: None,
+        };
+
+        for spoofed in [
+            "hook-attach:spoof",
+            "HOOK-ATTACH:spoof",
+            "  hook-attach:spoof  ",
+        ] {
+            let body = serde_json::to_string(&make_request(spoofed)).unwrap();
+            let response = workstream_router(test_state(&store, temp.path()))
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/workstream/runs")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "POST /workstream/runs must refuse reserved hook-attach lease_owner {spoofed:?}"
+            );
+        }
+        let count_after_spoofs: i64 = store
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM managed_runs", [], |r| r.get(0))?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(count_after_spoofs, 0);
+
+        // Legitimate control: non-reserved `launcher:claude` succeeds with 200 OK.
+        let control_body = serde_json::to_string(&make_request("launcher:claude")).unwrap();
+        let control = workstream_router(test_state(&store, temp.path()))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(control_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(control.status(), StatusCode::OK);
+        let control_bytes = to_bytes(control.into_body(), 64 * 1024).await.unwrap();
+        let prepared: PrepareManagedRunResponse = serde_json::from_slice(&control_bytes).unwrap();
+        assert_eq!(prepared.workstream_name, "default");
+        let stored_owner: String = store
+            .reader
+            .with_conn(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT lease_owner FROM managed_runs WHERE id = ?1",
+                    [prepared.run_id.as_bytes()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_owner, "launcher:claude");
     }
 }
