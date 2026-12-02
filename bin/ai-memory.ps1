@@ -618,51 +618,54 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 [Console]::Error.WriteLine("ai-memory: archive target is an existing directory: $ArchiveRawPath")
                 exit 1
             }
-            if ([string]::IsNullOrEmpty($ArchiveParent) -or
-                -not (Test-Path -LiteralPath $ArchiveParent -PathType Container)) {
+            $ArchiveParentExists = -not [string]::IsNullOrEmpty($ArchiveParent) -and
+                (Test-Path -LiteralPath $ArchiveParent -PathType Container)
+            if (-not $ArchiveParentExists -and -not $ArchiveDryRun) {
                 [Console]::Error.WriteLine("ai-memory: archive parent directory does not exist on the host: $ArchiveParent")
                 exit 1
             }
-            $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
-            $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
-            if ($HostArchiveDir -ceq "/" -or
-                (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
-                    $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
-                [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
-                exit 1
-            }
-            # Reuse the existing /work or /host-home mount when possible.
-            # Relative paths resolve from /work. Absolute home paths need the
-            # container's /host-home prefix. A `..` segment mounts explicitly.
-            $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
-            $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
-            $NeedsArchiveMount = $true
-            if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
-                if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                    if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
-                        $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                        $NeedsArchiveMount = $false
-                        $ArchiveHomeSuffix = $HostArchiveDir.Substring($HomeRoot.Length) -replace '\\', '/'
-                        $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-home${ArchiveHomeSuffix}/${ArchiveBasename}"
-                    }
-                } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
-                    $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar
-                    if ($HostArchiveDir.Equals($CanonWorkDir, [StringComparison]::OrdinalIgnoreCase) -or
-                        $HostArchiveDir.StartsWith($CanonWorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                        $NeedsArchiveMount = $false
+            if ($ArchiveParentExists) {
+                $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
+                $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
+                if ($HostArchiveDir -ceq "/" -or
+                    (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
+                        $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
+                    [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
+                    exit 1
+                }
+                # Reuse the existing /work or /host-home mount when possible.
+                # Relative paths resolve from /work. Absolute home paths need the
+                # container's /host-home prefix. A `..` segment mounts explicitly.
+                $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
+                $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+                $NeedsArchiveMount = $true
+                if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
+                    if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                            $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $NeedsArchiveMount = $false
+                            $ArchiveHomeSuffix = $HostArchiveDir.Substring($HomeRoot.Length) -replace '\\', '/'
+                            $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-home${ArchiveHomeSuffix}/${ArchiveBasename}"
+                        }
+                    } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
+                        $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar
+                        if ($HostArchiveDir.Equals($CanonWorkDir, [StringComparison]::OrdinalIgnoreCase) -or
+                            $HostArchiveDir.StartsWith($CanonWorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                            $NeedsArchiveMount = $false
+                        }
                     }
                 }
-            }
-            if ($NeedsArchiveMount) {
-                if ($ArchiveMode -ceq "read") {
-                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
-                } else {
-                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+                if ($NeedsArchiveMount) {
+                    if ($ArchiveMode -ceq "read") {
+                        $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
+                    } else {
+                        $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+                    }
+                    $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
                 }
-                $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
-            }
-            if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
-                $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
+                if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
+                    $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
+                }
             }
         }
     }

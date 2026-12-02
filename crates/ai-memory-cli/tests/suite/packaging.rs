@@ -1054,6 +1054,18 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("--to\n/host-archive/dry.tar.gz"));
     assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
 
+    // Previewing an archive in a yet-to-be-created directory can still list assets.
+    let preview_path = "./new/snapshot.tar.gz";
+    let (out, recorded) = run_case(&["backup-agents", "--dry-run", "--to", preview_path], true);
+    assert!(
+        out.status.success(),
+        "backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains("--to\n./new/snapshot.tar.gz"));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!work_sub.join("new").exists());
+
     // 3. Intentional /data container path stays untouched and skips host check.
     let (out, recorded) = run_case(&["backup", "--to", "/data/snap.tar.gz"], "unshared");
     assert!(
@@ -1320,6 +1332,23 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         recorded.contains(":/host-archive:ro") && recorded.contains("/host-archive/snap.tar.gz"),
         "PowerShell restore must mount /host-archive:ro; got {recorded}"
     );
+
+    let preview_parent = ext_tmp.path().join("new");
+    let preview = preview_parent.join("snapshot.tar.gz");
+    let preview_path = preview.to_string_lossy();
+    let (out, recorded) = run_ps1(&["backup-agents", "--dry-run", "--to", &preview_path]);
+    assert!(
+        out.status.success(),
+        "PowerShell backup-agents preview rejected a missing output parent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(recorded.contains(preview_path.as_ref()));
+    assert!(!recorded.contains(":/host-archive"));
+    assert!(!preview_parent.exists());
+
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", &preview_path]);
+    assert!(!out.status.success());
+    assert!(recorded.is_empty());
 }
 
 #[test]

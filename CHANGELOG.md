@@ -508,6 +508,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
   retrievable (#2164).
 
+### Fixed
+
+- Restored `backup-agents --dry-run` previews in Docker wrappers when the
+  destination's parent directory has yet to be created.
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
