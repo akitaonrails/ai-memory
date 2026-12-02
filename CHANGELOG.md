@@ -27,6 +27,11 @@ version in [`docs/changelog/`](docs/changelog/):
   hint for image-only PDFs while preserving page, slide, and sheet ordering on
   mixed documents. (#2611)
 
+### Fixed
+
+- Reduced OKF export memory use by validating and archiving one wiki page at a
+  time in the temporary bundle. (#2613)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
