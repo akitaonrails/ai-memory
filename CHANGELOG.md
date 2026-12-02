@@ -310,6 +310,8 @@ version in [`docs/changelog/`](docs/changelog/):
   observer by using the same path rendering as its lifecycle hooks. (#2486)
 - Fixed OpenCode 2 token capture for native step completion events that
   identify the response with `assistantMessageID`. (#2486)
+- Honored the configured `lease_idle_secs` for hook-attached Claude sessions
+  during startup context delivery, polling, and transcript uploads. (#2113)
 - Recovered map-reduce session consolidation from incomplete observation-id
   coverage, output-budget truncation, fresh stage grounding breaks, and
   plan-time oversize sessions without relaxing reused-checkpoint validation:

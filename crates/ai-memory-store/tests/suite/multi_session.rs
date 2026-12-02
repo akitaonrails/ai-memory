@@ -6991,7 +6991,7 @@ async fn an_attached_lease_renews_only_within_its_own_scope_and_operator() {
 
 #[tokio::test]
 async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession() {
-    use ai_memory_core::AttachedSessionState;
+    use ai_memory_core::{AttachedSessionState, ManagedRunId};
     use ai_memory_store::{FinishWorkstreamRun, PollAttachedSession};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -7007,7 +7007,7 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
     let repo_fp = "a".repeat(64);
     let tree_fp = "b".repeat(64);
     let other_tree_fp = "c".repeat(64);
-    const IDLE: i64 = 900 * 1_000_000;
+    const IDLE: i64 = 60 * 1_000_000;
 
     let run = store
         .writer
@@ -7036,9 +7036,24 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
             .await
             .unwrap()
     );
+    let read_expiry = |run_id: ManagedRunId| {
+        let reader = store.reader.clone();
+        async move {
+            reader
+                .with_conn(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT lease_expires_at FROM managed_runs WHERE id = ?1",
+                        [run_id.as_bytes()],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
 
     // Incremental `Stop` (`complete: false`) persists `source_cursor` without
-    // closing the run or shrinking its extended idle lease.
+    // changing the lease already renewed by the hook.
     store
         .writer
         .renew_attached_lease(
@@ -7052,6 +7067,7 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
         .await
         .unwrap()
         .unwrap();
+    let expiry = read_expiry(run.run_id).await;
     let authority = finish_authority(ai_memory_core::AuthLevel::Root, None, Some("alice"));
     store
         .writer
@@ -7070,6 +7086,7 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
         )
         .await
         .unwrap();
+    assert_eq!(read_expiry(run.run_id).await, expiry);
 
     let make_poll = |project_id, tree: &str, agent, owner: Option<String>| PollAttachedSession {
         workspace_id: ws,
@@ -7083,6 +7100,7 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
     };
 
     // Control: Alice's own checkout/session returns Active with her persisted cursor.
+    let before_poll = jiff::Timestamp::now().as_microsecond();
     let active = store
         .writer
         .poll_attached_session(make_poll(
@@ -7093,11 +7111,16 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
         ))
         .await
         .unwrap();
+    let after_poll = jiff::Timestamp::now().as_microsecond();
     assert_eq!(active.state, AttachedSessionState::Active);
     assert_eq!(active.run_id, Some(run.run_id));
     assert_eq!(active.workstream_id, Some(run.workstream_id));
     assert_eq!(active.workstream_name.as_deref(), Some("attached"));
     assert_eq!(active.source_cursor.as_deref(), Some("cursor-turn-1"));
+    assert!(
+        (before_poll + IDLE..=after_poll + IDLE).contains(&read_expiry(run.run_id).await),
+        "polling must honor the configured 60-second idle lease"
+    );
 
     // Adversarial probes: foreign operator, foreign project, linked worktree
     // fingerprint mismatch, and wrong harness must all return Unattached.

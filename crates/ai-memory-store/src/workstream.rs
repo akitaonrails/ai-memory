@@ -1192,7 +1192,7 @@ pub struct PollAttachedSession {
     pub native_session_id: String,
     /// Authenticated operator key, when operators are distinguished.
     pub owner_user: Option<String>,
-    /// Idle lease duration in microseconds.
+    /// Idle lease duration in microseconds, validated by the hook caller.
     pub lease_micros: i64,
 }
 
@@ -1220,7 +1220,7 @@ pub(crate) fn poll_attached_session(
             Err(_) => return Ok(ai_memory_core::PollAttachedSessionResponse::unattached()),
         };
     let now = Timestamp::now().as_microsecond();
-    let lease_micros = input.lease_micros.max(LEASE_MICROS);
+    let renewed_expiry = now.saturating_add(input.lease_micros);
     let tx = conn.transaction()?;
 
     type AttachedRow = (i64, Vec<u8>, Vec<u8>, String, String, i64, String);
@@ -1275,7 +1275,7 @@ pub(crate) fn poll_attached_session(
         .flatten();
 
     if state == "active" && lease_expires_at > now {
-        let new_expiry = lease_expires_at.max(now + lease_micros);
+        let new_expiry = lease_expires_at.max(renewed_expiry);
         tx.execute(
             "UPDATE managed_runs SET lease_expires_at = ?1 WHERE id = ?2 AND state = 'active'",
             params![new_expiry, run_bytes],
@@ -1342,7 +1342,7 @@ pub(crate) fn poll_attached_session(
             now,
             input.owner_user,
             latest_sequence,
-            now + lease_micros,
+            renewed_expiry,
         ],
     )?;
     tx.execute(
@@ -1868,8 +1868,11 @@ fn accept_context_in_transaction(
     let Some((workstream, agent, native_session, sync_through)) = run else {
         return Ok(false);
     };
+    // The attach hook already renewed its run using the configured idle lease.
     tx.execute(
-        "UPDATE managed_runs SET context_delivered = 1, lease_expires_at = ?1 WHERE id = ?2",
+        "UPDATE managed_runs SET context_delivered = 1, \
+             lease_expires_at = CASE WHEN lease_owner LIKE 'hook-attach:%' \
+                 THEN lease_expires_at ELSE ?1 END WHERE id = ?2",
         params![now + LEASE_MICROS, run_id.as_bytes()],
     )?;
     if let Some(native_session) = native_session {
@@ -2166,11 +2169,13 @@ fn finish_run_inner(
             ],
         )?;
     } else {
+        // Polling already renewed an attached run before the incremental upload.
         tx.execute(
             "UPDATE managed_runs SET native_session_id = COALESCE(?1, native_session_id), \
                  native_session_linked_at = CASE WHEN ?1 IS NULL OR ?1 = native_session_id \
                      THEN native_session_linked_at END, \
-                 lease_expires_at = MAX(lease_expires_at, ?2) WHERE id = ?3",
+                 lease_expires_at = CASE WHEN lease_owner LIKE 'hook-attach:%' \
+                     THEN lease_expires_at ELSE MAX(lease_expires_at, ?2) END WHERE id = ?3",
             params![native_session, now + LEASE_MICROS, input.run_id.as_bytes()],
         )?;
     }
