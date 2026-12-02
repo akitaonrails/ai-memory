@@ -7149,6 +7149,7 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
     // Idle lapse with NO superseding claim: opens a successor run on the same
     // workstream and preserves `source_cursor`.
     assert!(store.writer.cancel_managed_run(run.run_id).await.unwrap());
+    let before_resume = jiff::Timestamp::now().as_microsecond();
     let resumed = store
         .writer
         .poll_attached_session(make_poll(
@@ -7159,11 +7160,50 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
         ))
         .await
         .unwrap();
+    let after_resume = jiff::Timestamp::now().as_microsecond();
     assert_eq!(resumed.state, AttachedSessionState::Active);
     let successor_id = resumed.run_id.expect("successor run opened");
     assert_ne!(successor_id, run.run_id);
     assert_eq!(resumed.workstream_id, Some(run.workstream_id));
     assert_eq!(resumed.source_cursor.as_deref(), Some("cursor-turn-1"));
+    assert!(
+        (before_resume + IDLE..=after_resume + IDLE).contains(&read_expiry(successor_id).await),
+        "resumed successor run must honor the configured 60-second idle lease"
+    );
+
+    // Store-level clamp check: both `renew_attached_lease` and `poll_attached_session`
+    // clamp `lease_micros` into `60_000_000..=86_400_000_000` with `saturating_add`.
+    let before_min = jiff::Timestamp::now().as_microsecond();
+    store
+        .writer
+        .renew_attached_lease(
+            ws,
+            proj,
+            AgentKind::ClaudeCode,
+            "sess-a",
+            Some(alice.clone()),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let after_min = jiff::Timestamp::now().as_microsecond();
+    assert!(
+        (before_min + 60_000_000..=after_min + 60_000_000)
+            .contains(&read_expiry(successor_id).await),
+        "sub-minimum lease_micros must clamp up to 60 seconds"
+    );
+    let before_max = jiff::Timestamp::now().as_microsecond();
+    let mut huge_poll = make_poll(proj, &tree_fp, AgentKind::ClaudeCode, Some(alice.clone()));
+    huge_poll.lease_micros = i64::MAX;
+    let huge_res = store.writer.poll_attached_session(huge_poll).await.unwrap();
+    let after_max = jiff::Timestamp::now().as_microsecond();
+    assert_eq!(huge_res.state, AttachedSessionState::Active);
+    assert!(
+        (before_max + 86_400_000_000..=after_max + 86_400_000_000)
+            .contains(&read_expiry(successor_id).await),
+        "oversized lease_micros must clamp down to 86400 seconds without overflow"
+    );
 
     // Idle lapse WITH a superseding run (`ai-memory run codex` claimed `attached`):
     // `sess-a` reports `Superseded`, never revives or steals Codex's active lease,

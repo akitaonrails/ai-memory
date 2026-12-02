@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use crate::{StoreError, StoreResult};
 
 const LEASE_MICROS: i64 = 90 * 1_000_000;
+const ATTACH_LEASE_MIN_MICROS: i64 = 60_000_000;
+const ATTACH_LEASE_MAX_MICROS: i64 = 86_400_000_000;
 const MAX_WORKSTREAM_NAME_CHARS: usize = 128;
 /// Store-boundary bound on a workstream event's free-text `content`
 /// (16 KiB, matching the observation body). A backstop against unbounded
@@ -1134,6 +1136,8 @@ pub(crate) fn renew_attached_lease(
             Err(_) => return Ok(None),
         };
     let now = Timestamp::now().as_microsecond();
+    let lease_micros = lease_micros.clamp(ATTACH_LEASE_MIN_MICROS, ATTACH_LEASE_MAX_MICROS);
+    let renewed_expiry = now.saturating_add(lease_micros);
     let tx = conn.transaction()?;
     // Scope + operator + still-live are all guards, not conveniences: dropping
     // the `owner_user` or workspace/project predicate would let any session renew
@@ -1166,7 +1170,7 @@ pub(crate) fn renew_attached_lease(
     };
     tx.execute(
         "UPDATE managed_runs SET lease_expires_at = ?1 WHERE id = ?2 AND state = 'active'",
-        params![now + lease_micros, run_id],
+        params![renewed_expiry, run_id],
     )?;
     tx.commit()?;
     Ok(Some(RenewedAttachLease {
@@ -1192,7 +1196,7 @@ pub struct PollAttachedSession {
     pub native_session_id: String,
     /// Authenticated operator key, when operators are distinguished.
     pub owner_user: Option<String>,
-    /// Idle lease duration in microseconds, validated by the hook caller.
+    /// Idle lease duration in microseconds (clamped to `60s..=86400s`).
     pub lease_micros: i64,
 }
 
@@ -1220,7 +1224,10 @@ pub(crate) fn poll_attached_session(
             Err(_) => return Ok(ai_memory_core::PollAttachedSessionResponse::unattached()),
         };
     let now = Timestamp::now().as_microsecond();
-    let renewed_expiry = now.saturating_add(input.lease_micros);
+    let lease_micros = input
+        .lease_micros
+        .clamp(ATTACH_LEASE_MIN_MICROS, ATTACH_LEASE_MAX_MICROS);
+    let renewed_expiry = now.saturating_add(lease_micros);
     let tx = conn.transaction()?;
 
     type AttachedRow = (i64, Vec<u8>, Vec<u8>, String, String, i64, String);
