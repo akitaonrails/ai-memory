@@ -232,7 +232,7 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
         idx.remove_path(Path::new("src/obsolete.rs")).unwrap();
         idx.write().unwrap();
     }
-    let _c2 = commit_files(
+    let c2 = commit_files(
         &repo,
         &[
             ("src/db.rs", "pub const POOL: usize = 8;\n"),
@@ -414,4 +414,37 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
     );
     let nongit_json: Value = serde_json::from_str(&nongit_out).unwrap();
     assert!(nongit_json["findings"].is_array());
+
+    // 6. A topic branched from c1 changes only the guide. The three-dot diff
+    //    excludes changes made solely on the other branch (c2).
+    repo.set_head_detached(git2::Oid::from_str(&c1).unwrap())
+        .unwrap();
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+        .unwrap();
+    commit_files(
+        &repo,
+        &[("src/guide.rs", "pub const VERSION: u32 = 3;\n")],
+        "update guide on topic",
+    );
+
+    let check_range = |range: &str| {
+        let (ok, stdout, stderr) = run_cli(
+            &data_dir,
+            &home,
+            &base_url,
+            &token,
+            &repo_dir,
+            &["check-diff", "--base", range, "--json"],
+        );
+        assert!(ok, "check-diff --base {range} failed: {stderr}");
+        serde_json::from_str::<Value>(&stdout).unwrap()
+    };
+    let two_dot = check_range(&format!("{c2}..HEAD"));
+    assert_eq!(two_dot["changed_files"], parsed["changed_files"]);
+
+    let three_dot = check_range(&format!("{c2}...HEAD"));
+    assert_eq!(three_dot["changed_files"], json!(["src/guide.rs"]));
+    let matched = three_dot["matches"].as_array().unwrap();
+    assert_eq!(matched.len(), 1, "{three_dot}");
+    assert_eq!(matched[0]["path"], "notes/guide.md");
 }

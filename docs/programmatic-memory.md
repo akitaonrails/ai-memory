@@ -183,6 +183,10 @@ Client tools such as `ai-memory lint` and `ai-memory check-diff` compare the
 returned paths and commits against a local git checkout without granting the
 server access to repository files.
 
+Use `ai-memory check-diff --base main...HEAD` to find memory pages linked to
+changes since the branch diverged from `main`. A two-dot range such as
+`main..HEAD` compares the two endpoint trees directly.
+
 ## Lifecycle from code
 
 Deleting, restoring and purging memory goes through two surfaces. A page
