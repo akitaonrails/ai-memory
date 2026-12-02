@@ -12193,6 +12193,51 @@ mod tests {
         );
     }
 
+    /// Streaming pages straight into the temporary tarball must still drop any
+    /// partial archive when a nested page visited in a later stack iteration
+    /// fails OKF conformance (#2613).
+    #[tokio::test]
+    async fn export_okf_drops_partial_bundle_when_a_nested_page_fails_conformance() {
+        let (tmp, router) = read_page_test_router();
+        // Conformant root-level page archived in stack iteration 1 (`bundle_dir`).
+        post_write_page(&router, "default", "scratch", "root.md", "conformant root").await;
+        let proj_dir = scratch_project_dir(tmp.path());
+        std::fs::create_dir_all(proj_dir.join("notes")).unwrap();
+        // Frontmatter-less nested page visited in stack iteration 2 (`bundle_dir/notes`).
+        std::fs::write(
+            proj_dir.join("notes/unmigrated.md"),
+            "# Unmigrated\n\nno frontmatter here\n",
+        )
+        .unwrap();
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let err = payload["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("notes/unmigrated.md") && err.contains("not OKF-conformant"),
+            "unexpected error payload: {payload}"
+        );
+    }
+
     /// The project root of any store that ever captured an observation
     /// holds a rotated hook ledger (`log-YYYY-MM.md`, no frontmatter).
     /// It is raw capture, not a concept file: the export drops it the
