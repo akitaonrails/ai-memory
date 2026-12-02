@@ -296,8 +296,10 @@ fn collect_diff_paths(diff: &git2::Diff<'_>, out: &mut BTreeSet<String>) {
 /// Return sorted, deduplicated repo-relative paths changed in the repository
 /// discovered from `repo_root`.
 ///
-/// * When `base_rev` is `Some(rev)`, diffs `rev` (or `from..to` range) against
-///   the working tree + index (or `HEAD` tree for a bare repository).
+/// * A single revision is compared against the working tree + index (or the
+///   `HEAD` tree for a bare repository).
+/// * `from..to` compares the two revision trees. `from...to` compares their
+///   merge base against `to`.
 /// * When `base_rev` is `None`, diffs `HEAD` tree against the working tree +
 ///   index, falling back to `HEAD~1..HEAD` when the working tree + index is
 ///   clean and `HEAD` has a parent commit.
@@ -322,34 +324,34 @@ pub fn changed_files_in_repo(
             });
         }
         if spec.contains("..") {
-            let revspec = repo
-                .revparse(spec)
-                .map_err(|e| RepoDiffError::InvalidRevision {
-                    rev: spec.to_owned(),
-                    detail: e.message().to_owned(),
-                })?;
-            let from_tree = revspec
+            let invalid_revision = |error: git2::Error| RepoDiffError::InvalidRevision {
+                rev: spec.to_owned(),
+                detail: error.message().to_owned(),
+            };
+            let revspec = repo.revparse(spec).map_err(invalid_revision)?;
+            let from = revspec
                 .from()
                 .ok_or_else(|| RepoDiffError::InvalidRevision {
                     rev: spec.to_owned(),
                     detail: "missing range start".into(),
-                })?
-                .peel_to_tree()
-                .map_err(|e| RepoDiffError::InvalidRevision {
-                    rev: spec.to_owned(),
-                    detail: e.message().to_owned(),
                 })?;
-            let to_tree = revspec
-                .to()
-                .ok_or_else(|| RepoDiffError::InvalidRevision {
-                    rev: spec.to_owned(),
-                    detail: "missing range end".into(),
-                })?
-                .peel_to_tree()
-                .map_err(|e| RepoDiffError::InvalidRevision {
-                    rev: spec.to_owned(),
-                    detail: e.message().to_owned(),
-                })?;
+            let to = revspec.to().ok_or_else(|| RepoDiffError::InvalidRevision {
+                rev: spec.to_owned(),
+                detail: "missing range end".into(),
+            })?;
+            let (from_tree, to_tree) = if revspec.mode().is_merge_base() {
+                let from = from.peel_to_commit().map_err(invalid_revision)?;
+                let to = to.peel_to_commit().map_err(invalid_revision)?;
+                let base = repo
+                    .merge_base(from.id(), to.id())
+                    .map_err(invalid_revision)?;
+                (repo.find_commit(base)?.tree()?, to.tree()?)
+            } else {
+                (
+                    from.peel_to_tree().map_err(invalid_revision)?,
+                    to.peel_to_tree().map_err(invalid_revision)?,
+                )
+            };
             let diff = repo.diff_tree_to_tree(Some(&from_tree), Some(&to_tree), None)?;
             collect_diff_paths(&diff, &mut changed);
         } else {

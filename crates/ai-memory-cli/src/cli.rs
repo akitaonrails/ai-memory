@@ -3349,7 +3349,7 @@ pub struct LintArgs {
 /// Arguments for `check-diff`.
 #[derive(Debug, Args)]
 pub struct CheckDiffArgs {
-    /// Git revision (or `A..B` range) to diff from; defaults to uncommitted changes against `HEAD`, falling back to `HEAD~1..HEAD`.
+    /// Git revision or range (`A..B` or `A...B`). Defaults to uncommitted changes against `HEAD`, falling back to `HEAD~1..HEAD`.
     #[arg(long, value_name = "REV")]
     pub base: Option<String>,
     /// Git repository checkout to inspect (defaults to discovering from the current directory).

@@ -232,7 +232,7 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
         idx.remove_path(Path::new("src/obsolete.rs")).unwrap();
         idx.write().unwrap();
     }
-    let _c2 = commit_files(
+    let c2 = commit_files(
         &repo,
         &[
             ("src/db.rs", "pub const POOL: usize = 8;\n"),
@@ -414,4 +414,100 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
     );
     let nongit_json: Value = serde_json::from_str(&nongit_out).unwrap();
     assert!(nongit_json["findings"].is_array());
+
+    // 6. A topic branched from c1 changes only the guide. The three-dot diff
+    //    excludes changes made solely on the other branch (c2).
+    repo.set_head_detached(git2::Oid::from_str(&c1).unwrap())
+        .unwrap();
+    repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+        .unwrap();
+    commit_files(
+        &repo,
+        &[("src/guide.rs", "pub const VERSION: u32 = 3;\n")],
+        "update guide on topic",
+    );
+
+    let check_range = |range: &str| {
+        let (ok, stdout, stderr) = run_cli(
+            &data_dir,
+            &home,
+            &base_url,
+            &token,
+            &repo_dir,
+            &["check-diff", "--base", range, "--json"],
+        );
+        assert!(ok, "check-diff --base {range} failed: {stderr}");
+        serde_json::from_str::<Value>(&stdout).unwrap()
+    };
+    let two_dot = check_range(&format!("{c2}..HEAD"));
+    assert_eq!(two_dot["changed_files"], parsed["changed_files"]);
+
+    let three_dot = check_range(&format!("{c2}...HEAD"));
+    assert_eq!(three_dot["changed_files"], json!(["src/guide.rs"]));
+    let matched = three_dot["matches"].as_array().unwrap();
+    assert_eq!(matched.len(), 1, "{three_dot}");
+    assert_eq!(matched[0]["path"], "notes/guide.md");
+
+    // Omitted right-hand side (`c2...`) defaults to `HEAD`.
+    let three_dot_shorthand = check_range(&format!("{c2}..."));
+    assert_eq!(three_dot_shorthand, three_dot);
+
+    // Unrelated/orphan commits have no merge base: three-dot range exits non-zero
+    // with localized `RepoDiffError::InvalidRevision` (`no merge base found`).
+    let orphan_sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let head_tree = repo.head().unwrap().peel_to_tree().unwrap();
+    let orphan = repo
+        .commit(
+            None,
+            &orphan_sig,
+            &orphan_sig,
+            "unrelated root",
+            &head_tree,
+            &[],
+        )
+        .unwrap()
+        .to_string();
+    let orphan_range = format!("{orphan}...HEAD");
+    let (ok_orphan_en, out_orphan_en, err_orphan_en) = run_cli(
+        &data_dir,
+        &home,
+        &base_url,
+        &token,
+        &repo_dir,
+        &["check-diff", "--base", &orphan_range, "--json"],
+    );
+    assert!(
+        !ok_orphan_en,
+        "orphan three-dot range must fail cleanly: stdout={out_orphan_en} stderr={err_orphan_en}"
+    );
+    assert!(
+        err_orphan_en.contains(&format!("invalid git revision `{orphan_range}`:"))
+            && err_orphan_en.contains("no merge base found"),
+        "expected localized English InvalidRevision on stderr, got: {err_orphan_en}"
+    );
+
+    let (ok_orphan_pt, out_orphan_pt, err_orphan_pt) = run_cli(
+        &data_dir,
+        &home,
+        &base_url,
+        &token,
+        &repo_dir,
+        &[
+            "--language",
+            "pt-BR",
+            "check-diff",
+            "--base",
+            &orphan_range,
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_orphan_pt,
+        "orphan three-dot range (pt-BR) must fail cleanly: stdout={out_orphan_pt} stderr={err_orphan_pt}"
+    );
+    assert!(
+        err_orphan_pt.contains(&format!("revisão git inválida `{orphan_range}`:"))
+            && err_orphan_pt.contains("no merge base found"),
+        "expected localized pt-BR InvalidRevision on stderr, got: {err_orphan_pt}"
+    );
 }

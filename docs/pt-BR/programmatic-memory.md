@@ -180,6 +180,11 @@ filtrado pela permissão de leitura do chamador). Ferramentas clientes como
 retornados contra um checkout git local sem conceder ao servidor acesso aos
 arquivos do repositório.
 
+Use `ai-memory check-diff --base main...HEAD` para encontrar páginas de memória
+vinculadas às alterações desde que o branch divergiu de `main`. Um intervalo de
+dois pontos como `main..HEAD` compara diretamente as árvores das duas
+extremidades.
+
 ## Ciclo de vida a partir do código
 
 Excluir, restaurar e expurgar memória ocorre por meio de duas superfícies. A exclusão de uma
