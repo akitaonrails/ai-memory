@@ -21,6 +21,12 @@ version in [`docs/changelog/`](docs/changelog/):
   it. A backtick fence's info string cannot contain a backtick, the rule the
   other fence scanners already follow. (#2607)
 
+- Made the document importer fail closed when PDF, DOCX, PPTX, or XLSX files
+  contain only synthesized headings, separator-only footnote XML, whitespace, or
+  stripped control characters rather than extractable text, and report the OCR
+  hint for image-only PDFs while preserving page, slide, and sheet ordering on
+  mixed documents. (#2611)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
