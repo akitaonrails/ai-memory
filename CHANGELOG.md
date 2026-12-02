@@ -451,6 +451,13 @@ version in [`docs/changelog/`](docs/changelog/):
   `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
   retrievable (#2164).
 
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed

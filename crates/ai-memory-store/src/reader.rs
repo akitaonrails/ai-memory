@@ -385,7 +385,9 @@ fn is_metadata_bullet(line: &str) -> bool {
 /// skipping four things that carry no signal for the reader deciding whether
 /// to open the page: structural lines, metadata bullets, and any line that
 /// merely repeats `title`. On a session page that lands on the prompts after
-/// the first, which is the part `title` does not already show.
+/// the first, which is the part `title` does not already show. Fenced code is
+/// skipped too, as the SessionStart brief excerpt skips it: a page that opens
+/// with a command block would otherwise lead its descriptor with the fence.
 fn page_descriptor(raw: &str, title: &str) -> String {
     // `truncate_for_title` suffixes an ellipsis only when it shortened the
     // title, so an ellipsis-free title is complete: a longer line that merely
@@ -394,7 +396,14 @@ fn page_descriptor(raw: &str, title: &str) -> String {
     let title_was_truncated = title_trimmed.ends_with('\u{2026}');
     let title_key = title_trimmed.trim_end_matches('\u{2026}').trim();
     let mut out = String::new();
-    for line in raw.lines().map(str::trim) {
+    let mut fence = None;
+    for raw_line in raw.lines() {
+        let (next, in_code) = fence_step(fence, raw_line);
+        fence = next;
+        if in_code {
+            continue;
+        }
+        let line = raw_line.trim();
         if line.is_empty()
             || line.starts_with('#')
             || line.starts_with("---")
@@ -432,6 +441,37 @@ fn page_descriptor(raw: &str, title: &str) -> String {
         return truncate_chars(raw.trim(), DESCRIPTOR_MAX_CHARS);
     }
     truncate_chars(&out, DESCRIPTOR_MAX_CHARS)
+}
+
+/// The open code fence's glyph and run length after `line`, and whether
+/// `line` is a fence line or code inside one (CommonMark 4.5, as
+/// `ai_memory_core::excerpt` tracks it for the brief).
+fn fence_step(current: Option<(char, usize)>, line: &str) -> (Option<(char, usize)>, bool) {
+    let in_fence = current.is_some();
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return (current, in_fence);
+    }
+    let trimmed = &line[leading_spaces..];
+    let glyph = match trimmed.chars().next() {
+        Some(c @ ('`' | '~')) => c,
+        _ => return (current, in_fence),
+    };
+    let count = trimmed.chars().take_while(|&c| c == glyph).count();
+    if count < 3 {
+        return (current, in_fence);
+    }
+    let info = &trimmed[count..];
+    match current {
+        // A backtick fence's info string cannot contain a backtick, so
+        // ```` ```code``` text ```` is a paragraph with an inline span.
+        None if glyph == '`' && info.contains('`') => (None, false),
+        None => (Some((glyph, count)), true),
+        Some((open, len)) if open == glyph && count >= len && info.trim().is_empty() => {
+            (None, true)
+        }
+        Some(open) => (Some(open), true),
+    }
 }
 
 /// Truncate on a character boundary, marking elision with an ellipsis.
@@ -20098,6 +20138,38 @@ mod tests {
             "501 finding(s). Episodic page sessions/e24f6fbc.md is 30 days old \
              with zero accesses."
         );
+    }
+
+    #[test]
+    fn page_descriptor_skips_fenced_code() {
+        let body = concat!(
+            "# Deploy\n",
+            "\n",
+            "```sh\n",
+            "# tag first\n",
+            "./deploy.sh prod\n",
+            "```\n",
+            "\n",
+            "```md\n",
+            "~~~\n",
+            "- not a step\n",
+            "~~~\n",
+            "```\n",
+            "\n",
+            "Run this after the release tag is pushed.\n",
+        );
+        assert_eq!(
+            page_descriptor(body, ""),
+            "Run this after the release tag is pushed."
+        );
+    }
+
+    #[test]
+    fn page_descriptor_keeps_a_line_that_opens_with_inline_code() {
+        // A backtick fence's info string cannot hold a backtick, so this is a
+        // paragraph with an inline code span, not a fence.
+        let body = "# Setup\n\n```npm ci``` installs the deps.\n";
+        assert_eq!(page_descriptor(body, ""), "```npm ci``` installs the deps.");
     }
 
     #[test]
