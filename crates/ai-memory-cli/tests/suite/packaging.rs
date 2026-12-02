@@ -867,6 +867,7 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
          fi\n\
          printf '%s\\n' \"$@\" >\"${AI_MEMORY_TEST_DOCKER_ARGS}\"\n\
          if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = engine-error ]; then exit 125; fi\n\
+         if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = exit-42 ]; then exit 42; fi\n\
          if [ \"${AI_MEMORY_TEST_BACKUP_RESULT}\" = empty ]; then\n\
            for a in \"$@\"; do\n\
              if [ \"$a\" = AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1 ]; then exit 42; fi\n\
@@ -1028,6 +1029,18 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     let (out, _) = run_case(&empty_args, "engine-error");
     assert_eq!(out.status.code(), Some(125));
 
+    // In-$PWD target (NEEDS_ARCHIVE_MOUNT=0, EXPECTED_HOST_ARCHIVE set) also succeeds on empty selection.
+    let (out, recorded) = run_case(&["backup-agents", "--to", "./empty-local.tar.gz"], "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
+    assert!(!work_sub.join("empty-local.tar.gz").exists());
+
+    // Negative control: REPORT_EMPTY_BACKUP is scoped strictly to backup-agents; backup --to exiting 42 stays 42.
+    let (out, recorded) = run_case(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
+    assert_eq!(out.status.code(), Some(42));
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
+
     // backup-agents --dry-run creates no file by design, so exit 0 is preserved.
     let dry = ext_tmp.path().join("dry.tar.gz");
     let (out, recorded) = run_case(
@@ -1123,6 +1136,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     };
 
     let ext_tmp = tempfile::tempdir().unwrap();
+    let work_dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
     let docker_args_file = bin_dir.path().join("docker-args.txt");
     #[cfg(windows)]
@@ -1133,6 +1147,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
             "@echo off\r\n\
              >\"%AI_MEMORY_TEST_DOCKER_ARGS%\" echo %*\r\n\
              if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"engine-error\" exit /b 125\r\n\
+             if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"exit-42\" exit /b 42\r\n\
              if \"%AI_MEMORY_TEST_BACKUP_RESULT%\"==\"empty\" (\r\n\
                findstr /C:\"AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1\" \"%AI_MEMORY_TEST_DOCKER_ARGS%\" >nul\r\n\
                if not errorlevel 1 exit /b 42\r\n\
@@ -1151,6 +1166,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
             "#!/usr/bin/env bash\n\
              printf '%s\\n' \"$@\" >\"$AI_MEMORY_TEST_DOCKER_ARGS\"\n\
              if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = engine-error ]; then exit 125; fi\n\
+             if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = exit-42 ]; then exit 42; fi\n\
              if [ \"$AI_MEMORY_TEST_BACKUP_RESULT\" = empty ]; then\n\
                for a in \"$@\"; do\n\
                  if [ \"$a\" = AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1 ]; then exit 42; fi\n\
@@ -1177,6 +1193,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         #[cfg(not(windows))]
         cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
         let out = cmd
+            .current_dir(work_dir.path())
             .arg(repo_root().join("bin/ai-memory.ps1"))
             .args(args)
             .env("AI_MEMORY_DOCKER", &docker)
@@ -1215,6 +1232,16 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     );
     let (out, _) = run_ps1(&empty_args, "engine-error");
     assert_eq!(out.status.code(), Some(125));
+
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", "./empty-local.tar.gz"], "empty");
+    assert!(out.status.success(), "{out:?}");
+    assert!(!recorded.contains("/host-archive"));
+    assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
+    assert!(!work_dir.path().join("empty-local.tar.gz").exists());
+
+    let (out, recorded) = run_ps1(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
+    assert_eq!(out.status.code(), Some(42));
+    assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));
 
     let (out, recorded) = run_ps1(
         &[
