@@ -447,4 +447,67 @@ async fn check_diff_and_lint_end_to_end_against_git_checkout_and_authenticated_s
     let matched = three_dot["matches"].as_array().unwrap();
     assert_eq!(matched.len(), 1, "{three_dot}");
     assert_eq!(matched[0]["path"], "notes/guide.md");
+
+    // Omitted right-hand side (`c2...`) defaults to `HEAD`.
+    let three_dot_shorthand = check_range(&format!("{c2}..."));
+    assert_eq!(three_dot_shorthand, three_dot);
+
+    // Unrelated/orphan commits have no merge base: three-dot range exits non-zero
+    // with localized `RepoDiffError::InvalidRevision` (`no merge base found`).
+    let orphan_sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let head_tree = repo.head().unwrap().peel_to_tree().unwrap();
+    let orphan = repo
+        .commit(
+            None,
+            &orphan_sig,
+            &orphan_sig,
+            "unrelated root",
+            &head_tree,
+            &[],
+        )
+        .unwrap()
+        .to_string();
+    let orphan_range = format!("{orphan}...HEAD");
+    let (ok_orphan_en, out_orphan_en, err_orphan_en) = run_cli(
+        &data_dir,
+        &home,
+        &base_url,
+        &token,
+        &repo_dir,
+        &["check-diff", "--base", &orphan_range, "--json"],
+    );
+    assert!(
+        !ok_orphan_en,
+        "orphan three-dot range must fail cleanly: stdout={out_orphan_en} stderr={err_orphan_en}"
+    );
+    assert!(
+        err_orphan_en.contains(&format!("invalid git revision `{orphan_range}`:"))
+            && err_orphan_en.contains("no merge base found"),
+        "expected localized English InvalidRevision on stderr, got: {err_orphan_en}"
+    );
+
+    let (ok_orphan_pt, out_orphan_pt, err_orphan_pt) = run_cli(
+        &data_dir,
+        &home,
+        &base_url,
+        &token,
+        &repo_dir,
+        &[
+            "--language",
+            "pt-BR",
+            "check-diff",
+            "--base",
+            &orphan_range,
+            "--json",
+        ],
+    );
+    assert!(
+        !ok_orphan_pt,
+        "orphan three-dot range (pt-BR) must fail cleanly: stdout={out_orphan_pt} stderr={err_orphan_pt}"
+    );
+    assert!(
+        err_orphan_pt.contains(&format!("revisão git inválida `{orphan_range}`:"))
+            && err_orphan_pt.contains("no merge base found"),
+        "expected localized pt-BR InvalidRevision on stderr, got: {err_orphan_pt}"
+    );
 }
