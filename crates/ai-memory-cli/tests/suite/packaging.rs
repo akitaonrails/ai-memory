@@ -30,6 +30,37 @@ fn read_repo(path: &str) -> String {
         .replace("\r\n", "\n")
 }
 
+#[test]
+fn setup_agent_rejects_a_bundle_without_hook_scripts() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("bundle");
+    let agent_source = source.join("claude-code");
+    std::fs::create_dir_all(&agent_source).unwrap();
+    std::fs::write(agent_source.join("README.md"), "No hook scripts here.").unwrap();
+
+    for (language, message) in [
+        ("en", "No hook scripts found in"),
+        ("pt-BR", "Nenhum script de hook encontrado em"),
+    ] {
+        let destination = temp.path().join(language);
+        let output = super::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+            .arg("--data-dir")
+            .arg(temp.path().join("data"))
+            .args(["--language", language, "setup-agent", "--source"])
+            .arg(&source)
+            .arg("--to")
+            .arg(&destination)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(stderr.contains("claude-code"), "{stderr}");
+        assert!(!destination.exists());
+    }
+}
+
 // Unix-only alongside run_wrapper_on_fake_macos below — these helpers'
 // former Git Bash arms existed to run the wrapper test on Windows, which
 // the fake-uname executable-bit limitation rules out anyway.

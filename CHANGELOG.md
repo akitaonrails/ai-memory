@@ -518,6 +518,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Included the recorded concurrency of each run in `retrieval-compare`
   so comparisons expose scheduling differences. (#1854)
 
+### Fixed
+
+- Made `setup-agent` reject a bundle with no hook scripts before staging files
+  or printing a config that refers to missing scripts.
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
