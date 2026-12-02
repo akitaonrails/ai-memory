@@ -55,7 +55,13 @@ struct SavedReport {
     config: String,
     #[serde(default)]
     mode: String,
+    ingest: Option<SavedIngest>,
     per_question: Vec<SavedQuestion>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SavedIngest {
+    concurrency: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,7 +157,15 @@ struct TypeCounts {
 
 fn label(report: &SavedReport) -> String {
     let commit: String = report.commit.chars().take(8).collect();
-    format!("{} ({}) at {commit}", report.config, report.mode)
+    let concurrency = report
+        .ingest
+        .as_ref()
+        .and_then(|ingest| ingest.concurrency)
+        .map_or_else(String::new, |value| format!(" concurrency={value}"));
+    format!(
+        "{}{concurrency} ({}) at {commit}",
+        report.config, report.mode
+    )
 }
 
 fn measured_cutoffs(report: &SavedReport, side: &str) -> Result<Vec<usize>> {
@@ -457,6 +471,33 @@ mod tests {
             "per_question": questions,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn comparison_labels_include_recorded_concurrency() {
+        let saved = |ingest: serde_json::Value| -> SavedReport {
+            serde_json::from_value(serde_json::json!({
+                "commit": "candidate",
+                "config": "embeddings=local",
+                "mode": "server",
+                "ingest": ingest,
+                "per_question": [],
+            }))
+            .unwrap()
+        };
+        let serial = saved(serde_json::json!({"concurrency": 1}));
+        let concurrent = saved(serde_json::json!({"concurrency": 6}));
+        let historical = saved(serde_json::json!({"mode": "hooks"}));
+        let markdown = to_markdown(&compare(&serial, &concurrent, None).unwrap());
+        assert!(
+            markdown.contains("- baseline: embeddings=local concurrency=1 (server)"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("- candidate: embeddings=local concurrency=6 (server)"),
+            "{markdown}"
+        );
+        assert_eq!(label(&historical), "embeddings=local (server) at candidat");
     }
 
     fn measured_at(mut question: serde_json::Value, ks: &[usize]) -> serde_json::Value {

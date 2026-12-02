@@ -645,6 +645,9 @@ report must carry the same complete hit/recall cutoff grid; incompatible or
 incomplete grids are refused before a comparison table is printed. Configs
 and question sets may differ, and older reports without later optional fields
 still load. Empty runs and runs with no shared questions remain supported.
+The comparison labels show each report's recorded concurrency when available.
+Use the same concurrency when comparing code revisions to control for
+differences in the scheduling of ingest and queries.
 
 ```bash
 cargo run --release -p ai-memory-eval -- retrieval-compare \

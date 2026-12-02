@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Included the recorded concurrency of each run in `retrieval-compare`
+  so comparisons expose scheduling differences. (#1854)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
