@@ -1309,6 +1309,13 @@ if [ -n "${ARCHIVE_MODE}" ]; then
         echo "ai-memory: archive target is an existing directory: ${ARCHIVE_RAW_PATH}" >&2
         exit 1
       fi
+      # A preview can list assets without a destination. When the parent
+      # exists, keep the mapping so it can exclude a prior archive.
+      if [ "${ARCHIVE_DRY_RUN}" -eq 1 ] && [ ! -d "${ARCHIVE_RAW_PARENT}" ]; then
+        ARCHIVE_SKIP_REWRITE=1
+      fi
+    fi
+    if [ "${IS_DATA_CONTAINER_PATH}" -eq 0 ] && [ "${ARCHIVE_SKIP_REWRITE}" -eq 0 ]; then
       if [ ! -d "${ARCHIVE_RAW_PARENT}" ] || ! HOST_ARCHIVE_DIR=$(cd -- "${ARCHIVE_RAW_PARENT}" 2>/dev/null && pwd -P); then
         echo "ai-memory: archive parent directory does not exist on the host: ${ARCHIVE_RAW_PARENT}" >&2
         exit 1

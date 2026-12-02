@@ -618,27 +618,32 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 [Console]::Error.WriteLine("ai-memory: archive target is an existing directory: $ArchiveRawPath")
                 exit 1
             }
-            if ([string]::IsNullOrEmpty($ArchiveParent) -or
-                -not (Test-Path -LiteralPath $ArchiveParent -PathType Container)) {
+            $ArchiveParentExists = -not [string]::IsNullOrEmpty($ArchiveParent) -and
+                (Test-Path -LiteralPath $ArchiveParent -PathType Container)
+            if (-not $ArchiveParentExists -and -not $ArchiveDryRun) {
                 [Console]::Error.WriteLine("ai-memory: archive parent directory does not exist on the host: $ArchiveParent")
                 exit 1
             }
-            $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
-            $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
-            if ($HostArchiveDir -ceq "/" -or
-                (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
-                    $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
-                [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
-                exit 1
-            }
-            if ($ArchiveMode -ceq "read") {
-                $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
-            } else {
-                $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
-            }
-            $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
-            if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
-                $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
+            # A preview can list assets without a destination. An existing
+            # parent still needs mapping so the preview can exclude a prior archive.
+            if ($ArchiveParentExists) {
+                $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
+                $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
+                if ($HostArchiveDir -ceq "/" -or
+                    (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
+                        $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
+                    [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
+                    exit 1
+                }
+                if ($ArchiveMode -ceq "read") {
+                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
+                } else {
+                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+                }
+                $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
+                if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
+                    $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
+                }
             }
         }
     }
