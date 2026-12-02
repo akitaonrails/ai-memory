@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   page's `sections`, an edit naming one failed with `anchor not found`, and a
   `replace_section` on the heading above it also deleted every section after
   it. A backtick fence's info string cannot contain a backtick, the rule the
-  other fence scanners already follow.
+  other fence scanners already follow. (#2607)
 
 ## [3.6.7] - 2026-12-01
 
