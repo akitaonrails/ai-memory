@@ -875,6 +875,22 @@ mod tests {
     }
 
     #[test]
+    fn replace_section_inline_backtick_run_does_not_mask_repeated_heading() {
+        let body = "# T\n\n## One\n\nold\n\n## Two\n\nother\n";
+        assert_eq!(
+            apply(
+                body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "One".into(),
+                    section_sha256: one_hash(body),
+                    content: "```code``` text\n## One\n".into(),
+                }]
+            ),
+            Err(PatchError::SectionContentRepeatsHeading("One".into()))
+        );
+    }
+
+    #[test]
     fn stale_hash_and_conflicting_targets_fail_without_output() {
         let body = "# T\n## One\nold\n";
         assert!(matches!(
