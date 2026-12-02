@@ -549,7 +549,7 @@ impl CwdProbes {
             // external/TCC root, non-lexical prefix symlink inspection never
             // runs on a tokio async worker, and one stuck external disk can
             // occupy at most one global permit across all its worktrees.
-            let turn = self.gate(&cwd_key).await.lock_owned().await;
+            let mut turn = self.gate(&cwd_key).await.lock_owned().await;
             if self.cooldown_active(&cwd_key, tokio::time::Instant::now()) {
                 return Some(Err(anyhow::anyhow!(
                     "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
@@ -572,9 +572,9 @@ impl CwdProbes {
                     let metrics = self.metrics.clone();
                     #[cfg(test)]
                     let prefix_hook = self.prefix_hook.clone();
-                    let resolved = tokio::task::spawn_blocking(move || {
+                    let (resolved, returned_turn) = tokio::task::spawn_blocking(move || {
                         let _held = (prefix_guard, prefix_permit);
-                        resolve_non_lexical_root_bucket_sync(
+                        let bucket = resolve_non_lexical_root_bucket_sync(
                             &cwd_owned,
                             home_owned.as_deref(),
                             &extra_roots,
@@ -582,10 +582,12 @@ impl CwdProbes {
                             &metrics,
                             #[cfg(test)]
                             prefix_hook.as_deref(),
-                        )
+                        );
+                        (bucket, turn)
                     })
                     .await
                     .ok()?;
+                    turn = returned_turn;
                     prefix_running = false;
                     resolved
                 }
@@ -11806,8 +11808,8 @@ pub(crate) mod tests {
 
         let probes = CwdProbes::new_with_cooldown(
             2,
-            std::time::Duration::from_millis(80),
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(120),
         )
         .with_prefix_hook(move |path| {
             assert_ne!(
@@ -11836,6 +11838,7 @@ pub(crate) mod tests {
         );
         assert!(err.to_string().contains("did not finish within"), "{err}");
         assert!(ran_off_bg.load(Ordering::SeqCst));
+        assert_eq!(probes.prefix_permits.available_permits(), 1);
 
         // Repeat call on the same non-lexical path fails fast during cooldown.
         let repeat_started = std::time::Instant::now();
@@ -11845,6 +11848,27 @@ pub(crate) mod tests {
             .expect_err("repeat call must fail fast during cooldown");
         assert!(repeat_err.to_string().contains("cooldown"), "{repeat_err}");
         assert!(repeat_started.elapsed() < std::time::Duration::from_millis(40));
+
+        // Even after cooldown expires while the kernel thread is still stuck in
+        // `symlink_metadata`, `turn` remains held inside the stuck prefix task
+        // so a fresh call on `/hung-fuse-mount/project` cannot consume a second
+        // `prefix_permit`.
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let post_cooldown_err = probes
+            .run("/hung-fuse-mount/project", || 3)
+            .await
+            .expect_err("second call after cooldown waits on turn and times out without leaking a second permit");
+        assert!(
+            post_cooldown_err
+                .to_string()
+                .contains("could not start within"),
+            "{post_cooldown_err}"
+        );
+        assert_eq!(
+            probes.prefix_permits.available_permits(),
+            1,
+            "one stuck non-lexical directory may hold at most 1 prefix_permit across cooldown windows"
+        );
 
         // Healthy non-lexical path still resolves on the remaining prefix/probe permit.
         let healthy = probes
