@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Added an actionable diagnostic across `ai-memory mcp-bridge`, `ai-memory call`,
+  and `ai-memory setup` when a local HTTP filter rewrites `/mcp` responses as
+  malformed `Transfer-Encoding: chunked` (`Invalid chunk size line`), naming
+  Norton 360 **Safe AI** / Avast / AVG on Windows and clarifying that an
+  antivirus file exclusion on `ai-memory.exe` does not disable **Safe AI**. (#2605)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
