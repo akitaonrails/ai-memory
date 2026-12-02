@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Forced UTF-8 without BOM on PowerShell hook stdout (`Write-AiMemoryStdout` +
+  `[Console]::OutputEncoding`), aligned `Invoke-AiMemoryDrainSpool` to
+  `application/json; charset=utf-8`, and replaced raw BOM bytes in marker
+  regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
+  substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
