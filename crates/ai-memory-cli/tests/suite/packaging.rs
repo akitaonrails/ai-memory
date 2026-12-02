@@ -1293,22 +1293,130 @@ fn install_ps1_keeps_its_safety_checks() {
 
 #[test]
 fn github_actions_are_pinned_to_full_commits() {
-    for path in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let workflows_dir = repo_root().join(".github/workflows");
+    let mut workflow_files = Vec::new();
+    for entry in std::fs::read_dir(&workflows_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("yml") {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            workflow_files.push(format!(".github/workflows/{name}"));
+        }
+    }
+    workflow_files.sort();
+    assert!(!workflow_files.is_empty());
+
+    let mut used_by_workflow: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for path in &workflow_files {
         let workflow = read_repo(path);
-        for line in workflow.lines().filter(|line| line.contains("uses: ")) {
-            let Some(reference) = line
-                .split('@')
-                .nth(1)
-                .and_then(|value| value.split_whitespace().next())
+        let actions = used_by_workflow.entry(path.clone()).or_default();
+        for line in workflow.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            let Some(uses_rhs) = trimmed
+                .strip_prefix("- uses:")
+                .or_else(|| trimmed.strip_prefix("uses:"))
+                .map(str::trim_start)
             else {
                 continue;
+            };
+            let spec = uses_rhs.split_whitespace().next().unwrap_or("");
+            let Some((target, reference)) = spec.split_once('@') else {
+                panic!("{path} action is missing @commit pin: {line}");
             };
             assert!(
                 reference.len() == 40 && reference.chars().all(|c| c.is_ascii_hexdigit()),
                 "{path} action is not pinned to a full commit: {line}"
             );
+            let mut segments = target.split('/');
+            let owner = segments.next().unwrap_or("");
+            let repo = segments.next().unwrap_or("");
+            assert!(
+                !owner.is_empty() && !repo.is_empty(),
+                "{path} action must name owner/repo: {line}"
+            );
+            actions.insert(format!(
+                "{}/{}@{reference}",
+                owner.to_ascii_lowercase(),
+                repo.to_ascii_lowercase()
+            ));
         }
     }
+
+    let lock = read_repo(".github/workflows/actions.lock");
+    let mut lock_workflows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut lock_deps: BTreeSet<String> = BTreeSet::new();
+    let mut section = "";
+    let mut current_workflow: Option<String> = None;
+    let mut current_dep: Option<String> = None;
+    for line in lock.lines() {
+        if line == "workflows:" {
+            section = "workflows";
+            current_workflow = None;
+            continue;
+        }
+        if line == "dependencies:" {
+            section = "dependencies";
+            current_workflow = None;
+            continue;
+        }
+        match section {
+            "workflows" => {
+                if let Some(wf) = line
+                    .strip_prefix("    '")
+                    .and_then(|rest| rest.strip_suffix("':"))
+                {
+                    current_workflow = Some(wf.to_string());
+                    lock_workflows.entry(wf.to_string()).or_default();
+                } else if let Some(dep) = line
+                    .strip_prefix("        - '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    let wf = current_workflow
+                        .as_ref()
+                        .expect("workflow item must follow workflow header");
+                    lock_workflows.get_mut(wf).unwrap().insert(dep.to_string());
+                }
+            }
+            "dependencies" => {
+                if let Some(dep) = line
+                    .strip_prefix("    '")
+                    .and_then(|rest| rest.strip_suffix("':"))
+                {
+                    current_dep = Some(dep.to_string());
+                    assert!(
+                        lock_deps.insert(dep.to_string()),
+                        "duplicate dependency in actions.lock: {dep}"
+                    );
+                } else if let Some(sha) = line
+                    .strip_prefix("        commit: 'sha1-")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    let dep = current_dep
+                        .as_ref()
+                        .expect("commit must follow dependency header");
+                    assert!(
+                        dep.ends_with(&format!("@{sha}")),
+                        "actions.lock commit mismatch for {dep}: {sha}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        used_by_workflow, lock_workflows,
+        ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock workflows"
+    );
+    let all_used: BTreeSet<String> = used_by_workflow.values().flatten().cloned().collect();
+    assert_eq!(
+        all_used, lock_deps,
+        ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock dependencies"
+    );
 }
 
 #[test]
