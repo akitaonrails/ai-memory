@@ -168,9 +168,10 @@ ai-memory install-hooks --agent claude-code --apply \
     --server-url "http://<server-ip>:49374"
 ```
 
-OIDC hook auth requires the native `ai-memory hook ...` command path. The Docker
-wrapper keeps shell-script hooks by default; set up OIDC from a native release
-binary or source install. Thin-client HTTP commands such as `ai-memory status`
+OIDC hook auth requires the native `ai-memory hook ...` command path. On Linux
+and macOS, both native installs and the Docker wrapper use that checksum-verified
+native host binary by default; legacy shell or PowerShell compatibility hooks
+(`AI_MEMORY_HOOK_PLATFORM=posix|windows`) do not read stored OIDC tokens. Thin-client HTTP commands such as `ai-memory status`
 and `ai-memory search` also use the stored OIDC access token when no static
 `AI_MEMORY_AUTH_TOKEN` / `[auth].bearer_token` is configured; the static bearer
 still wins when present. This is for OIDC-aware gateways/bridges; native

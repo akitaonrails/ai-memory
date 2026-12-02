@@ -38,6 +38,21 @@ operação (criar ou corrigir), uma confiança como `0.86`, a justificativa,
 citações delimitadas de evidências da sessão e o corpo ou as edições exatas.
 Isso é suficiente para aprovar ou rejeitar sem abrir qualquer outra coisa.
 
+As revisões de sessão impõem `[auto_improve] max_input_tokens`, usando uma
+estimativa aproximada de bytes UTF-8 / 4. O orçamento inclui o prompt de usuário
+renderizado, o prompt de sistema, o esquema de resposta e uma reserva de envelope.
+O contexto de páginas recentes e as evidências de observações compartilham esse
+orçamento; contexto excedente é truncado antes da revisão. Trata-se de uma
+estimativa, não de um tokenizador exato nem garantia do limite de contexto do
+provedor.
+
+Se a requisição completa ainda assim não couber, o revisor não faz chamada ao LLM
+e retorna `provider = "none"`, com motivo de rejeição `input_budget_too_small`.
+Assim como um salto preliminar de observações/duração, uma execução agendada
+registra isso na trilha de auditoria e avança além da sessão em vez de repetir a
+mesma configuração inviável. Após elevar o orçamento de entrada, execute novamente
+com um ID de sessão explícito para revisar aquela sessão.
+
 O restante desta página contém a pesquisa de design original acrescida das
 notas de implementação, mantidas para aprofundamento.
 
@@ -373,7 +388,15 @@ O autoaprimoramento disponível por padrão não deve trazer surpresas para inst
    registra uma reivindicação por sessão antes do trabalho agendado de LLM. Sessões históricas não
    são revisadas automaticamente na atualização, e revisões agendadas que falharam não são
    repetidas indefinidamente. O autoaprimoramento manual continua sendo o caminho para atualizar sessões
-   antigas ou que falharam no agendamento.
+   antigas ou que falharam no agendamento. Uma sessão encerrada pela varredura de
+   sessões abandonadas (aberta sem atividade por 48 horas e sem `SessionEnd`) também
+   recebe uma reivindicação estacionada na mesma transação, de modo que a própria
+   varredura nunca enfileira uma revisão: um `SessionEnd` real com novas observações
+   ou um handoff que reabra a sessão retira o estacionamento, um `SessionEnd` sem
+   novas observações responde `AlreadyEnded` e o mantém estacionado, e
+   `experience_pass_due` não contabiliza sessões estacionadas pela varredura. O
+   comando manual `ai-memory auto-improve --session-id` revisa uma sessão encerrada
+   pela varredura em qualquer caso.
 4. O armazenamento de propostas pendentes deve usar migrações aditivas e idempotentes que
     preservem todos os arquivos de wiki e linhas de sessão/observação existentes.
 5. Blocos instalados existentes de `CLAUDE.md`/`AGENTS.md` continuam válidos. Os operadores passam

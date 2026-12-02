@@ -168,9 +168,10 @@ ai-memory install-hooks --agent claude-code --apply \
     --server-url "http://<server-ip>:49374"
 ```
 
-A autenticação de hook via OIDC exige o caminho de comando nativo `ai-memory hook ...`. O wrapper
-Docker mantém hooks em script shell por padrão; configure o OIDC a partir de um binário
-nativo de release ou de instalação pelo código-fonte. Comandos HTTP de cliente leve como `ai-memory status`
+A autenticação de hook via OIDC exige o caminho de comando nativo `ai-memory hook ...`. No Linux
+e no macOS, tanto instalações nativas quanto o wrapper Docker usam esse binário nativo do host
+(verificado por checksum) por padrão; hooks legados de compatibilidade em shell ou PowerShell
+(`AI_MEMORY_HOOK_PLATFORM=posix|windows`) não leem tokens OIDC armazenados. Comandos HTTP de cliente leve como `ai-memory status`
 e `ai-memory search` também usam o access token OIDC armazenado quando nenhum
 `AI_MEMORY_AUTH_TOKEN` / `[auth].bearer_token` estático estiver configurado; o bearer estático
 ainda prevalece quando presente. Isso se destina a gateways/pontes compatíveis com OIDC; a autenticação nativa
@@ -199,8 +200,10 @@ explicitamente para que você não adicione configurações desnecessárias.
 de uma pessoa compartilha um servidor, o ai-memory atribui cada escrita a um
 usuário nomeado. Humanos entram com nome de usuário/senha; agentes e CLIs usam
 `Authorization: Bearer` (`AI_MEMORY_AUTH_TOKEN` para automação root, ou
-uma chave `aim_` de `ai-memory api-key add`). Os dados permanecem single-tenant:
-não há RBAC por página. Um
+uma chave `aim_` de `ai-memory api-key add`). Os dados permanecem single-tenant e
+não há RBAC por página, embora um projeto possa ser **restrito** (`restricted`) para que apenas o root,
+seu criador e usuários com concessão explícita o alcancem (consulte
+[autorização por projeto](design-per-project-authz.md)). Um
 `[auth].token_pepper` é necessário para autenticação de usuário do banco de dados, mas criar a
 primeira linha de usuário é o que imediatamente torna todo endpoint `/admin/*`
 exclusivo para root, incluindo rotas de status/busca/leitura de página e gerenciamento de usuários.

@@ -239,9 +239,9 @@ without `extension` intentionally collapse to `other` with no source
 metadata.
 
 > **One-shot tip:** every snippet below is also reachable from the
-> CLI:
+> CLI (add `--tool-profile core` to register the compact 8-tool `/mcp?profile=core` surface):
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / swival / devin / zero / zcode / copilot-cli / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent
+> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
 > ```
 
 ---

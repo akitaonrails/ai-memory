@@ -50,7 +50,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `llm_api_key_file` | unset | `AI_MEMORY_LLM_API_KEY_FILE` | `openai-compat` only: read the API key from this file instead of `LLM_API_KEY`, on first use and once more after a `401`, so a rotated token reaches a running server. Relative paths resolve against the data dir. Wins over an ambient `LLM_API_KEY`. |
 | `llm_headers` | `[]` | `AI_MEMORY_LLM_HEADERS` | Extra HTTP headers on every LLM chat request, as `Name: Value` or `Name=Value` entries. |
 | `llm_quota_cooldown_secs` | `900` (`ai_memory_llm::DEFAULT_QUOTA_COOLDOWN`) | `AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS` | How long a fallback chain (`[[llm_fallbacks]]` or a task's `[[llm.<task>.fallbacks]]`) skips a candidate that reported exhausted credit, quota or billing before the next call tries it again. Accepted range 30 to 86400. |
-| `embedding_provider` | unset (in-process local embeddings) | `AI_MEMORY_EMBEDDING_PROVIDER` | Embedding provider: `none`, `openai`, `voyage`, `google` or `gemini`, or `openai-compat`. |
+| `embedding_provider` | unset (in-process local embeddings) | `AI_MEMORY_EMBEDDING_PROVIDER` | Embedding provider: `local`, `none`, `openai`, `voyage`, `google` or `gemini`, `openai-compat`, or `copilot`. |
 | `embedding_model` | unset | `AI_MEMORY_EMBEDDING_MODEL` | Provider-specific embedding model override. For `local`, accepts `all-MiniLM-L6-v2` (default), `intfloat/multilingual-e5-small` (alias `multilingual-e5-small`), or `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`). With no `embedding_provider` set, any other name is ignored with a startup warning and the default local model runs. |
 | `embedding_dim` | unset | `AI_MEMORY_EMBEDDING_DIM` | Embedding dimension override. It must match the model. |
 | `embedding_base_url` | unset | `AI_MEMORY_EMBEDDING_BASE_URL` | Embedding endpoint override. Required when `embedding_provider` is `openai-compat`. |
@@ -91,14 +91,16 @@ which uses the `lint` provider.
 
 Replace `<TASK>` with an uppercase task key, for example
 `AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`. Fallback lists are config-only.
-`openai-compat` requires both `model` and `base_url`. OpenAI OAuth, Codex and
-Cursor use their native login files or CLI and reject `api_key_env`.
+`openai-compat` requires both `model` and `base_url`. OpenAI OAuth, Codex,
+Cursor and Vertex use their native login files, CLI or ADC and reject
+`api_key_env`.
 An unset task shares the same default provider instance and chain; if no default
 exists, it has no provider. A task profile works independently when the global
 provider is unset. Its chain contains only its primary and its own fallbacks;
 global fallbacks are not appended. A missing explicitly named credential fails
 `ai-memory serve` startup instead of inheriting the default credential. Timeout,
-compatibility settings, headers and reasoning effort remain global. See
+compatibility settings and reasoning effort remain global, while global
+`llm_headers` is layered under per-task and per-fallback `headers`. See
 [`llm-provider-fallback.md`](llm-provider-fallback.md) for an example.
 
 ## `[[admission_webhooks]]`

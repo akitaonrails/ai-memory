@@ -214,11 +214,11 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
   },
   memory_consolidate: {
     status: "not_exposed",
-    reason: "maintenance job that needs the server's LLM; use callTool",
+    reason: "session consolidation maintenance job (rule-based or server LLM); use callTool",
   },
   memory_lint: {
     status: "not_exposed",
-    reason: "maintenance job that needs the server's LLM; use callTool",
+    reason: "wiki health audit (staleness, grounding, code_stale, and optional LLM checks); use callTool",
   },
   memory_auto_improve: {
     status: "not_exposed",

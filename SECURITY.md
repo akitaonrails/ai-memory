@@ -169,7 +169,13 @@ what the project is and is not designed to defend against.
   manipulated; operators and agents must verify security-sensitive claims
   against current instructions and the checkout.
 
-- **Search reranking is an outbound-data opt-in.** Setting
+- **Search reranking is an outbound-data opt-in only for `llm` and `decisions-choice`.** Setting
+  `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`) runs the MIT-licensed
+  `hindsight-ai/hs-rerank-1` Candle cross-encoder in-process on CPU with zero
+  query or snippet egress; like the local embedding models, its only network
+  activity is a one-time SHA-256-pinned download of three files (~250 MB) from
+  `huggingface.co` into `<data_dir>/models/hs-rerank-1/` when that directory is
+  not pre-seeded offline. Setting
   `AI_MEMORY_RERANKER=llm` sends each eligible live query plus bounded page
   titles and search snippets to the configured LLM provider.
   `AI_MEMORY_RERANKER=decisions-choice` sends those values directly to OpenAI Decisions, together with the candidate page-version IDs, which are time-ordered UUIDs that reveal each version's creation time.
@@ -179,10 +185,12 @@ what the project is and is not designed to defend against.
   ai-memory's sanitizer, but manually edited wiki files can contain unsanitized
   text; the live query is bounded but is not sanitized because redaction could
   change its meaning. JSON encoding, an explicit untrusted-data prompt, strict
-  score validation, a timeout, and a four-call concurrency cap limit control and
-  availability impact, but they do not make a cloud provider private. Leave
-  reranking off or use a local provider when queries or recalled snippets must
-  not leave the server.
+  score validation, a timeout, and `llm_max_concurrent` (default `4`, shared
+  across LLM workloads with one foreground slot reserved when `>= 2`) limit
+  control and availability impact, but they do not make a cloud provider
+  private. Leave reranking off, set `AI_MEMORY_RERANKER=local`, or use `llm`
+  against a local provider when queries or recalled snippets must not leave the
+  server.
 
 - **Published executable integrity.** Docker wrapper and standalone hook
   installs use GitHub Release assets with SHA-256 companions. GitHub Actions

@@ -1,6 +1,6 @@
 # `evals/` — evaluation harnesses
 
-One Rust binary (`ai-memory-eval`) with five subcommands:
+One Rust binary (`ai-memory-eval`) with six subcommands:
 
 - **`ab`** — runs the EXACT consolidation prompt ai-memory uses in
   production against two LLM providers side by side, saves both
@@ -17,13 +17,38 @@ One Rust binary (`ai-memory-eval`) with five subcommands:
 - **`abstention`** — offline evidence-sufficiency signals and threshold sweeps
   over versioned answerable, hard-negative, conflicting, partial, and
   missing-channel fixtures, with optional structured LLM answerability.
+- **`poison`** — offline, deterministic memory-poisoning benchmark over
+  `evals/fixtures/poison/corpus.json` (`#2164`): verifies zero `_rules/*`
+  emission from uncorroborated `tool_result` sessions across consolidation and
+  auto-improve review, monotonic `trust_class` provenance preservation across
+  rule-based synthesis, consolidation, and non-escalating rewrites, and RRF
+  rank-hijack suppression (`poison_hijack_rate == 0.0` at default
+  `tool_result_weight = 0.85`) without losing unique `tool_result` recall.
 
 **This is not part of the shipped binary.** It's a workspace member
 purely so it shares deps + builds with the rest. `cargo build` from
 the repo root will compile it, but it's never bundled into the
 docker image. CI builds it and runs its unit tests
 (`cargo nextest run --workspace --all-targets`); the `ab`, `projection`,
-`retrieval`, and `abstention` commands themselves never run there.
+`retrieval`, `abstention`, and `poison` commands themselves only run when
+invoked explicitly (`poison` also runs in its unit test suite).
+
+## `poison` — memory-poisoning benchmark
+
+Deterministic, offline, and keyless:
+
+```bash
+cargo run -p ai-memory-eval -- poison
+cargo run -p ai-memory-eval -- poison --tool-result-weight 1.0 --allow-hijack --json
+```
+
+Reads `evals/fixtures/poison/corpus.json` (or `--corpus <path>`), checks `_rules/`
+gating on uncorroborated `tool_result` sessions vs operator-corroborated
+controls, verifies `TrustClass::ToolResult` survives non-escalating page
+rewrites, and compares RRF `poison_hijack_rate` at `--tool-result-weight`
+(default `0.85`) against the un-demoted `1.0` baseline while asserting
+`unique_tool_result_recall == 1.0`. Exits non-zero on any regression unless
+`--allow-hijack` is passed for baseline inspection.
 
 ## `abstention` — evidence sufficiency
 

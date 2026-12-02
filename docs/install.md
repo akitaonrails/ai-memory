@@ -3787,7 +3787,11 @@ those once; they are sent on every chat request, whatever the provider:
 
 Entries are `Name=Value` or `Name: Value`, comma separated. A header *value*
 cannot contain a comma through the env var; use `llm_headers = [...]` in
-`config.toml` when one must. Headers ai-memory sets itself (`authorization`,
+`config.toml` when one must (and optional per-profile `headers` maps under
+`[[llm_fallbacks]]`, `[llm.<task>]`, or `[[llm.<task>.fallbacks]]` layer
+case-insensitively over `llm_headers`; on NixOS, supply any header carrying
+secrets via `environmentFile` rather than `services.ai-memory.settings`).
+Headers ai-memory sets itself (`authorization`,
 `content-type`, `x-api-key`, `x-goog-api-key`, `anthropic-version`,
 `anthropic-beta`, `openai-beta`, `host`, `content-length`) are refused at
 startup rather than duplicated onto the request. An entry for `user-agent`
@@ -3860,7 +3864,7 @@ Two ways to invoke a subcommand against the docker deploy:
 
 ```bash
 # A) Against the running container (stateful: status, search, backup,
-#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, embed).
+#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, check-diff, embed).
 docker exec ai-memory ai-memory status --json
 docker exec ai-memory ai-memory search "karpathy"
 docker exec ai-memory ai-memory backup --to /data/snapshot.tar.gz
@@ -3897,7 +3901,9 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `backup --to` / `restore --from` | `docker exec` | Snapshot or restore the data dir |
 | `checkpoints` / `restore-page` | `docker exec` | List wiki git checkpoints or restore one markdown page and reindex it |
 | `audit-contamination` | `docker exec` | Read-only structural audit for likely cross-project contamination |
+| `check-diff [--base REF]` | host wrapper or native binary | Fast local git diff check against `GET /api/v1/source-files` to list pages whose cited repository files changed (no LLM call) |
 | `forget-sweep` / `lint` / `embed` | `docker exec` | Manual maintenance; sweep + lint also run on the server schedule by default |
+| `healthcheck` | `docker exec` (container `HEALTHCHECK`) | Built-in HTTP probe for `/healthz` without external `curl` |
 | `commit -m "…"` | `docker exec` | Stage + commit the wiki tree |
 | `reset --confirm` | `docker exec` | Wipe data (refuses while siblings alive) |
 | `generate-auth-token` | `docker run --rm` | Print a random hex bearer token |
@@ -4338,7 +4344,7 @@ docker compose -f docker/docker-compose.yml up -d
 ```
 
 The bundled compose file already has `restart: unless-stopped`, a
-healthcheck, and the named volume wired up. Agent setup is the same as
+healthcheck (`ai-memory healthcheck`), and the named volume wired up. Agent setup is the same as
 the regular Docker path.
 
 ---
