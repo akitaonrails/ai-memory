@@ -155,6 +155,15 @@ const CWD_PROBE_MAX_IN_FLIGHT: usize = 4;
 /// How long one cwd resolution waits for its probe, permit included.
 const CWD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a cwd whose started probe timed out fails fast on repeat bursts.
+const CWD_PROBE_TIMEOUT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum distinct timed-out cwd keys tracked in [`CwdProbes`] cooldown state.
+const CWD_PROBE_COOLDOWN_MAX_ENTRIES: usize = 512;
+
+/// Maximum local prefix symlink hops resolved when classifying external/TCC roots.
+const CWD_PROBE_MAX_SYMLINK_HOPS: usize = 16;
+
 /// How long [`SessionAgents`] trusts what it learned about a session. A
 /// session's agent never changes, so this bounds only the rare staleness of a
 /// session row deleted by a purge and recreated under another agent.
@@ -306,6 +315,83 @@ impl ProjectBriefs {
 type CwdProbeGate = tokio::sync::Mutex<()>;
 type CwdProbeGateMap = HashMap<String, Weak<CwdProbeGate>>;
 
+#[derive(Default)]
+struct CwdProbeCooldowns {
+    entries: HashMap<String, tokio::time::Instant>,
+    order: VecDeque<String>,
+}
+
+impl CwdProbeCooldowns {
+    fn is_active(&mut self, key: &str, now: tokio::time::Instant) -> bool {
+        let Some(&until) = self.entries.get(key) else {
+            return false;
+        };
+        if now < until {
+            return true;
+        }
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+        false
+    }
+
+    fn record(&mut self, key: String, until: tokio::time::Instant, now: tokio::time::Instant) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), until);
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        if self.entries.len() >= CWD_PROBE_COOLDOWN_MAX_ENTRIES {
+            self.entries.retain(|_, exp| now < *exp);
+            self.order.retain(|k| self.entries.contains_key(k));
+            while self.entries.len() >= CWD_PROBE_COOLDOWN_MAX_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(key.clone(), until);
+        self.order.push_back(key);
+    }
+
+    fn clear(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CwdProbesMetrics {
+    in_flight: Vec<(u64, String)>,
+    next_id: u64,
+    #[cfg(test)]
+    started_total: usize,
+    #[cfg(test)]
+    peak_in_flight: usize,
+    #[cfg(test)]
+    inspected_prefixes: Vec<std::path::PathBuf>,
+}
+
+struct InFlightProbeGuard {
+    id: u64,
+    metrics: Arc<std::sync::Mutex<CwdProbesMetrics>>,
+}
+
+impl Drop for InFlightProbeGuard {
+    fn drop(&mut self) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metrics
+            .in_flight
+            .retain(|(entry_id, _)| *entry_id != self.id);
+    }
+}
+
 /// Runs the hook resolver's filesystem probes of a caller-supplied cwd (git
 /// discovery, canonicalization) off the async workers (#1514).
 ///
@@ -318,16 +404,25 @@ type CwdProbeGateMap = HashMap<String, Weak<CwdProbeGate>>;
 /// until the syscall really returns, so probes that never return pin at most
 /// that many threads, and the caller gives up after a deadline.
 ///
-/// One cwd's probes take turns (#2434). Each event from a directory that
-/// blocks used to pin a permit of its own, so a handful of events from one
-/// such directory left no permit for any other cwd and every hook event on
-/// the server failed. Queued behind the stuck probe they hold nothing, and
-/// the directory pins one thread however many events name it.
+/// One cwd's probes take turns (#2434), and all paths on one external volume
+/// or macOS TCC folder — including local symlinks that point into it — share a
+/// single per-root gate (#2618), so one slow or blocked external disk holds at
+/// most one of the four global permits and leaves the other three free for
+/// ordinary checkouts. A cwd whose started probe times out enters a short
+/// bounded cooldown so burst events fail fast instead of queueing behind its
+/// gate for two seconds apiece.
 #[derive(Clone)]
 pub struct CwdProbes {
     permits: Arc<tokio::sync::Semaphore>,
+    max_in_flight: usize,
     gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
+    root_gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
+    cooldowns: Arc<std::sync::Mutex<CwdProbeCooldowns>>,
+    metrics: Arc<std::sync::Mutex<CwdProbesMetrics>>,
     timeout: std::time::Duration,
+    cooldown: std::time::Duration,
+    home_dir: Option<String>,
+    extra_roots: Arc<Vec<String>>,
 }
 
 impl Default for CwdProbes {
@@ -338,61 +433,521 @@ impl Default for CwdProbes {
 
 impl CwdProbes {
     fn new(max_in_flight: usize, timeout: std::time::Duration) -> Self {
+        Self::new_with_cooldown(max_in_flight, timeout, CWD_PROBE_TIMEOUT_COOLDOWN)
+    }
+
+    fn new_with_cooldown(
+        max_in_flight: usize,
+        timeout: std::time::Duration,
+        cooldown: std::time::Duration,
+    ) -> Self {
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
+            max_in_flight,
             gates: Arc::default(),
+            root_gates: Arc::default(),
+            cooldowns: Arc::default(),
+            metrics: Arc::default(),
             timeout,
+            cooldown,
+            home_dir: None,
+            extra_roots: Arc::default(),
         }
     }
 
-    /// Run `probe` on the blocking pool once no earlier probe of the same
-    /// cwd is still running. Fails when that turn or a permit does not come,
-    /// or the probe does not finish, before the deadline; the event then
-    /// fails rather than routing on a guess, and nothing is cached.
+    /// Supply the operator home directory so `$HOME/{Documents,Desktop,Downloads,Library/Mobile Documents}`
+    /// probes share per-folder TCC root gates without reading process environment in `ai-memory-hooks`.
+    #[must_use]
+    pub fn with_home_dir(mut self, home_dir: Option<String>) -> Self {
+        self.home_dir = home_dir.filter(|s| !s.is_empty());
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_external_roots<I, P>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<std::path::Path>,
+    {
+        self.extra_roots = Arc::new(
+            roots
+                .into_iter()
+                .map(|p| fold_apple_private_prefix(&p.as_ref().to_string_lossy()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    #[cfg(test)]
     async fn run<T: Send + 'static>(
         &self,
         cwd: &str,
         probe: impl FnOnce() -> T + Send + 'static,
     ) -> anyhow::Result<T> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        self.run_with_home(cwd, None, probe).await
+    }
+
+    /// Run `probe` on the blocking pool once no earlier probe of the same
+    /// cwd (or the same external/TCC root) is still running. Fails fast when
+    /// `cwd` is in timeout cooldown, or when its turn, root gate, permit, or
+    /// blocking probe does not finish before the deadline; the event then
+    /// fails rather than routing on a guess, and nothing is cached.
+    async fn run_with_home<T: Send + 'static>(
+        &self,
+        cwd: &str,
+        home_dir: Option<&str>,
+        probe: impl FnOnce() -> T + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let cwd_key = normalize_project_path_key(cwd);
+        let now = tokio::time::Instant::now();
+        if self.cooldown_active(&cwd_key, now) {
+            return Err(anyhow::anyhow!(
+                "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                 did not finish; on macOS a server without Full Disk Access can block on a \
+                 privacy-protected folder or an external volume",
+                self.cooldown
+            ));
+        }
+
+        let deadline = now + self.timeout;
+        let root_bucket = self.resolve_root_bucket(cwd, home_dir);
+        let mut started = false;
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_bg = completed.clone();
+        let cooldowns_bg = self.cooldowns.clone();
+        let cwd_key_bg = cwd_key.clone();
+
         let finished = async {
-            // The cwd's turn before a permit: an event waiting behind a stuck
-            // probe of its own directory holds no permit while it waits.
-            let turn = self.gate(cwd).await.lock_owned().await;
+            // Lock order is strictly per-cwd -> per-root -> global permit:
+            // waiting events hold no global permit while serialized on their
+            // own directory or external/TCC root, and one stuck external disk
+            // can occupy at most one global permit across all its worktrees.
+            let turn = self.gate(&cwd_key).await.lock_owned().await;
+            let root_turn = match &root_bucket {
+                Some(bucket) => Some(self.root_gate(bucket).await.lock_owned().await),
+                None => None,
+            };
+            // Re-check cooldown after acquiring the gates so a waiter queued
+            // behind the first timed-out probe of the same cwd fails fast once
+            // released instead of starting another blocking probe.
+            if self.cooldown_active(&cwd_key, tokio::time::Instant::now()) {
+                return Some(Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                     did not finish; on macOS a server without Full Disk Access can block on a \
+                     privacy-protected folder or an external volume",
+                    self.cooldown
+                )));
+            }
             let permit = self.permits.clone().acquire_owned().await.ok()?;
+            let in_flight_guard = self.enter_in_flight(cwd);
+            started = true;
             tokio::task::spawn_blocking(move || {
-                let _held = (permit, turn);
-                probe()
+                let _held = (in_flight_guard, permit, root_turn, turn);
+                let value = probe();
+                {
+                    let mut cooldowns = cooldowns_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    completed_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cooldowns.clear(&cwd_key_bg);
+                }
+                Ok(value)
             })
             .await
             .ok()
         };
         match tokio::time::timeout_at(deadline, finished).await {
-            Ok(Some(value)) => Ok(value),
+            Ok(Some(result)) => result,
             Ok(None) => Err(anyhow::anyhow!("inspecting cwd {cwd:?} failed")),
-            Err(_) => Err(anyhow::anyhow!(
-                "inspecting cwd {cwd:?} did not finish within {:?}; on macOS a server \
-                 without Full Disk Access can block on a privacy-protected folder or \
-                 an external volume",
-                self.timeout
-            )),
+            Err(_) if started => {
+                if !self.cooldown.is_zero() {
+                    let now = tokio::time::Instant::now();
+                    let until = now + self.cooldown;
+                    let mut cooldowns = self
+                        .cooldowns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !completed.load(std::sync::atomic::Ordering::Relaxed) {
+                        cooldowns.record(cwd_key, until, now);
+                    }
+                }
+                Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} did not finish within {:?}; on macOS a server \
+                     without Full Disk Access can block on a privacy-protected folder or \
+                     an external volume",
+                    self.timeout
+                ))
+            }
+            Err(_) => {
+                let in_flight = self.format_in_flight();
+                Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} could not start within {:?} (probes in flight: {in_flight})",
+                    self.timeout
+                ))
+            }
         }
     }
 
-    /// The gate `cwd`'s probes queue on, keyed like the project cache so
+    fn cooldown_active(&self, cwd_key: &str, now: tokio::time::Instant) -> bool {
+        if self.cooldown.is_zero() {
+            return false;
+        }
+        self.cooldowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_active(cwd_key, now)
+    }
+
+    fn enter_in_flight(&self, cwd: &str) -> InFlightProbeGuard {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metrics.next_id += 1;
+        let id = metrics.next_id;
+        metrics.in_flight.push((id, cwd.to_owned()));
+        #[cfg(test)]
+        {
+            metrics.started_total += 1;
+            metrics.peak_in_flight = metrics.peak_in_flight.max(metrics.in_flight.len());
+        }
+        InFlightProbeGuard {
+            id,
+            metrics: self.metrics.clone(),
+        }
+    }
+
+    fn format_in_flight(&self) -> String {
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if metrics.in_flight.is_empty() {
+            return "none".to_string();
+        }
+        let mut formatted = Vec::with_capacity(metrics.in_flight.len());
+        for (_, path) in &metrics.in_flight {
+            let item = format!("{path:?}");
+            if !formatted.contains(&item) {
+                formatted.push(item);
+            }
+        }
+        formatted.join(", ")
+    }
+
+    /// Resolve whether `cwd` resides on — or traverses a local symlink into — an
+    /// external mount or macOS TCC folder. Walks local prefix components with
+    /// non-following `symlink_metadata` + `read_link` and stops immediately as
+    /// soon as the rewritten path enters an external/TCC root so it never stats
+    /// inside that root before holding its single serialization gate.
+    fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
+        let effective_home = home_dir
+            .filter(|s| !s.is_empty())
+            .or(self.home_dir.as_deref());
+        if let Some(bucket) = lexical_root_bucket(cwd, effective_home, &self.extra_roots) {
+            return Some(bucket);
+        }
+        if self.max_in_flight == 0 {
+            return None;
+        }
+        let path = std::path::Path::new(cwd);
+        let mut resolved = std::path::PathBuf::new();
+        let mut root_floor = std::path::PathBuf::new();
+        let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+        for comp in path.components() {
+            match comp {
+                std::path::Component::Prefix(p) => {
+                    resolved.push(p.as_os_str());
+                    root_floor.push(p.as_os_str());
+                }
+                std::path::Component::RootDir => {
+                    resolved.push(comp.as_os_str());
+                    root_floor.push(comp.as_os_str());
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    pending.push_back(std::ffi::OsString::from(".."));
+                }
+                std::path::Component::Normal(seg) => {
+                    pending.push_back(seg.to_os_string());
+                }
+            }
+        }
+        if root_floor.as_os_str().is_empty() {
+            return None;
+        }
+        let mut hops = 0usize;
+        loop {
+            while pending.front().is_some_and(|c| c == "..") {
+                pending.pop_front();
+                if resolved != root_floor {
+                    resolved.pop();
+                }
+            }
+            let candidate = join_resolved_and_pending(&resolved, &pending);
+            if let Some(bucket) = lexical_root_bucket(&candidate, effective_home, &self.extra_roots)
+            {
+                return Some(bucket);
+            }
+            let Some(comp) = pending.pop_front() else {
+                break;
+            };
+            let next = resolved.join(&comp);
+            #[cfg(test)]
+            self.record_inspected_prefix(&next);
+            let Ok(meta) = std::fs::symlink_metadata(&next) else {
+                break;
+            };
+            if meta.file_type().is_symlink() {
+                hops += 1;
+                if hops > CWD_PROBE_MAX_SYMLINK_HOPS {
+                    return None;
+                }
+                let Ok(target) = std::fs::read_link(&next) else {
+                    return None;
+                };
+                prepend_link_target(&mut resolved, &mut root_floor, &mut pending, &target);
+            } else if meta.file_type().is_dir() {
+                resolved = next;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    fn record_inspected_prefix(&self, path: &std::path::Path) {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inspected_prefixes
+            .push(path.to_path_buf());
+    }
+
+    #[cfg(test)]
+    fn started_count(&self) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .started_total
+    }
+
+    #[cfg(test)]
+    fn peak_in_flight(&self) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peak_in_flight
+    }
+
+    #[cfg(test)]
+    fn inspected_prefixes(&self) -> Vec<std::path::PathBuf> {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inspected_prefixes
+            .clone()
+    }
+
+    /// The gate `cwd_key`'s probes queue on, keyed like the project cache so
     /// every spelling of one directory shares it. Entries are weak, and dead
     /// ones are dropped when a new cwd arrives, so only gates in use stay.
-    async fn gate(&self, cwd: &str) -> Arc<CwdProbeGate> {
-        let key = normalize_project_path_key(cwd);
-        let mut gates = self.gates.lock().await;
-        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+    async fn gate(&self, cwd_key: &str) -> Arc<CwdProbeGate> {
+        Self::weak_gate(&self.gates, cwd_key).await
+    }
+
+    /// Per-external/TCC-root serialization gate so one slow volume or TCC
+    /// folder holds at most one global probe permit across all its directories.
+    async fn root_gate(&self, bucket_key: &str) -> Arc<CwdProbeGate> {
+        Self::weak_gate(&self.root_gates, bucket_key).await
+    }
+
+    async fn weak_gate(map: &tokio::sync::Mutex<CwdProbeGateMap>, key: &str) -> Arc<CwdProbeGate> {
+        let mut gates = map.lock().await;
+        if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
             return gate;
         }
         gates.retain(|_, gate| gate.strong_count() > 0);
         let gate = Arc::new(CwdProbeGate::new(()));
-        gates.insert(key, Arc::downgrade(&gate));
+        gates.insert(key.to_owned(), Arc::downgrade(&gate));
         gate
     }
+}
+
+fn strip_windows_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn fold_apple_private_prefix(path: &str) -> String {
+    let norm = normalize_project_path_key(path);
+    if norm == "/private/var" {
+        "/var".to_string()
+    } else if let Some(rest) = norm.strip_prefix("/private/var/") {
+        format!("/var/{rest}")
+    } else if norm == "/private/tmp" {
+        "/tmp".to_string()
+    } else if let Some(rest) = norm.strip_prefix("/private/tmp/") {
+        format!("/tmp/{rest}")
+    } else {
+        norm
+    }
+}
+
+fn join_resolved_and_pending(
+    resolved: &std::path::Path,
+    pending: &VecDeque<std::ffi::OsString>,
+) -> String {
+    let mut full = resolved.to_path_buf();
+    for seg in pending {
+        full.push(seg);
+    }
+    full.to_string_lossy().into_owned()
+}
+
+fn prepend_link_target(
+    resolved: &mut std::path::PathBuf,
+    root_floor: &mut std::path::PathBuf,
+    pending: &mut VecDeque<std::ffi::OsString>,
+    raw_target: &std::path::Path,
+) {
+    let clean_target = strip_windows_verbatim_path(raw_target);
+    let mut prefix_and_root = std::path::PathBuf::new();
+    let mut target_has_root = false;
+    let mut target_parts = Vec::new();
+    for comp in clean_target.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                prefix_and_root.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                prefix_and_root.push(comp.as_os_str());
+                target_has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                target_parts.push(std::ffi::OsString::from(".."));
+            }
+            std::path::Component::Normal(seg) => {
+                target_parts.push(seg.to_os_string());
+            }
+        }
+    }
+    if target_has_root {
+        if prefix_and_root
+            .components()
+            .next()
+            .is_some_and(|c| matches!(c, std::path::Component::RootDir))
+            && resolved
+                .components()
+                .next()
+                .is_some_and(|c| matches!(c, std::path::Component::Prefix(_)))
+        {
+            let mut with_drive = std::path::PathBuf::new();
+            if let Some(std::path::Component::Prefix(p)) = resolved.components().next() {
+                with_drive.push(p.as_os_str());
+            }
+            with_drive.push(prefix_and_root);
+            *resolved = with_drive.clone();
+            *root_floor = with_drive;
+        } else {
+            *resolved = prefix_and_root.clone();
+            *root_floor = prefix_and_root;
+        }
+    }
+    for part in target_parts.into_iter().rev() {
+        pending.push_front(part);
+    }
+}
+
+fn lexical_root_bucket(
+    path: &str,
+    home_dir: Option<&str>,
+    extra_roots: &[String],
+) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    if slash.starts_with("//") && !slash.starts_with("///") {
+        let rest = &slash[2..];
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(first), Some(second)) = (segs.next(), segs.next()) {
+            if first == "?" && second.eq_ignore_ascii_case("unc") {
+                if let (Some(server), Some(share)) = (segs.next(), segs.next()) {
+                    return Some(format!(
+                        "unc://{}/{}",
+                        server.to_ascii_lowercase(),
+                        share.to_ascii_lowercase()
+                    ));
+                }
+            } else if first != "?" && first != "." {
+                return Some(format!(
+                    "unc://{}/{}",
+                    first.to_ascii_lowercase(),
+                    second.to_ascii_lowercase()
+                ));
+            }
+        }
+    }
+
+    let norm = normalize_project_path_key(path);
+    for mount_prefix in ["/Volumes/", "/mnt/", "/media/", "/run/media/"] {
+        if let Some(rest) = norm.strip_prefix(mount_prefix)
+            && let Some(vol) = rest
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        {
+            return Some(format!("vol:{mount_prefix}{vol}"));
+        }
+    }
+
+    let folded = fold_apple_private_prefix(path);
+    if let Some(home) = home_dir.filter(|s| !s.is_empty()) {
+        let home_folded = fold_apple_private_prefix(home);
+        if !home_folded.is_empty() && home_folded != "/" {
+            for suffix in [
+                "Documents",
+                "Desktop",
+                "Downloads",
+                "Library/Mobile Documents",
+            ] {
+                let tcc_root = format!("{home_folded}/{suffix}");
+                if folded == tcc_root
+                    || folded
+                        .strip_prefix(&tcc_root)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                {
+                    return Some(format!("tcc:{tcc_root}"));
+                }
+            }
+        }
+    }
+
+    for root in extra_roots {
+        if folded == *root
+            || folded
+                .strip_prefix(root.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Some(format!("ext:{root}"));
+        }
+    }
+
+    None
 }
 
 /// Bounded cwd-resolution cache used by the hook router.
@@ -4578,19 +5133,11 @@ fn has_publishable_scope_hint(cwd: Option<&str>, project_override: Option<&str>)
 /// the main checkout's project makes the first capture's checkout irrelevant.
 /// A project that already holds an identity is not offered, and the writer
 /// still decides whether this caller may claim the one that is.
-async fn main_checkout_candidate(
+async fn main_checkout_candidate_from_name(
     state: &HookState,
     workspace_id: WorkspaceId,
-    cwd: &str,
+    main_name: Option<String>,
 ) -> anyhow::Result<Option<ProjectId>> {
-    let owned = cwd.to_owned();
-    let main_name = state
-        .cwd_probes
-        .run(cwd, move || {
-            ai_memory_consolidate::linked_worktree_main_root(std::path::Path::new(&owned))
-                .and_then(|root| root.file_name()?.to_str().map(str::to_owned))
-        })
-        .await?;
     // A reserved scope is never captured into by name, and a main checkout
     // named like one must not hand it to a worktree either.
     let Some(main_name) =
@@ -4613,6 +5160,16 @@ async fn main_checkout_candidate(
         .map_err(|e| anyhow::anyhow!("scope_row_by_ids: {e}"))?
         .is_some_and(|row| row.identity.is_none());
     Ok(unclaimed.then_some(project))
+}
+
+fn canonicalize_project_path_for_cache(raw: &str) -> Option<(String, Option<String>)> {
+    let canon = std::fs::canonicalize(raw).ok()?;
+    let clean = strip_windows_verbatim_path(&canon);
+    let leaf = clean
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
+    Some((normalize_project_path_key(&clean.to_string_lossy()), leaf))
 }
 
 /// Resolve the `(workspace_id, project_id)` pair for a hook event without
@@ -4696,43 +5253,67 @@ async fn resolve_project_ids_inner(
     // repo_path it returns regardless of the input casing.
     //
     // Both rungs touch the filesystem at the caller's cwd, so they run through
-    // `cwd_probes`, never on this async worker (#1514).
-    let (project_name, repo_path) = match (project_override, cwd_raw, cwd_norm.clone()) {
-        (Some(p), _, Some(c)) => {
-            let project = p.to_string();
-            let repo_path = state
-                .cwd_probes
-                .run(&c, {
-                    let (c, project) = (c.clone(), project.clone());
-                    move || repo_path_from_project_override(&c, &project, project_strategy)
-                })
-                .await?;
-            (project, repo_path)
-        }
-        (Some(p), _, None) => (p.to_string(), None),
-        (None, Some(raw), Some(_)) => {
-            let owned = raw.to_string();
-            match state
-                .cwd_probes
-                .run(raw, move || {
-                    derive_project_from_cwd(&owned, project_strategy)
-                })
-                .await?
-            {
-                Some(resolved) => resolved,
-                None => return Ok((state.workspace_id, state.project_id)),
+    // `cwd_probes`, never on this async worker (#1514). When `project_override`
+    // is absent, linked-worktree main-checkout discovery (#1880) and canonical
+    // path resolution (#2618) ride inside the same single blocking probe so a
+    // cold linked worktree never pays two sequential probes.
+    let need_linked_worktree_main = project_override.is_none()
+        && aliases.is_empty()
+        && identity.is_some()
+        && matches!(project_strategy, ProjectStrategy::Basename);
+    let (project_name, repo_path, linked_main_name, canon_cache_info) =
+        match (project_override, cwd_raw, cwd_norm.clone()) {
+            (Some(p), Some(raw), Some(c)) => {
+                let project = p.to_string();
+                let raw_owned = raw.to_string();
+                let (repo_path, canon) = state
+                    .cwd_probes
+                    .run_with_home(raw, state.home_dir.as_deref(), {
+                        let (c, project) = (c.clone(), project.clone());
+                        move || {
+                            let rp =
+                                repo_path_from_project_override(&c, &project, project_strategy);
+                            let canon = canonicalize_project_path_for_cache(&raw_owned);
+                            (rp, canon)
+                        }
+                    })
+                    .await?;
+                (project, repo_path, None, canon)
             }
-        }
-        _ => {
-            // The early-return at the top of the function guards
-            // against a cwd-less, override-less event; the explicit
-            // fallback here keeps the resolver panic-free if that guard
-            // ever moves or gets refactored. Same effect as
-            // `unreachable!`, but visible at compile time instead of
-            // inside the panic message.
-            return Ok((state.workspace_id, state.project_id));
-        }
-    };
+            (Some(p), _, None) | (Some(p), None, _) => (p.to_string(), None, None, None),
+            (None, Some(raw), Some(_)) => {
+                let owned = raw.to_string();
+                match state
+                    .cwd_probes
+                    .run_with_home(raw, state.home_dir.as_deref(), move || {
+                        let derived = derive_project_from_cwd(&owned, project_strategy)?;
+                        let main_name = need_linked_worktree_main
+                            .then(|| {
+                                ai_memory_consolidate::linked_worktree_main_root(
+                                    std::path::Path::new(&owned),
+                                )
+                                .and_then(|root| root.file_name()?.to_str().map(str::to_owned))
+                            })
+                            .flatten();
+                        let canon = canonicalize_project_path_for_cache(&owned);
+                        Some((derived, main_name, canon))
+                    })
+                    .await?
+                {
+                    Some(((name, rp), main_name, canon)) => (name, rp, main_name, canon),
+                    None => return Ok((state.workspace_id, state.project_id)),
+                }
+            }
+            _ => {
+                // The early-return at the top of the function guards
+                // against a cwd-less, override-less event; the explicit
+                // fallback here keeps the resolver panic-free if that guard
+                // ever moves or gets refactored. Same effect as
+                // `unreachable!`, but visible at compile time instead of
+                // inside the panic message.
+                return Ok((state.workspace_id, state.project_id));
+            }
+        };
 
     // The reserved global preferences scope (issue #154) and the profile
     // scopes are written only through explicit MCP `scope` requests — event
@@ -4952,11 +5533,11 @@ async fn resolve_project_ids_inner(
             (Some((parent_id, _)), _) => Some(parent_id),
             // A marker name or the repo-root strategy already names the main
             // checkout's project; the default basename names the worktree.
-            (None, Some(cwd))
+            (None, Some(_))
                 if project_override.is_none()
                     && matches!(project_strategy, ProjectStrategy::Basename) =>
             {
-                main_checkout_candidate(state, ws, cwd).await?
+                main_checkout_candidate_from_name(state, ws, linked_main_name).await?
             }
             (None, _) => None,
         };
@@ -5025,7 +5606,39 @@ async fn resolve_project_ids_inner(
             .0
     };
     let ids = (ws, proj);
-    state.project_cache.lock().await.insert(cache_key, ids);
+    let raw_leaf = cwd_raw
+        .map(std::path::Path::new)
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    let canon_cache_key = canon_cache_info
+        .as_ref()
+        .filter(|(canon, _)| Some(canon.as_str()) != cwd_norm.as_deref())
+        .filter(|(_, canon_leaf)| {
+            project_override.is_some()
+                || identity.is_some()
+                || matches!(project_strategy, ProjectStrategy::RepoRoot)
+                || (raw_leaf.is_some() && raw_leaf == canon_leaf.as_deref())
+        })
+        .map(|(canon, _)| {
+            cache_key_for(
+                Some(canon.as_str()),
+                workspace_override,
+                project_override,
+                project_strategy,
+                identity,
+                identity_style,
+                aliases,
+                project_source,
+                promote_alias,
+            )
+        });
+    {
+        let mut cache = state.project_cache.lock().await;
+        cache.insert(cache_key, ids);
+        if let Some(canon_key) = canon_cache_key {
+            cache.insert(canon_key, ids);
+        }
+    }
     Ok(ids)
 }
 
@@ -10673,7 +11286,7 @@ pub(crate) mod tests {
             )
             .await
             .expect_err("no probe can run");
-            assert!(err.to_string().contains("did not finish"), "{err}");
+            assert!(err.to_string().contains("could not start"), "{err}");
         }
         assert!(state.project_cache.lock().await.entries.is_empty());
         assert_eq!(state.active_project.get(), None);
@@ -10690,6 +11303,388 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_ne!(proj, state.project_id);
+    }
+
+    /// Adversarial boundary test (#2618, Row 11a): four distinct worktrees on
+    /// one external disk — reached via both local symlinks
+    /// `tmp/home/.tool/worktrees/wt-{1..4}` -> `<external_root>/wt-{1..4}` and
+    /// direct `<external_root>/wt-{1..4}` paths — block inside probes. All
+    /// eight requests share the external root's single serialization gate and
+    /// hold at most ONE global permit out of `CWD_PROBE_MAX_IN_FLIGHT` (4),
+    /// never stat'ing inside `<external_root>` or `/Volumes/<vol>` before
+    /// acquiring that gate, while an uncached healthy local checkout
+    /// `tmp/home/projects/healthy` resolves promptly on the remaining permits.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn cwd_probes_cap_symlinked_and_direct_external_worktrees_to_one_permit() {
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let external_root = root.join("external-disk");
+        let local_home = root.join("home");
+        let symlink_parent = local_home.join(".tool/worktrees");
+        std::fs::create_dir_all(&symlink_parent).unwrap();
+
+        let mut symlink_worktrees = Vec::new();
+        let mut direct_worktrees = Vec::new();
+        for idx in 1..=4 {
+            let ext_wt = external_root.join(format!("wt-{idx}"));
+            std::fs::create_dir_all(&ext_wt).unwrap();
+            let link_wt = symlink_parent.join(format!("wt-{idx}"));
+            if !create_test_symlink_dir(&ext_wt, &link_wt) {
+                return;
+            }
+            symlink_worktrees.push(link_wt);
+            direct_worktrees.push(ext_wt);
+        }
+
+        #[cfg(unix)]
+        {
+            // Prove a local symlink into `/Volumes/<vol>` stops immediately at
+            // the lexical `/Volumes/<vol>` boundary without stat'ing `/Volumes`
+            // or anything inside it.
+            let volumes_link = symlink_parent.join("wt-volumes");
+            std::os::unix::fs::symlink("/Volumes/UnmountedTestDisk/wt-volumes", &volumes_link)
+                .unwrap();
+            let probe_inspector = CwdProbes::default();
+            let bucket = probe_inspector.resolve_root_bucket(
+                volumes_link.to_str().unwrap(),
+                Some(local_home.to_str().unwrap()),
+            );
+            assert_eq!(bucket.as_deref(), Some("vol:/Volumes/UnmountedTestDisk"));
+            for inspected in probe_inspector.inspected_prefixes() {
+                assert!(
+                    !inspected.starts_with("/Volumes"),
+                    "must never stat inside /Volumes before holding its root gate: {inspected:?}"
+                );
+            }
+        }
+
+        let healthy_repo = local_home.join("projects/healthy");
+        init_repo_with_commit(&healthy_repo);
+
+        let mut state = make_state(&tmp).await;
+        state.home_dir = Some(local_home.to_string_lossy().into_owned());
+        let probes = CwdProbes::new(
+            CWD_PROBE_MAX_IN_FLIGHT,
+            std::time::Duration::from_millis(180),
+        )
+        .with_home_dir(state.home_dir.clone())
+        .with_external_roots([&external_root]);
+        state.cwd_probes = probes.clone();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let mut handles = Vec::new();
+        for path in symlink_worktrees.iter().chain(direct_worktrees.iter()) {
+            let probes = probes.clone();
+            let cwd = path.to_string_lossy().into_owned();
+            let home = state.home_dir.clone();
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            handles.push(tokio::spawn(async move {
+                probes
+                    .run_with_home(&cwd, home.as_deref(), move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5));
+                    })
+                    .await
+            }));
+        }
+        drop(entered_tx);
+
+        // Wait until the single external-root holder enters `spawn_blocking`,
+        // then yield briefly so the remaining 7 symlink + direct worktrees line
+        // up on the external-root gate.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("first external worktree probe starts");
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        for inspected in probes.inspected_prefixes() {
+            assert!(
+                !inspected.starts_with(&external_root),
+                "symlink walk must stop before stat'ing inside external_root: {inspected:?}"
+            );
+        }
+        assert_eq!(
+            probes.started_count(),
+            1,
+            "all 8 symlink + direct worktrees on one external root may start only 1 probe at a time"
+        );
+        assert_eq!(probes.peak_in_flight(), 1);
+        assert_eq!(
+            probes.permits.available_permits(),
+            CWD_PROBE_MAX_IN_FLIGHT - 1,
+            "3 of 4 global permits remain free for healthy checkouts"
+        );
+
+        // Legitimate control: an uncached healthy local repository resolves
+        // promptly while the external root is blocked.
+        let healthy_started = std::time::Instant::now();
+        let (_, healthy_proj) = resolve_project_ids(
+            &state,
+            Some(healthy_repo.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .expect("healthy local repository resolves on a free permit");
+        assert!(
+            healthy_started.elapsed() < std::time::Duration::from_millis(150),
+            "healthy repo should not wait on external root: {:?}",
+            healthy_started.elapsed()
+        );
+        assert_ne!(healthy_proj, state.project_id);
+        assert!(
+            probes.peak_in_flight() <= 2,
+            "at most 1 external + 1 healthy probe in flight, saw {}",
+            probes.peak_in_flight()
+        );
+
+        for handle in handles {
+            assert!(
+                handle.await.unwrap().is_err(),
+                "all blocked external-root probes fail closed at their deadline"
+            );
+        }
+        drop(release_tx);
+    }
+
+    #[tokio::test]
+    async fn cwd_probes_cooldown_fails_fast_and_recovers_on_completion_or_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Recovery as soon as the background probe completes `Ok`.
+        let probes = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_secs(10),
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = probes
+            .run("/Volumes/slow-disk/wt-1", move || {
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                "ok"
+            })
+            .await;
+        assert!(first.is_err(), "initial slow probe times out");
+
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let fast_started = std::time::Instant::now();
+        let second = probes
+            .run("/Volumes/slow-disk/wt-1/", {
+                let second_ran = second_ran.clone();
+                move || {
+                    second_ran.store(true, Ordering::SeqCst);
+                    "unexpected"
+                }
+            })
+            .await;
+        let fast_elapsed = fast_started.elapsed();
+        let err = second.expect_err("repeat probe during cooldown must fail fast");
+        assert!(err.to_string().contains("cooldown"), "{err}");
+        assert!(
+            fast_elapsed < std::time::Duration::from_millis(50),
+            "cooldown fail-fast took {fast_elapsed:?} (>= 50ms)"
+        );
+        assert!(!second_ran.load(Ordering::SeqCst));
+
+        // Unblock the background probe; its `Ok` completion clears cooldown
+        // immediately even though the 10s TTL has not elapsed.
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while probes.permits.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background probe releases permit");
+
+        let recovered = probes
+            .run("/Volumes/slow-disk/wt-1", || 42)
+            .await
+            .expect("completion clears cooldown immediately");
+        assert_eq!(recovered, 42);
+
+        // 2. Recovery on cooldown TTL expiry when the probe did not finish `Ok`,
+        // plus boundedness at `CWD_PROBE_COOLDOWN_MAX_ENTRIES` (512).
+        let probes_ttl = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(120),
+        );
+        let panicked = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || -> i32 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                panic!("simulated stuck probe abort");
+            })
+            .await;
+        assert!(panicked.is_err());
+
+        let during_ttl_started = std::time::Instant::now();
+        let during_ttl = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || 7)
+            .await;
+        assert!(during_ttl.is_err());
+        assert!(during_ttl_started.elapsed() < std::time::Duration::from_millis(50));
+
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let after_ttl = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || 99)
+            .await
+            .expect("probe recovers once cooldown expires");
+        assert_eq!(after_ttl, 99);
+
+        {
+            let now = tokio::time::Instant::now();
+            let until = now + std::time::Duration::from_secs(60);
+            let mut cooldowns = probes_ttl.cooldowns.lock().unwrap();
+            for idx in 0..600 {
+                cooldowns.record(format!("/Volumes/cap/wt-{idx}"), until, now);
+            }
+            assert_eq!(cooldowns.entries.len(), CWD_PROBE_COOLDOWN_MAX_ENTRIES);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn symlink_and_realpath_share_project_cache_and_linked_worktree_uses_one_probe() {
+        // 1. Symlink resolution populates both `cwd_norm` and `canon_norm` in
+        // `project_cache`, so a follow-up realpath event resolves with 0 probes
+        // even when `permits = 0`.
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let real_wt = root.join("ext/wt-1");
+        init_repo_with_commit(&real_wt);
+        let links_dir = root.join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let link_wt = links_dir.join("wt-1");
+        if !create_test_symlink_dir(&real_wt, &link_wt) {
+            return;
+        }
+
+        let mut state = make_state(&tmp).await;
+        let (ws_link, proj_link) = resolve_project_ids(
+            &state,
+            Some(link_wt.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.cwd_probes.started_count(), 1);
+
+        state.cwd_probes = CwdProbes::new(0, std::time::Duration::from_millis(20));
+        let (ws_real, proj_real) = resolve_project_ids(
+            &state,
+            Some(real_wt.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .expect("realpath hits warm project_cache with 0 probe permits");
+        assert_eq!((ws_real, proj_real), (ws_link, proj_link));
+        assert_eq!(state.cwd_probes.started_count(), 0);
+
+        // 2. A cold linked-worktree resolution with git identity runs 1
+        // combined probe instead of 2 sequential probes.
+        let tmp2 = TempDir::new().unwrap();
+        let root2 = strip_windows_verbatim_path(&std::fs::canonicalize(tmp2.path()).unwrap());
+        let (main_dir, worktree_dir) =
+            main_with_linked_worktree(&root2, "legacy-api", "legacy-api-wt");
+        let state2 = make_state(&tmp2).await;
+        let legacy_proj = state2
+            .writer
+            .get_or_create_project(
+                state2.workspace_id,
+                "legacy-api",
+                Some(main_dir.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+        let adopted_proj = capture_styled(
+            &state2,
+            &worktree_dir,
+            "github.com/acme/legacy-api",
+            Some("path"),
+        )
+        .await;
+        assert_eq!(adopted_proj, legacy_proj);
+        assert_eq!(
+            state2.cwd_probes.started_count(),
+            1,
+            "cold linked-worktree resolution must run 1 probe, not 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn cwd_probes_collateral_timeout_names_in_flight_paths() {
+        let probes = CwdProbes::new(2, std::time::Duration::from_millis(80));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let mut stuck_handles = Vec::new();
+        for stuck_cwd in ["/Volumes/disk-alpha/wt-1", "/Volumes/disk-beta/wt-2"] {
+            let probes = probes.clone();
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            stuck_handles.push(tokio::spawn(async move {
+                probes
+                    .run(stuck_cwd, move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5));
+                    })
+                    .await
+            }));
+        }
+        drop(entered_tx);
+
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..2 {
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("stuck probe enters blocking pool");
+            }
+        })
+        .await
+        .unwrap();
+
+        let err = probes
+            .run("/Users/dev/healthy-checkout", || 1)
+            .await
+            .expect_err("collateral probe cannot acquire a permit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not start within"),
+            "collateral error must report saturation rather than blaming the healthy path: {msg}"
+        );
+        assert!(!msg.contains("did not finish"), "{msg}");
+        assert!(msg.contains("\"/Volumes/disk-alpha/wt-1\""), "{msg}");
+        assert!(msg.contains("\"/Volumes/disk-beta/wt-2\""), "{msg}");
+
+        drop(release_tx);
+        for handle in stuck_handles {
+            let _ = handle.await;
+        }
     }
 
     // Catch-all guards on stickiness: a session accidentally started at a
@@ -27941,7 +28936,8 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
 
-        let main_dir = tmp.path().join("repo");
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let main_dir = root.join("repo");
         init_repo_with_commit(&main_dir);
         let app_dir = main_dir.join("app");
         std::fs::create_dir_all(&app_dir).unwrap();
@@ -28086,7 +29082,8 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
 
-        let main_dir = tmp.path().join("repo");
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let main_dir = root.join("repo");
         init_repo_with_commit(&main_dir);
         let app_dir = main_dir.join("app");
         std::fs::create_dir_all(&app_dir).unwrap();
