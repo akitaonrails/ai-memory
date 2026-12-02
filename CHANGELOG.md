@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-02
+
 ### Added
 
 - Extended `ai-memory-importer external-conversation` to support hookless
@@ -7159,7 +7161,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...HEAD
+[3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
 [3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
