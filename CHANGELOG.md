@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Extended `ai-memory-importer external-conversation` to support hookless
+  desktop harnesses such as OpenBot via bounded `--file -` stdin ingestion,
+  optional validated RFC 3339 `started_at` / `occurred_at` / `ended_at`
+  timestamps forwarded as `occurred_at` without changing deterministic message
+  `ingest_key`s across periodic timer reruns, `--no-handoff` (`auto_handoff=0`)
+  for historical imports, and multi-chunk `/hook/batch` delivery up to 1,000
+  messages with `session-end` last (#2606).
+
 - Added opt-in final assistant-reply capture on Antigravity `Stop` turn
   checkpoints (`ai-memory install-hooks --agent antigravity --capture-assistant
   --apply` paired with server `capture_assistant = true`, double opt-in and off
