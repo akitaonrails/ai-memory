@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
+  when `backup-agents` found no assets to back up. Genuine archive delivery
+  failures still report an error. (#2610)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
