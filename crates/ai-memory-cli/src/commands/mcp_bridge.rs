@@ -439,6 +439,56 @@ pub(crate) fn upstream_transport(
     Ok(StreamableHttpClientTransport::with_client(client, config))
 }
 
+const CHUNKED_REWRITE_DIAGNOSTIC: &str = ": a local security suite or HTTP filter rewrote \
+    `/mcp`'s `Content-Length` response as `Transfer-Encoding: chunked` without chunk framing \
+    (seen on Windows with Norton 360 Safe AI — Avast and AVG come from the same vendor; an \
+    Antivirus file exclusion on `ai-memory.exe` does NOT disable Safe AI; turn Safe AI off for \
+    the calling AI tool and restart it — see \
+    docs/windows.md#security-suites-that-rewrite-ai-tool-traffic)";
+
+fn is_chunked_rewrite_text(display_chain: &str, raw_debug: &str) -> bool {
+    display_chain.contains("Invalid chunk size line")
+        || raw_debug.contains("Invalid chunk size line")
+        || raw_debug.contains("InvalidChunkSize")
+}
+
+pub(crate) fn wrap_mcp_connect_error<E>(
+    error: E,
+    base_context: impl FnOnce() -> String,
+    missing_bearer_note: Option<&str>,
+) -> anyhow::Error
+where
+    E: Into<anyhow::Error> + std::fmt::Debug,
+{
+    let raw_debug = format!("{error:?}");
+    let error = error.into();
+    let chain = format!("{error:#}");
+    // rmcp reports the server's 401 only as "Auth required"; name it.
+    let refused = chain.contains("Auth required");
+    let chunked_rewrite = is_chunked_rewrite_text(&chain, &raw_debug);
+    let mut context = base_context();
+    if refused {
+        context.push_str(": the server answered 401 Unauthorized");
+    }
+    if !chunked_rewrite && let Some(note) = missing_bearer_note {
+        context.push_str(note);
+    }
+    if chunked_rewrite {
+        context.push_str(CHUNKED_REWRITE_DIAGNOSTIC);
+    }
+    error.context(context)
+}
+
+pub(crate) async fn connect_upstream_mcp(
+    transport: StreamableHttpClientTransport<reqwest_mcp::Client>,
+    base_context: impl FnOnce() -> String,
+    missing_bearer_note: Option<&str>,
+) -> Result<rmcp::service::RunningService<RoleClient, ()>> {
+    ().serve(transport)
+        .await
+        .map_err(|error| wrap_mcp_connect_error(error, base_context, missing_bearer_note))
+}
+
 /// The session id to forward: in the session-aware mode, the one `agent`
 /// sets (`CLAUDE_CODE_SESSION_ID` or `MUSE_SESSION_ID`), refusing to run
 /// without it; in the session-less mode nothing at all, whatever the
@@ -772,32 +822,21 @@ pub async fn run(config: &Config, args: McpBridgeArgs) -> Result<()> {
     // unreachable server ends the process with this error at once; the client
     // sees the MCP server exit instead of a session that never answers.
     wait_for_server(&server_url, SERVER_WAIT, SERVER_WAIT_POLL).await?;
-    let mut upstream = match ().serve(transport).await {
-        Ok(upstream) => upstream,
-        Err(error) => {
-            let error = anyhow::Error::new(error);
-            // rmcp reports the server's 401 only as "Auth required"; name it.
-            let refused = format!("{error:#}").contains("Auth required");
-            return Err(error).with_context(|| {
-                format!(
-                    "connecting the MCP bridge to {}{}{}",
-                    display_url(&server_url),
-                    if refused {
-                        ": the server answered 401 Unauthorized"
-                    } else {
-                        ""
-                    },
-                    if bearer.is_some() {
-                        ""
-                    } else {
-                        " (sent without a bearer token; the bridge reads it from \
-                         AI_MEMORY_AUTH_TOKEN, [auth].bearer_token, [auth].bearer_token_file \
-                         or the key `install-hooks --apply --auth-token` stored in the data dir)"
-                    }
-                )
-            });
-        }
+    let missing_bearer = if bearer.is_some() {
+        None
+    } else {
+        Some(
+            " (sent without a bearer token; the bridge reads it from \
+             AI_MEMORY_AUTH_TOKEN, [auth].bearer_token, [auth].bearer_token_file \
+             or the key `install-hooks --apply --auth-token` stored in the data dir)",
+        )
     };
+    let mut upstream = connect_upstream_mcp(
+        transport,
+        || format!("connecting the MCP bridge to {}", display_url(&server_url)),
+        missing_bearer,
+    )
+    .await?;
     let mut server_config = upstream
         .peer_info()
         .map(|info| bridge_config((*info).clone()))
@@ -2095,5 +2134,70 @@ mod tests {
         downstream_server.cancel().await.unwrap();
         upstream.cancel().await.unwrap();
         http_server.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_rewrite_without_chunk_framing_surfaces_safe_ai_diagnostic() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            assert!(
+                req_text.starts_with("POST /mcp "),
+                "expected POST /mcp request, got: {req_text}"
+            );
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      Content-Type: application/json\r\n\
+                      Transfer-Encoding: chunked\r\n\
+                      \r\n\
+                      {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+                )
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let server_url = format!("http://{addr}/mcp");
+        let transport = upstream_transport(&server_url, None, Some("test-token"), None).unwrap();
+        let err = match connect_upstream_mcp(
+            transport,
+            || format!("connecting the MCP bridge to {}", display_url(&server_url)),
+            None,
+        )
+        .await
+        {
+            Ok(_) => panic!("malformed chunked response must fail MCP initialization"),
+            Err(err) => err,
+        };
+        server_task.await.unwrap();
+
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("Transfer-Encoding: chunked")
+                && rendered.contains("Norton 360 Safe AI")
+                && rendered.contains("Avast")
+                && rendered.contains("AVG")
+                && rendered.contains("ai-memory.exe")
+                && rendered
+                    .contains("docs/windows.md#security-suites-that-rewrite-ai-tool-traffic"),
+            "missing chunked-rewrite diagnostic: {rendered}"
+        );
     }
 }

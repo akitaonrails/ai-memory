@@ -1235,7 +1235,6 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
 /// than in the agent's first session.
 async fn memory_status(config: &Config) -> Result<()> {
     let i18n = &config.i18n;
-    use rmcp::ServiceExt as _;
     use rmcp::model::CallToolRequestParams;
 
     let url = install_mcp::mcp_server_url_from_base(&config.server_url);
@@ -1245,10 +1244,12 @@ async fn memory_status(config: &Config) -> Result<()> {
         config.auth.bearer_token.as_deref(),
         None,
     )?;
-    let client = ()
-        .serve(transport)
-        .await
-        .with_context(|| format!("connecting to {}", crate::http_client::display_url(&url)))?;
+    let client = super::mcp_bridge::connect_upstream_mcp(
+        transport,
+        || format!("connecting to {}", crate::http_client::display_url(&url)),
+        None,
+    )
+    .await?;
     let result = client
         .peer()
         .call_tool(CallToolRequestParams::new("memory_status"))

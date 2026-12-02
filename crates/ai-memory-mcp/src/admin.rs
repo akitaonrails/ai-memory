@@ -1081,23 +1081,88 @@ async fn build_okf_bundle_file(
         anyhow::bail!("project has no wiki directory yet");
     }
 
-    // Validate + collect: every concept .md must be conformant, reserved
-    // `index.md`/`log.md` files must obey OKF v0.3 §8–§9, and an existing
-    // root `index.md` supplies preserved bundle metadata (`title`,
-    // `description`, `license`, `x-*` per §8.1) plus `declared_bundle_version`
-    // (accepting both `"0.2"` and `"0.3"`). Keep the raw bytes read here
-    // rather than re-reading from disk below.
-    let mut concept_files: Vec<(String, String, serde_json::Value)> = Vec::new();
-    let mut passthrough_docs: Vec<(String, String)> = Vec::new();
-    let mut families: Vec<String> = Vec::new();
+    let entry_with_type = |entry: std::io::Result<std::fs::DirEntry>| {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        Ok::<_, std::io::Error>((entry, file_type))
+    };
+    // Reuse the same root entries for root `index.md` inspection, family
+    // discovery, and the streaming archive walk (#2613).
+    let root_entries = std::fs::read_dir(&bundle_dir)?
+        .map(entry_with_type)
+        .collect::<std::io::Result<Vec<_>>>()?;
+
     let mut existing_root_index_fm: Option<serde_json::Value> = None;
     let mut declared_bundle_version: Option<String> = None;
+    if let Some((root_index_entry, _)) = root_entries
+        .iter()
+        .find(|(entry, ft)| ft.is_file() && entry.file_name() == "index.md")
+    {
+        let raw = std::fs::read_to_string(root_index_entry.path())?;
+        let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
+            anyhow::anyhow!("reserved file index.md has invalid YAML frontmatter: {e}")
+        })?;
+        if ai_memory_core::okf::is_conformant(&parsed.frontmatter) {
+            anyhow::bail!(
+                "page index.md occupies the OKF-reserved filename `index.md` \
+                 (OKF v0.3 §3.1 reserves `index.md` and `log.md` at every \
+                 level); rename it before exporting"
+            );
+        }
+        declared_bundle_version =
+            ai_memory_core::okf::validate_root_index_frontmatter(&parsed.frontmatter)
+                .map_err(|msg| anyhow::anyhow!("invalid root index.md: {msg}"))?;
+        existing_root_index_fm = Some(parsed.frontmatter);
+    }
+
+    let mut families: Vec<String> = root_entries
+        .iter()
+        .filter_map(|(entry, file_type)| {
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
+            (name != "_pending" && !name.starts_with('.')).then_some(name)
+        })
+        .collect();
+    families.sort();
+
+    let mut tar_file = tempfile::tempfile()?;
+    let encoder = GzEncoder::new(&mut tar_file, Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
+    // Fresh bundle-root index.md: okf_version "0.3" + preserved §8.1
+    // metadata (`title`, `description`, `license`, `x-*`) + full listing,
+    // with no prose outside the list structure (issue #960 item 1).
+    let index = ai_memory_wiki::render_okf_bundle_index(
+        existing_root_index_fm.as_ref(),
+        "# Bundle index — concept files by directory",
+        None,
+        &families,
+    )?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(index.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "index.md", index.as_bytes())?;
+
+    // Read, validate and archive each page before loading the next one.
+    // The completed temporary file is returned only after every page passes.
+    let mut root_entries = root_entries.into_iter();
     let mut stack = vec![bundle_dir.clone()];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+        let nested = (dir != bundle_dir)
+            .then(|| std::fs::read_dir(&dir))
+            .transpose()?;
+        let entries = root_entries
+            .by_ref()
+            .map(Ok)
+            .chain(nested.into_iter().flatten().map(entry_with_type));
+        for entry in entries {
+            let (entry, ft) = entry?;
             let path = entry.path();
-            let ft = entry.file_type()?;
             let name_os = entry.file_name();
             let name = name_os.to_string_lossy();
             // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
@@ -1111,18 +1176,18 @@ async fn build_okf_bundle_file(
                 if dir == bundle_dir && name == "_pending" {
                     continue;
                 }
-                if dir == bundle_dir {
-                    families.push(name.into_owned());
-                }
                 stack.push(path);
             } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
+                if dir == bundle_dir && name == "index.md" {
+                    continue;
+                }
                 let rel_str = path
                     .strip_prefix(&bundle_dir)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
                 if name == "index.md" || name == "log.md" {
-                    // The bundle's own `index.md` is generated below and `log.md`
+                    // The bundle's own `index.md` is generated above and `log.md`
                     // is the raw event ledger (git is the log), so neither is
                     // adopted as a concept. A concept page with `type` frontmatter
                     // cannot ship under either reserved name (OKF v0.3 §3.1, #2233).
@@ -1137,21 +1202,12 @@ async fn build_okf_bundle_file(
                              level); rename it before exporting"
                         );
                     }
-                    if name == "index.md" && dir == bundle_dir {
-                        declared_bundle_version =
-                            ai_memory_core::okf::validate_root_index_frontmatter(
-                                &parsed.frontmatter,
-                            )
-                            .map_err(|msg| anyhow::anyhow!("invalid root index.md: {msg}"))?;
-                        existing_root_index_fm = Some(parsed.frontmatter);
-                    } else {
-                        ai_memory_core::okf::classify_and_validate_okf_markdown(
-                            &rel_str,
-                            &parsed.frontmatter,
-                            None,
-                        )
-                        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-                    }
+                    ai_memory_core::okf::classify_and_validate_okf_markdown(
+                        &rel_str,
+                        &parsed.frontmatter,
+                        None,
+                    )
+                    .map_err(|msg| anyhow::anyhow!("{msg}"))?;
                     continue;
                 }
                 // A rotated event ledger is the same raw hook capture as the
@@ -1178,7 +1234,12 @@ async fn build_okf_bundle_file(
                             &rel_str, &fm, None,
                         )
                         .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-                        passthrough_docs.push((rel_str, raw));
+                        let bytes = raw.into_bytes();
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(bytes.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_cksum();
+                        tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
                         continue;
                     }
                     anyhow::bail!(
@@ -1186,65 +1247,23 @@ async fn build_okf_bundle_file(
                          before exporting"
                     );
                 }
-                concept_files.push((rel_str, raw, fm));
+                ai_memory_core::okf::validate_concept_frontmatter(
+                    &rel_str,
+                    &fm,
+                    declared_bundle_version.as_deref(),
+                )
+                .map_err(|msg| anyhow::anyhow!("page {rel_str} is not OKF-conformant: {msg}"))?;
+                let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
             }
         }
     }
 
-    // Validate OKF v0.3 concept fields after the directory walk so
-    // `declared_bundle_version` from root `index.md` is known regardless of
-    // filesystem `read_dir` order.
-    for (rel_str, _, fm) in &concept_files {
-        ai_memory_core::okf::validate_concept_frontmatter(
-            rel_str,
-            fm,
-            declared_bundle_version.as_deref(),
-        )
-        .map_err(|msg| anyhow::anyhow!("page {rel_str} is not OKF-conformant: {msg}"))?;
-    }
-    concept_files.sort_by(|a, b| a.0.cmp(&b.0));
-    passthrough_docs.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut tar_file = tempfile::tempfile()?;
-    {
-        let encoder = GzEncoder::new(&mut tar_file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-        // Fresh bundle-root index.md: okf_version "0.3" + preserved §8.1
-        // metadata (`title`, `description`, `license`, `x-*`) + full listing,
-        // with no prose outside the list structure (issue #960 item 1).
-        families.sort();
-        let index = ai_memory_wiki::render_okf_bundle_index(
-            existing_root_index_fm.as_ref(),
-            "# Bundle index — concept files by directory",
-            None,
-            &families,
-        )?;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(index.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, "index.md", index.as_bytes())?;
-        for (rel_str, raw) in passthrough_docs {
-            let bytes = raw.into_bytes();
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
-        }
-        for (rel_str, raw, _) in concept_files {
-            let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
-        }
-        let encoder = tar.into_inner()?;
-        encoder.finish()?;
-    }
+    tar.into_inner()?.finish()?;
     tar_file.sync_data()?;
     tar_file.rewind()?;
     Ok(tokio::fs::File::from_std(tar_file))
@@ -12246,7 +12265,7 @@ mod tests {
             }
             names.push(name);
         }
-        assert!(names.contains(&"index.md".to_string()), "{names:?}");
+        assert_eq!(names.first().map(String::as_str), Some("index.md"));
         assert!(names.contains(&"gotchas/build.md".to_string()), "{names:?}");
         assert!(index_body.contains("okf_version: \"0.3\""), "{index_body}");
         let fm = ai_memory_wiki::parse(&page_body).unwrap().frontmatter;
@@ -12881,6 +12900,51 @@ mod tests {
         assert!(
             !names.iter().any(|n| n.ends_with("log.md")),
             "the frontmatter-less reserved-name file is skipped: {names:?}"
+        );
+    }
+
+    /// Streaming pages straight into the temporary tarball must still drop any
+    /// partial archive when a nested page visited in a later stack iteration
+    /// fails OKF conformance (#2613).
+    #[tokio::test]
+    async fn export_okf_drops_partial_bundle_when_a_nested_page_fails_conformance() {
+        let (tmp, router) = read_page_test_router();
+        // Conformant root-level page archived in stack iteration 1 (`bundle_dir`).
+        post_write_page(&router, "default", "scratch", "root.md", "conformant root").await;
+        let proj_dir = scratch_project_dir(tmp.path());
+        std::fs::create_dir_all(proj_dir.join("notes")).unwrap();
+        // Frontmatter-less nested page visited in stack iteration 2 (`bundle_dir/notes`).
+        std::fs::write(
+            proj_dir.join("notes/unmigrated.md"),
+            "# Unmigrated\n\nno frontmatter here\n",
+        )
+        .unwrap();
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let err = payload["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("notes/unmigrated.md") && err.contains("not OKF-conformant"),
+            "unexpected error payload: {payload}"
         );
     }
 

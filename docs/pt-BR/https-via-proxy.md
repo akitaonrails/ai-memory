@@ -541,6 +541,11 @@ porque seu host já confia nessa raiz; o contêiner não.
 - `ai-memory mcp-bridge` é a exceção: no Windows e macOS ele ignora
   `SSL_CERT_FILE` / `SSL_CERT_DIR`, de modo que uma raiz na qual a ponte deve confiar precisa estar
   no repositório do sistema operacional. Consulte a seção sobre a ponte abaixo.
+- Uma suíte de segurança local também pode corromper as respostas que intercepta,
+  inclusive em `http://` puro, e nenhum certificado raiz resolve isso (uma exclusão
+  de arquivo para `ai-memory.exe` tampouco desativa o recurso **Safe AI** do Norton 360).
+  Consulte [Windows → Security suites that rewrite AI-tool
+  traffic](windows.md#security-suites-that-rewrite-ai-tool-traffic).
 
 ## O que o ai-memory faz para oferecer suporte a execução atrás de proxy
 

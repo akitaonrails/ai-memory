@@ -217,7 +217,13 @@ async fn dispatch(
             commands::reclaim_ledger_versions::run(&config, args).await
         }
         Command::Backup(args) => commands::backup::run(&config, args).await,
-        Command::BackupAgents(args) => commands::backup_agents::run(&config, args),
+        Command::BackupAgents(args) => {
+            let exit_code = commands::backup_agents::run(&config, args)?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::ExportOkf(args) => commands::export_okf::run(&config, args).await,
         Command::Restore(args) => commands::restore::run(&config, args).await,
         Command::RestoreAgents(args) => commands::restore_agents::run(&config, args),

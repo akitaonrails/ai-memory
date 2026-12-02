@@ -336,6 +336,51 @@ version in [`docs/changelog/`](docs/changelog/):
   exceed 64 planned map blocks or contain a single part above the input ceiling
   fall back before any LLM call to the single-call projection. (#2558, #2565)
 
+- Stopped `memory_read_page` and `memory_patch_page` from reading a line that
+  opens with inline code, such as ```` ```npm ci``` installs deps. ````, as a
+  code fence. The fence never closed, so every later heading vanished from the
+  page's `sections`, an edit naming one failed with `anchor not found`, and a
+  `replace_section` on the heading above it also deleted every section after
+  it. A backtick fence's info string cannot contain a backtick, the rule the
+  other fence scanners already follow. (#2607)
+
+- Made the document importer fail closed when PDF, DOCX, PPTX, or XLSX files
+  contain only synthesized headings, separator-only footnote XML, whitespace, or
+  stripped control characters rather than extractable text, and report the OCR
+  hint for image-only PDFs while preserving page, slide, and sheet ordering on
+  mixed documents. (#2611)
+
+- Reduced OKF export memory use by validating and archiving one wiki page at a
+  time in the temporary bundle. (#2613)
+
+- Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
+  when `backup-agents` found no assets to back up. Genuine archive delivery
+  failures still report an error. (#2610, #2616)
+
+- Added an actionable diagnostic across `ai-memory mcp-bridge`, `ai-memory call`,
+  and `ai-memory setup` when a local HTTP filter rewrites `/mcp` responses as
+  malformed `Transfer-Encoding: chunked` (`Invalid chunk size line`), naming
+  Norton 360 **Safe AI** / Avast / AVG on Windows and clarifying that an
+  antivirus file exclusion on `ai-memory.exe` does not disable **Safe AI**. (#2605)
+
+- Forced UTF-8 without BOM on PowerShell hook stdout (`Write-AiMemoryStdout` +
+  `[Console]::OutputEncoding`), aligned `Invoke-AiMemoryDrainSpool` to
+  `application/json; charset=utf-8`, and replaced raw BOM bytes in marker
+  regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
+  substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
+
+- Kept automated hook bursts from symlinked worktrees on one slow or
+  privacy-blocked external disk from exhausting all four `CwdProbes` slots and
+  stalling unrelated repositories: `CwdProbes` now serializes external mounts
+  and macOS TCC folders behind a single per-root gate resolved via off-worker
+  non-following local prefix symlinks without stat'ing inside the external root
+  first, applies a bounded 10-second timeout cooldown that clears as soon as a
+  slow probe finishes, reports in-flight paths distinctly when a probe cannot
+  start, folds cold linked-worktree discovery and boundary-checked canonical
+  dual-key `project_cache` population into one probe, and continues draining
+  `/hook/batch` spool chunks past a `failed_index` item within the pass budget.
+  (#2618)
+
 ### Security
 
 - Prevented `trust_class` provenance escalation on MCP page overwrites and

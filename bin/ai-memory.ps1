@@ -645,11 +645,21 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
 }
 
 $DockerArgs += $ArchiveMountArgs
+# Older images ignore this opt-in and still get the host file check.
+$ReportEmptyBackup = $ResolvedSubcommand -ceq "backup-agents" -and
+    -not [string]::IsNullOrEmpty($ExpectedHostArchive)
+if ($ReportEmptyBackup) {
+    $DockerArgs += @("-e", "AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1")
+}
 $DockerArgs += $Image
 $DockerArgs += $ForwardedArgs
 
 & $Docker @DockerArgs
 $DockerExitCode = $LASTEXITCODE
+# See WRAPPER_EMPTY_BACKUP_STATUS in backup_agents.rs.
+if ($ReportEmptyBackup -and $DockerExitCode -eq 42) {
+    exit 0
+}
 if ($DockerExitCode -ne 0) {
     exit $DockerExitCode
 }

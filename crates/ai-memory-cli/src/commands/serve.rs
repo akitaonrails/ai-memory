@@ -1837,7 +1837,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 project_briefs: ai_memory_hooks::ProjectBriefs::new(
                     config.routing.brief_on_project_change,
                 ),
-                cwd_probes: ai_memory_hooks::CwdProbes::default(),
+                cwd_probes: ai_memory_hooks::CwdProbes::default()
+                    .with_home_dir(config.home_dir.clone()),
                 consolidate_on_session_end: config.consolidate_on_session_end,
                 session_consolidation_notify,
                 profile_notify: Some(profile_notify.clone()),

@@ -1339,7 +1339,10 @@ fora de `$HOME`/`$PWD` (como `/tmp` ou `C:\Temp`) em `/host-archive` (`:ro` em
 contêiner. Em gravações fora de `/data`, o wrapper também verifica na saída do
 contêiner se o arquivo de destino não vazio existe no host, falhando de forma
 explícita caso um `DOCKER_HOST` remoto ou diretório de VM não compartilhado
-impeça a criação local do arquivo.
+impeça a criação local do arquivo (quando `backup-agents` não encontra ativos,
+uma imagem compatível sinaliza a seleção vazia para que o wrapper termine com
+sucesso sem criar arquivo no host; execuções que gravam arquivos e imagens
+anteriores continuam aplicando a verificação do arquivo no host).
 
 Este tarball é um **snapshot de dados** online, não uma imagem completa do host. Ele
 intencionalmente exclui `auth-tokens/`, os arquivos `auth-token` e `auth-header`
