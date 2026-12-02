@@ -513,6 +513,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored `backup-agents --dry-run` previews in Docker wrappers when the
   destination's parent directory has yet to be created.
 
+### Fixed
+
+- Included the recorded concurrency of each run in `retrieval-compare`
+  so comparisons expose scheduling differences. (#1854)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
