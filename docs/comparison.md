@@ -40,8 +40,9 @@ What still sets ai-memory apart:
   other through a typed queue ([agent messaging](agent-messaging.md)).
 - **Per-project multi-user auth on one self-hosted binary.** An auth ladder
   (root → DB-user tokens → OIDC), per-person attribution, an audit log,
-  immutable origin `trust_class` tracking (3.6), and the invariant that **pages
-  are shared per project while handoffs stay owned**. Bundled SQLite and
+  immutable non-escalating origin `trust_class` tracking with default
+  `[retrieval] tool_result_weight = 0.85` demotion (3.6–3.7), and the invariant
+  that **pages are shared per project while handoffs stay owned**. Bundled SQLite and
   vendored libgit2 mean no external services; it runs on a laptop, a homelab
   box, or a LAN server, with no paid tier.
 - **Capture under the harness you already use.** One server; 20+ harnesses
@@ -94,7 +95,7 @@ setup.
 | **File-first wiki (ai-memory)** | ai-memory, basic-memory, OKF | Human-editable markdown truth + derived index; cross-agent; zero-LLM default with opt-in local `hs-rerank-1` cross-encoder reranking; ai-memory emits OKF v0.3 (backward-compatible with v0.2); `basic-memory` v1.0.0 GA unifies 12 `bm_*` tools with mandatory `project`, conditional writes, `as_of`, and OKF v0.2 | Local cross-encoder reranker is opt-in rather than default-on; LLM-optional means no VLM fact-extraction sophistication |
 | File-first wiki (LLM-leaning) | **memU**, **EverOS**, **tigerless-labs/agent-memory** | Markdown source of truth + derived SQLite(+LanceDB/FastEmbed) indexes; offline consolidation and skill distillation; EverOS v1.8.0 ships 1-bit `IVF_RQ` vectors, `everos-mcp` v0.2.0, and throughput/QA benchmarks | LLM-required for capture/distillation (`tigerless-labs/agent-memory` spawns host `claude -p`/`codex`/`muse`/`hermes` CLIs instead of an API key); Python stacks vs one zero-LLM binary; memU has no MCP server and deleted `memu-agent` on `main` |
 | Self-hosted coding-agent store | **Engram** | Single Go binary, SQLite+FTS5, lifecycle hooks across Claude Code/Codex/OpenCode/Pi (session binding, prompt capture, subagent handbacks, compaction), `org` scope, `mem_session_summary` handoffs, prompt-excluded git chunk sync, optional self-hosted Postgres `engram cloud serve` | Durable `mem_*` observations remain agent-curated (no raw built-in tool-call capture), and SQLite + compressed sync chunks are the truth rather than a hand-editable git-markdown wiki with typed claim-once handoff batons and cross-project messaging |
-| Code-linked shared memory | **ClickHouse Loom**, **Trail-Code** | `ClickHouse/loom` v1.3.0 (Apache-2.0 OSS) links memories to symbol token hashes (`fresh`/`moved`/`changed`/`missing`), enforces monotonic `source_class` provenance, and exports OKF v0.2 bundles; `Trail-Code` (`0.30.5`, MIT) pairs a 28-language tree-sitter code map with git-committed `.trail/learnings/*.md` notes | Loom requires Docker + ClickHouse Keeper leases (or synchronous HA Postgres in front of ClickHouse) and an LLM key for session extraction; Trail-Code never captures sessions automatically at runtime and has no FTS/vector search over learnings or handoff batons; ai-memory stays a single SQLite + git-markdown binary with client-checked `source_files` references |
+| Code-linked shared memory | **ClickHouse Loom**, **Trail-Code** | `ClickHouse/loom` v1.3.0 (Apache-2.0 OSS) links memories to symbol token hashes (`fresh`/`moved`/`changed`/`missing`), enforces monotonic `source_class` provenance, and exports OKF v0.2 bundles; `Trail-Code` (`0.30.5`, MIT) pairs a 28-language tree-sitter code map with git-committed `.trail/learnings/*.md` notes | Loom requires Docker + ClickHouse Keeper leases (or synchronous HA Postgres in front of ClickHouse) and an LLM key for session extraction; Trail-Code never captures sessions automatically at runtime and has no FTS/vector search over learnings or handoff batons; ai-memory stays a single SQLite + git-markdown binary with client-checked `source_files` references surfaced by `ai-memory lint` (`code_stale`) and `ai-memory check-diff` |
 | Governed multi-agent / fleet memory | **Caura** | Shared fleet memory (`backend-v3.56.8`): agent/team/org visibility scopes, four trust tiers, audit log, PII flagging, contradiction/supersession, handoff batons, and cross-agent correction notices | Fleet-governance-first on Postgres+pgvector (LLM extraction), hosted option; ai-memory optimizes one project's git-backed wiki with `pages shared, batons owned` and origin `trust_class` tracking rather than org-scale fleet governance |
 | Shared memory server (proxy fan-in) | **TencentDB Agent Memory** | One proxy in front of nine harnesses (adding OpenCode and Pi in v2.0.4) distills chats/docs/code into Chat Memory / Skill / Wiki / CodeGraph assets with per-asset access control and event-timestamp-ordered L2 consolidation | Proxy base-URL interception rather than MCP or OS lifecycle hooks; the v2 hub needs an LLM; requires no Tencent DB product (SQLite by default), running as a Node three-service stack vs one file-first binary |
 
@@ -441,17 +442,20 @@ ships something ai-memory does not, it is named.
   git-committed `.trail/learnings/*.md` notes ("save this as a learning") and no
   runtime session capture, FTS/vector search over learnings, or handoffs.
   ai-memory keeps git-backed Markdown as the live store in one SQLite binary,
-  captures sessions zero-LLM across 20+ harnesses, stamps origin `trust_class`
-  (`3.6`), and records optional client-checked `source_files: [{path, commit}]`
-  (`3.4`) surfaced by `ai-memory lint` (`code_stale`) and `ai-memory check-diff`
-  (`3.7`) without server-side AST symbol indexing.
+  captures sessions zero-LLM across 20+ harnesses, stamps non-escalating origin
+  `trust_class` with default `[retrieval] tool_result_weight = 0.85` demotion and
+  `ai-memory-eval poison` verification (`3.6`–`3.7`, `#2164`), and records
+  optional client-checked `source_files: [{path, commit}]` (`3.4`) surfaced by
+  `ai-memory lint` (`code_stale`) and `ai-memory check-diff` (`3.7`) without
+  server-side AST symbol indexing.
 - **From Caura (`backend-v3.56.8`, governed multi-agent fleet memory):** a
   different buyer. Caura optimizes org-scale fleet governance (agent/team/org
   visibility scopes, four trust tiers, audit log, PII flagging, plus November's
   handoff batons and cross-agent correction notices) on Postgres+pgvector with
   LLM extraction. ai-memory shares the multi-agent/multi-user goal at *project*
   scope (`pages shared, batons owned`, invariant #16) with a self-hosted auth
-  ladder, audit log, and origin `trust_class` gating (`3.6`), without
+  ladder, audit log, non-escalating origin `trust_class` gating, and default
+  `[retrieval] tool_result_weight = 0.85` demotion (`3.6`–`3.7`), without
   fleet-wide trust tiers. If you need cross-fleet governance across hundreds of
   agents, use Caura; if you want file-first, zero-LLM, single-binary project
   memory, use ai-memory (see [`competitive-parity.md`](competitive-parity.md)).
@@ -471,16 +475,19 @@ ships something ai-memory does not, it is named.
   presents trusted lifecycle states for managed workstreams without exposing
   checkout paths, native session ids, or transcript content. It deliberately
   does not infer blocked or review-ready states from untrusted prose.
-- **Structured page filters are available before ranking.** `memory_query`
-  accepts kind, tier, literal path prefix, and exact-array tag filters across
-  normal, scoped, global, historical, profile, and pinned results. `as_of`
-  remains the valid-time control. Author filtering is intentionally deferred
-  until null root/anonymous attribution has explicit semantics.
+- **Structured page filters are available before ranking.** `memory_query` and
+  `GET`/`POST /api/v1/search` accept `kind`, `tier`, literal `path_prefix`, and
+  exact-array `tag` filters across normal, scoped, global, historical, profile,
+  and pinned results (`#2492`). `as_of` remains the valid-time control. Author
+  filtering is intentionally deferred until null root/anonymous attribution has
+  explicit semantics.
 - **Local foreground embedding is isolated from background writes.** A
-  real-model probe demonstrated CPU contention, so local document inference is
-  limited to one slot and a second slot remains available for query embedding.
-  Hosted providers retain their existing concurrency policy; the LLM reranker
-  remains separately bounded and fail-open.
+  real-model probe demonstrated CPU contention, so `local_capacity` scales total
+  in-process slots to `(cores / 2).clamp(2, 6)` (`2..=6` slots), always
+  reserving 1 slot for foreground query embedding while capping background
+  document embedding to the remaining `1..=5` slots. Hosted providers retain
+  their existing concurrency policy; the LLM reranker remains separately bounded
+  and fail-open.
 - **Per-task LLM profiles, fallback chains, and fair per-project slot scheduling
   now ship (3.4–3.7).** Root-only status JSON and `/web/health` report bounded
   calls, outcomes, latency, estimated tokens, provider-reported usage, live
@@ -497,10 +504,12 @@ ships something ai-memory does not, it is named.
 - **Origin provenance and client-checked file links ship; server AST code
   indexing does not.** Pages record observation provenance (`page_sources`,
   3.5), non-escalating origin `trust_class` blocking `tool_result`-only `_rules/`
-  writes (3.6/3.7), and optional `source_files: [{path, commit}]` (3.4) checked
-  zero-LLM by `memory_lint` / `ai-memory lint` (`ungrounded` and `code_stale`)
-  and `ai-memory check-diff` (3.7). Unlike `ClickHouse/loom`, the server does
-  not parse code symbols or auto-retire memories on git commits.
+  writes plus default `[retrieval] tool_result_weight = 0.85` demotion and
+  `ai-memory-eval poison` verification (3.6/3.7, `#2164`), and optional
+  `source_files: [{path, commit}]` (3.4) checked zero-LLM by `memory_lint` /
+  `ai-memory lint` (`ungrounded` and `code_stale`) and `ai-memory check-diff`
+  (3.7). Unlike `ClickHouse/loom`, the server does not parse code symbols or
+  auto-retire memories on git commits.
 - **Document extraction is optional and text-first.** The standalone importer
   turns one explicit local text/Markdown, text-layer PDF, DOCX, PPTX, XLSX,
   VTT, or SRT file into attributed, sanitized markdown with
@@ -539,14 +548,15 @@ ships something ai-memory does not, it is named.
   same raw sessions whole scores 0.972 zero-LLM
   ([decomposition](benchmarks/longmemeval-s-decomposition-2026-10-12.md)). 3.6.0
   added checksum-pinned `intfloat/multilingual-e5-small` for non-English wikis
-  and the native OpenAI `decisions-choice` reranker, and 3.7 adds opt-in
-  in-process `reranker = "local"` backed by SHA-256-pinned MIT
-  `hindsight-ai/hs-rerank-1` in safe Candle (matching Python `CrossEncoder` to
-  four decimal places, `0.9647` vs `0.0003`, at `123 ms` / `208 ms` median CPU
-  latency for 10 / 20 candidates on Ryzen 9 7950X3D) plus paired `recall-all@k`
-  comparison in `retrieval-compare`. The default path keeps `reranker` off so
-  first boot downloads no 250 MB model, and a full 470-question LongMemEval-S
-  A/B run with `reranker = "local"` has not been published yet.
+  and the native OpenAI `decisions-choice` reranker, and 3.7 adds checksum-pinned
+  `BAAI/bge-small-en-v1.5` (`#2571`), opt-in in-process `reranker = "local"`
+  backed by SHA-256-pinned MIT `hindsight-ai/hs-rerank-1` in safe Candle
+  (matching Python `CrossEncoder` to four decimal places, `0.9647` vs `0.0003`,
+  at `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates on Ryzen 9
+  7950X3D), and paired `recall-all@k` comparison in `retrieval-compare`. The
+  default path keeps `reranker` off so first boot downloads no 250 MB model, and
+  a full 470-question LongMemEval-S A/B run with `reranker = "local"` has not
+  been published yet.
 - **Belief-strength and the dream pass ship, but off, with no proven win yet.**
   The 2.4 memory-aging set includes the two pieces that could move retrieval
   *quality*, folding belief-strength `confidence` into ranking authority and

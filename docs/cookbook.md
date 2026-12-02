@@ -83,20 +83,25 @@ into a hook or a test.
 
 Your agent can pass `source_files` to `memory_write_page`: the repository
 files the page describes, each with the commit it was checked against
-(`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). The server
-stores the list in the page's frontmatter and never opens the files, so it
-works the same against a remote or containerized server. To check a page, read
-it, then run this from the checkout for each entry:
+(`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). Before opening
+a PR or after a refactor, run `ai-memory check-diff` (for example `ai-memory
+check-diff origin/main...HEAD`) to intersect changed git files against
+`GET /api/v1/source-files` (`_rules/`, `decisions/`, and `gotchas/` matches sort
+first), or run `ai-memory lint` to surface `code_stale` findings when any
+`source_files` entry is missing or modified since its recorded commit. Against
+a remote server with no checkout access, you can also check an entry manually:
 
 ```bash
+ai-memory check-diff origin/main...HEAD
+ai-memory lint
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 
-A non-zero exit, or a path that no longer exists, means the file changed:
-record `memory_feedback` with `signal: "stale"` and a reason such as
-`source-changed: bin/deploy.sh since 3f2a9c1`. The page drops in rank and shows
-up as a `feedback_flagged` finding in `memory_lint`. Rewriting the page with
-the new commit clears the flag.
+When a linked file changed, update the page (and its commit) or record
+`memory_feedback` with `signal: "stale"` and a reason such as
+`source-changed: bin/deploy.sh since 3f2a9c1`. Flagged pages drop in rank and
+appear under `feedback_flagged` (or `code_stale`) in `memory_lint`; rewriting
+the page with the new commit clears both.
 
 ## Recipe: stop re-explaining your habits in every new project
 
@@ -110,11 +115,15 @@ say nothing. A brand-new repository gets the whole baseline, plus a pointer to
 `ai-memory profile apply` for writing it into that repository's rules file.
 
 - You don't have to ask: habits you state in your prompts ("always…", "prefer
-  X over Y", "from now on…") are learned on their own once you say them as a
-  general rule or in two projects. `ai-memory profile review` shows what was
-  learned, from which words, and what is still one project short.
+  X over Y", "from now on…") are learned on their own once you state them as a
+  general rule or repeat them across `[profile] min_projects` (default `2`)
+  projects and `[profile] min_sessions` (default `2`) distinct sessions or
+  curated sources. `ai-memory profile review` shows what was learned, from
+  which words, and what is still waiting on another session or project.
 - See what it holds: `ai-memory profile list`; drop one: `ai-memory profile
-  forget tools/pnpm.md` (it stays dropped until you say it again).
+  forget tools/pnpm.md` (it stays dropped until you say it again). Block a
+  topic permanently across harvests with `[profile] do_not_record = [...]` in
+  `config.toml` or per-scope `profile/_do_not_record.md`.
 - Keep a client project out of it: `[profile] contribute = false` in that
   repository's `.ai-memory.toml`; keep the digest out of one: `consume = false`.
 - Scope an entry to a stack with `applies_to: ["rust"]` on `memory_write_page`
@@ -147,10 +156,12 @@ bring an existing body of documents in as project memory:
   (`memory_write_page`) or the CLI (`ai-memory write-page`), one page per
   document, under a stable prefix like `norms/…`. Then any project can read a
   specific one before implementing (recipe above).
-- **A whole OKF/Obsidian vault or an export from another tool**: use the
-  companion importer (see [`companion-crates.md`](companion-crates.md)). It
-  ingests OMC and external-conversation exports into the store. `ai-memory
-  export-okf` is the inverse (export your wiki as an OKF bundle), useful to see
+- **A whole OKF/Obsidian vault, local documents, or an export from another tool**:
+  use the companion importer (see [`companion-crates.md`](companion-crates.md)).
+  It ingests OMC wikis, external-conversation JSON, `agentmemory` vaults and
+  exports, `claude-mem` SQLite databases, and individual local documents (`document`:
+  PDF, DOCX, PPTX, XLSX, Markdown, VTT/SRT) into the store. `ai-memory
+  export-okf` is the inverse (export your wiki as an OKF v0.3 bundle), useful to see
   the exact on-disk shape your documents should take.
 - The wiki lives at `<data_dir>/wiki/<workspace>/<project>/…` and is plain
   markdown in git, so you can also drop files in and let the file watcher +
@@ -352,7 +363,10 @@ compacted or merged stays in git and the supersession chain, recoverable with
   one). `memory_briefing` then reports the warning count of each project's
   `_lint/report.md`, and a session start in a project with warnings gets one
   line pointing at the report. Duplicate-title findings are ordered by
-  normalized title, with page paths ordered within each group.
+  normalized title, with page paths ordered within each group. Zero-LLM
+  `memory_lint` / `ai-memory lint` runs also flag `ungrounded` compiled pages
+  whose cited `page_sources` observations were all pruned or purged and
+  `code_stale` pages whose `source_files` drifted in git.
 - **Review similar knowledge:** run `memory_lint` (through your agent or the
   CLI); with embeddings configured it emits `similarity_candidate` findings
   for same-topic page pairs, advisory only. Similarity reads shared vocabulary
@@ -775,10 +789,13 @@ ai-memory backfill                   # import prior local history into an empty 
 ai-memory search "wal mode"          # FTS5 lookup in this project
 ai-memory recent                     # newest wiki pages in this project
 ai-memory write-page …               # save a durable page
+ai-memory check-diff                 # match changed git files against linked source_files pages
+ai-memory lint                       # zero-LLM stale/duplicate/ungrounded/code_stale (+ optional LLM) lint
 ai-memory handoffs                   # list open handoffs for the project
 ai-memory message list               # cross-project inbox
 ai-memory server list                # server profiles a marker can route to
-ai-memory export-okf …               # export the wiki as an OKF bundle
+ai-memory export-okf …               # export the wiki as an OKF v0.3 bundle
+ai-memory healthcheck                # lightweight /healthz liveness probe
 ai-memory serve                      # run the server
 ```
 

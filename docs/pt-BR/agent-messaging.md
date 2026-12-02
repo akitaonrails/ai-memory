@@ -53,7 +53,7 @@ Quatro ferramentas MCP (documentadas na skill instalada `ai-memory-messaging`):
 | Ferramenta | Papel |
 |---|---|
 | `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
@@ -93,6 +93,11 @@ fila. Se quiser apenas visualizar sem consumir, use `memory_message_list`.
 O Kimi chama `memory_message_cancel`. Sem um id, ele limpa todas as mensagens pendentes que o A
 enviou; com um `message_id`, retrata apenas aquela específica. Uma mensagem já
 retirada da fila por B não pode ser cancelada.
+
+Para pop e cancel, omita `message_id` para usar esse padrão. Um id explicitamente vazio
+ou contendo apenas espaços em branco é recusado sem reivindicar nem cancelar nenhuma
+mensagem. Um UUID válido pode ter espaços ao redor. Os endpoints HTTP/admin aplicam a
+mesma regra, e a CLI recusa um `--id` vazio antes de enviar a requisição.
 
 ### Nomeando o projeto: pop, cancel e send recusam suposições
 
@@ -148,7 +153,8 @@ ai-memory message cancel --all         # clear this project's outbox
 ```
 
 A CLI resolve o projeto atual como o escopo do remetente/leitor, da mesma forma
-que o `ai-memory handoffs` faz.
+que o `ai-memory handoffs` faz. Seus limites de texto contam caracteres Unicode
+após a higienização de segredos.
 
 Tanto o envio via CLI quanto via MCP executam a admissão de `message_send` contra o escopo do **destinatário**:
 webhooks de decisão são executados antes da inserção, e observadores são executados assincronamente
@@ -198,8 +204,11 @@ uma flag separada de caixa de correio do operador.
   compartilha o prefixo, portanto uma resposta nunca coincide com um filtro de perguntas.
 - `body`: a pergunta, as opções e o projeto para o qual a resposta deve retornar.
   Redija-o como um prompt completo. O destinatário não tem nenhum outro contexto. Mantenha-o
-  em até 8.000 caracteres; um corpo mais longo é truncado no envio. Segredos são
-  removidos na entrada.
+  em até 8.000 caracteres; um corpo mais longo é truncado no envio, e a resposta
+  passa a trazer `truncated: true` e `truncated_fields.body.original_chars` /
+  `stored_chars`. Segredos são removidos na entrada, antes do limite: as contagens
+  são do texto higienizado, de modo que uma redação pode empurrar um corpo no
+  limite para além dele.
 
 A chamada retorna `message_id`. Guarde-o. A resposta indicará esse id.
 
@@ -399,7 +408,12 @@ O design impõe isso em vários níveis:
   caixa de saída/cancelamento pela coordenada do remetente.
 
 Em um servidor compartilhado/multiusuário, o envio requer a capacidade normal de escrita, e
-cada mensagem registra quem a enviou para fins de auditoria.
+cada mensagem registra quem a enviou para fins de auditoria. A CLI e as ferramentas MCP
+aplicam as mesmas concessões por projeto: `ai-memory message` chama `/messages*` com a
+própria chave do operador. Listar requer acesso de leitura ao projeto. Retirar da fila,
+cancelar e receber uma mensagem exigem acesso de escrita. Indicar um projeto como
+remetente exige acesso de leitura a ele. As rotas `/admin/messages*` permanecem
+exclusivas de root.
 
 ## "Contexto quente" no início e o aviso da caixa de entrada
 

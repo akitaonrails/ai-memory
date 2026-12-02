@@ -1,6 +1,6 @@
 //! `ai-memory-eval` — offline evaluation harnesses for ai-memory.
 //!
-//! Five subcommands:
+//! Six subcommands:
 //!
 //! - `ab` — live A/B comparison of two LLM providers on the production
 //!   consolidation prompt, with literal-fidelity scoring (see [`ab`],

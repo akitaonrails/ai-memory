@@ -24,11 +24,13 @@ on a homelab box where mistakes are harder to undo.
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
 | `reclaim-ledger-versions` | ✅ yes | superseded pre-#660 ledger page *versions* only | no (the latest page version stays) | Dry-run by default; needs `--confirm` to delete. Online through the writer actor, safe alongside the live writer. Content-gated: only non-latest, non-decay `log.md`/`log-YYYY-MM.md` versions whose body opens with a ledger hook entry are removed; a real page that merely shares the name is untouched. `--compact` additionally rebuilds FTS and `VACUUM`s to reclaim the freed bytes. |
+| `compact --confirm` / `POST /admin/compact` | ✅ yes | no (reclaims free SQLite pages only) | n/a | Rebuilds FTS5 indexes, runs `VACUUM` under an exclusive writer lock, and checkpoints `-wal`. `POST /admin/compact` accepts `"background": true` (`202` with a single-slot job polled via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Root-only in multi-user mode. |
+| `delete-page --path <P> [--dry-run]` | ✅ yes | one current markdown page and its SQLite versions | yes (via `restore-page` / `memory_restore_page`) | Deletes one page through `POST /admin/delete-page`. `--dry-run` validates the path and resolves `(workspace, project)` locally, printing what would be deleted without contacting the server. |
 | `checkpoints` | ✅ yes | no | n/a | Lists recent wiki git checkpoints. Read-only. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
 | MCP `memory_restore_page` | ✅ yes | no (writes a new current version; the replaced one stays reachable) | yes (restore another checkpoint) | Lists a page's checkpoints, or writes one back through the `memory_write_page` path. Admin only, like `restore-page`. See [below](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ yes (client-side; never touches the server or its data dir) | no | yes (`restore-agents --apply` keeps timestamped copies of overwritten files) | Agent-config assets, not wiki/db: MCP configs (redacted unless `--include-secrets`), hook configs, instructions, skills, plugins. `restore-agents` is a dry run by default; `--apply` writes to disk and `--force` overwrites existing or differing targets. Non-MCP assets are restored verbatim and may contain secrets, so only `--apply` an archive whose source you trust. |
-| `restore --from <tarball>` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were. Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
+| `restore --from <tarball> [--pre-migration-package]` | ❌ **stop the server first** | overwrites the data dir | no (without prior backup) | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). Stages and verifies the archive before swapping it in, so a failed restore leaves `wiki/` and `db/` as they were (`--pre-migration-package` accepts a boot-time full data-dir pre-migration snapshot, extracting `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while skipping non-data entries). Keeps an existing `config.toml` and saves the backup's as `config.toml.from-backup` unless `--with-config` is passed. From the wiki's `.git` it restores only git's data (objects, refs, logs, HEAD, the index) and writes a fresh git config; hooks, the archived config and anything else git would run or follow are left out and listed. The staged snapshot is opened with the **current** binary, so its pending migrations run before the swap: this is not a version rollback, and the boot does not guarantee a backup before migrating — before any upgrade, run `ai-memory backup` with the binary that is live, and to roll back use the older binary's (or image's) `restore`. |
 | `reset --confirm` | ❌ **stop the server first** | yes, all data | no | Refuses if any sibling `ai-memory` process is alive (sysinfo guard). |
 | `reindex` | ❌ **stop the server first** | no wiki wipe; requires a clean DB | only with prior DB backup | Rebuilds pages/links/FTS from `wiki/` using `_meta.md` manifests. Refuses if SQLite already has rows so stale DB-only state cannot survive silently. |
 
@@ -97,7 +99,9 @@ minutes on a large store, which is why it is opt-in.
 file next to `memory.sqlite` grows to roughly the database's size while it runs.
 `compact`, `reclaim-ledger-versions --compact` and the purges with `--compact`
 therefore run `PRAGMA wal_checkpoint(TRUNCATE)` right after the `VACUUM`, and the
-`-wal` goes back to zero bytes. If a reader holds an old snapshot the checkpoint
+`-wal` goes back to zero bytes (`POST /admin/compact` also accepts
+`"background": true` to run compaction asynchronously on a single-slot background
+task and report progress at `GET /admin/compact`). If a reader holds an old snapshot the checkpoint
 cannot finish: the command still succeeds, `ai-memory` logs a `warn` with the
 `busy`, `log` and `checkpointed` counts, and the `-wal` keeps its size until a
 later checkpoint after that reader is gone (the writer waits up to 5 seconds for
@@ -1409,7 +1413,7 @@ HTTP admin API).
 ### `restore`
 
 ```bash
-ai-memory restore --from <tarball> --data-dir <path> --force [--with-config]
+ai-memory restore --from <tarball> --data-dir <path> --force [--with-config] [--pre-migration-package]
 ```
 
 Direct-disk operation. Refuses if any other `ai-memory` process is
@@ -1423,8 +1427,9 @@ one. To come back to an older version, run the older binary's (or the older
 image's) `restore` against the backup you took before the upgrade, with the
 older binary still at hand. And the boot does not guarantee a backup before
 migrating: the only automatic pre-migration package is the 1.x→2.0 snapshot
-(its boot warning names the schema versions whenever a schema migration
-would otherwise run without a package). Before any upgrade, run
+(pass `--pre-migration-package` when restoring one of those boot-time full
+data-dir snapshots; startup logs a boot warning naming the schema versions
+whenever a schema migration runs without a package). Before any upgrade, run
 `ai-memory backup` with the binary that is live.
 
 Order of operations:

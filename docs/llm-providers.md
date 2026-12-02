@@ -288,12 +288,12 @@ export AI_MEMORY_EMBEDDING_DIM=1024
 ```
 
 `AI_MEMORY_EMBEDDING_DIM` is mandatory for openai-compat embeddings and must
-match the model. For English-only content the built-in local
-sentence-transformer (`AI_MEMORY_EMBEDDING_PROVIDER=local`, see
-[`local-embeddings.md`](local-embeddings.md)) is a valid alternative that
-avoids hosted egress; for non-English content, a multilingual hosted model
-(`baai/bge-m3`, `intfloat/multilingual-e5-large`, or similar) served by any
-provider that exposes a real `/v1/embeddings` endpoint is the practical choice.
+match the model. The built-in local sentence-transformer
+(`AI_MEMORY_EMBEDDING_PROVIDER=local`, see [`local-embeddings.md`](local-embeddings.md))
+avoids hosted egress (`all-MiniLM-L6-v2` by default, `bge-small-en-v1.5` for
+higher-recall English, or `multilingual-e5-small` for non-English wikis); for
+larger multilingual vectors, serve `baai/bge-m3`, `intfloat/multilingual-e5-large`,
+or similar on any provider that exposes a real `/v1/embeddings` endpoint.
 The two endpoints are still independent, so setting `AI_MEMORY_LLM_BASE_URL`
 alone does not redirect embeddings; set `AI_MEMORY_EMBEDDING_BASE_URL` too.
 
@@ -565,7 +565,12 @@ automatic PreCompact/PostCompaction checkpoint fall back to the deterministic
 rule-based page; admission, storage, and scope errors still fail closed. The
 validated minimums are 8,350 input and 1,000 output tokens at the default
 `input_token_safety_margin` of 0.8; a lower margin shrinks the character budget
-and needs a proportionally larger input target.
+and needs a proportionally larger input target. For long sessions whose
+observations exceed `max_input_tokens`, set optional `chunk_input_tokens` (0
+disables, else `>= 8,350` and `<= max_input_tokens`, or
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`) to split chronological windows
+into up to 8 chunks before merging the compiled session summary and extracted
+wiki pages.
 
 Every chat provider bounds each completion request at 300 seconds
 (`AI_MEMORY_LLM_TIMEOUT_SECS` to override, or `llm_timeout_secs = 900` in
@@ -586,8 +591,11 @@ untrusted data. A timeout, provider error, or incomplete/invalid score set
 preserves the normal order. The timeout is 20 seconds per query; raise it with
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (or `rerank_timeout_secs` in `config.toml`)
 when a slow provider or a fallback chain needs longer to answer. `global=true` and supplemental global-preference
-hits keep their existing non-RRF ranking. Concurrent provider calls are capped
-at four; saturated queries keep their local ranking without waiting.
+hits keep their existing non-RRF ranking. Concurrent LLM calls across the server
+share `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, default `4`, bounded
+`1..=64`); when `>= 2`, the scheduler reserves one foreground slot for `rerank`
+and `query-answer` so background consolidation or lint cannot starve interactive
+queries, and saturated `rerank` calls keep their local ranking without waiting.
 
 `reranker = "decisions-choice"` (or `AI_MEMORY_RERANKER=decisions-choice`) sends one typed `POST /v1/decisions` request to OpenAI for each eligible query.
 It requires `OPENAI_API_KEY` through the existing configuration auth resolver and an explicit `llm_model`; it needs no generative provider.
@@ -607,8 +615,8 @@ For an external judge endpoint instead, see the [Jev adapter](jev-reranker-adapt
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
-includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice call.
-Choice records its calls in the existing `rerank` row even without a generative provider.
+includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
+Choice and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
 Validated reported usage remains counted when the answer is refused or invalid; an invalid model or usage envelope supplies no trusted token count.
 The closed labels are `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream`, and `experience`.
@@ -637,7 +645,10 @@ as one call per internal candidate attempt; an outer caller retry is another
 invocation. The workload label itself never selects a provider or model. A
 task uses its own provider and fallback chain only when the config declares an
 `[llm.<task>]` profile for it (see `config.default.toml`); every other task
-uses the global provider and its fallback chain.
+uses the global provider and its fallback chain. `[[llm_fallbacks]]`,
+`[llm.<task>]`, and `[[llm.<task>.fallbacks]]` also accept an optional `headers`
+map layered case-insensitively over global `llm_headers` for gateway routing or
+custom auth headers.
 
 Embeddings are optional and separate from the LLM provider. Set
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,

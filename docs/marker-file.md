@@ -519,7 +519,7 @@ so they reach the server your hooks capture to: `run`, `resume`, `continue`,
 `show`, `workstreams`, `workstream-search`, `rename-workstream`, `doctor`,
 `search`, `recent`, `read-page`, `write-page`, `delete-page`,
 `restore-page`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
-`forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
+`check-diff`, `forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
 `bootstrap`, `backfill`, `repair-backfill-timestamps`, `repair-split`,
 `finalize-session`, `rename-project`, `move-project`, `merge-project`,
 `move-session`, `purge-project` and `purge-session` (their preview without
@@ -1452,9 +1452,9 @@ Both entry points, as of v1.20:
   event, so session captures land in the declared scope.
 - **Client CLI commands** resolve `(workspace, project)` locally before
   calling the server: `run`, `bootstrap`, `search`, `read-page`,
-  `write-page`, `lint`, `curator`, `embed`, `pending-writes`,
+  `write-page`, `lint`, `check-diff`, `curator`, `embed`, `pending-writes`,
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
-  `move-project` and `move-session --from-project` (source side), and friends.
+  `move-project`, `merge-project` and `move-session --from-project` (source side), and friends.
 
 Before v1.20 only the hooks read it. A checkout declaring
 `workspace = "acme"` therefore had its captures land in `acme` while every

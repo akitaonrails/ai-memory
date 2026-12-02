@@ -2,12 +2,20 @@
 
 `ai-memory run` é um inicializador opcional que permite que uma sessão do agente de código
 se mova entre Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command Code, Kiro
-CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI e GitHub Copilot CLI. Inicializações diretas de agentes
+CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI e Gemini CLI. Inicializações diretas de agentes
 mantêm seu comportamento existente no ai-memory, a menos que um repositório habilite a
 [anexação orientada por hooks para inicializações diretas do Claude](#anexação-orientada-por-hooks-para-inicializações-diretas-do-claude)
 em `.ai-memory.toml`. Não há alternância global de modo nem
 comando `switch`: usar `run` seleciona o workstream atual e cria ou retoma de forma
 transparente a sessão nativa correta para o harness solicitado.
+
+Quando `show` seleciona outro checkout, a inicialização resolve o perfil de servidor
+daquele checkout antes de sondar ou abrir um workstream. O estado local e as gravações
+de transcrição usam o mesmo endpoint e token de perfil que seus hooks.
+`AI_MEMORY_SERVER_URL` continua tendo precedência, e um perfil inválido falha fechado.
+`resume` e `continue` também verificam se um vínculo salvo ainda pertence ao servidor
+selecionado do checkout, incluindo seu caminho de montagem. Se a rota mudou, execute
+`ai-memory run` naquele checkout para estabelecer o novo vínculo.
 
 No Linux, uma sessão com sandbox ai-jail do OpenCode usa um servidor `--standalone` privado por
 padrão. Isso mantém os processos do seu servidor e ferramentas dentro do namespace de PID do
@@ -105,6 +113,8 @@ presente — `ai-memory run` sempre prevalece):
   no workstream mais recente daquele checkout e operador se a concessão (lease)
   estiver livre; se outra sessão ativa detiver a concessão, o ai-memory nunca a
   rouba — abre um novo workstream `attach-<id>` e informa isso no aviso inicial.
+  `select = "new"` sempre abre um workstream novo por sessão; `select = "<nome>"`
+  seleciona ou cria esse workstream nomeado.
 - **Renovação por evento e expiração por ociosidade:** cada evento de hook
   (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) renova a concessão
   por `lease_idle_secs` (padrão `900`, 15 minutos). Se a sessão ficar ociosa
@@ -117,8 +127,8 @@ presente — `ai-memory run` sempre prevalece):
   transcrição local do Claude (`source_cursor`, filtrado por `[capture]
   ignore_paths` e sanitizado antes da gravação) para o ledger do workstream, sem
   depender de `SessionEnd` quando abas do app desktop são arquivadas. Quando
-  `SessionEnd` dispara, importa o delta final, registra o checkpoint Git e
-  libera a concessão imediatamente.
+  `SessionEnd` dispara, importa o delta final, registra o checkpoint Git, libera a
+  concessão imediatamente e suprime um bastão legado duplicado de handoff.
 - **Continuidade bidirecional entre harnesses:** um `ai-memory run codex`
   posterior no mesmo checkout recebe os turnos portáteis da sessão desktop do
   Claude, e vice-versa. A anexação exige `ProjectAccess::Write` no projeto
@@ -282,10 +292,10 @@ disponíveis através de `ai-memory workstream-search`.
 
 ```text
 ai-memory run [--workspace NAME] [--project NAME]
-              [--workstream NAME | --new NAME] [--executable PATH]
+              [--workstream NAME [--or-new] | --new NAME] [--executable PATH]
               [--yolo] [--fresh] [--force-unlock] [--no-exit-prompt] [--profile NAME]
               [--env KEY=VALUE]... [--env-file PATH] [--require-server]
-              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot]
+              [claude|claude*|codex|opencode|opencode2|pi|crush|omp|kimi|command-code|kiro|grok|antigravity|copilot|gemini]
               [native arguments...]
 ```
 
@@ -293,6 +303,18 @@ O padrão é o workstream selecionado mais recentemente para o repositório e wo
 atuais, criando um chamado `default` no primeiro uso. `--new NAME` inicia uma
 linha de trabalho independente; `--workstream NAME` retorna a uma existente. Estes são controles
 opcionais de ramificação; eles não alternam harnesses.
+
+`--workstream NAME --or-new` é o seletor "abra o workstream para NAME" para um wrapper
+que não queira consultar o nome antes: seleciona `NAME` quando existe (retomada,
+verificação de concessão, seletor e `--fresh` funcionam normalmente) e o cria,
+exatamente como `--new NAME`, quando o servidor informa que não existe. A linha de
+execução informa o caminho seguido — `selected existing workstream NAME` ou `created
+workstream NAME` — para que um erro de digitação que inicie outra linha de trabalho
+fique visível na hora. `--or-new` exige `--workstream` e não pode ser combinado com
+`--new`. Se outro chamador criar `NAME` entre a falha de busca e a criação, a criação é
+recusada e `--or-new` seleciona o que o outro chamador criou. Sem a flag,
+`--workstream` continua falhando quando o nome não existe e `--new` continua falhando em
+duplicatas.
 
 Liste os workstreams disponíveis para esses seletores sem iniciar um harness:
 
@@ -386,8 +408,14 @@ nativas já vinculadas ao workstream selecionado continuam podendo ser retomadas
 Execuções selecionadas por ID exigem um servidor acessível. O contexto SessionStart e os
 hooks de captura usam o projeto fixado da execução após validar o operador
 iniciador, a concessão (lease) ativa, o harness e a sessão nativa. A inicialização e a vinculação inicial
-também exigem o checkout original. Uma execução fixada desatualizada, expirada ou externa é
-recusada em vez de roteada pelo nome ambíguo. Execuções existentes mantêm seu
+também exigem o checkout original. No `SessionStart`, Claude Code (`clear`, `resume`) e
+Codex (`startup`, `clear`, `resume`) podem revincular atomicamente uma execução fixada
+ativa a uma sessão nativa nova ou retomada no mesmo escopo sob as mesmas verificações de
+escopo, operador, checkout, concessão e sessão externa; um daemon compartilhado do Codex
+carregando um ID de execução fixada já encerrada recorre no `SessionStart` à adoção de
+candidato único da única execução ativa não vinculada. Uma execução fixada fora do Codex
+ou fora de `SessionStart` que esteja desatualizada, expirada ou externa é recusada em
+vez de roteada pelo nome ambíguo. Execuções existentes mantêm seu
 roteamento original por marcador/nome; a flag aditiva de esquema tem como padrão desativada.
 
 As requisições na rede para `/workstream/runs` e `/workstream/recent` aceitam um
@@ -769,7 +797,18 @@ Os cursores do Crush calculam fingerprints de cada revisão de mensagem no inter
 um segundo do carimbo de data/hora. Isso preserva inserções cujo UUID ordena abaixo do cursor anterior
 e edições cujo carimbo de data/hora nativo não avançou. Intervalos exatos de recuperação
 também retêm os fingerprints do endpoint capturado, de modo que uma revisão gravada posteriormente
-naquele segundo não seja puxada para trás em um intervalo anterior.
+naquele segundo não seja puxada para trás em um intervalo anterior. Cada importação lê
+seus eventos e cursor a partir de um único snapshot do SQLite, deixando gravações nativas
+concorrentes para a próxima importação; carimbos de data/hora de cursores iniciais e
+fingerprints de revisão também compartilham um único snapshot.
+
+Os cursores do OpenCode V1 e do OpenCode 2 calculam fingerprints da mesma forma, sobre o
+intervalo mais recente de milissegundo de `time_updated`. Ambos os armazenamentos nativos
+carimbam `time_updated` com `Date.now()` em vez de um número único de revisão, de modo
+que uma atualização no local mantém o mesmo par `(time_updated, id)`; os fingerprints de
+fronteira permitem que a próxima exportação reemita uma revisão no mesmo milissegundo ou
+uma inserção com ID menor sem reproduzir registros inalterados. Um cursor antigo apenas
+com o par ainda desserializa e mantém sua varredura estrita original por ordem de ID.
 
 A pesquisa e o tail também retornam os campos opcionais `source_record_id` e `metadata`.
 A CLI em modo texto imprime o registro de origem e os metadados de correlação como JSON com escape;
@@ -900,6 +939,9 @@ as entradas do diário; entradas correlacionadas são colocadas em quarentena an
 podem ser excluídas após uma passagem limpa posterior e reprodução exata da transcrição. Se o
 servidor ainda estiver inacessível, o `recover` sai com sucesso
 e imprime as contagens restantes do spool/diário e orientações de inicialização.
+Quando o servidor está acessível mas o diário está ilegível, o `recover` ainda drena o
+spool de hooks, preserva o diário para reparo, relata seu erro junto às contagens do
+spool e encerra com código de saída 1.
 
 Para restaurar o comportamento estrito (falhar com o diagnóstico habitual de "não foi possível alcançar …"
 e nunca iniciar o agente), passe `--require-server`, defina
@@ -954,6 +996,7 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Grok Build CLI | `--session-id` gerado | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
 | Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`, com fallback para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa para o modo de impressão (etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida) |
 | GitHub Copilot CLI | `--session-id` gerado | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` tem como padrão `~/.copilot`) |
+| Gemini CLI | `--session-id` gerado | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` tem como padrão `$HOME`) |
 
 O diretório de agente do OMP é `~/.omp/agent` para o perfil padrão e
 `~/.omp/profiles/<name>/agent` para um perfil nomeado. `PI_CONFIG_DIR` altera a
@@ -977,10 +1020,15 @@ usuário de `--session`, `--resume`, `--continue` e bifurcações permanecem sob
 A API experimental de Mod sem sandbox não é utilizada.
 
 Um seletor nativo explícito como `--resume` do Claude, `--session` do OpenCode,
-`resume` do Codex, `--conversation` / `--resume` / `-r` / `--continue` do Antigravity, ou
-`--resume` / `--continue` / `--session-id` / `--connect` do Copilot tem prioridade.
+`resume` do Codex, `--conversation` / `--resume` / `-r` / `--continue` do Antigravity,
+`--resume` / `--continue` / `--session-id` / `--connect` do Copilot, ou
+`--resume` / `-r` / `--session-id` / `--session-file` do Gemini tem prioridade.
 O ai-memory vincula a sessão nativa selecionada e redefine um cursor de adaptador não
-relacionado em vez de assumir que ele pertence à sessão antiga.
+relacionado em vez de assumir que ele pertence à sessão antiga. O `--resume` do Claude
+também aceita um nome de sessão ou o caminho absoluto de uma transcrição; nenhum dos
+dois é o ID da sessão, portanto o ai-memory vincula o ID relatado pela sessão ao
+iniciar. Uma transcrição retomada por caminho fora de `~/.claude/projects` é vinculada,
+mas não importada, pois o adaptador lê apenas esse diretório.
 
 Quando a sessão vinculada do Claude é uma sessão em segundo plano do Claude Code que ainda
 está em execução no daemon, o Claude recusa `--resume <id>` se outra flag vier
@@ -1109,14 +1157,17 @@ o modo perigoso nativo do harness. A tradução é Claude Code
 Crush `--yolo`, Kimi Code `--yolo`, Command Code `--yolo`, Kiro CLI v2
 `--trust-all-tools`, Grok Build CLI `--yolo` (equivalente à sua
 opção `--always-approve`), Antigravity CLI
-`--dangerously-skip-permissions` e GitHub Copilot CLI `--yolo` (equivalente
-à sua opção `--allow-all`). O Kiro v3 substituiu a flag trust-all por
-`permissions.yaml`, portanto o ai-memory imprime um aviso e não adiciona nenhuma flag não verificada.
+`--dangerously-skip-permissions`, GitHub Copilot CLI `--yolo` (equivalente
+à sua opção `--allow-all`) e Gemini CLI `--yolo` (evitando duplicatas com `-y`,
+`--yolo` ou `--approval-mode`). O Kiro aceita `--trust-all-tools` em ambos os motores,
+mas apenas como opção de `chat`, de modo que o ai-memory o posiciona logo após `chat`,
+ou inicia a execução com `chat --trust-all-tools` quando não há subcomando; um
+`--agent-engine` diferente de v2 ou v3 recebe um aviso e nenhuma flag não verificada.
 O OMP atualmente não precisa de flag adicional. O ai-memory não adiciona duplicata quando a
 flag nativa traduzida já estiver presente.
 
 O suporte gerenciado é intencionalmente mais restrito do que a matriz geral de integração.
-IBM Bob, Gemini CLI, Devin CLI, Cursor e outros agentes podem
+IBM Bob, Devin CLI, Cursor e outros agentes podem
 ter suporte a MCP ou hook de ciclo de vida sem retomada nativa gerenciada. Contribuidores
 que adicionarem outro harness gerenciado devem seguir o [protocolo de contribuição
 de harness gerenciado](managed-harness-contributions.md), incluindo extração somente leitura,
@@ -1297,6 +1348,26 @@ de comando, portanto o nome simples aqui significa a CLI, enquanto `install-mcp 
 copilot` continua significando o Copilot do VS Code. O contrato nativo foi verificado
 contra o GitHub Copilot CLI 1.0.92. O Copilot não faz parte do conjunto de
 detecção automática sem argumentos; informe-o explicitamente.
+
+O Gemini CLI aceita um UUID escolhido pelo chamador em `--session-id` para uma nova
+sessão e retoma uma sessão existente com `--resume <id>`. Seletores explícitos do
+usuário (`--resume`, `-r`, `--session-id`, `--session-file`) sempre prevalecem,
+subcomandos utilitários (`mcp`, `extensions`, `skills`, `hooks`, `gemma`) e flags
+pontuais de listagem/exclusão/ajuda/versão (`--list-sessions`, `--delete-session`,
+`--list-extensions`, `-l`, `-h`/`--help`, `-v`/`--version`) passam direto sem flags de
+sessão, e `-p`/`--prompt` bloqueia a adoção no primeiro uso. Sessões são lidas em modo
+somente leitura de `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl`
+(padrão `$HOME/.gemini/tmp/...`): a descoberta recusa symlinks e arquivos não regulares
+e exige que o `projectHash` do cabeçalho de metadados (SHA-256 do caminho do checkout)
+coincida com o checkout atual exato. A exportação importa textos visíveis do usuário e
+do assistente mais chamadas e resultados de ferramentas concluídos; `thoughts` ocultos,
+prompts de sistema, cargas úteis binárias e metadados de provedor (`tokens`, `model`)
+são excluídos, e registros `$rewindTo`/`$patch` são anotados como perdas delimitadas. O
+contexto é entregue pelo hook `SessionStart` existente do Gemini CLI. `--yolo` mapeia
+para o `--yolo` do Gemini CLI sem duplicar `-y`, `--yolo` ou `--approval-mode`. O
+inicializador gerenciado aceita `gemini` e `gemini-cli`. Verificado contra o Gemini CLI
+0.64.0 / 0.66.0. O Gemini CLI não faz parte do conjunto de detecção automática sem
+argumentos; informe-o explicitamente.
 
 O Crush não precisa de instalação de hooks do ai-memory para o modo gerenciado. O inicializador lê
 seu contexto único no servidor, copia o JSON global do Crush que a inicialização

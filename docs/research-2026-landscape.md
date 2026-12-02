@@ -15,7 +15,7 @@
 > releases, package metadata, or product documentation. The
 > [2026-11-30 delta ledger](#refresh-2026-11-30-one-by-one-delta) records
 > material changes, new entrants, and explicit no-change findings alongside
-> `ai-memory` 3.3–3.6.5. The [2026-10-13](#refresh-2026-10-13-what-changed)
+> `ai-memory` 3.3–3.7. The [2026-10-13](#refresh-2026-10-13-what-changed)
 > and [2026-10-18](#refresh-2026-10-18-one-by-one-delta) refresh sections and
 > earlier corrections remain intact so the report preserves its audit trail.
 
@@ -917,8 +917,9 @@ adapters are MIT.
     task accuracy on AMB `sdebench`).
   - **MemoryDojo (arXiv:2611.09721, Nov 2026)** benchmarks cross-session memory
     poisoning and adversarial persistence, reinforcing `ai-memory`'s
-    untrusted-memory contract, pre-truncation secret scrubbing, `3.6.0`
-    `trust_class` origin gating, and human-reviewed proposal queues.
+    untrusted-memory contract, pre-truncation secret scrubbing, `3.6.0`–`3.7.0`
+    monotonic `trust_class` origin gating, default `[retrieval] tool_result_weight = 0.85`
+    demotion, `ai-memory-eval poison` (`#2164`), and human-reviewed proposal queues.
 - **Source-audited field guide: `neoneye/agent-memory-atlas`** (with commit-pinned
   snapshots in `agent-memory-atlas-archive`, 912 audited systems as of
   2026-11-30). Rather than repeating README prose, the Atlas inspects source
@@ -964,7 +965,8 @@ run commands and receipts (`3.5.0` LongMemEval-S release run: **0.953**
 zero-LLM FTS and **0.940** local embeddings at hit@5 across all 470 questions,
 [`benchmarks/longmemeval-s-3.5.0-release.md`](benchmarks/longmemeval-s-3.5.0-release.md)),
 added `coding-v1` and `abstention` suites (`3.3.0`), `retrieval-compare`
-(`3.4.0`), and a development Raw-RAG baseline (`3.5.0`), and includes an opt-in
+(`3.4.0`), a development Raw-RAG baseline (`3.5.0`), and offline
+`ai-memory-eval poison` (`3.7.0`, `#2164`), and includes an opt-in
 answerer/judge QA mode with per-question outcomes and exact provider/model
 provenance. It also keeps the belief-strength and LLM dream features off by
 default because neither has shown a useful retrieval delta. The remaining work
@@ -987,8 +989,9 @@ show enough quality benefit to make it a default.
 
 **R6: Local embeddings - shipped.** A checksum-pinned pure-Rust candle path
 provides local embeddings without ONNX or a provider key (`all-MiniLM-L6-v2` by
-default, plus `intfloat/multilingual-e5-small` in `3.6.0`), with identity stored
-beside every vector and stale models excluded.
+default, plus `intfloat/multilingual-e5-small` in `3.6.0` and
+`BAAI/bge-small-en-v1.5` in `3.7.0`, `#2571`), with identity stored beside every
+vector and stale models excluded.
 
 **R7: Progressive-disclosure brief tiers - shipped.** The session brief now
 starts with bounded extracts for all standing pages, then spends the remaining
@@ -1019,11 +1022,12 @@ Items not marked complete still need their own design and approval.
    content. It does not infer task states from untrusted prose or create a
    second task system.
 2. **P1 - Protect interactive recall from background embedding. Completed.**
-   The opt-in real-model probe found material local CPU contention, so local
-   inference now admits one document embedding and reserves a second slot for
-   queries. The same probe verifies the improvement; hosted providers remain
-   unchanged, and provider failures still degrade to lexical/entity/graph
-   retrieval.
+   The opt-in real-model probe found material local CPU contention, so
+   `local_capacity` scales in-process slots to `(cores / 2).clamp(2, 6)` (`2..=6`
+   slots), always reserving 1 slot for foreground queries and capping background
+   document embedding to the remaining slots. The same probe verifies the
+   improvement; hosted providers remain unchanged, and provider failures still
+   degrade to lexical/entity/graph retrieval.
 3. **P2 - Structured query filters. Completed.** `memory_query` now exposes
    the existing pre-rank kind/tier filters plus bounded literal path-prefix and
    exact-array tag filters. The same predicate covers normal hybrid streams,
@@ -1053,54 +1057,56 @@ Items not marked complete still need their own design and approval.
    approval because it makes roughly 940 paid model calls. Do not build a
    duplicate path or claim a cross-tool ranking without a shared harness.
 
-### Shipped in 3.3–3.6.5 and unscheduled evaluation candidates (2026-11-30)
+### Shipped in 3.3–3.7 and unscheduled evaluation candidates (2026-11-30)
 
-Between `2026-10-18` and `2026-11-28`, `ai-memory` `3.3.0` through `3.6.5`
+Between `2026-10-18` and `2026-12`, `ai-memory` `3.3.0` through `3.7.0`
 shipped several capabilities directly relevant to the competitive comparisons
 above:
 
-- **Per-task LLM routing and quota resilience (`3.4.0`–`3.6.4`):**
+- **Per-task LLM routing and quota resilience (`3.4.0`–`3.7.0`):**
   `[llm.<task>]` provider and fallback chains per workload,
-  `llm_quota_cooldown_secs`, `llm_api_key_file` rotation (`3.6.0`), and pausing
-  queued session consolidation when a route runs out of credit (`3.6.4`).
-- **Provenance and memory-poisoning origin tracking (`3.4.0`–`3.6.0`):**
+  `llm_quota_cooldown_secs`, `llm_api_key_file` rotation (`3.6.0`), pausing
+  queued session consolidation when a route runs out of credit (`3.6.4`), and
+  fair per-project session consolidation + `LlmSlotScheduler` foreground
+  priority with 50-entry content-free `recent_runs` telemetry (`3.7.0`).
+- **Provenance and memory-poisoning origin tracking (`3.4.0`–`3.7.0`):**
   optional `source_files: [{path, commit}]` repository file references on pages
   (`3.4.0`), `page_sources` recording the exact observations behind each
-  compiled page version (`3.5.0`), and immutable `trust_class` origin stamping
+  compiled page version (`3.5.0`), immutable `trust_class` origin stamping
   (`operator_authored`, `model_generated`, `tool_result`) that blocks
   `tool_result`-only `_rules/` emission and preserves origin across
-  `memory_patch_page` (`3.6.0`).
+  `memory_patch_page` (`3.6.0`) and `restore-page` (`3.6.7`, `#2600`), monotonic
+  non-escalating `trust_class` lineage caps on MCP overwrites/recreations/batches,
+  default `[retrieval] tool_result_weight = 0.85` demotion, and
+  `ai-memory-eval poison` (`3.7.0`, `#2164`).
 - **Post-compaction re-grounding (`3.4.0`, `3.4.7`, `3.6.5`):** read-only
   `GET /recap?mode=anchor` delivering a session's first and latest operator
   prompts after compaction without taking over host history, isolated from
   Claude Code subagent compactions (`3.4.7`), and armed synchronously in
   OpenCode V2 so `system` stays byte-identical for prompt caches (`3.6.5`).
-- **Retrieval, migration, and harness breadth (`3.3.0`–`3.6.0`):**
+- **Retrieval, migration, and harness breadth (`3.3.0`–`3.7.0`):**
   `memory_patch_page` section-level conditional edits (`3.3.0`),
   `ai-memory-importer claude-mem` (`3.4.0`), `ai-memory call <tool>` shell parity
   (`3.5.0`), opt-in per-session retrieval history (`/retrievals`) and
   `min_relevance` (`3.5.0`), the native OpenAI `decisions-choice` reranker
-  (`3.6.0`), `intfloat/multilingual-e5-small` local embeddings plus Arabic/CJK
+  (`3.6.0`), `intfloat/multilingual-e5-small` (`3.6.0`) and
+  `BAAI/bge-small-en-v1.5` (`3.7.0`, `#2571`) local embeddings plus Arabic/CJK
   FTS normalization (`3.6.0`), first-party Qoder (`3.3.0`) and Tencent WorkBuddy
   (`3.5.0`) support, managed Gemini CLI workstreams (`3.6.0`), and the `3.5.0`
   LongMemEval-S release benchmark (`0.953` FTS / `0.940` local hit@5), plus
   native OKF v0.3 conformance and `export-okf` metadata preservation, zero-LLM
   `ungrounded` and `code_stale` checks in `memory_lint` / `ai-memory lint`,
-  `GET /api/v1/source-files`, `ai-memory check-diff`, non-escalating
-  `trust_class` lineage caps on MCP overwrites, same-project
-  `similar_existing_pages` hints on `memory_write_page` creation, fair
-  per-project session consolidation + `LlmSlotScheduler` foreground priority and
-  bounded content-free `recent_runs` telemetry, and the opt-in
+  `GET /api/v1/source-files`, `ai-memory check-diff`, same-project
+  `similar_existing_pages` hints on `memory_write_page` creation, the opt-in
   8-tool `core` MCP profile (`/mcp?profile=core`, `mcp-bridge --profile core`,
   `install-mcp --tool-profile core`, `serve --mcp-tool-profile core`) with
   runtime `call_tool` refusal of non-core tools, `[profile] do_not_record` +
-  `profile/_do_not_record.md` + `min_sessions` corroboration, fair per-project
-  session consolidation + `LlmSlotScheduler` foreground priority, and opt-in
+  `profile/_do_not_record.md` + `min_sessions` corroboration, and opt-in
   `reranker = "local"` (`hindsight-ai/hs-rerank-1` MIT 114M ModernBERT in safe
   Candle, `0.9647` / `0.0003` reference parity, `123 ms` / `208 ms` median CPU
   latency for 10 / 20 candidates on Ryzen 9 7950X3D) alongside paired
   `recall-all@k` deltas and multi-session completion flips in `retrieval-compare`
-  (`3.7`).
+  (`3.7.0`).
 
 **Unscheduled evaluation and borrowing candidates** from the `2026-11-30` pass
 (recorded for future evaluation only; none is a committed or scheduled plan):

@@ -18,12 +18,15 @@ Os arquivos são pesquisáveis via grep, abrem no Obsidian e são importados par
 qualquer ferramenta compatível com OKF. Nada fica preso: a exportação é uma cópia validada dos
 arquivos nos quais o ai-memory já armazena sua memória.
 
-Rótulos de wikilinks locais contendo colchetes ou barras invertidas permanecem como links Markdown
-comuns em um bundle exportado. A reindexação dos arquivos de conceitos extraídos
-preserva seus destinos de link.
+Wikilinks locais tornam-se links Markdown comuns em um bundle exportado,
+incluindo links que nomeiam explicitamente o espaço de trabalho e o projeto do
+bundle. Rótulos contendo colchetes ou barras invertidas permanecem como texto de
+link válido. A reindexação dos arquivos de conceitos extraídos preserva seus
+destinos de link.
 
 Downloads de backup e de exportação OKF substituem sua saída somente após a chegada de toda
-a resposta. Um download interrompido mantém o arquivo anterior intacto.
+a resposta e a confirmação de que os primeiros bytes coincidem com a assinatura gzip.
+Um download interrompido ou uma resposta sem essa assinatura mantém o arquivo anterior intacto.
 Novos arquivos e symlinks de substituição são privados; arquivos regulares existentes mantêm
 suas permissões e ainda exigem acesso de escrita. Arquivos somente leitura e
 destinos de diretório são recusados. O destino de um symlink nunca é alterado.
@@ -88,6 +91,9 @@ Links Markdown comuns usam codificação de caminho de URL: `notes/my%20note.md`
 para `notes/my note.md`. A importação e a interface web decodificam esse caminho uma vez antes
 de resolvê-lo. Uma sequência literal de porcentagem em um nome de arquivo usa `%25` em uma
 URL Markdown, enquanto `[[wikilinks]]` continuam nomeando caminhos literais de página.
+Destinos de wikilinks exportados também codificam `&` como `%26`, para que um nome de
+arquivo como `notes/a&copy;.md` mantenha sua grafia literal quando um leitor Markdown
+interpreta referências de caracteres.
 
 | Chave OKF | Origem ai-memory |
 |---|---|
@@ -129,6 +135,10 @@ sem frontmatter em nome reservado é captura bruta e é ignorado; documentos de
 repositório sem `type` (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
 `SKILL.md`, §3.2) seguem intocados sem falsos erros de conformidade, e entradas
 iniciadas por `.` são ignoradas (§3.2).
+
+A exportação exclui o diretório raiz `_pending/` de preparação de propostas do
+projeto. Um diretório de mesmo nome abaixo de uma família de conceitos, como
+`notes/_pending/`, contém páginas comuns de conceito e é incluído.
 
 Os hooks *realmente* gravam um registro bruto de eventos por mês na raiz do projeto
 (`log-YYYY-MM.md`: linhas `## [ts] event | title`, sem frontmatter). Trata-se
