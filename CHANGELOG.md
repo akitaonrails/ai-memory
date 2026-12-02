@@ -46,6 +46,8 @@ version in [`docs/changelog/`](docs/changelog/):
   regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
   substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
 
+- Kept automated hook bursts from symlinked worktrees on one slow or privacy-blocked external disk from exhausting all four `CwdProbes` slots and stalling unrelated repositories: `CwdProbes` now serializes external mounts and macOS TCC folders behind a single per-root gate resolved via non-following local prefix symlinks without stat'ing inside the external root first, applies a bounded 10-second timeout cooldown that clears as soon as a slow probe finishes, reports in-flight paths distinctly when a probe cannot start, folds cold linked-worktree discovery and canonical dual-key `project_cache` population into one probe, and continues draining `/hook/batch` spool chunks past a `failed_index` item within the pass budget. (#2618)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
