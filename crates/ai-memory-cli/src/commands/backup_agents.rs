@@ -26,6 +26,10 @@ use crate::commands::path_util::{
 use crate::config::{Config, RuntimeEnv};
 
 const MAX_BACKUP_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+// The Docker wrappers request this private result when they would otherwise
+// require an archive on the host. Keep the code in sync with bin/ai-memory*
+// and outside the Docker engine's reserved 125–127 range.
+const WRAPPER_EMPTY_BACKUP_STATUS: i32 = 42;
 
 /// An asset candidate discovered on the host filesystem.
 #[derive(Debug, Clone)]
@@ -46,10 +50,12 @@ pub struct DiscoveredAsset {
 
 /// Run the `backup-agents` subcommand.
 ///
+/// Returns the CLI status, including the optional empty-backup wrapper status.
+///
 /// # Errors
 /// Returns an error if directory traversal fails, source files cannot be read,
 /// or writing the output archive fails.
-pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
+pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<i32> {
     let i18n = &config.i18n;
     let home = home_dir().context(i18n.text("cli-backup-agents-locating-user-home-directory"))?;
     let cwd = std::env::current_dir()
@@ -72,12 +78,20 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
             "{}",
             i18n.text("cli-backup-agents-no-ai-agent-assets-detected-for-backup")
         );
-        return Ok(());
+        let report_empty = config
+            .runtime_env
+            .var_os("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS")
+            .is_some_and(|value| value == "1");
+        return Ok(if report_empty && !args.dry_run {
+            WRAPPER_EMPTY_BACKUP_STATUS
+        } else {
+            0
+        });
     }
 
     if args.dry_run {
         print_dry_run(i18n, &discovered);
-        return Ok(());
+        return Ok(0);
     }
 
     let dest = &args.to;
@@ -146,7 +160,7 @@ pub fn run(config: &Config, args: BackupAgentsArgs) -> Result<()> {
             "{}", i18n.text("cli-backup-agents-warning-secrets-were-included-without-sanitization-archive-mode-is-0600-on-u"));
     }
 
-    Ok(())
+    Ok(0)
 }
 
 fn print_dry_run(i18n: &ai_memory_core::i18n::Localizer, discovered: &[DiscoveredAsset]) {

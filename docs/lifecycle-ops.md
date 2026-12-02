@@ -1321,7 +1321,10 @@ parent directory outside `$HOME`/`$PWD` (such as `/tmp` or `C:\Temp`) at
 `/data` and `/data/*` to address the container's `/data` volume directly. For
 non-`/data` host paths, writer commands also verify after container exit that a
 non-empty archive file exists on the host, failing loudly if a remote
-`DOCKER_HOST` or unshared VM directory kept the output off the local disk.
+`DOCKER_HOST` or unshared VM directory kept the output off the local disk
+(when `backup-agents` matches no assets, a matching image signals the empty
+selection so the wrapper exits `0` without creating a host archive; archive-writing
+runs and older images still enforce the host file check).
 
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and

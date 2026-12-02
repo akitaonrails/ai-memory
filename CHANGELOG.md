@@ -32,6 +32,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Reduced OKF export memory use by validating and archiving one wiki page at a
   time in the temporary bundle. (#2613)
 
+### Fixed
+
+- Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
+  when `backup-agents` found no assets to back up. Genuine archive delivery
+  failures still report an error. (#2610, #2616)
+
 ## [3.6.7] - 2026-12-01
 
 ### Fixed
