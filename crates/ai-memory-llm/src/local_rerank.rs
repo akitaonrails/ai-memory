@@ -35,7 +35,7 @@ use candle_transformers::models::modernbert::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::embedding_capacity::local_capacity;
 use crate::error::{LlmError, LlmResult};
@@ -500,6 +500,27 @@ impl LocalReranker {
     }
 }
 
+const RERANK_CANCELLED: &str = "local rerank cancelled before completion";
+
+fn score_chunk(
+    pairs: &[(String, String)],
+    request: &oneshot::Sender<()>,
+    mut score: impl FnMut(&str) -> LlmResult<f32>,
+) -> LlmResult<Vec<RerankScore>> {
+    let mut scores = Vec::with_capacity(pairs.len());
+    for (id, doc) in pairs {
+        if request.is_closed() {
+            return Err(LlmError::UnexpectedShape(RERANK_CANCELLED.into()));
+        }
+        let relevance = score(doc)?;
+        scores.push(RerankScore {
+            id: id.clone(),
+            relevance,
+        });
+    }
+    Ok(scores)
+}
+
 struct LocalRerankRecording<'a> {
     health: Option<&'a ProviderHealth>,
     started: Instant,
@@ -512,9 +533,7 @@ impl Drop for LocalRerankRecording<'_> {
         if !self.finished
             && let Some(health) = self.health
         {
-            let cancelled: LlmResult<()> = Err(LlmError::UnexpectedShape(
-                "local rerank cancelled before completion".into(),
-            ));
+            let cancelled: LlmResult<()> = Err(LlmError::UnexpectedShape(RERANK_CANCELLED.into()));
             health.record_rerank_result(
                 self.started.elapsed(),
                 self.estimated_input_tokens,
@@ -569,39 +588,22 @@ impl Reranker for LocalReranker {
                 .await
                 .map_err(|_| LlmError::UnexpectedShape("local reranker gate closed".into()))?;
             let inner = Arc::clone(&self.inner);
+            // The receiver closes when a timed-out or abandoned request is
+            // dropped. Running forward passes keep their permit until they finish.
+            let (request, _request_lifetime) = oneshot::channel::<()>();
             tokio::task::spawn_blocking(move || {
-                // Hold the concurrency permit until the CPU forward passes complete,
-                // even if an outer timeout cancels the awaiting task.
                 let _permit = permit;
                 let workers = inner.worker_threads.min(pairs.len()).max(1);
+                let score = |doc: &str| Self::score_pair_blocking(&inner, &truncated_query, doc);
                 if workers == 1 {
-                    let mut scores = Vec::with_capacity(pairs.len());
-                    for (id, doc) in pairs {
-                        let relevance = Self::score_pair_blocking(&inner, &truncated_query, &doc)?;
-                        scores.push(RerankScore { id, relevance });
-                    }
-                    return Ok(scores);
+                    return score_chunk(&pairs, &request, score);
                 }
                 let chunk_size = pairs.len().div_ceil(workers);
-                let inner_ref = inner.as_ref();
-                let query_ref = truncated_query.as_str();
+                let request = &request;
                 std::thread::scope(|scope| -> LlmResult<Vec<RerankScore>> {
                     let handles: Vec<_> = pairs
                         .chunks(chunk_size)
-                        .map(|chunk| {
-                            scope.spawn(move || -> LlmResult<Vec<RerankScore>> {
-                                let mut local_scores = Vec::with_capacity(chunk.len());
-                                for (id, doc) in chunk {
-                                    let relevance =
-                                        Self::score_pair_blocking(inner_ref, query_ref, doc)?;
-                                    local_scores.push(RerankScore {
-                                        id: id.clone(),
-                                        relevance,
-                                    });
-                                }
-                                Ok(local_scores)
-                            })
-                        })
+                        .map(|chunk| scope.spawn(move || score_chunk(chunk, request, score)))
                         .collect();
                     let mut scores = Vec::with_capacity(pairs.len());
                     for handle in handles {
@@ -637,6 +639,28 @@ mod tests {
 
     use super::*;
     use crate::reranker::{RERANK_TIMEOUT, RerankStage};
+
+    #[test]
+    fn scoring_stops_between_candidates_when_the_request_is_dropped() {
+        let pairs = [
+            ("one".into(), "first".into()),
+            ("two".into(), "second".into()),
+        ];
+        let (request, receiver) = oneshot::channel();
+        let mut receiver = Some(receiver);
+        let mut scored = Vec::new();
+
+        let result = score_chunk(&pairs, &request, |doc| {
+            scored.push(doc.to_owned());
+            drop(receiver.take());
+            Ok(0.5)
+        });
+
+        assert!(
+            matches!(result, Err(LlmError::UnexpectedShape(message)) if message == RERANK_CANCELLED)
+        );
+        assert_eq!(scored, ["first"]);
+    }
 
     /// Write a tiny 2-layer ModernBERT cross-encoder (`hidden_size = 4`,
     /// layer 0 global attention without `attn_norm`, layer 1 sliding local

@@ -631,11 +631,9 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
                 exit 1
             }
-            # Parity with the POSIX wrapper: when the archive's resolved host
-            # parent already lives under the mounted work dir (a relative
-            # target) or $HOME, the container reaches it through the existing
-            # mount, so add no separate /host-archive bind and leave the
-            # forwarded path untouched. A `..` segment always mounts explicitly.
+            # Reuse the existing /work or /host-home mount when possible.
+            # Relative paths resolve from /work. Absolute home paths need the
+            # container's /host-home prefix. A `..` segment mounts explicitly.
             $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
             $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
             $NeedsArchiveMount = $true
@@ -644,6 +642,8 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                     if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
                         $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
                         $NeedsArchiveMount = $false
+                        $ArchiveHomeSuffix = $HostArchiveDir.Substring($HomeRoot.Length) -replace '\\', '/'
+                        $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-home${ArchiveHomeSuffix}/${ArchiveBasename}"
                     }
                 } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
                     $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar

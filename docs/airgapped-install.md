@@ -6,14 +6,28 @@ runtime are already close to air-gap-friendly by design. This page collects
 what the docs already say elsewhere into one answer; it does not add a new
 mode.
 
-## Build: no network required
+## Build from prepared sources
 
-The build is self-contained (`CONTRIBUTING.md`, "Dev setup"): SQLite is
-bundled via `rusqlite`'s `bundled` feature and `libgit2` is vendored via
-`git2`'s `vendored-libgit2` feature. No system libraries beyond a standard C
-toolchain are required, and nothing is fetched from the network during
-`cargo build`. Building from a vendored/mirrored crates.io cache (standard
-practice for air-gapped Rust builds, e.g. `cargo vendor`) works the same way.
+The build includes SQLite and libgit2 through its Cargo dependencies. Prepare
+the Rust toolchain specified in [`rust-toolchain.toml`](../rust-toolchain.toml)
+and a standard C toolchain for the offline host. From the checkout root on a
+connected machine, vendor the dependency sources:
+
+```bash
+cargo vendor --locked > vendored-sources.toml
+```
+
+Merge the generated `[source]` entries into `.cargo/config.toml`, keeping the
+existing aliases. Transfer the checkout with `Cargo.lock`, `vendor/`, and the
+updated `.cargo/config.toml`. From the transferred checkout, build the CLI
+using the vendored sources:
+
+```bash
+cargo build --locked --offline -p ai-memory-cli --bin ai-memory
+```
+
+For details on the generated configuration, see the
+[`cargo vendor` reference](https://doc.rust-lang.org/cargo/commands/cargo-vendor.html).
 
 If you'd rather not build at all, tagged GitHub Releases publish prebuilt
 binaries for Linux (`linux/amd64`, `linux/arm64`), macOS
@@ -32,6 +46,9 @@ directory. The things that make a network call are the ones you explicitly
 configure, plus one default: the local embedding model download described
 below, which fires on the first start when `embedding_provider` is unset,
 unless the files are pre-seeded.
+
+For keyword search without model files, set `embedding_provider = "none"` in
+`config.toml` and leave `reranker` unset.
 
 - **A cloud LLM/embedding provider**, if you want AI-assisted consolidation,
   search, or provider-based embeddings. Skip this and use the `local`
@@ -57,14 +74,16 @@ an error instead of loading. Opt-in local cross-encoder reranking
 (`reranker = "local"`, alias `hs-rerank-1`) uses the same mechanism for
 `hindsight-ai/hs-rerank-1` (~250 MB total, MIT) under `<data_dir>/models/hs-rerank-1/`.
 
-For a fully offline install, download those three files
-(`model.safetensors`, `tokenizer.json`, `config.json`) from the pinned
-Hugging Face URL listed in `docs/local-embeddings.md` ("Offline installs") or
-`docs/llm-providers.md` (for `hs-rerank-1`) on a network-connected machine and
-place them in the model's directory before first start; the loader verifies the
-same checksums and never touches the network. After that, embeddings and local
-reranking run entirely on-host via the bundled `candle` (pure Rust) runtime,
-with no ONNX runtime or other native library to source separately.
+For offline embedding or reranking, download `model.safetensors`,
+`tokenizer.json`, and `config.json` on a connected machine and place them in the
+model's directory before first start. Find the pinned embedding URLs in
+[`docs/local-embeddings.md`](local-embeddings.md#the-model-files). For reranking,
+download from the pinned revision and place the files in
+`<data_dir>/models/hs-rerank-1/`.
+[`hs-rerank-1` at the pinned revision](https://huggingface.co/hindsight-ai/hs-rerank-1/tree/6bc7caf42bfcd5873ed76309cd0785cb1f550f51)
+
+The loader verifies the pre-seeded files against the pinned checksums.
+Embeddings and local reranking then run on the host through Candle.
 
 ## What still needs a decision from you
 

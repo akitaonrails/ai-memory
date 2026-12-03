@@ -523,6 +523,7 @@ fn record_decision(
                         hash: state::sha256_hex(body.as_bytes()),
                         etag,
                         page_id,
+                        pending_readback: false,
                     },
                 );
             }
@@ -542,6 +543,7 @@ fn record_decision(
                     hash: state::sha256_hex(body.as_bytes()),
                     etag: etag.clone(),
                     page_id: page_id.clone(),
+                    pending_readback: false,
                 },
             );
             report.writes.push(PlannedWrite {
@@ -570,6 +572,7 @@ fn record_decision(
                             hash: state::sha256_hex(body.as_bytes()),
                             etag: etag.clone(),
                             page_id,
+                            pending_readback: false,
                         },
                     );
                     report.writes.push(PlannedWrite {
@@ -703,6 +706,7 @@ mod tests {
             hash: hash.to_string(),
             etag: etag.map(str::to_owned),
             page_id: None,
+            pending_readback: false,
         }
     }
 

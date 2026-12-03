@@ -225,7 +225,9 @@ async fn dispatch(
             Ok(())
         }
         Command::ExportOkf(args) => commands::export_okf::run(&config, args).await,
-        Command::Restore(args) => commands::restore::run(&config, args).await,
+        Command::Restore(args) => {
+            commands::restore::run(&config, args, config_path.as_deref()).await
+        }
         Command::RestoreAgents(args) => commands::restore_agents::run(&config, args),
         Command::Reindex(args) => commands::reindex::run(&config, args).await,
         Command::InstallHooks(args) => commands::install_hooks::run(&config, args),
