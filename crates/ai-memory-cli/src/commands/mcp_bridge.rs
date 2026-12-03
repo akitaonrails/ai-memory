@@ -655,7 +655,10 @@ fn install_crypto_provider() -> Result<()> {
     // (see the doc comment above and Cargo.toml's rustls pin). PQ key exchange is
     // not required to reach the operator-configured server, so the deliberate
     // choice stands and the deprecation is allowed here, not worked around.
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring; the bridge explicitly selects it to avoid the aws-lc-rs toolchain"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         anyhow::bail!(

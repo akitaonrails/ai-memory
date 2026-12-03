@@ -57,6 +57,11 @@ version in [`docs/changelog/`](docs/changelog/):
   window only, so the #2452 bound on scrub work still holds, and the marker
   counts every omitted byte. (#2644)
 
+- Restored building the CLI from source with warnings treated as errors when
+  Cargo resolves rustls 0.23.48, which deprecated the `ring` crypto provider
+  the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
+  the build. (#2665)
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
