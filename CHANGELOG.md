@@ -62,25 +62,16 @@ version in [`docs/changelog/`](docs/changelog/):
   the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
   the build. (#2665)
 
-### Fixed
-
 - Scheduled hollow-project cleanup preserves projects with recorded retrieval
   history, including queries that returned no hits or have no session in the
   queried project (#2660).
 
-### Fixed
-
 - Hook spool draining now keeps batching for other servers when one endpoint
   requires per-event delivery (#2661).
-
-### Fixed
 
 - Made the scheduled backup example use the configured data directory and
   the native macOS default so it can find the data to mirror and snapshot (#2662).
 
-### Fixed
-
-- Made Decisions Choice reranking respect the server-wide LLM concurrency limit.
 - Made Decisions Choice reranking respect the server-wide LLM concurrency limit
   (#2664).
 
