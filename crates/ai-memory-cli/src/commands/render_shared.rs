@@ -84,6 +84,28 @@ pub(crate) const GROK_EVENTS: [(&str, &str); 9] = [
 /// leaving room for a slow local spool fsync without making other hooks wait.
 pub(crate) const CLAUDE_SESSION_END_TIMEOUT_SECS: u64 = 15;
 
+/// Timeout for the events that may fetch a handoff or deliver the profile
+/// digest overnight: SessionStart, UserPromptSubmit, and PreCompact.
+pub(crate) const CLAUDE_SESSION_START_TIMEOUT_SECS: u64 = 30;
+
+/// Default timeout for the tool, turn-end, and subagent events.
+pub(crate) const CLAUDE_HOOK_TIMEOUT_SECS: u64 = 10;
+
+/// The timeout `install-hooks` writes for one Claude Code event, in seconds.
+///
+/// Without a settings-file value Claude Code applies a 600-second default.
+/// A starved host can then hold a tool call for minutes even though the hook
+/// itself budgets 200 ms, which is what issue #2621 measured. A value the
+/// spool design can absorb is enough: the harness kills the one slow hook,
+/// and every other event still reaches the server.
+fn claude_hook_timeout_secs(event: &str) -> u64 {
+    match event {
+        "SessionStart" | "UserPromptSubmit" | "PreCompact" => CLAUDE_SESSION_START_TIMEOUT_SECS,
+        "SessionEnd" => CLAUDE_SESSION_END_TIMEOUT_SECS,
+        _ => CLAUDE_HOOK_TIMEOUT_SECS,
+    }
+}
+
 /// Kimi Code lifecycle events ai-memory hooks: Claude Code's events
 /// (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure` and `StopFailure` included,
 /// plus `Interrupt`. Kimi Code fires `PostToolUse` on successful calls only
@@ -941,7 +963,7 @@ pub(crate) fn build_claude_code_payload(
     server_url: &str,
     auth_token: Option<&str>,
 ) -> serde_json::Value {
-    with_claude_session_end_timeout(build_hook_payload_for_platform(
+    with_claude_hook_timeouts(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -1010,7 +1032,7 @@ fn build_claude_code_payload_with_data_dir_for_platform(
     absolute_paths: bool,
     platform: HookCommandPlatform,
 ) -> serde_json::Value {
-    with_claude_session_end_timeout(build_hook_payload_for_platform(
+    with_claude_hook_timeouts(build_hook_payload_for_platform(
         &CLAUDE_CODE_EVENTS,
         emit_root,
         server_url,
@@ -1023,15 +1045,32 @@ fn build_claude_code_payload_with_data_dir_for_platform(
     ))
 }
 
-fn with_claude_session_end_timeout(mut payload: Value) -> Value {
-    if let Some(handler) = payload
-        .pointer_mut("/hooks/SessionEnd/0/hooks/0")
-        .and_then(Value::as_object_mut)
-    {
-        handler.insert(
-            "timeout".into(),
-            Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS),
-        );
+/// Stamp a bounded timeout on every installed Claude Code handler.
+///
+/// `SessionEnd` is not the only event that can outlive its budget: a hook
+/// killed during a `PostToolUse` still holds the harness's tool call, and
+/// the spool already makes a harness-side kill safe. The event list is the
+/// single source of truth here, so a new event cannot be added without
+/// inheriting a bound.
+fn with_claude_hook_timeouts(mut payload: Value) -> Value {
+    let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return payload;
+    };
+    for (event, groups) in events.iter_mut() {
+        let timeout = claude_hook_timeout_secs(event);
+        let Some(groups) = groups.as_array_mut() else {
+            continue;
+        };
+        for group in groups {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for handler in handlers {
+                if let Some(handler) = handler.as_object_mut() {
+                    handler.insert("timeout".into(), Value::from(timeout));
+                }
+            }
+        }
     }
     payload
 }
@@ -5157,14 +5196,29 @@ if (inheritOnly) {
         for (event, _) in CLAUDE_CODE_EVENTS {
             assert!(hooks.contains_key(event), "missing event {event}");
         }
-        assert_eq!(
-            v.pointer("/hooks/SessionEnd/0/hooks/0/timeout"),
-            Some(&Value::from(CLAUDE_SESSION_END_TIMEOUT_SECS))
-        );
-        assert!(
-            v.pointer("/hooks/PostToolUse/0/hooks/0/timeout").is_none(),
-            "only the cancellation-prone SessionEnd budget is raised"
-        );
+        // Every installed event carries a bounded timeout. Without one, Claude
+        // Code applies its 600-second default and a starved host can hold a
+        // tool call for minutes (issue #2621).
+        let expected_timeouts = [
+            ("SessionStart", 30),
+            ("UserPromptSubmit", 30),
+            ("PreToolUse", 10),
+            ("PostToolUse", 10),
+            ("PostToolUseFailure", 10),
+            ("PreCompact", 30),
+            ("Stop", 10),
+            ("StopFailure", 10),
+            ("SessionEnd", 15),
+            ("SubagentStart", 10),
+            ("SubagentStop", 10),
+        ];
+        for (event, secs) in expected_timeouts {
+            assert_eq!(
+                v.pointer(&format!("/hooks/{event}/0/hooks/0/timeout")),
+                Some(&Value::from(secs)),
+                "{event} must carry a bounded timeout"
+            );
+        }
         // The failure event shares the post-tool-use handler.
         assert_eq!(
             v.pointer("/hooks/PostToolUseFailure/0/hooks/0/command"),
