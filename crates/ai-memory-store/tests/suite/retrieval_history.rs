@@ -282,6 +282,91 @@ async fn purge_session_deletes_the_history() {
     assert_eq!(kept.total, 1, "a sibling session's history is untouched");
 }
 
+/// Adversarial: a record is filed under the QUERIED project, so a session in
+/// project A that searched project B left its query text in B. Purging the
+/// session must reach that B row too. Controls: a B session's own record in B
+/// survives, and so does the B record of a sibling session in A.
+#[tokio::test]
+async fn purge_session_deletes_the_history_it_left_in_another_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, app) = scope(&store, "default", "app").await;
+    let (_, other) = scope(&store, "default", "other").await;
+    let purged = SessionId::from_native(SESSION);
+    let sibling = SessionId::from_native("22222222-2222-4222-8222-222222222222");
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(&store, ws, app, purged, "app notes", "notes/a.md", false).await;
+    seed_history(
+        &store,
+        ws,
+        app,
+        sibling,
+        "sibling notes",
+        "notes/s.md",
+        false,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    for (sid, query) in [
+        (purged, "private question about other"),
+        (sibling, "sibling question about other"),
+    ] {
+        store
+            .writer
+            .record_retrieval_history(
+                record(ws, other, sid, query, vec![hit(0, "notes/o.md", Some(0.7))]),
+                500,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(history_total(&store, ws, other, purged).await, 1);
+
+    store
+        .writer
+        .purge_session(
+            ws,
+            app,
+            purged,
+            None,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        history_total(&store, ws, app, purged).await,
+        0,
+        "its own project's record is gone"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, purged).await,
+        0,
+        "purge-session must delete its query text from the project it queried"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, sibling).await,
+        1,
+        "a sibling session's record stays"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
+async fn history_total(store: &Store, ws: WorkspaceId, proj: ProjectId, sid: SessionId) -> i64 {
+    store
+        .reader
+        .retrieval_history_page(ws, proj, sid, 0, 100)
+        .await
+        .unwrap()
+        .total
+}
+
 async fn seed_history(
     store: &Store,
     ws: WorkspaceId,
