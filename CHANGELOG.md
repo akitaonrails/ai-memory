@@ -62,6 +62,12 @@ version in [`docs/changelog/`](docs/changelog/):
   the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
   the build. (#2665)
 
+### Fixed
+
+- Scheduled hollow-project cleanup preserves projects with recorded retrieval
+  history, including queries that returned no hits or have no session in the
+  queried project.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
