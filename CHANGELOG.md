@@ -71,7 +71,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Hook spool draining now keeps batching for other servers when one endpoint
-  requires per-event delivery.
+  requires per-event delivery (#2661).
 
 ## [3.7.1] - 2026-12-03
 
