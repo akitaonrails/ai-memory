@@ -35,11 +35,15 @@ body with `# Title`; the server takes the title from that heading.
 
 Each write creates a new version. The old version is kept as superseded
 history, and `query({ includeSuperseded: true })` can find it. `pages.read`
-returns the latest version and its id, `pageId`.
+returns the latest version and its id, `pageId`. Creating a new page through
+`pages.write` also returns advisory `similarExistingPages` hints when close
+same-project matches exist, without blocking the write.
 
 **A write replaces the whole page.** Metadata the call omits (tags, tier,
-pinned, kind, entities, abstract, relations, TTL) is cleared, not inherited.
-To change one thing and keep the rest, use `pages.update`:
+pinned, kind, entities, abstract, relations, `sourceFiles`, TTL) is cleared, not inherited.
+To edit one section in place while keeping existing frontmatter and the rest of
+the body, use `pages.patch` with the `pageId` (and `sectionSha256` for section
+replacements) returned by `pages.read`. To change whole-page fields and keep the rest, use `pages.update`:
 
 ```ts
 await memory.pages.update("notes/retries.md", (current) => ({
@@ -102,11 +106,12 @@ do not say which project they came from; read with an explicit scope if you
 need it.
 
 Expired pages (past their `expiresAt`) and superseded versions are hidden
-unless `includeExpired` or `includeSuperseded` is set. Single-project queries
+unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
+`pathPrefix`, and `tag` narrow every page stream before ranking. Single-project queries
 also return `globalScopeHits`: standing preferences from the reserved
 `_global` scope.
 
-`recent`, `briefing` and `explore` give a project overview without a search.
+`recent` (with optional `pathPrefix`), `briefing` and `explore` give a project overview without a search.
 `explore` writes prose only when the server has an LLM provider; otherwise it
 returns the briefing with `prose: null`.
 
@@ -149,7 +154,8 @@ const { message } = await memory.messages.pop({ scope: { workspace: "acme", proj
 ```
 
 The recipient project must already exist. Each message is popped once.
-`messages.cancel` retracts what this project sent. Sending into or popping a
+`messages.list` inspects pending mail without claiming (`afterId` pages past
+large queues), and `messages.cancel` retracts what this project sent. Sending into or popping a
 restricted project's inbox needs `write` access on it
 ([agent-messaging.md](../../../docs/agent-messaging.md),
 [users.md](../../../docs/users.md#per-project-access)).

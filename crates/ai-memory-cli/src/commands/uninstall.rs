@@ -42,6 +42,8 @@ enum RewriteOp {
     HooksJson(HookConfigShape),
     /// Antigravity CLI named hook group under top-level `ai-memory`.
     AntigravityHooksJson,
+    /// Antigravity CLI `statusLine` observer in `~/.gemini/antigravity-cli/settings.json`.
+    AntigravityStatusLineJson,
     /// Zero hooks.json — `hooks` array entries whose `id` carries the
     /// `ai-memory-` prefix.
     ZeroHooksJson,
@@ -412,6 +414,19 @@ fn build_plan(
             );
         }
 
+        let antigravity_settings = install_hooks::antigravity_settings_path()?;
+        if antigravity_settings.exists() {
+            let content = std::fs::read_to_string(&antigravity_settings)
+                .with_context(|| format!("reading {}", antigravity_settings.display()))?;
+            let removal = strip_antigravity_statusline(&content)?;
+            push_rewrite(
+                &mut plan,
+                antigravity_settings,
+                removal.removed_events,
+                RewriteOp::AntigravityStatusLineJson,
+            );
+        }
+
         let zero = install_hooks::zero_hooks_path()?;
         if zero.exists() {
             let content = std::fs::read_to_string(&zero)
@@ -594,7 +609,7 @@ fn build_plan(
                 let content = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
                 let (_new, removed) = if matches!(client, Codex | Grok) {
-                    strip_mcp_toml(&content, name, url)?
+                    strip_mcp_toml_client(&content, client, name, url)?
                 } else {
                     strip_mcp_json_client(&content, client, name, url)?
                 };
@@ -860,6 +875,9 @@ fn apply_change(
                         RewriteOp::AntigravityHooksJson => {
                             strip_antigravity_hooks(&out)?.new_content
                         }
+                        RewriteOp::AntigravityStatusLineJson => {
+                            strip_antigravity_statusline(&out)?.new_content
+                        }
                         RewriteOp::ZeroHooksJson => strip_zero_hooks(&out)?.new_content,
                         RewriteOp::ZcodeHooksJson => strip_zcode_hooks(&out)?.new_content,
                         RewriteOp::KimiCodeHooksToml => strip_kimi_code_hooks(&out)?.new_content,
@@ -868,7 +886,9 @@ fn apply_change(
                         RewriteOp::McpJson(client) => {
                             strip_mcp_json_client(&out, client, name, url)?.0
                         }
-                        RewriteOp::McpToml => strip_mcp_toml(&out, name, url)?.0,
+                        RewriteOp::McpToml => {
+                            strip_mcp_toml_client(&out, McpClient::Codex, name, url)?.0
+                        }
                     };
                 }
                 Ok(out)
@@ -1754,6 +1774,52 @@ fn strip_antigravity_hooks(content: &str) -> Result<HookRemoval> {
     })
 }
 
+/// Remove ai-memory's Antigravity CLI `statusLine` observer from
+/// `~/.gemini/antigravity-cli/settings.json`.
+///
+/// - If `statusLine.command` wraps a pre-existing user command via
+///   `--chain-command-b64`, restores `statusLine.command` to the exact original
+///   command and leaves all other `statusLine` fields untouched.
+/// - If `statusLine.command` is an unchained ai-memory observer, removes
+///   `statusLine` completely.
+/// - If `statusLine.command` is not owned by ai-memory, leaves it untouched.
+fn strip_antigravity_statusline(content: &str) -> Result<HookRemoval> {
+    let mut removed_events = Vec::new();
+    let new_content = mutate_json(content, |root| {
+        let Some(command) = root
+            .get("statusLine")
+            .and_then(|v| v.get("command"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            return Ok(());
+        };
+        let Some(chained) = install_hooks::parse_antigravity_statusline_command(&command) else {
+            return Ok(());
+        };
+        match chained {
+            Some(original) => {
+                if let Some(obj) = root
+                    .get_mut("statusLine")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    obj.insert("command".to_string(), serde_json::Value::String(original));
+                    removed_events.push("statusLine (restored)".to_string());
+                }
+            }
+            None => {
+                root.remove("statusLine");
+                removed_events.push("statusLine".to_string());
+            }
+        }
+        Ok(())
+    })?;
+    Ok(HookRemoval {
+        new_content,
+        removed_events,
+    })
+}
+
 /// Remove ai-memory's `[[hooks]]` rules from Kimi Code's config.toml. The
 /// same file holds the user's providers/model settings and any third-party
 /// rules, so ownership is proven by the hook command signature alone and
@@ -1971,22 +2037,52 @@ fn toml_mcp_entry_targets(table: &dyn toml_edit::TableLike, url: &str) -> bool {
 }
 
 /// URL forms uninstall matches for `client`: the endpoint as given, plus
-/// for clients whose installer appends a schema flavor, the form
-/// `install-mcp` actually writes (`--mcp-url` keeps the unflavored default).
-/// Every other client keeps exact-match semantics.
+/// every `?flavor=` and `?profile=` marker combination `install-mcp` can write
+/// (in either query-parameter order), so an entry installed with `--flavor`
+/// and/or `--tool-profile core` is never stranded.
 fn mcp_url_candidates(_client: McpClient, url: &str) -> Vec<String> {
-    let mut candidates = vec![url.to_string()];
-    // Every marker, for every client: `install-mcp --flavor` can write any of
-    // them into any client's config, so keying this off the client's built-in
-    // default would strand the entries an operator pinned by hand. Candidates
-    // that do not appear in the file simply match nothing.
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    push_unique(url.to_string());
+    // Every marker, for every client: `install-mcp --flavor` and
+    // `--tool-profile` can write any of them into any client's config, so
+    // keying this off a client's built-in default would strand entries an
+    // operator pinned by hand. Candidates that do not appear in the file
+    // simply match nothing.
     for marker in install_mcp::FLAVOR_MARKERS {
-        let flavored = install_mcp::flavored_mcp_url_for_marker(url, marker);
-        if !candidates.contains(&flavored) {
-            candidates.push(flavored);
+        push_unique(install_mcp::flavored_mcp_url_for_marker(url, marker));
+    }
+    for profile in install_mcp::PROFILE_MARKERS {
+        let profiled = install_mcp::profiled_mcp_url(url, profile);
+        push_unique(profiled.clone());
+        for marker in install_mcp::FLAVOR_MARKERS {
+            let flavored = install_mcp::flavored_mcp_url_for_marker(url, marker);
+            push_unique(install_mcp::profiled_mcp_url(&flavored, profile));
+            push_unique(install_mcp::flavored_mcp_url_for_marker(&profiled, marker));
         }
     }
     candidates
+}
+
+/// [`strip_mcp_toml`] over each URL candidate form of the client.
+fn strip_mcp_toml_client(
+    content: &str,
+    client: McpClient,
+    name: Option<&str>,
+    url: &str,
+) -> Result<(String, Vec<String>)> {
+    let mut new_content = content.to_string();
+    let mut removed = Vec::new();
+    for candidate in mcp_url_candidates(client, url) {
+        let (next, mut hits) = strip_mcp_toml(&new_content, name, &candidate)?;
+        new_content = next;
+        removed.append(&mut hits);
+    }
+    Ok((new_content, removed))
 }
 
 /// [`strip_mcp_json`] over each URL candidate form of the client.
@@ -3417,6 +3513,68 @@ mod tests {
     }
 
     #[test]
+    fn strip_antigravity_statusline_restores_chained_removes_unchained_and_keeps_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        // 1. Unchained ai-memory statusLine is removed completely.
+        let unchained_path = tmp.path().join("unchained.json");
+        install_hooks::merge_antigravity_statusline(&data_dir, &unchained_path, false).unwrap();
+        let unchained_raw = std::fs::read_to_string(&unchained_path).unwrap();
+        let removed = strip_antigravity_statusline(&unchained_raw).unwrap();
+        assert_eq!(removed.removed_events, vec!["statusLine".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&removed.new_content).unwrap();
+        assert!(v.get("statusLine").is_none());
+
+        // 2. Chained user statusLine is restored verbatim with all sibling fields kept.
+        let chained_path = tmp.path().join("chained.json");
+        let user_cmd = "~/.gemini/antigravity-cli/custom.sh --fmt 'compact'";
+        std::fs::write(
+            &chained_path,
+            serde_json::json!({
+                "theme": "nord",
+                "statusLine": {
+                    "type": "command",
+                    "command": user_cmd,
+                    "enabled": true,
+                    "stack_with_default": false,
+                    "padding": 1
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        install_hooks::merge_antigravity_statusline(&data_dir, &chained_path, false).unwrap();
+        let chained_raw = std::fs::read_to_string(&chained_path).unwrap();
+        let restored = strip_antigravity_statusline(&chained_raw).unwrap();
+        assert_eq!(
+            restored.removed_events,
+            vec!["statusLine (restored)".to_string()]
+        );
+        let rv: serde_json::Value = serde_json::from_str(&restored.new_content).unwrap();
+        assert_eq!(rv["theme"].as_str(), Some("nord"));
+        assert_eq!(rv["statusLine"]["command"].as_str(), Some(user_cmd));
+        assert_eq!(
+            rv["statusLine"]["stack_with_default"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(rv["statusLine"]["padding"].as_u64(), Some(1));
+
+        // 3. Unrelated user statusLine is untouched.
+        let untouched_raw = serde_json::json!({
+            "statusLine": { "type": "command", "command": "/usr/local/bin/my-bar" }
+        })
+        .to_string();
+        let untouched = strip_antigravity_statusline(&untouched_raw).unwrap();
+        assert!(untouched.removed_events.is_empty());
+        let uv: serde_json::Value = serde_json::from_str(&untouched.new_content).unwrap();
+        assert_eq!(
+            uv["statusLine"]["command"].as_str(),
+            Some("/usr/local/bin/my-bar")
+        );
+    }
+
+    #[test]
     fn strip_antigravity_hooks_keeps_untouched_empty_event_and_group() {
         let content = r#"{
           "ai-memory": {
@@ -4000,9 +4158,10 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
     #[test]
     fn mcp_url_candidates_covers_every_installable_flavor() {
         // Was keyed off the client's built-in default. `install-mcp --flavor`
-        // can now write any marker into any client's config, so candidates are
-        // keyed off what the installer can write instead — otherwise an entry
-        // an operator pinned by hand survives `uninstall`.
+        // and `--tool-profile` can write any marker combination into any
+        // client's config, so candidates are keyed off what the installer can
+        // write instead — otherwise an entry an operator pinned by hand
+        // survives `uninstall`.
         assert_eq!(
             mcp_url_candidates(McpClient::KimiCode, "http://127.0.0.1:49374/mcp"),
             vec![
@@ -4010,6 +4169,13 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
                 "http://127.0.0.1:49374/mcp?flavor=moonshot".to_string(),
                 "http://127.0.0.1:49374/mcp?flavor=bedrock".to_string(),
                 "http://127.0.0.1:49374/mcp?flavor=gemini".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=moonshot&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=moonshot".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=bedrock&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=bedrock".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=gemini&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=gemini".to_string(),
             ]
         );
         // An already-flavored URL is not duplicated into the list.
@@ -4075,6 +4241,141 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(value["mcpServers"].get("ai-memory").is_none());
         assert!(value["mcpServers"].get("other").is_some());
+    }
+
+    #[test]
+    fn install_mcp_apply_tool_profile_core_then_uninstall_leaves_zero_stranded_entries() {
+        use crate::cli::{InstallMcpArgs, SchemaFlavor, ToolProfileArg};
+        let cfg = Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let base_install = |client: McpClient, file: &Path| InstallMcpArgs {
+            client,
+            server_url: Some("http://127.0.0.1:49374/mcp".into()),
+            name: "ai-memory".into(),
+            auth_token: None,
+            apply: true,
+            config_file: Some(file.to_path_buf()),
+            session_aware: false,
+            flavor: None,
+            tool_profile: Some(ToolProfileArg::Core),
+            token_env_var: false,
+            stdio_bridge: false,
+            bridge_data_dir: None,
+        };
+
+        // 1. Cursor (HTTP JSON ?profile=core)
+        let cursor_file = tmp.path().join("cursor-mcp.json");
+        std::fs::write(
+            &cursor_file,
+            r#"{"mcpServers":{"keep":{"url":"https://other.example/mcp"}}}"#,
+        )
+        .unwrap();
+        install_mcp::run(&cfg, base_install(McpClient::Cursor, &cursor_file)).unwrap();
+        let installed_cursor = std::fs::read_to_string(&cursor_file).unwrap();
+        assert!(
+            installed_cursor.contains("http://127.0.0.1:49374/mcp?profile=core"),
+            "{installed_cursor}"
+        );
+        let (stripped_cursor, removed_cursor) = strip_mcp_json_client(
+            &installed_cursor,
+            McpClient::Cursor,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_cursor, vec!["ai-memory".to_string()]);
+        let cursor_json: serde_json::Value = serde_json::from_str(&stripped_cursor).unwrap();
+        assert!(cursor_json["mcpServers"].get("ai-memory").is_none());
+        assert_eq!(
+            cursor_json["mcpServers"]["keep"]["url"],
+            "https://other.example/mcp"
+        );
+
+        // 2. Codex (HTTP TOML ?profile=core)
+        let codex_file = tmp.path().join("codex.toml");
+        std::fs::write(
+            &codex_file,
+            "[mcp_servers.keep]\nurl = \"https://other.example/mcp\"\n",
+        )
+        .unwrap();
+        install_mcp::run(&cfg, base_install(McpClient::Codex, &codex_file)).unwrap();
+        let installed_codex = std::fs::read_to_string(&codex_file).unwrap();
+        assert!(
+            installed_codex.contains("http://127.0.0.1:49374/mcp?profile=core"),
+            "{installed_codex}"
+        );
+        let (stripped_codex, removed_codex) = strip_mcp_toml_client(
+            &installed_codex,
+            McpClient::Codex,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_codex, vec!["ai-memory".to_string()]);
+        let codex_doc: toml_edit::DocumentMut = stripped_codex.parse().unwrap();
+        assert!(codex_doc["mcp_servers"].get("ai-memory").is_none());
+        assert!(codex_doc["mcp_servers"].get("keep").is_some());
+
+        // 3. Claude Code --session-aware (stdio mcp-bridge --server-url <url> --profile core)
+        let claude_file = tmp.path().join("claude.json");
+        std::fs::write(
+            &claude_file,
+            r#"{"mcpServers":{"keep":{"type":"stdio","command":"other","args":[]}}}"#,
+        )
+        .unwrap();
+        let mut claude_args = base_install(McpClient::ClaudeCode, &claude_file);
+        claude_args.session_aware = true;
+        install_mcp::run(&cfg, claude_args).unwrap();
+        let installed_claude = std::fs::read_to_string(&claude_file).unwrap();
+        assert!(
+            installed_claude.contains("\"--profile\""),
+            "{installed_claude}"
+        );
+        assert!(installed_claude.contains("\"core\""), "{installed_claude}");
+        let (stripped_claude, removed_claude) = strip_mcp_json_client(
+            &installed_claude,
+            McpClient::ClaudeCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_claude, vec!["ai-memory".to_string()]);
+        let claude_json: serde_json::Value = serde_json::from_str(&stripped_claude).unwrap();
+        assert!(claude_json["mcpServers"].get("ai-memory").is_none());
+        assert!(claude_json["mcpServers"].get("keep").is_some());
+
+        // 4. Kimi Code with --flavor gemini + --tool-profile core (AND reversed query-param order)
+        let kimi_file = tmp.path().join("kimi-mcp.json");
+        let mut kimi_args = base_install(McpClient::KimiCode, &kimi_file);
+        kimi_args.flavor = Some(SchemaFlavor::Gemini);
+        install_mcp::run(&cfg, kimi_args).unwrap();
+        let installed_kimi = std::fs::read_to_string(&kimi_file).unwrap();
+        assert!(
+            installed_kimi.contains("http://127.0.0.1:49374/mcp?flavor=gemini&profile=core"),
+            "{installed_kimi}"
+        );
+        let (stripped_kimi, removed_kimi) = strip_mcp_json_client(
+            &installed_kimi,
+            McpClient::KimiCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_kimi, vec!["ai-memory".to_string()]);
+        assert_eq!(stripped_kimi.trim(), "{}");
+
+        // Reversed query-param order (?profile=core&flavor=gemini) also matches.
+        let reversed = r#"{"mcpServers":{"ai-memory":{"url":"http://127.0.0.1:49374/mcp?profile=core&flavor=gemini"}}}"#;
+        let (stripped_rev, removed_rev) = strip_mcp_json_client(
+            reversed,
+            McpClient::KimiCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_rev, vec!["ai-memory".to_string()]);
+        assert_eq!(stripped_rev.trim(), "{}");
     }
 
     #[test]

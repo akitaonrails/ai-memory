@@ -434,24 +434,24 @@ pub async fn run(config: &Config, args: StatusArgs) -> Result<()> {
     let auth_posture = crate::local_auth::AuthPosture::classify(ep.auth_token.is_none(), &ep.url);
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json_report(
-                report,
-                spool,
-                journal_pending,
-                journal_degraded,
-                journal_finish_failed,
-                journal_error,
-                capture_mode,
-                &ep,
-                auth_posture,
-                windows_logon.as_ref(),
-            ))?
-        );
+        let json = serde_json::to_string_pretty(&json_report(
+            report,
+            spool,
+            journal_pending,
+            journal_degraded,
+            journal_finish_failed,
+            journal_error,
+            capture_mode,
+            &ep,
+            auth_posture,
+            windows_logon.as_ref(),
+        ))?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
+        let mut terminal = crate::terminal::Terminal::stdout(&config.runtime_env);
         presentation::render(
-            &crate::terminal::Terminal::stdout(&config.runtime_env, &config.i18n),
+            i18n,
+            &mut terminal,
             presentation::View {
                 report: &report,
                 ep: &ep,
@@ -465,6 +465,7 @@ pub async fn run(config: &Config, args: StatusArgs) -> Result<()> {
                 windows_logon: windows_logon.as_ref(),
             },
         );
+        terminal.finish()?;
     }
     Ok(())
 }

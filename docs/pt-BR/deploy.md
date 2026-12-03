@@ -101,11 +101,36 @@ services:
       AI_MEMORY_ALLOWED_HOSTS: "truenas.local,192.0.2.10,localhost,127.0.0.1"
 ```
 
-O healthcheck da imagem executa `ai-memory status`, de modo que o app é exibido como saudável
-assim que o servidor responder. Aponte os clientes para `http://<nas>:49374` com o mesmo
-token, conforme descrito abaixo para qualquer servidor na LAN. Backups do dataset seguem
-[Backups](#backups): tire snapshots com `ai-memory backup`, e não uma cópia de um arquivo
-SQLite em uso.
+O healthcheck da imagem executa `ai-memory healthcheck --timeout-ms 3000`. Por
+padrão, ele obtém o host e a porta de `AI_MEMORY_BIND` e o caminho base
+normalizado de `AI_MEMORY_BASE_PATH`, e consulta
+`http://<host>:<porta><base-path>/healthz`. Endereços curinga viram loopback
+(`0.0.0.0` vira `127.0.0.1`, `[::]` vira `[::1]`); um literal IP ou `localhost`
+mantém o host, então `bind = "[::1]:49374"` é sondado em `::1`. Qualquer outro
+nome de host é rejeitado com erro explícito antes da resolução. `localhost`
+pode usar o resolvedor do sistema. Use `--url <url-base>` para sondar
+explicitamente um bind por nome de host, ou defina `bind` como um literal IP ou
+um endereço curinga.
+Ele ignora `AI_MEMORY_SERVER_URL` e proxies de ambiente, não resolve nem envia
+autenticação, e não cria arquivos de log. Se `serve` receber `--bind` ou
+`--base-path` somente pela linha de comando, defina também a variável de
+ambiente correspondente para que o processo separado da sonda veja o mesmo
+alvo. O tempo limite começa após o carregamento da configuração e cobre a
+requisição local.
+
+Para uma sonda remota explícita, execute `ai-memory healthcheck --url <url-base>`
+com uma URL base `http://` ou `https://` contendo host e sem credenciais
+embutidas. Esse modo usa as configurações normais de proxy do cliente, mantendo
+a sonda sem autenticação: nenhum dos modos resolve ou envia credenciais
+bearer/OIDC nem toca em `auth.json`. Ambos exigem `--timeout-ms` positivo,
+rodam no runtime de thread única antes da inicialização de logs em arquivo,
+aceitam somente 2xx e nunca seguem redirecionamentos. Os quatro modelos Compose
+herdam o `HEALTHCHECK` da imagem selecionada em vez de substituí-lo, de modo
+que uma imagem antiga fixada mantenha sua própria sonda funcional. Aponte os
+clientes para `http://<nas>:49374` com o mesmo token, conforme descrito abaixo
+para qualquer servidor na LAN. Backups do dataset seguem [Backups](#backups):
+tire snapshots com `ai-memory backup`, e não uma cópia de um arquivo SQLite em
+uso.
 
 ## Segurança - autenticação por bearer token + transporte criptografado
 
@@ -350,6 +375,37 @@ local. Eles também medem a camada de persistência, e não a porta de entrada H
 sature isso terá muito mais probabilidade de ser limitada pelo lado do agente do que pelo
 SQLite.
 
+### Limitando as threads do runtime Tokio
+
+`AI_MEMORY_WORKER_THREADS` e `AI_MEMORY_MAX_BLOCKING_THREADS` são controles de
+ambiente no nível do processo para comandos que usam o runtime Tokio
+multithread, incluindo `serve`. Eles são lidos uma vez antes do carregamento da
+configuração. Comandos de thread única, como `hook`, `hook-drain` e `healthcheck`, não as leem
+nem usam, e nenhuma das variáveis é uma chave de `config.toml`.
+
+Para workers, um `AI_MEMORY_WORKER_THREADS` válido substitui o
+`TOKIO_WORKER_THREADS` nativo do Tokio; sem esse override do ai-memory, o Tokio
+usa sua variável nativa e depois `available_parallelism()`. O valor de workers
+define uma contagem exata de 1 a 256. `AI_MEMORY_MAX_BLOCKING_THREADS` define um
+teto de 1 a 512 para o pool adicional de bloqueio; quando ausente, esse teto
+permanece no padrão 512 do Tokio.
+
+Valores zero, malformados, não Unicode, com overflow de parsing ou acima do
+limite nas variáveis do ai-memory são ignorados independentemente e sem aviso.
+Em particular, um valor de worker rejeitado não limita o pool a 256: ele mantém
+intacta a resolução nativa do Tokio, cujo resultado pode exceder o intervalo
+aceito. Essa configuração inicial do scheduler ocorre antes da localização e do
+logging, portanto não emite um aviso separado na inicialização.
+
+Quando ambos os valores do ai-memory são válidos, o máximo combinado é 256
+workers mais 512 threads adicionais de bloqueio (768). Isso não é um limite
+rígido de threads do processo: o Tokio ou outras bibliotecas podem criar outras
+threads, e um fallback de worker nativo pode aumentar o total. O pool de
+bloqueio também atende transporte stdio, DNS e `spawn_blocking`. Com stdio, um
+teto baixo demais pode deixar trabalho enfileirado atrás da leitura de stdin; em
+particular, não trate `1` como configuração de produção recomendada sem um teste
+de saturação específico para a carga de trabalho.
+
 ## Recuperando espaço em disco
 
 O SQLite não devolve espaço excluído ao sistema de arquivos. Linhas excluídas deixam
@@ -371,6 +427,22 @@ ssh "$SERVER" "docker exec ai-memory /usr/local/bin/ai-memory compact --confirm"
 ```
 
 A compactação não exclui nada. Ela reconstrói os índices FTS e executa o `VACUUM`.
+
+Numa base grande o `VACUUM` pode passar do timeout de um proxy reverso (o Cloudflare
+responde `524` depois de 120 s enquanto o servidor continua compactando). Inicie-o em
+background e acompanhe, com o token bearer de root de
+[autenticação por bearer token](#segurança---autenticação-por-bearer-token--transporte-criptografado):
+
+```bash
+curl -X POST http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"confirm": true, "background": true}'          # → 202, state: running
+curl http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN"                   # state: running | succeeded | failed
+```
+
+O status fica na memória do servidor: um reinício volta a informar `idle`. As rotas são
+exclusivas de root quando o servidor tem usuários, como toda rota `/admin/*`.
 
 ### Não agende um VACUUM noturno incondicional
 
@@ -453,8 +525,9 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
   contêiner não está em execução ou o mapeamento de portas está vinculado a `127.0.0.1`
   em vez de `0.0.0.0`. Verifique o `docker ps` no homelab.
 - **Status `unhealthy`**: o contêiner está rodando, mas o healthcheck embutido
-  `ai-memory status` está falhando. O mais provável é que as permissões do diretório
-  de dados não correspondam ao usuário do contêiner (uid 1000). Corrija
+  `ai-memory healthcheck` está falhando. O mais provável é que o servidor não
+  esteja aceitando conexões HTTP ou que as permissões do diretório de dados
+  não correspondam ao usuário do contêiner (uid 1000). Corrija as permissões
   com `sudo chown -R 1000:1000 $DEPLOY_DIR/data` no host. Uma causa de manifestação
   mais lenta (dias, não minutos) é o esgotamento de descritores de arquivo (fd) por conexões de pares inativos
   (suspensão de laptop, oscilação de VPN) acumulando-se sem TCP keepalive; `serve`

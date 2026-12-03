@@ -11,7 +11,7 @@
 
 | | What you can do | What you can't do |
 |---|---|---|
-| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker, single or multi-project); read the cross-project and in-project link graphs; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface is **read-only by construction**: the handlers contain zero writer calls, and `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Writes still go through `/admin/*` (used by the CLI) or MCP tools. |
+| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker with pre-rank filters, single or multi-project); read the cross-project and in-project link graphs; list pages declaring `source_files` repository links; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface is **read-only by construction**: the handlers contain zero writer calls, and `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Writes still go through `/admin/*` (used by the CLI) or MCP tools. |
 | `--web-ui-dir` | Host any SPA at `/web` (or `--web-slug`), same-origin with the API, behind the same auth. The default built-in `/web` browser stays the fallback when the flag is absent. | Host the SPA on a *different* origin without a reverse proxy. Use same-origin hosting or configure CORS deliberately (see §9). |
 
 ## 2. Auth model
@@ -79,15 +79,17 @@ Basic credential sees each proposal's `ai-memory pending-writes` commands in
 place of the buttons, since its posts would be refused. The root-only
 `GET {web_slug}/health` page follows the same gate: hook counters (accepted,
 shed, 429), writer queue, the spool and recovery journal under the server's
-data directory, the consolidation queue, embedder and provider state, and the
+data directory, the consolidation queue, embedder and provider state (including
+live `llm_scheduler` slot counts and a bounded 50-entry content-free
+`recent_runs` ring when LLM traffic is configured or recorded), and the
 failing server-side checks with their fix commands. It is HTML only, answers
 `Cache-Control: private, no-store`, and shows counts, timestamps and configured
-labels, never provider error text or page content.
+labels, never provider error text, scope names, or page content.
 `GET {web_slug}/search?q=…&workspace=…&project=…&explain=1` is the project
 search: the same hybrid ranker and per-project read rule as a scoped
 `/api/v1/search` (§4.5), and with `explain=1` a recall trace (per-hit stream
-ranks, raw scores, RRF contributions, fused score, authority, intent boost,
-rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
+ranks, raw scores, RRF contributions, fused score, authority, `trust_weight`,
+intent boost, rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
 `20`; without a scope it is the cross-project FTS5 search (default `50`), whose
 trace is the FTS time alone. Start
 with:
@@ -284,6 +286,7 @@ JSON body for multi-scope.
 ```http
 GET /api/v1/search?q=karpathy&limit=20                                # global
 GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory     # one project
+GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory&kind=decision&path_prefix=decisions/
 ```
 
 ```http
@@ -296,6 +299,10 @@ Content-Type: application/json
     { "workspace": "default", "project": "ai-memory" },
     { "workspace": "default", "project": "shared-notes" }
   ],
+  "kind": "decision",
+  "tier": "semantic",
+  "path_prefix": "decisions/",
+  "tag": "adr",
   "limit": 20
 }
 ```
@@ -324,6 +331,12 @@ Rules:
   only `project` to keep scoping unambiguous).
 - `scopes` (POST) is capped at `25` entries; can't be combined with
   top-level `workspace`/`project`.
+- Optional page-metadata filters `kind`, `tier`, `path_prefix` and `tag`
+  narrow the candidate set **before** ranking, on both forms. They require
+  an explicit project or scope: a global request that sets one is `400`.
+  `tier` is one of `working`, `episodic`, `semantic` or `procedural`
+  (case-insensitive; anything else is `400`). `kind`, `path_prefix` and
+  `tag` are trimmed, and an empty value means no filter.
 - `snippet` contains FTS5 HTML markers (`<mark>…</mark>`) around the
   matched terms.
 - A **global** search (no scope) is FTS5 over every project the caller may
@@ -331,8 +344,10 @@ Rules:
 - A **scoped** search (`workspace`+`project`, or `scopes`) runs the hybrid
   ranker `memory_query` uses for a project: FTS5, entity, vector (when the
   server has an embedder), graph and observation streams fused by RRF, the
-  bounded authority adjustment, and the optional reranker. The same query
-  returns the same order as `memory_query`; `rank` is the negated,
+  bounded authority adjustment (including default `trust_weight` demotion on
+  `tool_result` pages via `[retrieval] tool_result_weight = 0.85`), and the
+  optional reranker (`local` `hs-rerank-1`, `llm`, or `decisions-choice`). The
+  same query returns the same order as `memory_query`; `rank` is the negated,
   authority-adjusted fused score. Several `scopes` merge by best rank per
   page.
 - `rank`: **lower is better** in both modes.
@@ -586,6 +601,40 @@ as the page list applies.
 }
 ```
 
+### 4.9.2 Source-file linked pages
+
+```http
+GET /api/v1/source-files?workspace={workspace}&project={project}
+```
+
+Latest unexpired pages in `{workspace}/{project}` whose frontmatter declares at
+least one valid `source_files` entry (`{ path, commit }`), ordered by `path`
+ascending. Used by `ai-memory check-diff` to match changed git files against
+linked `_rules/`, `decisions/`, `gotchas/`, and other durable pages.
+
+Both `workspace` and `project` are required (trimmed; omitting either returns
+`400`). Enforces the guarded no-create `ProjectAccess::Read` lookup and
+`readable_repository_filter` (`404` / `403` for an unknown or restricted
+project without a grant) and sets `Cache-Control: private, no-store`.
+
+**Response:** a bare JSON array, `[PageWithSourceFiles, …]`
+
+```json
+[
+  {
+    "path": "decisions/0014-storage.md",
+    "title": "Storage",
+    "tier": "semantic",
+    "kind": "decision",
+    "source_files": [
+      { "path": "crates/ai-memory-store/src/writer.rs", "commit": "d0b3749" }
+    ]
+  }
+]
+```
+
+`kind` carries the page's explicit frontmatter `kind`, or `null` when omitted.
+
 ### 4.10 Browser tab icon
 
 ```http
@@ -800,10 +849,10 @@ or `too_large`; `from` is `null` when `to` replaced nothing at this path.
 - **Cache-Control + ETag.** Every `/api/v1` read is grant-filtered (#708):
   what it returns depends on who is signed in, so none of them may be served
   from the browser's own cache to a later viewer at the same URL. The list,
-  graph and recent reads (workspaces, projects, pages, graph, recent) and the
-  actor-scoped briefing, overview, handoff-list, session-list, session
-  observation and page-history reads all use `Cache-Control: private,
-  no-store`. The single-page read carries a SHA-256 `ETag` and uses
+  graph, source-files and recent reads (workspaces, projects, pages, graph,
+  source-files, recent) and the actor-scoped briefing, overview, handoff-list,
+  session-list, session observation and page-history reads all use
+  `Cache-Control: private, no-store`. The single-page read carries a SHA-256 `ETag` and uses
   `Cache-Control: private, no-cache`: the browser keeps the body but must
   revalidate with `If-None-Match` every time. The endpoint accepts weak tags,
   tag lists and `*`. The server checks access before evaluating the

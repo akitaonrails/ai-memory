@@ -57,6 +57,7 @@ Padrões recomendados:
 | `cursor` | `cursor-grok-4.6-high` | Assinatura do Cursor via CLI do `agent` autenticado. Executa `agent --print --mode ask` (somente leitura). Não passa `--yolo`. O id padrão é o que o `agent --list-models` rotula como "Grok 4.6". |
 | `copilot` | `gpt-5.5` | Backend do GitHub Copilot Chat via `ai-memory auth login copilot` ou `COPILOT_GITHUB_TOKEN`; requer uma assinatura do Copilot. |
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
+| `vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini via Vertex AI, faturados em um projeto do Google Cloud (créditos do Cloud são aceitos). Usa Application Default Credentials do `gcloud`; sem chave de API. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
 | `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
@@ -105,6 +106,38 @@ por chamada é criado no diretório temporário do sistema capturado na iniciali
 export AI_MEMORY_LLM_PROVIDER=cursor
 export AI_MEMORY_LLM_MODEL=cursor-grok-4.6-high
 ai-memory llm-test --provider cursor --model cursor-grok-4.6-high --prompt "Reply with OK"
+```
+
+`vertex` chama os mesmos modelos Gemini que `gemini`, por meio do Vertex AI em
+vez do AI Studio. O consumo é faturado em um projeto do Google Cloud, de modo
+que créditos do Google Cloud (avaliação gratuita, startups e créditos
+promocionais) cobrem o uso; eles não cobrem o AI Studio. Não há chave de API. O
+provedor usa Google Application Default Credentials, lidas dos mesmos locais em
+que os SDKs do Google as procuram:
+
+- `GOOGLE_APPLICATION_CREDENTIALS`, o caminho para um arquivo de chave de conta
+  de serviço;
+- caso contrário, o arquivo gravado por `gcloud auth application-default login`:
+  `$CLOUDSDK_CONFIG/application_default_credentials.json`, senão
+  `~/.config/gcloud/` (`%APPDATA%\gcloud\` no Windows).
+
+`GOOGLE_CLOUD_PROJECT` define o projeto faturado. Sem ele, o ai-memory usa o
+projeto indicado no arquivo de credenciais (`project_id` em uma chave de conta
+de serviço, `quota_project_id` em um login do `gcloud`). `GOOGLE_CLOUD_LOCATION`
+escolhe a região e usa `global` por padrão, onde ficam os modelos Gemini mais
+recentes. O token de acesso é renovado antes de expirar e relido após um `401`,
+portanto um novo login do `gcloud` entra em vigor sem reinicialização. Federação
+de identidade de carga de trabalho, personificação de conta de serviço e o
+servidor de metadados do GCE não são aceitos. O projeto precisa da API Vertex AI
+ativada (`gcloud services enable aiplatform.googleapis.com`), e a conta precisa
+do papel `roles/aiplatform.user`. Embeddings não mudam: `vertex` cobre apenas o
+provedor de chat.
+
+```bash
+gcloud auth application-default login
+export GOOGLE_CLOUD_PROJECT=my-project
+export AI_MEMORY_LLM_PROVIDER=vertex
+ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
 ```
 
 O modo `file` de armazenamento de credenciais do Codex é aceito. `auto` funciona apenas quando sua
@@ -257,12 +290,13 @@ export AI_MEMORY_EMBEDDING_DIM=1024
 ```
 
 `AI_MEMORY_EMBEDDING_DIM` é obrigatório para embeddings openai-compat e deve
-corresponder ao modelo. Para conteúdo exclusivo em inglês, o sentence-transformer local
-embutido (`AI_MEMORY_EMBEDDING_PROVIDER=local`, consulte
-[`local-embeddings.md`](local-embeddings.md)) é uma alternativa válida que
-evita a saída de dados hospedada; para conteúdo não em inglês, um modelo multilíngue hospedado
-(`baai/bge-m3`, `intfloat/multilingual-e5-large` ou similar) servido por qualquer
-provedor que exponha um endpoint real de `/v1/embeddings` é a escolha prática.
+corresponder ao modelo. O sentence-transformer local embutido
+(`AI_MEMORY_EMBEDDING_PROVIDER=local`, consulte [`local-embeddings.md`](local-embeddings.md))
+evita a saída de dados hospedada (`all-MiniLM-L6-v2` por padrão, `bge-small-en-v1.5`
+para maior revocação em inglês, ou `multilingual-e5-small` para wikis em outros
+idiomas); para vetores multilíngues maiores, sirva `baai/bge-m3`,
+`intfloat/multilingual-e5-large` ou similar em qualquer provedor que exponha um
+endpoint real de `/v1/embeddings`.
 Os dois endpoints continuam independentes, portanto definir apenas `AI_MEMORY_LLM_BASE_URL`
 não redireciona os embeddings; defina `AI_MEMORY_EMBEDDING_BASE_URL` também.
 
@@ -529,7 +563,12 @@ ponto de verificação automático PreCompact/PostCompaction recorrem à página
 baseada em regras; erros de admissão, armazenamento e escopo continuam falhando de forma fechada. Os
 mínimos validados são 8.350 tokens de entrada e 1.000 tokens de saída no valor padrão de
 `input_token_safety_margin` de 0.8; uma margem menor encolhe o orçamento de caracteres
-e requer um alvo de entrada proporcionalmente maior.
+e requer um alvo de entrada proporcionalmente maior. Para sessões longas cujas
+observações excedam `max_input_tokens`, defina o opcional `chunk_input_tokens` (0
+desativa, senão `>= 8.350` e `<= max_input_tokens`, ou
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`) para dividir janelas cronológicas
+em até 8 partes antes de fundir o resumo compilado da sessão e as páginas
+extraídas da wiki.
 
 Todo provedor de chat limita cada requisição de conclusão em 300 segundos
 (`AI_MEMORY_LLM_TIMEOUT_SECS` para substituir, ou `llm_timeout_secs = 900` no
@@ -550,13 +589,16 @@ dados não confiáveis. Um tempo limite esgotado, erro do provedor ou conjunto d
 preserva a ordem normal. O tempo limite é de 20 segundos por consulta; aumente-o com
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (ou `rerank_timeout_secs` em `config.toml`)
 quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para responder. `global=true` e ocorrências
-suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas ao provedor são limitadas
-a quatro; consultas saturadas mantêm sua classificação local sem aguardar.
+suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas de LLM em todo o servidor compartilham `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, padrão `4`, limitado a `1..=64`); quando `>= 2`, o escalonador reserva um slot de primeiro plano para `rerank` e `query-answer` para que consolidação ou lint em segundo plano não bloqueiem consultas interativas, e chamadas saturadas de `rerank` mantêm sua classificação local sem aguardar.
+
+`reranker = "decisions-choice"` (ou `AI_MEMORY_RERANKER=decisions-choice`) envia uma requisição tipada `POST /v1/decisions` à OpenAI para cada consulta elegível. Requer `OPENAI_API_KEY` pelo resolvedor de autenticação existente e um `llm_model` explícito, sem precisar de provedor generativo. A requisição contém uma pergunta Choice sobre os IDs candidatos, com os mesmos orçamentos de consulta/título/trecho e limite de 30 candidatos (corpo limitado a 64 KiB e resposta a 1 MiB). Tempos esgotados, recusas, erros HTTP e probabilidades malformadas mantêm a ordem local, sem novas tentativas ou redirecionamentos. A chave vai apenas para `https://api.openai.com:443`; `llm_base_url` pode selecionar uma origem IP HTTP de loopback para testes (sem cabeçalho Authorization), ignorando configurações herdadas de proxy. Como probabilidades Choice expressam competição relativa dentro do conjunto candidato e não relevância calibrada, deixe `min_relevance` indefinido globalmente, nos marcadores de projeto e nas chamadas individuais com este backend. Para um endpoint externo de avaliação, consulte o [adaptador Jev](jev-reranker-adapter.md).
+
+`reranker = "local"` (apelido `"hs-rerank-1"` ou `AI_MEMORY_RERANKER=local`) executa no processo em CPU, via Candle seguro, o cross-encoder multilíngue `hindsight-ai/hs-rerank-1` (MIT, 114M parâmetros, ModernBERT em `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko` e `zh`, fixado na revisão `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`). Não requer chave de API, provedor generativo nem saída de dados. Quando ativado, `ai-memory serve` baixa o pacote de ~250 MB (`model.safetensors`, `tokenizer.json`, `config.json`) uma única vez em `<data_dir>/models/hs-rerank-1/` e verifica os três digests SHA-256 em memória antes de construir o modelo; hosts offline podem posicionar os três arquivos fixados diretamente lá, enquanto o padrão `reranker = unset` não baixa nada. Cada par `(query, title + snippet)` usa os mesmos orçamentos de bytes de `llm` (`1.000` / `200` / `600` bytes, limitado a `1.024` tokens) e produz uma pontuação sigmoide calibrada em `[0, 1]` compatível com `min_relevance` (`123 ms` de mediana para 10 candidatos e `208 ms` para 20 candidatos em CPU AMD Ryzen 9 7950X3D). Chamadas são registradas na linha `rerank` e no anel `recent_runs` mesmo sem provedor generativo configurado.
 
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)
-inclui `providers.llm_workloads` sempre que um provedor de LLM estiver configurado. Seus
+inclui `providers.llm_workloads` sempre que um provedor generativo estiver configurado ou após uma chamada direta a Decisions Choice ou ao reranker local, junto com `providers.llm_scheduler` (capacidade de slots, contagens em andamento de primeiro/segundo plano e eventos de saturação) e o anel delimitado de 50 entradas `providers.recent_runs` (também exibido em `/web/health`). Choice e `reranker = "local"` registram suas chamadas na linha `rerank` existente mesmo sem provedor generativo. Uso validado informado continua contabilizado quando a resposta é recusada ou inválida; um envelope de modelo ou uso inválido não fornece contagem confiável de tokens. Os
 rótulos fechados são `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream` e `experience`.
 Cada linha informa chamadas durante a vida útil do processo, sucessos e erros, latência
@@ -573,9 +615,10 @@ fecha um segmento, e uma janela que abrange reinicializações soma seus segment
 grosseira de quatro caracteres por token para que chamadas estruturadas e normais permaneçam
 comparáveis. `reported_input_tokens` e `reported_output_tokens` contam apenas
 respostas para as quais o provedor forneceu o consumo (usage); `usage_reported_calls` exibe
-essa cobertura. Adaptadores de provedores de saída estruturada atualmente retornam JSON
-decodificado sem dados de consumo, portanto seus contadores informados podem permanecer zerados mesmo quando a
-estimativa não for zero.
+essa cobertura. Para saídas estruturadas, os contadores usam o consumo informado
+na resposta que forneceu o JSON decodificado. Um zero explícito conta como consumo
+informado. Provedores que retornam apenas texto, como o Cursor Agent, contribuem
+somente para as estimativas.
 
 A telemetria não armazena prompt, conclusão, escopo, projeto ou rótulo fornecido pelo
 chamador. Uma cadeia de fallback é medida como uma invocação de interface de provedor, não
@@ -583,7 +626,10 @@ como uma chamada por tentativa de candidato interno; uma nova tentativa do chama
 invocação. O rótulo da carga de trabalho em si nunca seleciona um provedor ou modelo. Uma
 tarefa usa seu próprio provedor e cadeia de fallback apenas quando a configuração declarar um
 perfil `[llm.<task>]` para ela (consulte `config.default.toml`); todas as outras tarefas
-usam o provedor global e sua cadeia de fallback.
+usam o provedor global e sua cadeia de fallback. `[[llm_fallbacks]]`, `[llm.<task>]`
+e `[[llm.<task>.fallbacks]]` também aceitam um mapa opcional `headers` sobreposto sem
+distinção de maiúsculas/minúsculas sobre `llm_headers` global para roteamento em
+gateways ou cabeçalhos customizados de autenticação.
 
 Embeddings são opcionais e separados do provedor de LLM. Defina
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,
@@ -664,9 +710,12 @@ ativo contra o Copilot aqui; trate-o como necessitando de um teste de fumaça co
 antes de confiar nele em produção.
 
 `AI_MEMORY_EMBEDDING_PROVIDER=local` não necessita de chave e de nenhum servidor:
-embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2`,
-384-dim), com o modelo baixado uma vez em `<data_dir>/models/` sob
-checksums fixos; consulte [`docs/local-embeddings.md`](local-embeddings.md).
+embeddings de sentenças rodam no próprio processo (Rust puro `all-MiniLM-L6-v2`
+por padrão, `intfloat/multilingual-e5-small` / `multilingual-e5-small` para wikis
+em outros idiomas, ou `BAAI/bge-small-en-v1.5` / `bge-small-en-v1.5` para maior
+revocação em inglês; todos 384-dim), com o modelo baixado uma vez em
+`<data_dir>/models/` sob checksums fixos; consulte
+[`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
 para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,

@@ -547,19 +547,25 @@ product updates, so an agent that works today can start failing after one.
 One agent failing while another on the same machine works points at this
 cause rather than at the server.
 
-**Symptoms.** `ai-memory mcp-bridge` or `ai-memory hook` fails with an HTTP
-decoding error such as `Invalid chunk size line: missing size digit`. The
-response arrives with `Transfer-Encoding: chunked` in place of
-`Content-Length`, but the body is not chunk-encoded. The same request from a
-terminal you opened yourself succeeds. MCP tools and hook capture stop
-together, and only for the agent the product protects.
+**Symptoms.** `ai-memory mcp-bridge`, `ai-memory call`, `ai-memory setup`, or
+`ai-memory hook` fails with an HTTP decoding error such as
+`Invalid chunk size line: missing size digit`. The response arrives with
+`Transfer-Encoding: chunked` in place of `Content-Length`, but the body is not
+chunk-encoded. Small or empty responses — such as `GET /healthz` or an empty
+`202 Accepted` reply from `POST /hook` — can keep working while `POST /mcp`
+fails, so health checks and fire-and-forget hook capture may look healthy even
+while MCP initialization breaks. The same request from a terminal you opened
+yourself succeeds.
 
 **How to tell.** Look for the agent in the product's list of protected AI
-tools (in Norton: Safe AI, the tab listing your AI tools). If the error goes away after you turn the
+tools (in Norton: **Safe AI**, the tab listing your AI tools). If the error goes away after you turn the
 feature off and restart the agent, the product was the cause.
 
-**What to do.** Turn the feature off (in Norton, switch off Safe AI), then
-restart the agent so the bridge reconnects. This is a different problem from
+**What to do.** Turn the feature off (in Norton, switch off **Safe AI**), then
+restart the agent so the bridge reconnects. Adding an Antivirus file or folder
+exclusion for `ai-memory.exe` does **not** disable **Safe AI**, because the
+filter intercepts network traffic of the parent AI application rather than
+scanning `ai-memory.exe` on disk. This is also a different problem from
 the untrusted interception root in
 [HTTPS via a reverse proxy](https-via-proxy.md#outbound-llm-calls-fail-behind-a-tls-inspecting-firewall):
 it happens on plain HTTP as well, and installing the product's root

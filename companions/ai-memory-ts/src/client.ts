@@ -31,6 +31,7 @@ import {
   relatedPage,
   requiredList,
   sessionActivity,
+  similarExistingPages,
   statusCounts,
   str,
   truncation,
@@ -356,10 +357,12 @@ export class PagesNamespace {
       options,
     );
     const o = record(decoded, "memory_write_page");
+    const similar = similarExistingPages(o, "memory_write_page");
     return {
       pageId: str(o, "page_id", "memory_write_page"),
       path: str(o, "path", "memory_write_page"),
       checkpoint: nullableStr(o, "checkpoint", "memory_write_page"),
+      ...(similar !== undefined ? { similarExistingPages: similar } : {}),
       raw: o,
     };
   }
@@ -1045,7 +1048,7 @@ export class AiMemoryClient {
     const scope = this.#core.scope(a.scope, where);
     const decoded = await this.#core.invoke(
       "memory_recent",
-      wire({ ...scopeWire(scope), limit: a.limit }),
+      wire({ ...scopeWire(scope), limit: a.limit, path_prefix: a.pathPrefix }),
       false,
       options,
     );

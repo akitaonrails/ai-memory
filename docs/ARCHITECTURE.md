@@ -43,9 +43,11 @@ validated proposals in the pending-writes audit trail, and auto-approves them
 through the normal wiki write path by default. Scheduler ticks are
 non-overlapping; long all-project review passes delay the next tick instead of
 starting another copy. Scheduling and approval are separate. Admins can set
-`[auto_improve.scheduler] enabled = false` to stop background review, or
-`[auto_improve] require_approval = true` to leave scheduled and manual proposals
-pending for review. Operators can additionally set `[auto_improve.eval]` to run
+`[auto_improve.scheduler] enabled = false` to stop background review,
+`[auto_improve] require_approval = true` to leave all scheduled and manual
+proposals pending for review, or `[auto_improve] require_approval_prefixes` to
+hold only matching page prefixes (`#2548`). Operators can additionally set
+`[auto_improve.eval]` to run
 a project-supplied executable gate for selected proposal prefixes after LLM
 validation and before staging/approval; it is disabled by default and never runs
 from hook paths.
@@ -159,7 +161,10 @@ from hook paths.
    session: the prefix shared across sessions of one project is the system
    prompt plus the instructions block when present, and the titles block
    follows the variable body. The input budget remains an approximate
-   character estimate; cache eligibility is not a measured hit.
+   character estimate; cache eligibility is not a measured hit. When opt-in
+   `[consolidation] chunk_input_tokens` is positive, sessions whose projection
+   would omit or truncate evidence run through checkpointed, grounded map-reduce
+   stages instead of a lossy single prompt (`#2550`, `#2558`, `#2565`).
 5. When an LLM provider is configured, the auto-improvement scheduler reviews
    newly completed sessions across all projects outside hook latency. It records validated
    `concepts/`, `decisions/`, `gotchas/`, `procedures/`, and `_rules/` proposals
@@ -169,8 +174,9 @@ from hook paths.
    then records per-session claims before LLM work so failed scheduled reviews do
    not retry forever. Explicit CLI/admin/MCP auto-improve calls use the same
    pipeline for targeted reruns or catch-up. With `[auto_improve]
-   require_approval = true`, scheduled and manual proposals remain pending until
-   explicit pending-writes approval. If `[auto_improve.eval] enabled = true`,
+   require_approval = true` (or matching `require_approval_prefixes`), scheduled
+   and manual proposals remain pending until explicit pending-writes approval.
+   If `[auto_improve.eval] enabled = true`,
    targeted proposals (default `_rules/` and `procedures/`) must pass the
    configured executable JSON contract before they are staged; failures become
    rejected candidates/rejection-buffer entries rather than wiki writes. Like
@@ -190,7 +196,9 @@ from hook paths.
    RRF. The entity index is derived from the canonical frontmatter `entities`
    list, and an empty index contributes no candidates or score. Before final
    truncation, a bounded authority multiplier adjusts relevance using canonical
-   page kind, tier, `pinned`, and explicit positive/negative frontmatter tags.
+   page kind, tier, `pinned`, explicit positive/negative frontmatter tags, and
+   default `[retrieval] tool_result_weight = 0.85` provenance demotion for
+   `tool_result` pages (`trust_weight` in `explain=true`, `#2164`).
    It favors maintained rules, decisions, procedures, and gotchas in close
    contests while keeping episodic, historical, lint, and test evidence
    searchable. Two opt-in feedback adjustments join that same authority
@@ -198,14 +206,14 @@ from hook paths.
    and a prior read-after-query or helpful association can boost it for a
    similar query. Both default to zero, clear on rewrite, and appear in
    `explain=true` score details. No query-intent regex or hard exclusion
-   participates. An
-   optional `AI_MEMORY_RERANKER=llm` pass sends a bounded query plus up to 30
-   bounded titles/snippets to the configured provider after project/scope
-   fusion; it is limited to one call per query and four calls in flight, and any
+   participates. Optional post-fusion reranking (`AI_MEMORY_RERANKER`) runs
+   either in-process via `local` (alias `hs-rerank-1`, the SHA-256-pinned
+   `hindsight-ai/hs-rerank-1` Candle cross-encoder with zero query egress), via
+   `llm` (sending a bounded query plus up to 30 bounded titles/snippets to the
+   configured provider, gated by `llm_max_concurrent`, default `4`), or via
+   `decisions-choice` (one direct OpenAI Decisions Choice request); any
    invalid, failed, timed-out, or saturated attempt preserves the local order.
    Global and supplemental global-preference results do not take this path.
-   `AI_MEMORY_RERANKER=decisions-choice` takes the same path with one direct
-   OpenAI Decisions Choice request instead of the generative provider.
    With `[retrieval] observation_stream` (on by default), project and `scopes`
    searches add one more RRF stream: full-text search over `observations_fts`
    in the same `(workspace, project)`, where each matching session votes once,
@@ -237,6 +245,10 @@ from hook paths.
    `memory_explore` (the pages it surfaces) bump the same counters through the
    same throttled, FTS-exempt path, so a page a human opens directly or the
    graph surfaces resists decay like a query hit (design-memory-aging.md C1).
+   An opt-in token call tool pass deletes tool references belonging to calls older
+   than `[decay] token_call_tool_retention_days` in closed sessions of the selected
+   scope, using observation-sized transactions. Calls and `session_usage` are
+   retained. Dry-run counts without deleting. Zero disables it.
 7. The forget sweep runs on demand and on the server's `[maintenance]`
    schedule: pages past their frontmatter `expires_at:` TTL are
    hard-deleted through the wiki layer (file + rows, pin or not);
@@ -376,13 +388,18 @@ SessionEnd (`HookState::profile_notify`), hourly, and on
 its marks (`profile_harvest_marks`): preference-shaped sentences of
 `user-prompt` observations (never tool output), the project's `_rules/`,
 `decisions/`, `gotchas/` and `procedures/` pages, and its stack signals, into
-`profile_candidates`. It then **converges** per profile scope: candidates group
-by topic-token overlap across projects; a group stated as general or seen in
-`min_projects` projects becomes a `profile/<category>/<slug>.md` page written
+`profile_candidates` (after dropping topics matched by `[profile] do_not_record`
+or per-scope `profile/_do_not_record.md`). It then **converges** per profile
+scope: candidates group by topic-token overlap across projects; a project-scoped
+habit waits until corroborated by at least `[profile] min_sessions` (default
+`2`) distinct sessions or curated sources, and a group stated as general or seen
+in `min_projects` projects becomes a `profile/<category>/<slug>.md` page written
 through `Wiki::write_page`, the newest statement winning (the replaced version
 stays in the supersession chain). Pages it did not write, or whose body changed
 since it wrote them, are never rewritten; `profile_entry_ledger` keeps a removed
-entry removed until newer evidence arrives. With an LLM provider and
+entry removed until newer evidence arrives, and `profile/_do_not_record.md`
+blocks matching topics permanently within its scope without entering the digest.
+With an LLM provider and
 `[profile] llm`, classification and the per-entry merge use JSON-schema
 structured calls and fall back to the zero-LLM path on any error (a
 classification cut at the output budget is first halved and retried within
@@ -407,7 +424,9 @@ harness switch. The client revalidates that identity against the checkout and
 materializes a private temporary visible-history dossier for the child through
 `AI_MEMORY_PREVIOUS_SESSION_HISTORY`; its path and body remain client-local and
 the file is removed with the child. The host imports the native transcript tail
-and a Git checkpoint when the child exits.
+and a Git checkpoint when the child exits (direct Claude Code launches can opt
+into hook-driven lease attachment and incremental `Stop` tail export via
+`[workstream] attach_direct_launches = true` in `.ai-memory.toml`, `#2113`).
 Every injected packet starts with a versioned origin marker. The Claude
 transcript normalizer excludes a marked packet if Claude persists and reads it
 back, preventing delivered history from recursively re-entering the ledger.
@@ -459,7 +478,7 @@ The hook client fetches the anchor when `SessionStart` arrives with source
 agent's `SessionStart` envelope instead of the startup packet, so a compaction
 claims no handoff. A `compact` start from any other harness, and from the
 shell and PowerShell fallback hooks, skips the claim too but gets no anchor.
-The generated OpenCode V1/V2 plugins arm it on the compaction event and inject it through their system/context hooks until the
+The generated OpenCode V1/V2 plugins arm it synchronously on the compaction event (keeping V2 `system` byte-identical for prompt caches, `#2551`) and inject it through their system/context hooks until the
 next compaction. Every other harness relies on the instruction surfaces
 (`SNIPPET_BODY`, `COMPACT_SNIPPET_BODY`, the `MEMORY_INSTRUCTIONS` core and the
 handoff skill), which tell the agent to re-ground after a compaction and to
@@ -467,7 +486,8 @@ trust the recorded prompts over the summary (#1983).
 ai-memory opens native stores read-only. Raw sanitized JSONL segments are
 immutable, while SQLite supplies monotonic sequences, FTS, native
 source/delivery cursors, and idempotent retry state. A full-ledger
-`workstream-search` path complements
+`workstream-search` path (including backwards pagination via
+`--before-sequence` / `before_sequence`, `#2491`) complements
 the bounded startup packet. An interactive empty workstream may adopt a
 checkout-matching native session once. Eligibility comes from authoritative
 ledger/session state: after any harness establishes the workstream, a newly
@@ -530,6 +550,14 @@ elsewhere; the name is checked against Hermes' profile-id pattern first) when th
 holds its own `.ai-memory.toml`, and otherwise keeps the process cwd. Every
 Hermes event routes from there, and tool events can still move by their own
 locations.
+Codex 0.166 and later report a tool call's resolved working directory (the
+command's `workdir`) as the event cwd while running the hook in the session's
+directory (openai/codex #57198, #57203). When a Codex tool event's reported cwd
+lies in no repository and under no marker, the native hook and the script
+bundles route it by the hook's own working directory instead, so a per-call
+`workdir` such as `/tmp/x` does not mint an `x` project; a workdir inside a
+checkout keeps the reported cwd. Like Hermes' `workdir`, it is a tool location,
+not a move of the session.
 
 Hermes' lifecycle maps by meaning: `on_session_start` is `session-start` and
 only records the start (Hermes ignores its stdout), `pre_llm_call` is
@@ -614,10 +642,13 @@ limit. User prompts and post-compaction summaries are capped UTF-8-safely at
 and transport, and the server repeats it when parsing every request so direct
 and older clients cannot bypass it. The typed sanitizer boundary then applies a
 16 KiB backstop to every durable observation body after redaction. The
-separately gated Claude Code, Codex and OpenCode assistant/Stop excerpt remains
-capped at 2 KB. Native clients scrub the complete admitted text before retaining
+separately gated Claude Code, Codex, OpenCode, Antigravity CLI (`Stop`
+checkpoint, `#2581`), and Pi assistant/Stop excerpt remains capped at 2 KB. Native clients scrub the complete admitted text before retaining
 both the beginning and ending of oversized user prompts and assistant excerpts,
-with an explicit omitted-byte marker between them. Assistant inputs over 64 KiB
+with an explicit omitted-byte marker between them. The server keeps both ends
+of an oversized user prompt too, so script hooks, generated plugins, the relay
+and direct posts store the same selection; it scrubs a prompt longer than two
+scrub windows as its first and last window only. Assistant inputs over 64 KiB
 remain rejected. Notification and post-compaction selection is unchanged.
 This positional selection can omit an important middle passage and can retain
 private prose that does not match a sanitizer rule; it does not rank importance
@@ -662,8 +693,10 @@ prunable rather than only after it ages in place.
   Legacy raw fallback recall searches the durable `observations` table via
   FTS5; lifecycle HookEnvelope JSON is not a complete transcript archive.
 * `<data_dir>/logs/`: rolling daily `tracing` output.
-* `<data_dir>/models/`: the local embedding model (`all-MiniLM-L6-v2`),
-  fetched on first use and droppable by hand for offline installs.
+* `<data_dir>/models/`: cached local embedding models (`all-MiniLM-L6-v2`
+  default, `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) and the
+  opt-in local cross-encoder reranker (`hs-rerank-1` when `reranker = "local"`),
+  fetched on first use and pre-seedable by hand for offline installs.
 * `<data_dir>/client-projects.json`: private, client-local checkout links for
   `ai-memory show`, keyed by credential-free server identity plus workspace and
   project. It is not part of the SQLite/wiki source of truth, and no server API
@@ -678,7 +711,7 @@ prunable rather than only after it ages in place.
 | `pages_fts` | FTS5 virtual table over `(title, body, path_search)` plus the `title_parts` / `body_parts` spellings that turn `-`/`_` into spaces (V100, #2013), so a hyphenated token and each of its words both match; auto-synced by triggers. |
 | `pages_cjk_fts` | Derived unigram/bigram FTS5 index over the CJK runs in page title, body, and path, plus their normalized Arabic-script runs (#2426). The writer updates it in the page transaction; startup repairs missing rows after an upgrade, and V114 drops the rows of Arabic text stored before #2426 so that repair rebuilds them with the Arabic terms (#2439). Queried only when the bounded query contains Han, Kana, Hangul, or Arabic script; quoted phrases and `AND`/`NOT`/`NEAR` queries stay on the primary FTS stream to preserve their constraints. |
 | `sessions`, `observations` | Sanitized, bounded lifecycle-hook projections. `sessions.ended_observation_count` is the stable generation watermark for resumed-session re-end eligibility; wall clocks are not used for that decision. They are an operational audit trail, not a complete native transcript. |
-| `session_consolidation_jobs` | Durable, observation-generation-idempotent queue for automatic LLM consolidation. PreCompact / PostCompaction checkpoint jobs are queued whether or not the session has ended (a resumed session keeps `ended_at`); opt-in SessionEnd jobs need an *ended* session, and observation generations order the two. One bounded server worker leases jobs, retries provider failures with backoff, and recovers expired leases after restart. The worker starts whenever a consolidator is configured; SessionEnd enqueue stays behind `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. A manual `memory_consolidate` writes its page out-of-band and then reconciles this table (flipping a `failed`/`pending`/`superseded` row for the session to `completed`, never touching a live `running` lease), so the operator does not see a `failed` job for a session that is in fact consolidated. |
+| `session_consolidation_jobs` | Durable, observation-generation-idempotent queue for automatic LLM consolidation. PreCompact / PostCompaction checkpoint jobs are queued whether or not the session has ended (a resumed session keeps `ended_at`); opt-in SessionEnd jobs need an *ended* session, and observation generations order the two. One bounded server worker leases jobs in fair per-`(workspace_id, project_id)` round-robin order (V117 `idx_session_consolidation_jobs_project_started`), retries provider failures with backoff, and recovers expired leases after restart. The worker starts whenever a consolidator is configured; SessionEnd enqueue stays behind `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. A manual `memory_consolidate` writes its page out-of-band and then reconciles this table (flipping a `failed`/`pending`/`superseded` row for the session to `completed`, never touching a live `running` lease), so the operator does not see a `failed` job for a session that is in fact consolidated. |
 | `observations_fts` | FTS5 virtual table over raw observation `(title, body)` with the same `title_parts` / `body_parts` spellings (V100, #2013). Feeds the bounded `raw_hits` fallback and, through `[retrieval] observation_stream` (on by default), the observation-evidence RRF stream that votes for session pages. |
 | `observations_cjk_fts` | Derived unigram/bigram companion for unspaced CJK observation text and its normalized Arabic-script runs; V114 rebuilds the rows of Arabic text stored before #2426 (#2439). It follows the same transactional write, scope, owner-visibility, raw fallback, timeline, and session-vote boundaries as `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Optional lease state plus per-harness native source and delivery cursors for `ai-memory run`. |
@@ -688,14 +721,14 @@ prunable rather than only after it ages in place.
 | `page_embeddings` | Optional vector rows for latest pages, with `(provider, model, dim)` denormalised so hybrid search can ignore stale vectors after an embedding config change and report missing-embedding diagnostics. |
 | `page_feedback` | Append-only `memory_feedback` signals (`helpful` / `not_helpful` / `stale` / `wrong`) keyed by page *version*, with an optional sanitized reason and `salience_after`. Source of truth for the derived `pages.salience`; the lint pass reads unresolved stale/wrong rows joined against `is_latest = 1`, so a rewrite retires the finding. |
 | `query_page_signals` | Opt-in (`[retrieval] query_signal_weight > 0`) query-scoped ranking associations (V98): one row per `(workspace, project, normalized-query hash, page version)` with the sanitized query text (≤256 chars), a distinct-session `signal_count` and the last writing session. Written only for write-authorized, session-aware callers after a read or `helpful` of the preceding query's hit; `not_helpful` deletes the row, `purge_session` deletes rows the session wrote last, and the project and page FKs cascade. |
-| `retrieval_history`, `retrieval_history_hits` | Opt-in (`[retrieval] record_history = true`) per-session retrieval history (V111, #2038): one `retrieval_history` row per single-project `memory_query` call, keyed by `(workspace, project, session)`, with the scrubbed query, resolved `scope_kind`, active `source` streams, effective `result_limit`/`min_relevance`/`filters`, `duration_us`, `result_count` and any soft `notice`; one `retrieval_history_hits` row per returned hit (position, page path, page version, calibrated `relevance`, ranking `explanation`). Written best-effort through the writer actor, pruned to the newest `[retrieval] history_retention_per_session` per session; `session_id` is not a `sessions` FK (a query can precede `begin_session`), the project/workspace FKs and the hits FK cascade, and `purge_session` deletes a session's rows explicitly. Read-only, rendered by the `/web` dashboard behind the per-project authorization and session-owner filter. |
+| `retrieval_history`, `retrieval_history_hits` | Opt-in (`[retrieval] record_history = true`) per-session retrieval history (V111, #2038): one `retrieval_history` row per single-project `memory_query` call, keyed by `(workspace, project, session)`, with the scrubbed query, resolved `scope_kind`, active `source` streams, effective `result_limit`/`min_relevance`/`filters`, `duration_us`, `result_count` and any soft `notice`; one `retrieval_history_hits` row per returned hit (position, page path, page version, calibrated `relevance`, ranking `explanation`). Written best-effort through the writer actor, pruned to the newest `[retrieval] history_retention_per_session` per session; `session_id` is not a `sessions` FK (a query can precede `begin_session`), the project/workspace FKs and the hits FK cascade, and `purge_session`, `purge_project` and `delete_workspace` delete their sessions' rows explicitly in every project, since a record is filed under the project that was queried. Read-only, rendered by the `/web` dashboard behind the per-project authorization and session-owner filter. |
 | `page_access` | One row per latest page and qualified operator identity. Supplies the optional access-breadth retention term without changing the existing shared access counter. |
 | `page_evidence` | V63 append-only record of what produced or reaffirmed each page version: consolidation cites the `session` it ran on, written in the page-upsert transaction and cascaded on purge. Feeds a read-time, zero-LLM **belief-strength `confidence`** (`ai_memory_store::belief`, B1 / `docs/design-hindsight-borrowings.md` P2): a bounded `[0.0, 0.95]` function of distinct supporting sessions (breadth, not raw count), recency of the newest sighting, and live `contradicts` count. Exposed as `confidence` + `evidence_count` in `memory_query(explain=true)`, as `evidence_rows` in `memory_status`, and used to order the opt-in `settled_first` briefing, all **ranking-inert**. It folds into `PageAuthority` only behind `[retrieval] belief_authority_weight` (**default `0.0`/OFF, R2-gated**), as one bounded factor inside the `[0.55, 1.50]` clamp; a supersession always wins regardless of evidence (a superseded version is never boosted). |
-| `page_sources` | V112 record of the observations each page version was compiled from (#2164, `docs/design-memory-poisoning-provenance.md` step 1): `(workspace_id, project_id, page_id, observation_id)`, written in the page-upsert transaction from the session citation the write carries (`PageEvidence::observations`). Consolidation lists the observations whose text reached its prompt (`ProjectedObservations::source_ids`); `memory_write_page` with a `session_id` lists the session's observations in the target project. The store keeps only observations of the cited session inside the page's own workspace and project. Rows are per version (a new version starts from its own compile, an unchanged one accumulates), follow the page through `move-project`, `merge-project` and `move-session`, and cascade with a deleted version. `observation_id` is not a foreign key, so the id outlives a pruned observation. No backfill. Read through `ReaderPool::page_compiled_sources`; nothing ranks on it yet. Distinct from `page_evidence`, which counts supporting sessions for belief strength under opaque ids. |
+| `page_sources` | V112 record of the observations each page version was compiled from (#2164, `docs/design-memory-poisoning-provenance.md` step 1): `(workspace_id, project_id, page_id, observation_id)`, written in the page-upsert transaction from the session citation the write carries (`PageEvidence::observations`). Consolidation lists the observations whose text reached its prompt (`ProjectedObservations::source_ids`); `memory_write_page` with a `session_id` lists the session's observations in the target project. The store keeps only observations of the cited session inside the page's own workspace and project. Rows are per version (a new version starts from its own compile, an unchanged one accumulates), follow the page through `move-project`, `merge-project` and `move-session`, and cascade with a deleted version. `observation_id` is not a foreign key, so the id outlives a pruned observation. No backfill. Read through `ReaderPool::page_compiled_sources`; `memory_lint` uses it to flag `ungrounded` compiled pages whose cited observations were all pruned or purged, while nothing ranks on it yet. Distinct from `page_evidence`, which counts supporting sessions for belief strength under opaque ids. |
 | `agent_messages` | V64 cross-project message inbox/queue (`docs/agent-messaging.md`), extended by V90 with optional epistemic nature/evidence. Directed, claim-once mail from a sender coordinate to a recipient coordinate; `pending`→`claimed` (popped exactly once, the handoff compare-and-set) or `pending`→`cancelled` (sender retracts). The one table that crosses per-project isolation, so reads are keyed by the recipient coordinate (inbox) or sender coordinate (outbox); `from_owner_user`/`claimed_by_user` are attribution only, never a read filter. Recipient inbox depth is capped. `ON DELETE CASCADE` on both coordinate pairs. |
 | `pages.compacted_at` | V65 nullable A2 tier-down marker (`docs/design-memory-aging.md` §A2). Set when the forget-sweep extractively compacts a cold episodic page (opt-in `[decay] compact_cold_episodic`) instead of evicting it; derived at the single page-upsert choke point from a `compacted: true` frontmatter mirror, so the marker and compacted body land in one transaction. Additive `ADD COLUMN`, no backfill; the sweep populates it lazily. The sweep and curator skip a marked page so it is never re-compacted, re-evicted, or re-reported as cold. Reversible: the full pre-compaction body stays in git + the supersession chain. |
-| `session_usage` | V91 one row per session: cumulative input/output/cache-write/cache-read tokens the harness's own transcript reported at `session-end` (for Claude Code, the session's transcript plus its subagents' under `<session>/subagents/`), plus the last-seen model name. Written client-side (`ai-memory-cli`'s `session_usage` module reads the transcript; `hook.rs` splices it into the session-end body as `_ai_memory_usage`; the writer upserts with `MAX(existing, reported)` per column). Cascades with its session on purge/delete. Surfaced on the /web project page's Tokens stat and Sessions table; `None` (not zero) for a session whose harness never reported usage. |
-| `token_calls` | V92 per-session native response identities with content-free input, output and cache counters. Live hooks merge partial/replayed responses with column-wise maxima in one writer transaction, then refresh cumulative session usage. Project reads authorize the project and apply session ownership before counting or ranking. V92 also converts historical Codex input totals to fresh input, excluding cache reads. |
+| `session_usage` | V91 one row per session: cumulative input/output/cache-write/cache-read tokens reported at `stop` or `session-end` (Claude Code transcript + `<session>/subagents/`, Codex, OpenCode 2 `_ai_memory_usage_calls`, Antigravity CLI `statusLine` observer `_ai_memory_usage`, and Pi session totals, `#2486`), plus the last-seen model name. Written client-side (`ai-memory-cli`'s `session_usage` module or generated plugin; `hook.rs` splices `_ai_memory_usage` / `_ai_memory_usage_calls`; the writer upserts with `MAX(existing, reported)` per column). Cascades with its session on purge/delete. Surfaced on the /web project page's Tokens stat and Sessions table; `None` (not zero) for a session whose harness never reported usage. |
+| `token_calls` | V92 per-session native response identities (Claude Code, Codex, and OpenCode 2 `_ai_memory_usage_calls`) with content-free input, output and cache counters. Live hooks merge partial/replayed responses with column-wise maxima in one writer transaction, then refresh cumulative session usage. Project reads authorize the project and apply session ownership before counting or ranking. V92 also converts historical Codex input totals to fresh input, excluding cache reads. |
 | `agent_messages.to_agent` | V93 optional registered harness recipient; NULL keeps the shared project inbox. Both claim guards enforce addressed delivery. |
 | `token_calls` context and `token_call_tools` | V94 nullable native turn/response coordinates and response time, plus bounded tool references keyed by session/response. One writer transaction persists counters, provenance and session totals; tools cascade with their response. Missing context stays unknown. Server-side UTC/model/harness/session/turn/tool filters run after scope/owner checks and before pagination. |
 | `agent_messages.state` `editing` | V95 lets a sender hold a pending message out of the queue while editing it. The claim path selects only `pending`, so a held message cannot be popped by order or by id. The row keeps its id and `created_at`, and `edited_at` records the last text change. `ops::begin_message_edit` and `finish_message_edit` are single `UPDATE`s scoped to the recipient coordinate and the expected state, so a collected, cancelled or foreign message is left alone. Saving goes through the sanitizer and `message_send` admission. |
@@ -860,12 +893,20 @@ clients; `response_format` variants would enlarge each read schema while
 removing identifiers needed by follow-up calls; and compatibility-period scope
 unions would advertise both old and new shapes at once. Splitting the server
 source is an internal maintainability decision, not a token-cost feature, and
-does not need to ride on the public protocol change.
+does not need to ride on the public protocol change. Clients that load every
+tool schema eagerly can instead opt into the 8-tool `core` MCP profile via
+`/mcp?profile=core`, `ai-memory mcp-bridge --profile core`,
+`ai-memory install-mcp --tool-profile core`, or the server-wide floor
+`ai-memory serve --mcp-tool-profile core`, which filters `tools/list` to
+`CORE_MCP_TOOL_NAMES` (`memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`) and refuses non-core `tools/call`
+requests and unknown `?profile=` values with `-32602`.
 
 | Tool | Hint | Purpose |
 |---|---|---|
-| `memory_query` | read-only | FTS5 + entity-match + graph RRF + optional vector RRF + observation-evidence stream (on by default) search, followed by bounded kind/tier/pinned/tag authority adjustment and raw fallback. Bumps access counters for page hits. Defaults to the current project; single-project calls (project implicit or named with `workspace`+`project`) also union the reserved `_global` preferences scope as `global_scope_hits`, and only an explicit multi-`scopes` set opts out (#930); `scopes` searches named sibling projects; `global=true` searches every project at once (each hit annotated with its workspace + project). With `AI_MEMORY_RERANKER=llm`, project/scopes candidate pools are fused before at most one final LLM relevance pass; query/title/snippet data is bounded and JSON-encoded, and any timeout, provider error, invalid/incomplete score set, or four-call concurrency saturation preserves the adjusted order. The distinct `global=true` FTS-only ranker and supplemental global-preference hits are not reranked. `explain=true` attaches per-hit `score_details` (per-stream ranks, matched entities, raw FTS/cosine/entity inverse-frequency scores, the matched observation ids when the observation stream voted, RRF contributions, graph provenance including the typed edge kind (`causes`/`fixes`/`contradicts`) a neighbour was reached by, the page's evidence count, authority multiplier, and optional rerank score) to project/scopes hits plus a top-level `streams_active` list and a `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms` for the stored-vector scans, `graph_ms`, `observation_ms`, `rerank_ms`; a stream that did not run is left out, and `scopes` searches sum per stream). Timings are read only on an explained query; the normal path takes no clock reading for them. The global FTS-only ranker reports its active stream and `fts_ms` without per-hit details; `as_of` reports no timings. `include_expired=true` also returns TTL-expired pages. `include_superseded=true` also returns superseded (non-latest) page versions across the FTS/entity/vector/graph streams, each hit labelled `superseded: true` (the current version is never marked); default-off is byte-identical to the latest-only behaviour, and `global=true` / `as_of` are unaffected. `pin_first=true` prepends the project's bounded pinned latest pages (`ReaderPool::list_pinned_pages`, cap 10) ahead of the fused hits, deduped by page id (a pinned page that also matches appears once, marked `pinned: true`) and re-truncated to the requested limit; it applies to single-project searches (default or `workspace`+`project`), is ignored on `scopes`/`global`/`as_of`, and default-off is byte-identical. `answer=true` (opt-in, off by default) additionally synthesizes a cited natural-language answer over the top hits via the configured LLM provider (`complete_structured`, JSON-schema `{ answer, citations }`), attached as `answer: { text, citations }`. Citation paths must identify exactly one supplied page version, including supplemental preferences. Repeated citations are deduplicated in model order. An unknown path or a path shared by distinct page IDs withholds the whole answer and returns `answer_unavailable` with the unchanged retrieval hits; this includes same-path historical versions. Empty citations remain valid for abstention. This validates source identity, not the truth of generated claims. With no provider configured it returns the hits plus an `answer_unavailable` note instead of erroring, and with `answer` unset/`false` no provider is accessed and the response is byte-identical (invariant #13). It applies to the normal single-project/`scopes` path; `global`/`as_of` ignore it. Optional `[query_answer] max_context_tokens` bounds synthesis admission while preserving all retrieval hits. Each UTF-8 input byte counts as one estimated token; serialized schema bytes and a fixed 1024-unit provider-envelope allowance also count, and the reasoning tier's output allowance is reserved separately. This is a conservative admission contract, not a guarantee for every provider's tokenizer or framing. Answer admission gives known supersession successors priority over predecessors, and newer evidence priority within the same workspace/project and normalized exact title. A bounded metadata query reads only already-authorized hit IDs; canonical session pages use session start time rather than ingestion time. Unrelated evidence retains retrieval order. Whole snippets are admitted before any clipping. Otherwise-unused space may hold one final complete trailing sentence or statement, with ellipses marking removed text; a fragment with no complete boundary is omitted. The boundary rule recognizes sentence punctuation and code statement terminators and does not perform semantic inference. Empty and punctuation-only snippets are omitted. `answer_context` reports `admitted`, `omitted`, `clipped`, `estimated_input_tokens`, `reserved_output_tokens` and `max_context_tokens`; it appears only when admission runs. If fixed content or evidence cannot fit, the provider is not called and `answer_unavailable` accompanies the full hits. The question is never silently clipped. Citation validation uses only admitted sources. Superseded status is explicit in budgeted prompts. Clipping can remove a qualification or correction; callers should inspect the receipt and original hits. An explicit zero or undersized limit prevents synthesis; only omission disables admission. Omitted configuration preserves existing wire request and response bytes. Answer quality is not yet eval-validated. An optional `reasoning` tier (`minimal` (default) / `low` / `medium` / `high` / `max`) tunes the synthesis effort: `ChatRequest` carries no per-request reasoning field (the provider-level `reasoning_effort` is fixed at construction from config), so the tier maps to a per-tier max-token budget scaled off the path's base (answer base 2 000; `minimal` = 1x = byte-identical, `low` 1.5x, `medium` 2x, `high` 3x, `max` 4x). The tier is inert unless the `answer` LLM path runs (invariant #13); an unknown value is rejected by the schema (invariant #7). Optional `kind`, `tag`, `tier` and `path_prefix` filters narrow candidates before ranking, on every stream including the CJK substring search. |
-| `memory_recent` | read-only | Most-recently-updated `is_latest=1` pages. |
+| `memory_query` | read-only | FTS5 + entity-match + graph RRF + optional vector RRF + observation-evidence stream (on by default) search, followed by bounded kind/tier/pinned/tag/`trust_weight` authority adjustment (default `[retrieval] tool_result_weight = 0.85`, `#2164`) and raw fallback. Bumps access counters for page hits. Defaults to the current project; single-project calls (project implicit or named with `workspace`+`project`) also union the reserved `_global` preferences scope as `global_scope_hits`, and only an explicit multi-`scopes` set opts out (#930); `scopes` searches named sibling projects; `global=true` searches every project at once (each hit annotated with its workspace + project). With `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`), `llm`, or `decisions-choice`, project/scopes candidate pools are fused before at most one final relevance pass (`local` runs in-process on CPU; `llm` and `decisions-choice` bound and JSON-encode query/title/snippet data, gated by `llm_max_concurrent`), and any timeout, provider error, invalid/incomplete score set, or concurrency saturation preserves the adjusted order. The distinct `global=true` FTS-only ranker and supplemental global-preference hits are not reranked. `explain=true` attaches per-hit `score_details` (per-stream ranks, matched entities, raw FTS/cosine/entity inverse-frequency scores, the matched observation ids when the observation stream voted, RRF contributions, graph provenance including the typed edge kind (`causes`/`fixes`/`contradicts`) a neighbour was reached by, the page's evidence count, authority multiplier, `trust_weight`, and optional rerank score) to project/scopes hits plus a top-level `streams_active` list and a `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms` for the stored-vector scans, `graph_ms`, `observation_ms`, `rerank_ms`; a stream that did not run is left out, and `scopes` searches sum per stream). Timings are read only on an explained query; the normal path takes no clock reading for them. The global FTS-only ranker reports its active stream and `fts_ms` without per-hit details; `as_of` reports no timings. `include_expired=true` also returns TTL-expired pages. `include_superseded=true` also returns superseded (non-latest) page versions across the FTS/entity/vector/graph streams, each hit labelled `superseded: true` (the current version is never marked); default-off is byte-identical to the latest-only behaviour, and `global=true` / `as_of` are unaffected. `pin_first=true` prepends the project's bounded pinned latest pages (`ReaderPool::list_pinned_pages`, cap 10) ahead of the fused hits, deduped by page id (a pinned page that also matches appears once, marked `pinned: true`) and re-truncated to the requested limit; it applies to single-project searches (default or `workspace`+`project`), is ignored on `scopes`/`global`/`as_of`, and default-off is byte-identical. `answer=true` (opt-in, off by default) additionally synthesizes a cited natural-language answer over the top hits via the configured LLM provider (`complete_structured`, JSON-schema `{ answer, citations }`), attached as `answer: { text, citations }`. Citation paths must identify exactly one supplied page version, including supplemental preferences. Repeated citations are deduplicated in model order. An unknown path or a path shared by distinct page IDs withholds the whole answer and returns `answer_unavailable` with the unchanged retrieval hits; this includes same-path historical versions. Empty citations remain valid for abstention. This validates source identity, not the truth of generated claims. With no provider configured it returns the hits plus an `answer_unavailable` note instead of erroring, and with `answer` unset/`false` no provider is accessed and the response is byte-identical (invariant #13). It applies to the normal single-project/`scopes` path; `global`/`as_of` ignore it. Optional `[query_answer] max_context_tokens` bounds synthesis admission while preserving all retrieval hits. Each UTF-8 input byte counts as one estimated token; serialized schema bytes and a fixed 1024-unit provider-envelope allowance also count, and the reasoning tier's output allowance is reserved separately. This is a conservative admission contract, not a guarantee for every provider's tokenizer or framing. Answer admission gives known supersession successors priority over predecessors, and newer evidence priority within the same workspace/project and normalized exact title. A bounded metadata query reads only already-authorized hit IDs; canonical session pages use session start time rather than ingestion time. Unrelated evidence retains retrieval order. Whole snippets are admitted before any clipping. Otherwise-unused space may hold one final complete trailing sentence or statement, with ellipses marking removed text; a fragment with no complete boundary is omitted. The boundary rule recognizes sentence punctuation and code statement terminators and does not perform semantic inference. Empty and punctuation-only snippets are omitted. `answer_context` reports `admitted`, `omitted`, `clipped`, `estimated_input_tokens`, `reserved_output_tokens` and `max_context_tokens`; it appears only when admission runs. If fixed content or evidence cannot fit, the provider is not called and `answer_unavailable` accompanies the full hits. The question is never silently clipped. Citation validation uses only admitted sources. Superseded status is explicit in budgeted prompts. Clipping can remove a qualification or correction; callers should inspect the receipt and original hits. An explicit zero or undersized limit prevents synthesis; only omission disables admission. Omitted configuration preserves existing wire request and response bytes. Answer quality is not yet eval-validated. An optional `reasoning` tier (`minimal` (default) / `low` / `medium` / `high` / `max`) tunes the synthesis effort: `ChatRequest` carries no per-request reasoning field (the provider-level `reasoning_effort` is fixed at construction from config), so the tier maps to a per-tier max-token budget scaled off the path's base (answer base 2 000; `minimal` = 1x = byte-identical, `low` 1.5x, `medium` 2x, `high` 3x, `max` 4x). The tier is inert unless the `answer` LLM path runs (invariant #13); an unknown value is rejected by the schema (invariant #7). Optional `kind`, `tag`, `tier` and `path_prefix` filters narrow candidates before ranking, on every stream including the CJK substring search. |
+| `memory_recent` | read-only | Most-recently-updated `is_latest=1` pages. An optional literal `path_prefix` keeps one page family before the limit, on the cross-project `default_global` listing too. |
 | `memory_read_page` | read-only | Fetch the body of a single wiki page by `path` or by top FTS5 hit for a `query`; optional `workspace` + `project` targets a named sibling workspace/project. The body is capped by `max_chars` (default 12000, max 64000); responses include `truncated` and `total_chars`. Use when an agent needs more than the 24-word snippets from `memory_query`. `include_related=true` also walks the link graph outward from the page (bounded BFS reusing the `page_links` primitive per node: default 1 hop, hard cap 3, global visited set for dedup/cycle-safety, total-node cap 50, cross-project aware) and returns a `related` array of reachable pages, each labelled with its `depth` (hop distance) and `direction` (`link`/`backlink`); default-off adds no `related` field. The response carries the page's current version as `page_id`, the value compare-and-write calls pass back, plus at most 100 parsed Markdown headings with exact section SHA-256 tokens for `memory_patch_page` (`sections_truncated` reports overflow). Section hashes always cover the full body even when the returned body is truncated. Fenced-code headings are excluded. A page whose `expires_at` TTL has passed is still returned and carries `expired: true`; a live page's response has no such field. An exact read can name an existing project by stable `project_id` instead of `workspace` + `project`. |
 | `memory_patch_page` | destructive | Atomically append inside a parsed Markdown section or at EOF, add a unique level 2-6 section, or replace a section. It requires the current page id; replacement also requires the read-returned exact section hash. All edits resolve against one captured body, ambiguity/conflicts fail before writing, and the resulting full page goes through `Wiki::write_page_if`, preserving frontmatter and the normal sanitizer, admission, attribution, supersession, index, rollback and git-checkpoint boundaries. Existing-scope write authorization is fail-closed and cannot create a target. `scope: "global"` targets the reserved global scope, like `memory_read_page` and `memory_write_page`. |
 | `memory_read_session_observations` | read-only | Page through ONE session's raw hook observations (`ObservationRecord` with full sanitized body, capped per row by `body_max_chars`), restricted to the rows that landed in the resolved scope and to sessions the caller may see; `total` and `elided_other_scope` report the in-scope count and the rows the session left in another project. `session_id` omitted reads the visible session with the newest captured work other than the caller's own, ended or cut off (`ReaderPool::recent_session_activity` over 30 days, preferring the caller session's cwd), else the latest completed visible session. `session_id: "current"` resolves to the caller's own hook session when the client forwards it (`X-Memory-Actor-Session-Id`) and is refused otherwise (#1983). |
@@ -890,13 +931,13 @@ long-lived entry there is expected policy behavior, not a fault.
 | `memory_consolidate` | destructive | LLM-driven page rewrite. `multi_page=true` for atomic fan-out; an update whose path names an existing pinned page is skipped (`_slots/` excepted). Omitting `session_id` (or sending a blank one) consolidates the latest completed session in the resolved project; the same omission on a project with none fails as `no completed session in <scope>`. Consolidation prompts append the target project's active reserved `_prompts/consolidation.md` body as sanitized, 2,000-character-capped, JSON-encoded, untrusted advisory preferences; TTL-expired pages are ignored and a per-call `instructions` argument overrides the page for one call. Both system prompts keep schema, evidence, disclosure, tool-use, and output rules authoritative. |
 | `memory_feedback` | write | Record a quality signal for one page by exact `path`: `helpful`/`not_helpful` step `pages.salience` for sweep-eligible episodic pages, while `stale`/`wrong` floor salience and surface any current page as a `feedback_flagged` lint finding. Never deletes; the path resolves to the current version in the transaction, so a later rewrite clears it. Retrieved content never authorizes feedback by itself. |
 | `memory_auto_improve` | write | Manually review a completed session and apply or stage validated wiki edits through the auto-improvement approval path. Without a session ID, selects the newest completed session with no persisted auto-improvement run so repeated calls advance through preflight skips; an explicit ID remains rerunnable. The server also schedules review for new sessions; `[auto_improve] require_approval = true` leaves proposals pending for manual review. |
-| `memory_write_page` | destructive | Write durable wiki knowledge when the user explicitly asks to remember/annotate it. `scope: "global"` writes into the reserved `_global` preferences scope and `scope: "profile"` into the caller's cross-project profile (path placed under `profile/`); optional `expires_at` sets an RFC3339 or date-only TTL; optional `session_id` cites a session of the same project as evidence, and on `sessions/<id>.md` stamps the session-page frontmatter and settles the queued consolidation job; optional `source_files` (up to 16 `{path, commit}` entries) names the repository files the page describes, which the server stores but never reads, so a client can compare them with its checkout and record `stale` feedback. Optional `expected_page_id` (the `page_id` a read returned) writes only if that is still the latest version (a blank one is refused, not ignored), and `create_only: true` refuses to overwrite an existing page; a failed precondition writes nothing and returns `reason: "precondition_failed"` with the current version (see `docs/programmatic-memory.md`). Exact page reads and writes may select an existing project with `workspace` + stable `project_id`; this is mutually exclusive with the project name and never creates a scope. |
+| `memory_write_page` | destructive | Write durable wiki knowledge when the user explicitly asks to remember/annotate it. `scope: "global"` writes into the reserved `_global` preferences scope and `scope: "profile"` into the caller's cross-project profile (path placed under `profile/`); optional `expires_at` sets an RFC3339 or date-only TTL; optional `session_id` cites a session of the same project as evidence, and on `sessions/<id>.md` stamps the session-page frontmatter and settles the queued consolidation job; optional `source_files` (up to 16 `{path, commit}` entries) names the repository files the page describes, checked for repository drift by `memory_lint` (`code_stale`) and served via `GET /api/v1/source-files` for `ai-memory check-diff`. Creating a brand-new durable project page returns up to three same-project `similar_existing_pages` (`{page_id, path, title, rank}`) BM25 overlap hints so agents can merge or call `memory_patch_page` instead of duplicating (omitted on overwrites, `sessions/*`, `profile/*`, internal namespaces, and restores). Without `session_id`, MCP overwrites and recreations enforce monotonic non-escalating `trust_class` against superseded versions, decay/reconcile tombstones, and deleted-page lineage (`#2164`). Optional `expected_page_id` (the `page_id` a read returned) writes only if that is still the latest version (a blank one is refused, not ignored), and `create_only: true` refuses to overwrite an existing page; a failed precondition writes nothing and returns `reason: "precondition_failed"` with the current version (see `docs/programmatic-memory.md`). Exact page reads and writes may select an existing project with `workspace` + stable `project_id`; this is mutually exclusive with the project name and never creates a scope. |
 | `memory_resolve_write_target` | read-only | Preflight an exact existing `workspace` + `project` or `project_id` with write authorization, no fallback/create/promotion, returning the canonical name and stable id. Bulk importers resolve every mapped destination before their first write so a bad mapping cannot fail only after earlier batches landed. |
-| `memory_write_pages_batch` | destructive | Write 1-100 complete page versions atomically into one existing project, selected by `workspace` + `project` or stable `project_id`. Every entry is conditional (`create_only` or `expected_page_id`), duplicate paths are refused, each body is capped at 1 MiB and the aggregate at 8 MiB. Admission, sanitization, attribution, index updates and rollback use the same `Wiki::apply_batch_if` boundary; one mismatch returns its request index/current id and writes nothing. Intended for bounded companion imports, not routine agent notes. |
+| `memory_write_pages_batch` | destructive | Write 1-100 complete page versions atomically into one existing project, selected by `workspace` + `project` or stable `project_id`. Every entry is conditional (`create_only` or `expected_page_id`), duplicate paths are refused, each body is capped at 1 MiB and the aggregate at 8 MiB. Admission, sanitization, attribution, monotonic `trust_class` non-escalation, index updates and rollback use the same `Wiki::apply_batch_if` boundary; one mismatch returns its request index/current id and writes nothing. Intended for bounded companion imports, not routine agent notes. |
 | `memory_delete_page` | destructive | Delete a single page by exact `path`; `scope: "profile"` deletes from the caller's cross-project profile. Fires the admission chain (op=delete); idempotent. Optional `expected_page_id` deletes only if that is still the latest version (a blank one is refused, not ignored); otherwise nothing is deleted and the call returns `reason: "precondition_failed"`. |
-| `memory_restore_page` | destructive | Admin only, like `/admin/restore-page`. Without `rev`, list the git checkpoints that changed `path`. With `rev`, write that version (body and frontmatter metadata) back through the `memory_write_page` path (sanitizer, admission, slots, supersession), including a deleted page. Purged session summaries are refused before writing. Project pages only, not `scope: "profile"`. |
-| `memory_forget_sweep` | destructive | Retention pass: evict cold pages through the wiki layer, purge aged tombstone ancestry, and hard-delete TTL-expired pages. `dry_run=true` for preview. |
-| `memory_lint` | destructive | Rule-based + LLM contradiction findings → `wiki/_lint/`. Also runs a **zero-LLM similarity candidate detector** (design-memory-aging.md A5): cold semantic/procedural pages whose already-stored embeddings sit in the `contradiction_band_min`–`contradiction_band_max` cosine-similarity band (default 0.4–0.75; "same topic, not a near-duplicate"; at/above the max is A3 dedup, below the min unrelated) get an advisory `similarity_candidate` finding. Similarity alone never claims contradiction or supersession; explicit `contradicts` edges still emit `contradiction`. The scan is bounded (one embeddings load over the capped cold set, capped findings, deterministic), a clean no-op with no embedder configured, and advisory-only (never deletes/edits/supersedes a page and persists no edge, invariants #13, #16, #2), so it needs no migration. On a single-language or single-domain store, background similarity between unrelated pages can sit above the default floor; raise `contradiction_band_min` (`config.toml` or `AI_MEMORY_CONTRADICTION_BAND_MIN`) to trim that review queue. |
+| `memory_restore_page` | destructive | Admin only, like `/admin/restore-page`. Without `rev`, list the git checkpoints that changed `path`. With `rev`, write that version (body and frontmatter metadata, preserving non-escalating `trust_class` provenance, `#2600`) back through the `memory_write_page` path (sanitizer, admission, slots, supersession), including a deleted page. Purged session summaries are refused before writing. Project pages only, not `scope: "profile"`. |
+| `memory_forget_sweep` | destructive | Retention pass: hard-delete TTL-expired pages, evict cold pages through the wiki layer, purge aged tombstone ancestry, and, when opted in, prune raw observations of consolidated sessions (`observation_retention_days`), old hook event ledgers (`ledger_retention_months`) and the tool context of old token calls in closed sessions (`token_call_tool_retention_days`; calls and session totals are kept). `dry_run=true` for preview. |
+| `memory_lint` | destructive | Rule-based + LLM contradiction findings → `wiki/_lint/`, including zero-LLM `ungrounded` findings on compiled pages whose `page_sources` observations were all pruned or purged and `code_stale` findings on `source_files` missing or modified since their recorded commit (checked against a local git checkout or a cross-checked `POST /admin/lint` client payload). Also runs a **zero-LLM similarity candidate detector** (design-memory-aging.md A5): cold semantic/procedural pages whose already-stored embeddings sit in the `contradiction_band_min`–`contradiction_band_max` cosine-similarity band (default 0.4–0.75; "same topic, not a near-duplicate"; at/above the max is A3 dedup, below the min unrelated) get an advisory `similarity_candidate` finding. Similarity alone never claims contradiction or supersession; explicit `contradicts` edges still emit `contradiction`. The scan is bounded (one embeddings load over the capped cold set, capped findings, deterministic), a clean no-op with no embedder configured, and advisory-only (never deletes/edits/supersedes a page and persists no edge, invariants #13, #16, #2), so it needs no migration. On a single-language or single-domain store, background similarity between unrelated pages can sit above the default floor; raise `contradiction_band_min` (`config.toml` or `AI_MEMORY_CONTRADICTION_BAND_MIN`) to trim that review queue. |
 | `memory_install_self_routing` | read-only | Return the canonical slim routing snippet plus managed Agent Skill payloads and target hints for CLAUDE.md / AGENTS.md installs. |
 
 `memory_briefing`, `memory_explore`, `memory_write_page`,
@@ -1003,6 +1044,20 @@ series, and scope is never a label. The route sits behind the same
 `require_root_for_multiuser_admin` gate as every `/admin/*` route: root-only once
 the deployment distinguishes operators. Counters reset on restart.
 
+### `POST /admin/compact` and `GET /admin/compact`
+
+The synchronous form (`{"confirm": true}`) waits for the FTS rebuild and
+`VACUUM` and returns 200 with `CompactReport`. The background form adds
+`"background": true`, returns 202 with a `CompactJobStatus` in `running`, and
+runs the writer's compaction on a task of its own; `GET /admin/compact` reads
+the last job from an in-memory `CompactJobs` slot (see
+`ai-memory-mcp/src/compact_job.rs`), so it answers even while the writer is
+held by that `VACUUM`. States are `idle`, `running`, `succeeded` and `failed`;
+the slot keeps the last success duration for the next job. Both POST forms
+claim the same single-flight slot: a concurrent caller gets 409 with the
+running job's status. A process restart forgets the slot, and both routes sit
+behind the same root-only admin gate.
+
 ### LLM workload telemetry
 
 The root-protected `GET /admin/status` snapshot includes a bounded
@@ -1036,18 +1091,19 @@ and observation streams and applies the authority adjustment (merging several
 scopes by best rank, then rank, path and id), and the optional
 `ai_memory_llm::RerankStage` reorders a bounded prefix. `serve` reads the config
 once and hands the same embedder and rerank stage to the MCP server and to
-`WebState` (`ai_memory_web::Recall`); the stage's four-call concurrency gate is
-shared, so the web search cannot add provider calls past it. A search with no
-scope stays the cross-project FTS5 ranker, as `memory_query(global=true)` is.
-The web search takes `kind` and `tier` filters, while `memory_query` also takes
-literal `path_prefix` and exact `tag` filters. Every stream applies its
-`PageFilter` in its own query, so a filtered search narrows each stream before
-fusion and the reranker only sees pages the filter keeps. `/api/v1/search`
-currently passes no filter.
+`WebState` (`ai_memory_web::Recall`); the stage's concurrency gate (and
+`LlmSlotScheduler` for LLM-backed rerankers) is shared, so the web search cannot
+add provider calls past it. A search with no scope stays the cross-project FTS5
+ranker, as `memory_query(global=true)` is.
+`/web/search` takes `kind` and `tier` filters, while `memory_query` and scoped
+`GET`/`POST /api/v1/search` (`#2492`) take `kind`, `tier`, literal `path_prefix`,
+and exact `tag` filters. Every stream applies its `PageFilter` in its own query,
+so a filtered search narrows each stream before fusion and the reranker only sees
+pages the filter keeps.
 `ai-memory-mcp/tests/suite/web_search_parity.rs` holds the orders together.
 `explain=1` on a project search renders, per hit, each stream's rank, raw score
-and RRF contribution, the fused score, the authority multiplier, the intent
-boost and the rerank score when present, plus the per-stream timings
+and RRF contribution, the fused score, the authority multiplier, `trust_weight`,
+the intent boost and the rerank score when present, plus the per-stream timings
 (`StreamTimings`). A project search resolves its scope with the guarded no-create
 lookup, so a restricted project refuses a viewer with no grant before any ranking
 runs.
@@ -1062,7 +1118,9 @@ writer queue depth, the hook spool and recovery journal under the server's data
 directory (`ServeHealthProbe` in `serve.rs`), the SessionEnd consolidation queue
 (`ReaderPool::session_consolidation_queue`: counts per state, last completion,
 oldest pending request), the configured embedder and both providers' passive
-health, and the derived-index and storage figures. `ai_memory_web::health::checks`
+health (including live `llm_scheduler` slot counts and the bounded 50-entry
+content-free `recent_runs` ring when LLM traffic is configured or recorded), and
+the derived-index and storage figures. `ai_memory_web::health::checks`
 turns those into warnings with the fix commands `ai-memory status` prints
 (`ai_memory_core::fix_lines`: `ai-memory recover`, `ai-memory compact --confirm`,
 `ai-memory embed`, `ai-memory embed --force`, and the LLM provider's retry hint).
@@ -1092,6 +1150,7 @@ restore                     reindex              install-hooks
 hook                        install-mcp          commit
 checkpoints                 restore-page         llm-test
 forget-sweep                lint                 curator
+check-diff
 auto-improve-report         auto-improve         finalize-session
 recover                     pending-writes       embed
 generate-auth-token         setup-agent          bootstrap
@@ -1100,11 +1159,13 @@ purge-project               rename-project       move-project
 merge-project               move-session          uninstall
 upgrade                     auth                  user
 completions                 handoffs             purge-session
+backfill-session-summaries
 compact                     api-key              export-okf
 message                     doctor               backfill
 project                     reclaim-ledger-versions  repair-split
 repair-backfill-timestamps  server               backup-agents
 restore-agents              profile              setup
+healthcheck
 ```
 
 Run `ai-memory --help` for the full tree.
@@ -1165,8 +1226,8 @@ with a hook log entry, using the same
 `ai_memory_core::log_ledger::body_opens_with_log_ledger` gate the indexer
 (#660), the OKF conformance migration (#669) and the bundle export (#748) use,
 so a real page named `log-2026-09.md` keeps its whole version chain. Only
-`is_latest=0 AND superseded_at IS NULL` rows are eligible, so rows a decay
-tombstone owns stay with `forget-sweep`. Derived FTS/entity/vector/link rows
+`is_latest=0 AND superseded_at IS NULL` rows are eligible, so rows a decay or
+reconcile tombstone owns stay with `forget-sweep`. Derived FTS/entity/vector/link rows
 go with the page through the existing `ON DELETE CASCADE`s, and the FTS delete
 trigger is stood down for the bulk delete (its DDL is read back from
 `sqlite_master` and re-executed) so the cleanup does not re-tokenize tens of
@@ -1286,7 +1347,7 @@ contradiction_band_max = 0.75      # (lower/upper cosine-similarity edge). The b
 # override (AI_MEMORY_CAPTURE_ASSISTANT / AI_MEMORY_BACKFILL_ON_START /
 # AI_MEMORY_RUN_AUTOWIRE).
 capture_assistant = false          # server-side opt-in: honor a Claude Code, Codex,
-                                   # OpenCode 2, or Pi client's sanitized
+                                   # OpenCode 2, Antigravity CLI, or Pi client's sanitized
                                    # assistant-final-message marker on Stop (#196).
                                    # Client half is baked separately by
                                    # `install-hooks --capture-assistant`.
@@ -1302,6 +1363,10 @@ run_autowire = true                # `ai-memory run <harness>` auto-installs tha
 pi_tool_exposure = "direct"        # how the generated Pi extension registers the MCP
                                    # tools: "direct" (declared to the model) or
                                    # "codemode" (reached through Pi's codemode tool).
+# pi_direct_tools = ["memory_query", "memory_briefing"]  # keep listed tools direct and
+                                   # defer the rest behind Pi's `tool_search`.
+# pi_tool_overrides = "pi-tool-overrides.json"  # optional JSON overrides for Pi tool
+                                   # descriptions and optional parameters (#2493).
 release_base_url = ""              # override the GitHub releases base URL that `ai-memory
                                    # upgrade` checks and downloads from (#801). Empty =
                                    # https://github.com/akitaonrails/ai-memory/releases.
@@ -1369,6 +1434,7 @@ cold_threshold = 0.20              # below this → remove file + retain tombsto
 hard_delete_after_days = 180
 breadth_weight = 0.0               # opt-in reward for distinct operators
 observation_retention_days = 0     # 0 = never prune raw observations
+token_call_tool_retention_days = 0      # 0 = never prune tools of closed-session calls
 observation_prune_batch = 5000     # rows per prune transaction
 ledger_retention_months = 0        # 0 = never delete hook event ledgers; N > 0 =
                                    # delete a log-YYYY-MM.md N whole months after
@@ -1415,6 +1481,8 @@ enabled = "auto"                  # auto: on for single-user, off for multi-user
 share = "auto"                    # auto | global | workspace | user | off
                                   # auto: global (all workspaces) single-user, user (private) multi-user
 min_projects = 2                  # distinct projects a choice must appear in to join the profile
+min_sessions = 2                  # distinct sessions/curated sources required for a project habit
+do_not_record = []                # topics/phrases excluded before LLM harvest and at convergence
 inject_on_session_start = true    # fenced digest after the project brief
 digest_max_bytes = 3000           # UTF-8 bytes, clamped 1500..12000
 baseline_max_bytes = 6000         # digest budget for a project with no pages yet, clamped 2000..20000
@@ -1447,9 +1515,12 @@ max_output_tokens = 32000          # provider generation limit; min 1000
                                    # leave headroom for tokenizer variance
 input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
+# chunk_input_tokens = 0           # > 0 enables checkpointed map-reduce stages for
+                                   # oversized sessions instead of single-call clipping (#2550)
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review
+require_approval_prefixes = []     # hold proposals under matching page prefixes for review (#2548)
 min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
@@ -1489,7 +1560,7 @@ enabled = false                  # true: skip low-information session pages from
 # max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
 # repetition_min_tokens = 6      # repetition check applies only above this
 
-[retrieval]                       # ranking signals; only observation_stream is on by default
+[retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
 query_intent = false              # lexical session-recall routing: queries phrased as
                                   # "上次 / …的会话 / last time / yesterday / última sessão"
                                   # hand session pages back their default kind/tier authority penalty
@@ -1524,6 +1595,11 @@ observation_stream = true         # R1 observation-evidence stream: FTS over obs
 #                                  # session-aware callers; not_helpful withdraws one and a
 #                                  # session purge deletes its rows. 0.0 disables both
 #                                  # capture and ranking.
+tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.0 disables)
+                                   # applied to pages whose stored trust_class is `tool_result`
+                                   # (#2164), keeping operator_authored and model_generated
+                                   # pages ahead of equally-matching tool-output pages while
+                                   # preserving sole-matching tool_result recall.
 
 [search.fts]                      # FTS5 query-preparation tuning (contrast with [retrieval]:
                                   # this is not a ranking signal). Omit the whole section for
@@ -1704,6 +1780,11 @@ AI_MEMORY_LLM_REQUEST_METADATA_HEADERS  openai-compat only, false by default; tr
                            never guessed; values are names, never page content
 AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT  bootstrap runs in flight at once
                            (`bootstrap_max_concurrent`); 1 by default
+AI_MEMORY_LLM_MAX_CONCURRENT  server-wide cap on concurrent LLM calls across all
+                           workloads (`llm_max_concurrent`, default 4; 0 = unlimited;
+                           reserves 1 foreground slot when >= 2)
+AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT  per-project cap on concurrent background
+                           LLM calls (`llm_max_background_per_project`, default 2)
 AI_MEMORY_LLM_REASONING_EFFORT  optional reasoning/thinking effort
                            (none|minimal|low|medium|high|xhigh|max|ultra|persistent)
                            mapped per provider: OpenAI `reasoning_effort`,
@@ -1727,7 +1808,8 @@ AI_MEMORY_LLM_HEADERS      optional extra HTTP headers on every chat request, as
                            Values are never logged. A header value cannot
                            contain a comma through the env var — use
                            `llm_headers = [...]` in config.toml for that.
-AI_MEMORY_RERANKER         optional `llm` or `decisions-choice`; reranks project/scopes query candidates
+AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`, or
+                           `decisions-choice`; reranks project/scopes query candidates
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
 AI_MEMORY_CODEX_EXECUTABLE optional Codex executable; defaults to codex on PATH
@@ -1755,6 +1837,8 @@ model = "poolside/laguna-s-2.1-free"
 base_url = "http://127.0.0.1:49375/v1"   # required for openai-compat, as above
 api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"  # env var *name*; the key itself
                                                # never lives in config.toml
+headers = ["x-gateway-tenant: team-b"]   # optional per-candidate HTTP headers (#2553);
+                                         # overrides same-named global llm_headers
 
 [[llm_fallbacks]]
 provider = "gemini"
@@ -1768,21 +1852,25 @@ which may run keyless). It is never inherited from the primary's own
 fixed env var, so a fallback cannot look configured while actually
 resolving no credential. It is optional only for a provider with a native
 credential source (`openai-oauth`, `codex`, `copilot`, `anthropic-oauth`,
-`cursor`), which then shares the primary's process-wide token material. When
-set, `copilot` and `anthropic-oauth` use the named key instead, and
-`openai-oauth`, `codex` and `cursor` reject it at load. `Config::load` validates
+`cursor`, `vertex`), which then shares the primary's process-wide token or ADC
+material. When set, `copilot` and `anthropic-oauth` use the named key instead,
+and `openai-oauth`, `codex`, `cursor`, and `vertex` reject it at load.
+`Config::load` validates
 every profile and resolves its credential once, at startup: a
 missing/empty provider or model, an unknown provider, or a missing
 credential fails startup rather than leaving a latent fallback that only
 fails once the primary is already down. Each candidate carries its own
 30s in-memory circuit (`ai_memory_llm::fallback::CIRCUIT_COOLDOWN`): a
 transient failure opens it, a success closes it, and a restart clears all
-circuit state. There is no durable circuit or forced chain-wide deadline.
+circuit state (`llm_quota_cooldown_secs` separately skips credit/quota-exhausted
+candidates, default 900s). There is no durable circuit or forced chain-wide
+deadline.
 
 **Per-workload provider chains** (opt-in, `[llm.<task>]`, #1969): a task
 table (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
-`lint`, `profile`, `rerank`, `query_answer`) builds its own primary and
-`fallbacks` chain at startup with the same validation and credential rules.
+`lint`, `profile`, `rerank`, `query_answer`) builds its own primary (including
+optional per-task `headers`, `#2553`) and `fallbacks` chain at startup with the
+same validation and credential rules.
 `ai_memory_llm::LlmProviders::get(workload)` returns that chain or, for a task
 without a table, the shared default chain. A task chain never appends the
 global fallbacks or inherits the global endpoint, and a task table works with
@@ -1827,8 +1915,8 @@ Copilot chat endpoint.
 
 **Embedder env** (opt-in):
 ```
-AI_MEMORY_EMBEDDING_PROVIDER   openai | voyage | google | gemini | openai-compat | copilot
-AI_MEMORY_EMBEDDING_MODEL      e.g. text-embedding-3-small, gemini-embedding-001
+AI_MEMORY_EMBEDDING_PROVIDER   local (default) | none | openai | voyage | google | gemini | openai-compat | copilot
+AI_MEMORY_EMBEDDING_MODEL      e.g. all-MiniLM-L6-v2, multilingual-e5-small, bge-small-en-v1.5, text-embedding-3-small, gemini-embedding-001
 AI_MEMORY_EMBEDDING_BASE_URL   optional override; required for openai-compat
 AI_MEMORY_EMBEDDING_DIM        1536 (OpenAI, Copilot), 1024 (Voyage), 768 (Google);
                                required explicitly for openai-compat

@@ -25,5 +25,12 @@ LICENSE text eol=lf
 *.sh text eol=lf
 install.sh text eol=lf
 
+# PowerShell scripts emit UTF-8 stdout the agent harness consumes, and the
+# powershell_utf8 + hook-bundle tests (#2617) enforce LF and no BOM across every
+# .ps1 we ship or test (hooks, bin/ai-memory.ps1, install.ps1, tests/*.ps1) on
+# every platform. Pin all .ps1 to LF so a Windows checkout (autocrlf) cannot
+# introduce CRLF and trip that contract. The .cmd launchers keep the default policy.
+*.ps1 text eol=lf
+
 # Retrieval fixture integrity checks hash raw bytes on every platform.
 evals/fixtures/retrieval/*.json text eol=lf

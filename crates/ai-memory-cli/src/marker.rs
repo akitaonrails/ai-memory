@@ -1256,31 +1256,46 @@ impl MarkerMemo {
 /// are not tracked, so a stray key is still detected wherever it appears in
 /// the file. That is conservative on purpose: it can only turn a marker INTO
 /// a boundary, never wrongly make one transparent.
+/// Quoted string keys in `.ai-memory.toml` that turn a marker into a settings
+/// resolution boundary rather than a transparent `[capture]`-only marker.
+/// Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`, and
+/// `hooks/lib/ai-memory-hook.ps1`; parity is enforced by
+/// `settings_marker_keys_match_across_rust_ts_shell_and_powershell`.
+pub(crate) const SETTINGS_MARKER_QUOTED_KEYS: [&str; 7] = [
+    "workspace",
+    "project",
+    "project_strategy",
+    "drop_subagent_captures",
+    "identity",
+    "identity_style",
+    "select",
+];
+
+/// Scalar/flag keys in `.ai-memory.toml` that turn a marker into a settings
+/// resolution boundary. Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`,
+/// and `hooks/lib/ai-memory-hook.ps1`.
+pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 12] = [
+    "default_global",
+    "inject_on_session_start",
+    "inject_on_subagent_start",
+    "max_chars",
+    "contribute",
+    "consume",
+    "deliver_on_session_start",
+    "inbox_notice_on_prompt",
+    "default_result_limit",
+    "min_relevance",
+    // `[workstream]` attach opt-in (#2113): a marker that enables or tunes
+    // hook-driven attach is a resolution boundary, not capture-only.
+    "attach_direct_launches",
+    "lease_idle_secs",
+];
+
 fn declares_more_than_capture(text: &str) -> bool {
-    const QUOTED_KEYS: [&str; 6] = [
-        "workspace",
-        "project",
-        "project_strategy",
-        "drop_subagent_captures",
-        "identity",
-        "identity_style",
-    ];
-    const FLAG_KEYS: [&str; 10] = [
-        "default_global",
-        "inject_on_session_start",
-        "inject_on_subagent_start",
-        "max_chars",
-        "contribute",
-        "consume",
-        "deliver_on_session_start",
-        "inbox_notice_on_prompt",
-        "default_result_limit",
-        "min_relevance",
-    ];
-    QUOTED_KEYS
+    SETTINGS_MARKER_QUOTED_KEYS
         .iter()
         .any(|key| parse_key_in(text, key).is_some())
-        || FLAG_KEYS
+        || SETTINGS_MARKER_FLAG_KEYS
             .iter()
             .any(|key| parse_flag_in(text, key).is_some())
         || server_selection_in(text).is_some()
@@ -2435,6 +2450,9 @@ project = "infra" # this is fine
             "[handoff]\ndeliver_on_session_start = false\n",
             "[retrieval]\ndefault_result_limit = 25\n",
             "[retrieval]\nmin_relevance = 0.4\n",
+            "[workstream]\nattach_direct_launches = true\n",
+            "[workstream]\nselect = \"newest\"\n",
+            "[workstream]\nlease_idle_secs = 1800\n",
         ] {
             assert!(
                 declares_more_than_capture(text),
@@ -2731,5 +2749,77 @@ project = "infra" # this is fine
             Path::new(r"\\?\C:\work\team-b"),
             Path::new(r"D:\work\team-b\repo")
         ));
+    }
+
+    #[test]
+    fn settings_marker_keys_match_across_rust_ts_shell_and_powershell() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+
+        let ts = crate::commands::install_hooks::TS_FIND_SETTINGS_MARKER;
+        let ts_arrays: Vec<Vec<&str>> = ts
+            .lines()
+            .filter_map(|line| {
+                let start = line.find("for (const key of [")?;
+                let inner = &line[start + "for (const key of [".len()..];
+                let end = inner.find(']')?;
+                Some(
+                    inner[..end]
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('"'))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(ts_arrays.len(), 2, "expected 2 key loops in TS template");
+        assert_eq!(ts_arrays[0].as_slice(), &SETTINGS_MARKER_QUOTED_KEYS);
+        assert_eq!(ts_arrays[1].as_slice(), &SETTINGS_MARKER_FLAG_KEYS);
+
+        let sh = std::fs::read_to_string(root.join("hooks/_lib.sh")).expect("read hooks/_lib.sh");
+        let sh_fn_start = sh
+            .find("ai_memory_marker_declares_settings()")
+            .expect("find shell fn");
+        let sh_fn = &sh[sh_fn_start..sh_fn_start + sh[sh_fn_start..].find("\n}").unwrap() + 2];
+        let sh_loops: Vec<Vec<&str>> = sh_fn
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("for key in ")?;
+                let body = rest.strip_suffix("; do")?;
+                Some(body.split_whitespace().collect())
+            })
+            .collect();
+        assert_eq!(sh_loops.len(), 2, "expected 2 key loops in hooks/_lib.sh");
+        assert_eq!(sh_loops[0].as_slice(), &SETTINGS_MARKER_QUOTED_KEYS);
+        assert_eq!(sh_loops[1].as_slice(), &SETTINGS_MARKER_FLAG_KEYS);
+
+        let ps1 = std::fs::read_to_string(root.join("hooks/lib/ai-memory-hook.ps1"))
+            .expect("read ai-memory-hook.ps1");
+        let ps1_start = ps1
+            .find("function Test-AiMemoryMarkerDeclaresSettings")
+            .expect("find ps1 fn");
+        let ps1_fn = &ps1[ps1_start..ps1_start + ps1[ps1_start..].find("\n}").unwrap() + 2];
+        let ps1_loops: Vec<Vec<&str>> = ps1_fn
+            .lines()
+            .filter_map(|line| {
+                let start = line.find("foreach ($key in @(")?;
+                let inner = &line[start + "foreach ($key in @(".len()..];
+                let end = inner.find("))")?;
+                Some(
+                    inner[..end]
+                        .split(',')
+                        .map(|s| s.trim().trim_matches('"'))
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ps1_loops.len(),
+            2,
+            "expected 2 key loops in ai-memory-hook.ps1"
+        );
+        assert_eq!(ps1_loops[0].as_slice(), &SETTINGS_MARKER_QUOTED_KEYS);
+        assert_eq!(ps1_loops[1].as_slice(), &SETTINGS_MARKER_FLAG_KEYS);
     }
 }

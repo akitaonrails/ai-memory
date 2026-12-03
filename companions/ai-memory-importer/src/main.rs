@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
@@ -57,7 +57,9 @@ pub fn cleartext_bearer_risk(server_url: &str) -> bool {
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
 const EXTERNAL_IMPORT_EXTENSION: &str = "ai-memory-importer";
 const MAX_CONVERSATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_CONVERSATION_MESSAGES: usize = 128;
+const MAX_CONVERSATION_MESSAGES: usize = 1_000;
+const MAX_HOOK_BATCH_ITEMS: usize = 256;
+const MAX_RFC3339_TIMESTAMP_BYTES: usize = 64;
 const MAX_USER_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_EXTENSION_MESSAGE_BYTES: usize = 2_000;
 const MAX_CONVERSATION_TOTAL_BYTES: usize = 1024 * 1024;
@@ -113,7 +115,7 @@ struct OmcArgs {
 
 #[derive(Parser, Debug, Clone)]
 struct ConversationArgs {
-    /// JSON file containing the generic conversation envelope.
+    /// JSON file containing the generic conversation envelope, or `-` for stdin.
     #[arg(long)]
     file: PathBuf,
     /// Explicit destination workspace. The project comes from the envelope.
@@ -133,6 +135,9 @@ struct ConversationArgs {
     /// Include sanitized message bodies in dry-run output.
     #[arg(long)]
     show_body: bool,
+    /// Skip automatic SessionEnd handoff creation (`auto_handoff=0`).
+    #[arg(long)]
+    no_handoff: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,6 +146,10 @@ struct ConversationEnvelope {
     project: String,
     source: String,
     session_id: String,
+    #[serde(default)]
+    started_at: Option<String>,
+    #[serde(default)]
+    ended_at: Option<String>,
     messages: Vec<ConversationMessage>,
 }
 
@@ -149,6 +158,8 @@ struct ConversationEnvelope {
 struct ConversationMessage {
     role: ConversationRole,
     content: String,
+    #[serde(default)]
+    occurred_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -352,6 +363,10 @@ async fn main() -> Result<()> {
 }
 
 async fn run_conversation(args: ConversationArgs) -> Result<()> {
+    run_conversation_with_stdin(args, io::stdin()).await
+}
+
+async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin: R) -> Result<()> {
     if args.apply {
         if args
             .workspace
@@ -365,7 +380,9 @@ async fn run_conversation(args: ConversationArgs) -> Result<()> {
         }
     }
 
-    validate_manifest_destination(args.manifest_out.as_deref(), &[&args.file])?;
+    if args.file != Path::new("-") {
+        validate_manifest_destination(args.manifest_out.as_deref(), &[&args.file])?;
+    }
     let workspace = args
         .workspace
         .clone()
@@ -373,7 +390,13 @@ async fn run_conversation(args: ConversationArgs) -> Result<()> {
     // Parse, bound, validate, and sanitize the entire source before creating an
     // HTTP client or writing a manifest. A malformed/hostile source therefore
     // cannot produce a partial import.
-    let plan = plan_external_conversation(&args.file, &workspace, &args.server_url)?;
+    let plan = plan_external_conversation_with_options(
+        &args.file,
+        &workspace,
+        &args.server_url,
+        args.no_handoff,
+        stdin,
+    )?;
     let mut manifest = conversation_manifest(&plan);
 
     if !args.apply {
@@ -421,28 +444,35 @@ async fn run_conversation(args: ConversationArgs) -> Result<()> {
         return Err(error);
     }
 
-    let delivery = match client.post_hook_batch(&plan.events).await {
-        Ok(delivery) => delivery,
-        Err(error) => {
+    let mut accepted_total = 0usize;
+    for (chunk_idx, chunk) in plan.events.chunks(MAX_HOOK_BATCH_ITEMS).enumerate() {
+        let chunk_offset = chunk_idx * MAX_HOOK_BATCH_ITEMS;
+        let delivery = match client.post_hook_batch(chunk).await {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                manifest.accepted_events = accepted_total;
+                manifest.status = ConversationManifestStatus::Failed;
+                manifest.error = Some(error.to_string());
+                write_conversation_manifest(manifest_path, &manifest)?;
+                return Err(error);
+            }
+        };
+        let ack = delivery.ack;
+        accepted_total += ack.accepted_count();
+        manifest.accepted_events = accepted_total;
+        if !delivery.status.is_success() || !ack.accepted_every_event(chunk.len()) {
+            let failed_index = ack.failed_index.map(|index| chunk_offset + index);
             manifest.status = ConversationManifestStatus::Failed;
-            manifest.error = Some(error.to_string());
+            manifest.error = Some(format!(
+                "hook batch returned HTTP {} and accepted {} of {} events; failed_index={:?}; rerun the same source to resume safely",
+                delivery.status,
+                manifest.accepted_events,
+                plan.events.len(),
+                failed_index
+            ));
             write_conversation_manifest(manifest_path, &manifest)?;
-            return Err(error);
+            bail!(manifest.error.clone().unwrap());
         }
-    };
-    let ack = delivery.ack;
-    manifest.accepted_events = ack.accepted_count();
-    if !delivery.status.is_success() || !ack.accepted_every_event(plan.events.len()) {
-        manifest.status = ConversationManifestStatus::Failed;
-        manifest.error = Some(format!(
-            "hook batch returned HTTP {} and accepted {} of {} events; failed_index={:?}; rerun the same source to resume safely",
-            delivery.status,
-            manifest.accepted_events,
-            plan.events.len(),
-            ack.failed_index
-        ));
-        write_conversation_manifest(manifest_path, &manifest)?;
-        bail!(manifest.error.clone().unwrap());
     }
     manifest.status = ConversationManifestStatus::Imported;
     write_conversation_manifest(manifest_path, &manifest)?;
@@ -572,10 +602,21 @@ async fn run_omc(args: OmcArgs) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn plan_external_conversation(
     file: &Path,
     workspace: &str,
     server_url: &str,
+) -> Result<ConversationPlan> {
+    plan_external_conversation_with_options(file, workspace, server_url, false, io::empty())
+}
+
+fn plan_external_conversation_with_options<R: io::Read>(
+    file: &Path,
+    workspace: &str,
+    server_url: &str,
+    no_handoff: bool,
+    stdin: R,
 ) -> Result<ConversationPlan> {
     validate_label(workspace, "workspace", 128)?;
     ai_memory_client::reject_sensitive(&serde_json::json!([
@@ -583,18 +624,32 @@ fn plan_external_conversation(
         server_url,
         file.to_string_lossy().as_ref()
     ]))?;
-    let metadata = fs::metadata(file)
-        .with_context(|| format!("read conversation source {}", file.display()))?;
-    if !metadata.is_file() {
-        bail!("--file must be a regular file");
-    }
-    if metadata.len() > MAX_CONVERSATION_FILE_BYTES {
-        bail!(
-            "conversation file is {} bytes; maximum is {MAX_CONVERSATION_FILE_BYTES}",
-            metadata.len()
-        );
-    }
-    let bytes = fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    let bytes = if file == Path::new("-") {
+        let mut buf = Vec::new();
+        stdin
+            .take(MAX_CONVERSATION_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .context("read conversation source from stdin")?;
+        if buf.len() as u64 > MAX_CONVERSATION_FILE_BYTES {
+            bail!(
+                "conversation stdin exceeds {MAX_CONVERSATION_FILE_BYTES} bytes; maximum is {MAX_CONVERSATION_FILE_BYTES}"
+            );
+        }
+        buf
+    } else {
+        let metadata = fs::metadata(file)
+            .with_context(|| format!("read conversation source {}", file.display()))?;
+        if !metadata.is_file() {
+            bail!("--file must be a regular file or '-' for stdin");
+        }
+        if metadata.len() > MAX_CONVERSATION_FILE_BYTES {
+            bail!(
+                "conversation file is {} bytes; maximum is {MAX_CONVERSATION_FILE_BYTES}",
+                metadata.len()
+            );
+        }
+        fs::read(file).with_context(|| format!("read {}", file.display()))?
+    };
     let source_sha256 = sha256_hex(&bytes);
     let mut envelope: ConversationEnvelope = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("parse generic conversation JSON: invalid schema"))?;
@@ -608,6 +663,16 @@ fn plan_external_conversation(
         bail!("session_id must be bounded and free of control characters");
     }
     validate_label(&envelope.session_id, "session_id", 256)?;
+    envelope.started_at = envelope
+        .started_at
+        .as_deref()
+        .map(|raw| validate_rfc3339_timestamp(raw, "started_at"))
+        .transpose()?;
+    envelope.ended_at = envelope
+        .ended_at
+        .as_deref()
+        .map(|raw| validate_rfc3339_timestamp(raw, "ended_at"))
+        .transpose()?;
     if envelope.messages.is_empty() {
         bail!("conversation must contain at least one message");
     }
@@ -622,6 +687,11 @@ fn plan_external_conversation(
     let mut user_messages = 0usize;
     let mut truncated_messages = 0usize;
     for (index, message) in envelope.messages.iter_mut().enumerate() {
+        message.occurred_at = message
+            .occurred_at
+            .as_deref()
+            .map(|raw| validate_rfc3339_timestamp(raw, &format!("messages[{index}].occurred_at")))
+            .transpose()?;
         total_bytes = total_bytes
             .checked_add(message.content.len())
             .ok_or_else(|| anyhow!("conversation content size overflow"))?;
@@ -659,13 +729,16 @@ fn plan_external_conversation(
     );
     let transcript_sha256 = conversation_fingerprint(&envelope);
     let mut events = Vec::with_capacity(envelope.messages.len() + 2);
-    let start_body = serde_json::json!({
+    let mut start_body = serde_json::json!({
         "session_id": stable_session_id,
         "model": truncate_utf8(&format!("external:{}", envelope.source), 160),
         "external_source": envelope.source,
         "external_session_id": envelope.session_id,
     });
-    events.push(planned_hook_event(
+    if let Some(started_at) = &envelope.started_at {
+        start_body["occurred_at"] = serde_json::Value::String(started_at.clone());
+    }
+    events.push(planned_hook_event_with_options(
         server_url,
         workspace,
         &envelope.project,
@@ -675,11 +748,12 @@ fn plan_external_conversation(
         None,
         None,
         start_body,
+        no_handoff,
     )?);
 
     for (message_index, message) in envelope.messages.iter().enumerate() {
         let event_index = message_index + 1;
-        let (event, source_event, body) = match message.role {
+        let (event, source_event, mut body) = match message.role {
             ConversationRole::User => (
                 "user-prompt",
                 None,
@@ -710,7 +784,10 @@ fn plan_external_conversation(
                 )
             }
         };
-        events.push(planned_hook_event(
+        if let Some(occurred_at) = &message.occurred_at {
+            body["occurred_at"] = serde_json::Value::String(occurred_at.clone());
+        }
+        events.push(planned_hook_event_with_options(
             server_url,
             workspace,
             &envelope.project,
@@ -720,17 +797,21 @@ fn plan_external_conversation(
             Some(message.role),
             source_event.as_deref(),
             body,
+            no_handoff,
         )?);
     }
 
     let end_index = envelope.messages.len() + 1;
-    let end_body = serde_json::json!({
+    let mut end_body = serde_json::json!({
         "session_id": stable_session_id,
         "external_source": envelope.source,
         "external_session_id": envelope.session_id,
         "transcript_sha256": transcript_sha256,
     });
-    events.push(planned_hook_event(
+    if let Some(ended_at) = &envelope.ended_at {
+        end_body["occurred_at"] = serde_json::Value::String(ended_at.clone());
+    }
+    events.push(planned_hook_event_with_options(
         server_url,
         workspace,
         &envelope.project,
@@ -740,6 +821,7 @@ fn plan_external_conversation(
         None,
         None,
         end_body,
+        no_handoff,
     )?);
 
     Ok(ConversationPlan {
@@ -766,7 +848,34 @@ fn planned_hook_event(
     event: &str,
     role: Option<ConversationRole>,
     source_event: Option<&str>,
+    body: serde_json::Value,
+) -> Result<PlannedHookEvent> {
+    planned_hook_event_with_options(
+        server_url,
+        workspace,
+        project,
+        stable_session_id,
+        index,
+        event,
+        role,
+        source_event,
+        body,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn planned_hook_event_with_options(
+    server_url: &str,
+    workspace: &str,
+    project: &str,
+    stable_session_id: &str,
+    index: usize,
+    event: &str,
+    role: Option<ConversationRole>,
+    source_event: Option<&str>,
     mut body: serde_json::Value,
+    no_handoff: bool,
 ) -> Result<PlannedHookEvent> {
     ai_memory_client::reject_sensitive(
         &serde_json::json!({"session_id": stable_session_id, "event": event, "source_event": source_event}),
@@ -774,9 +883,20 @@ fn planned_hook_event(
     if let Some(id) = body.get("session_id") {
         ai_memory_client::reject_sensitive(id)?;
     }
+    if let Some(at) = body.get("occurred_at") {
+        ai_memory_client::reject_sensitive(at)?;
+    }
     ai_memory_client::sanitize_external_value(&mut body)?;
     ai_memory_client::check_body(&body)?;
-    let body_bytes = serde_json::to_vec(&body)?;
+    // Keep `ingest_key` deterministic over `(session_id, index, role, sanitized_content)`
+    // without `occurred_at`, so periodic timer re-runs over a growing chat stay
+    // idempotent on existing prefix events and trigger `ReEnd` only when new
+    // messages arrive.
+    let mut identity_body = body.clone();
+    if let Some(fields) = identity_body.as_object_mut() {
+        fields.remove("occurred_at");
+    }
+    let body_bytes = serde_json::to_vec(&identity_body)?;
     let ingest_key = event_ingest_key(stable_session_id, index, event, &body_bytes);
     let url = build_hook_url(
         server_url,
@@ -786,6 +906,7 @@ fn planned_hook_event(
         stable_session_id,
         &ingest_key,
         source_event,
+        no_handoff,
     )?;
     ai_memory_client::reject_sensitive(&serde_json::json!(url))?;
     Ok(PlannedHookEvent {
@@ -798,6 +919,7 @@ fn planned_hook_event(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_hook_url(
     server_url: &str,
     event: &str,
@@ -806,6 +928,7 @@ fn build_hook_url(
     stable_session_id: &str,
     ingest_key: &str,
     source_event: Option<&str>,
+    no_handoff: bool,
 ) -> Result<String> {
     let mut url = Url::parse(server_url).context("invalid --server-url")?;
     let base = url.path().trim_end_matches('/');
@@ -827,8 +950,91 @@ fn build_hook_url(
                 .append_pair("extension", EXTERNAL_IMPORT_EXTENSION)
                 .append_pair("source_event", source_event);
         }
+        if no_handoff {
+            query.append_pair("auto_handoff", "0");
+        }
     }
     Ok(url.into())
+}
+
+fn validate_rfc3339_timestamp(value: &str, name: &str) -> Result<String> {
+    ai_memory_client::reject_sensitive(&serde_json::json!(value))?;
+    if value.is_empty()
+        || value.len() > MAX_RFC3339_TIMESTAMP_BYTES
+        || !value.is_ascii()
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        bail!("{name} must be a bounded RFC 3339 timestamp without control characters");
+    }
+    if !is_valid_rfc3339_datetime(value.as_bytes()) {
+        bail!("{name} must be a valid RFC 3339 timestamp");
+    }
+    Ok(value.to_owned())
+}
+
+fn is_valid_rfc3339_datetime(bytes: &[u8]) -> bool {
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        let mut value = 0u32;
+        for &byte in slice {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            value = value * 10 + u32::from(byte - b'0');
+        }
+        Some(value)
+    };
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't')
+    {
+        return false;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return false;
+    }
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(&bytes[0..4]),
+        parse_digits(&bytes[5..7]),
+        parse_digits(&bytes[8..10]),
+        parse_digits(&bytes[11..13]),
+        parse_digits(&bytes[14..16]),
+        parse_digits(&bytes[17..19]),
+    ) else {
+        return false;
+    };
+    if year == 0 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return false;
+    }
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if !(1..=max_day).contains(&day) {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if rest.first() == Some(&b'.') {
+        rest = &rest[1..];
+        let frac_len = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if !(1..=9).contains(&frac_len) {
+            return false;
+        }
+        rest = &rest[frac_len..];
+    }
+    match rest {
+        b"Z" | b"z" => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            matches!(
+                (parse_digits(&[*h1, *h2]), parse_digits(&[*m1, *m2])),
+                (Some(oh), Some(om)) if oh <= 23 && om <= 59
+            )
+        }
+        _ => false,
+    }
 }
 
 fn validate_label<'a>(value: &'a str, name: &str, max_bytes: usize) -> Result<&'a str> {
@@ -1608,6 +1814,7 @@ mod tests {
             manifest_out: Some(file.clone()),
             create_destination: false,
             show_body: false,
+            no_handoff: false,
         })
         .await
         .unwrap_err();
@@ -2039,6 +2246,7 @@ mod tests {
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: false,
+            no_handoff: false,
         })
         .await
         .unwrap_err();
@@ -2110,6 +2318,7 @@ mod tests {
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: false,
+            no_handoff: false,
         })
         .await
         .unwrap();
@@ -2383,6 +2592,7 @@ mod tests {
                 manifest_out: Some(manifest.clone()),
                 create_destination: false,
                 show_body: true,
+                no_handoff: false,
             })
             .await;
             assert!(error.is_err(), "sensitive source identity must be refused");
@@ -2413,6 +2623,7 @@ mod tests {
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: true,
+            no_handoff: false,
         })
         .await
         .unwrap();
@@ -2447,6 +2658,7 @@ mod tests {
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: true,
+            no_handoff: false,
         })
         .await
         .unwrap();
@@ -2565,5 +2777,540 @@ mod tests {
                 ImportClient::build_with_token(loopback, Some("tok".into())).unwrap();
             assert_eq!(warning, None, "{loopback}");
         }
+    }
+
+    #[tokio::test]
+    async fn stdin_file_dash_matches_file_plan_enforces_cap_and_requires_manifest_on_apply() {
+        let cli = Cli::try_parse_from([
+            "ai-memory-importer",
+            "external-conversation",
+            "--file",
+            "-",
+            "--workspace",
+            "default",
+            "--no-handoff",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::ExternalConversation(parsed) => {
+                assert_eq!(parsed.file, Path::new("-"));
+                assert!(parsed.no_handoff);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        let raw_bytes = fs::read(&file).unwrap();
+        let from_file = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+        let from_stdin = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(raw_bytes.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(from_stdin.source_path, "-");
+        assert_eq!(from_stdin.source_sha256, from_file.source_sha256);
+        assert_eq!(from_stdin.stable_session_id, from_file.stable_session_id);
+        assert_eq!(from_stdin.transcript_sha256, from_file.transcript_sha256);
+        assert_eq!(
+            serde_json::to_value(&from_stdin.events).unwrap(),
+            serde_json::to_value(&from_file.events).unwrap()
+        );
+
+        // `--apply` still requires `--manifest-out <path>` with `--file -`.
+        let missing_manifest = run_conversation_with_stdin(
+            ConversationArgs {
+                file: PathBuf::from("-"),
+                workspace: Some("default".into()),
+                server_url: DEFAULT_SERVER_URL.into(),
+                apply: true,
+                manifest_out: None,
+                create_destination: false,
+                show_body: false,
+                no_handoff: false,
+            },
+            io::Cursor::new(raw_bytes.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            missing_manifest
+                .to_string()
+                .contains("--apply requires --manifest-out"),
+            "{missing_manifest:#}"
+        );
+
+        // Input-path equality check is skipped when `file == Path::new("-")`, while
+        // live loopback replay writes the manifest cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut preflight, _) = listener.accept().unwrap();
+            let (headers, _) = read_http_request(&mut preflight);
+            assert!(
+                headers.starts_with("GET /api/v1/workspaces/default/projects/memory-lab/pages ")
+            );
+            respond_json(&mut preflight, "200 OK", "[]");
+
+            let (mut hook, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut hook);
+            assert!(headers.starts_with("POST /hook/batch "));
+            let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(items.as_array().unwrap().len(), 5);
+            respond_json(&mut hook, "200 OK", r#"{"accepted":5}"#);
+        });
+        let manifest = td.path().join("stdin-manifest.json");
+        fs::write(&manifest, b"prior").unwrap();
+        run_conversation_with_stdin(
+            ConversationArgs {
+                file: PathBuf::from("-"),
+                workspace: Some("default".into()),
+                server_url: format!("http://{address}"),
+                apply: true,
+                manifest_out: Some(manifest.clone()),
+                create_destination: false,
+                show_body: false,
+                no_handoff: false,
+            },
+            io::Cursor::new(raw_bytes),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(persisted["source_path"], "-");
+        assert_eq!(persisted["status"], "imported");
+        assert_eq!(persisted["accepted_events"], 5);
+
+        // Stdin reader stops at `MAX_CONVERSATION_FILE_BYTES + 1` and fails closed.
+        let oversized = vec![b' '; (MAX_CONVERSATION_FILE_BYTES + 512) as usize];
+        let mut cursor = io::Cursor::new(oversized);
+        let err = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            &mut cursor,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("maximum"), "{err:#}");
+        assert_eq!(cursor.position(), MAX_CONVERSATION_FILE_BYTES + 1);
+    }
+
+    #[tokio::test]
+    async fn optional_rfc3339_timestamps_forward_occurred_at_and_preserve_ingest_keys() {
+        let base_conv = sample_conversation();
+        let mut stamped_v1 = sample_conversation();
+        stamped_v1["started_at"] = "2026-12-02T10:00:00Z".into();
+        stamped_v1["messages"][0]["occurred_at"] = "2026-12-02T10:00:01.123456Z".into();
+        stamped_v1["messages"][1]["occurred_at"] = "2026-12-02T07:01:00-03:00".into();
+        stamped_v1["ended_at"] = "2026-12-02T10:05:00+00:00".into();
+
+        let mut stamped_v2 = stamped_v1.clone();
+        stamped_v2["started_at"] = "2026-12-02T10:00:00.500Z".into();
+        stamped_v2["messages"][0]["occurred_at"] = "2026-12-02T10:00:02Z".into();
+        stamped_v2["messages"][1]["occurred_at"] = "2026-12-02T10:01:05Z".into();
+        stamped_v2["messages"][2]["occurred_at"] = "2024-02-29T23:59:59Z".into();
+        stamped_v2["ended_at"] = "2026-12-02T10:15:00Z".into();
+
+        let plan_plain = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&base_conv).unwrap()),
+        )
+        .unwrap();
+        let plan_v1 = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
+        )
+        .unwrap();
+        let plan_v2 = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&stamped_v2).unwrap()),
+        )
+        .unwrap();
+
+        assert_eq!(plan_plain.transcript_sha256, plan_v1.transcript_sha256);
+        assert_eq!(plan_v1.transcript_sha256, plan_v2.transcript_sha256);
+        let keys_plain: Vec<_> = plan_plain.events.iter().map(|e| &e.ingest_key).collect();
+        let keys_v1: Vec<_> = plan_v1.events.iter().map(|e| &e.ingest_key).collect();
+        let keys_v2: Vec<_> = plan_v2.events.iter().map(|e| &e.ingest_key).collect();
+        assert_eq!(keys_plain, keys_v1);
+        assert_eq!(keys_v1, keys_v2);
+
+        assert_eq!(
+            plan_v1.events[0].body["occurred_at"],
+            "2026-12-02T10:00:00Z"
+        );
+        assert_eq!(
+            plan_v1.events[1].body["occurred_at"],
+            "2026-12-02T10:00:01.123456Z"
+        );
+        assert_eq!(
+            plan_v1.events[2].body["occurred_at"],
+            "2026-12-02T07:01:00-03:00"
+        );
+        assert!(plan_v1.events[3].body.get("occurred_at").is_none());
+        assert_eq!(
+            plan_v1.events[4].body["occurred_at"],
+            "2026-12-02T10:05:00+00:00"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut preflight, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut preflight);
+            respond_json(&mut preflight, "200 OK", "[]");
+
+            let (mut hook, _) = listener.accept().unwrap();
+            let (_, body) = read_http_request(&mut hook);
+            let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(items[0]["body"]["occurred_at"], "2026-12-02T10:00:00Z");
+            assert_eq!(
+                items[1]["body"]["occurred_at"],
+                "2026-12-02T10:00:01.123456Z"
+            );
+            assert_eq!(items[2]["body"]["occurred_at"], "2026-12-02T07:01:00-03:00");
+            assert!(items[3]["body"].get("occurred_at").is_none());
+            assert_eq!(items[4]["body"]["occurred_at"], "2026-12-02T10:05:00+00:00");
+            respond_json(&mut hook, "200 OK", r#"{"accepted":5}"#);
+        });
+        let td = tempdir().unwrap();
+        let manifest = td.path().join("ts-manifest.json");
+        run_conversation_with_stdin(
+            ConversationArgs {
+                file: PathBuf::from("-"),
+                workspace: Some("default".into()),
+                server_url: format!("http://{address}"),
+                apply: true,
+                manifest_out: Some(manifest),
+                create_destination: false,
+                show_body: false,
+                no_handoff: false,
+            },
+            io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        // Malformed, control-char, or secret timestamps fail before manifest or HTTP.
+        let guard_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        guard_listener.set_nonblocking(true).unwrap();
+        let guard_url = format!("http://{}", guard_listener.local_addr().unwrap());
+        for bad_ts in [
+            "",
+            "not-a-timestamp",
+            "2026-12-02",
+            "2026-12-02T10:00:00",
+            "2026-12-02 10:00:00Z",
+            "2026-02-29T10:00:00Z",
+            "2026-12-02T24:00:00Z",
+            "2026-12-02T10:00:00+25:00",
+            "2026-12-02T10:00:00.Z",
+            "2026-12-02T10:00:00.1234567890Z",
+            "2026-12-02T10:00:00Z\n",
+            "\t2026-12-02T10:00:00Z",
+            "2026-12-02T10:00:00Z\u{0007}",
+            "sk-1234567890abcdefghijklmnop",
+            &format!("2026-12-02T10:00:00.{}Z", "1".repeat(64)),
+        ] {
+            for target in ["started_at", "occurred_at", "ended_at"] {
+                let mut invalid = sample_conversation();
+                match target {
+                    "started_at" => invalid["started_at"] = bad_ts.into(),
+                    "occurred_at" => invalid["messages"][1]["occurred_at"] = bad_ts.into(),
+                    "ended_at" => invalid["ended_at"] = bad_ts.into(),
+                    _ => unreachable!(),
+                }
+                let rejected_manifest = td.path().join("rejected-ts-manifest.json");
+                let err = run_conversation_with_stdin(
+                    ConversationArgs {
+                        file: PathBuf::from("-"),
+                        workspace: Some("default".into()),
+                        server_url: guard_url.clone(),
+                        apply: true,
+                        manifest_out: Some(rejected_manifest.clone()),
+                        create_destination: false,
+                        show_body: false,
+                        no_handoff: false,
+                    },
+                    io::Cursor::new(serde_json::to_vec(&invalid).unwrap()),
+                )
+                .await
+                .unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(!msg.contains("abcdefghijklmnop"), "secret leaked: {msg}");
+                assert!(!rejected_manifest.exists());
+                assert!(guard_listener.accept().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn no_handoff_flag_sets_auto_handoff_zero_and_default_omits_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for expect_no_handoff in [false, true] {
+                let (mut preflight, _) = listener.accept().unwrap();
+                let _ = read_http_request(&mut preflight);
+                respond_json(&mut preflight, "200 OK", "[]");
+
+                let (mut hook, _) = listener.accept().unwrap();
+                let (_, body) = read_http_request(&mut hook);
+                let items: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                for item in items.as_array().unwrap() {
+                    let parsed = Url::parse(item["url"].as_str().unwrap()).unwrap();
+                    let query: HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+                    if expect_no_handoff {
+                        assert_eq!(query.get("auto_handoff").map(String::as_str), Some("0"));
+                    } else {
+                        assert!(!query.contains_key("auto_handoff"));
+                    }
+                }
+                respond_json(&mut hook, "200 OK", r#"{"accepted":5}"#);
+            }
+        });
+
+        let td = tempdir().unwrap();
+        let payload = serde_json::to_vec(&sample_conversation()).unwrap();
+        for (idx, no_handoff) in [false, true].into_iter().enumerate() {
+            let manifest = td.path().join(format!("handoff-{idx}.json"));
+            run_conversation_with_stdin(
+                ConversationArgs {
+                    file: PathBuf::from("-"),
+                    workspace: Some("default".into()),
+                    server_url: format!("http://{address}"),
+                    apply: true,
+                    manifest_out: Some(manifest),
+                    create_destination: false,
+                    show_body: false,
+                    no_handoff,
+                },
+                io::Cursor::new(payload.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_hook_batch_delivers_in_order_with_session_end_last_and_stable_prefix_keys()
+    {
+        let build_chat = |count: usize, ended_at: &str| {
+            let messages: Vec<_> = (0..count)
+                .map(|i| {
+                    serde_json::json!({
+                        "role": if i % 2 == 0 { "user" } else { "assistant" },
+                        "content": format!("Turn {i}: openbot transcript line"),
+                        "occurred_at": format!("2026-12-02T12:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "project": "openbot-app",
+                "source": "openbot",
+                "session_id": "chat-session-001",
+                "started_at": "2026-12-02T12:00:00Z",
+                "ended_at": ended_at,
+                "messages": messages,
+            })
+        };
+
+        // 1,000 messages succeed within the raised cap.
+        let max_chat = build_chat(MAX_CONVERSATION_MESSAGES, "2026-12-02T14:00:00Z");
+        let max_plan = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&max_chat).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(max_plan.events.len(), MAX_CONVERSATION_MESSAGES + 2);
+
+        // 300 messages -> 302 events -> 2 sequential `/hook/batch` requests (256 + 46).
+        let chat_300 = build_chat(300, "2026-12-02T12:05:00Z");
+        let plan_300 = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(plan_300.events.len(), 302);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut preflight, _) = listener.accept().unwrap();
+            let (headers, _) = read_http_request(&mut preflight);
+            assert!(
+                headers.starts_with("GET /api/v1/workspaces/default/projects/openbot-app/pages ")
+            );
+            respond_json(&mut preflight, "200 OK", "[]");
+
+            let (mut batch1, _) = listener.accept().unwrap();
+            let (headers1, body1) = read_http_request(&mut batch1);
+            assert!(headers1.starts_with("POST /hook/batch "));
+            let items1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+            let arr1 = items1.as_array().unwrap();
+            assert_eq!(arr1.len(), 256);
+            assert!(
+                arr1[0]["url"]
+                    .as_str()
+                    .unwrap()
+                    .contains("event=session-start")
+            );
+            assert!(
+                !arr1
+                    .iter()
+                    .any(|item| { item["url"].as_str().unwrap().contains("event=session-end") })
+            );
+            assert_eq!(arr1[1]["body"]["prompt"], "Turn 0: openbot transcript line");
+            assert_eq!(
+                arr1[255]["body"]["prompt"],
+                "Turn 254: openbot transcript line"
+            );
+            respond_json(&mut batch1, "200 OK", r#"{"accepted":256}"#);
+
+            let (mut batch2, _) = listener.accept().unwrap();
+            let (headers2, body2) = read_http_request(&mut batch2);
+            assert!(headers2.starts_with("POST /hook/batch "));
+            let items2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+            let arr2 = items2.as_array().unwrap();
+            assert_eq!(arr2.len(), 46);
+            assert_eq!(
+                arr2[0]["body"]["message"],
+                "Turn 255: openbot transcript line"
+            );
+            assert_eq!(
+                arr2[44]["body"]["message"],
+                "Turn 299: openbot transcript line"
+            );
+            assert!(
+                arr2[45]["url"]
+                    .as_str()
+                    .unwrap()
+                    .contains("event=session-end"),
+                "session-end must be last in the final batch"
+            );
+            respond_json(&mut batch2, "200 OK", r#"{"accepted":46}"#);
+        });
+
+        let td = tempdir().unwrap();
+        let manifest = td.path().join("openbot-300.json");
+        run_conversation_with_stdin(
+            ConversationArgs {
+                file: PathBuf::from("-"),
+                workspace: Some("default".into()),
+                server_url: format!("http://{address}"),
+                apply: true,
+                manifest_out: Some(manifest.clone()),
+                create_destination: false,
+                show_body: false,
+                no_handoff: false,
+            },
+            io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        assert_eq!(persisted["status"], "imported");
+        assert_eq!(persisted["planned_events"], 302);
+        assert_eq!(persisted["accepted_events"], 302);
+
+        // Growing transcript (300 -> 320 messages, updated ended_at): existing prefix
+        // (`session-start` + 300 messages) keeps identical ingest_keys while `session-end`
+        // gets a fresh generation key to trigger `ReEnd`.
+        let chat_320 = build_chat(320, "2026-12-02T12:10:00Z");
+        let plan_320 = plan_external_conversation_with_options(
+            Path::new("-"),
+            "default",
+            DEFAULT_SERVER_URL,
+            false,
+            io::Cursor::new(serde_json::to_vec(&chat_320).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(plan_300.stable_session_id, plan_320.stable_session_id);
+        assert_ne!(plan_300.transcript_sha256, plan_320.transcript_sha256);
+        assert_eq!(
+            plan_300.events[..301]
+                .iter()
+                .map(|e| &e.ingest_key)
+                .collect::<Vec<_>>(),
+            plan_320.events[..301]
+                .iter()
+                .map(|e| &e.ingest_key)
+                .collect::<Vec<_>>(),
+            "session-start and all 300 prefix messages must keep identical ingest_keys"
+        );
+        assert_ne!(
+            plan_300.events.last().unwrap().ingest_key,
+            plan_320.events.last().unwrap().ingest_key,
+            "growing transcript must rotate session-end ingest_key for ReEnd"
+        );
+
+        // Partial failure on chunk 2 preserves chunk 1's accepted count and translates failed_index.
+        let fail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fail_address = fail_listener.local_addr().unwrap();
+        let fail_server = thread::spawn(move || {
+            let (mut preflight, _) = fail_listener.accept().unwrap();
+            let _ = read_http_request(&mut preflight);
+            respond_json(&mut preflight, "200 OK", "[]");
+
+            let (mut batch1, _) = fail_listener.accept().unwrap();
+            let _ = read_http_request(&mut batch1);
+            respond_json(&mut batch1, "200 OK", r#"{"accepted":256}"#);
+
+            let (mut batch2, _) = fail_listener.accept().unwrap();
+            let _ = read_http_request(&mut batch2);
+            respond_json(&mut batch2, "200 OK", r#"{"accepted":4,"failed_index":4}"#);
+        });
+        let fail_manifest = td.path().join("openbot-300-fail.json");
+        let err = run_conversation_with_stdin(
+            ConversationArgs {
+                file: PathBuf::from("-"),
+                workspace: Some("default".into()),
+                server_url: format!("http://{fail_address}"),
+                apply: true,
+                manifest_out: Some(fail_manifest.clone()),
+                create_destination: false,
+                show_body: false,
+                no_handoff: false,
+            },
+            io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        fail_server.join().unwrap();
+        assert!(
+            err.to_string().contains("failed_index=Some(260)"),
+            "{err:#}"
+        );
+        let failed_persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&fail_manifest).unwrap()).unwrap();
+        assert_eq!(failed_persisted["status"], "failed");
+        assert_eq!(failed_persisted["accepted_events"], 260);
     }
 }

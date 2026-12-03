@@ -28,6 +28,7 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
 //!   computes them from local transcripts; see `ai-memory
@@ -36,7 +37,9 @@
 //! - `POST /admin/adopt-project-identity` — move an empty project's repository
 //!   identity onto the project holding the checkout's sessions (#1993).
 //! - `POST /admin/rename-workspace` — rename a workspace and refresh scope manifests.
-//! - `POST /admin/compact`        — reclaim free pages; deletes nothing.
+//! - `POST /admin/compact`        — reclaim free pages; deletes nothing. With
+//!   `background: true` it answers 202 and runs on its own task.
+//! - `GET  /admin/compact`        — status of the latest compaction job.
 //! - `POST /admin/reclaim-ledger-versions` — drop the superseded ledger
 //!   versions the pre-#660 indexer left behind, and nothing else.
 //! - `POST /admin/delete-workspace` — delete a workspace and its projects
@@ -61,6 +64,7 @@ use std::io::Seek;
 use std::path::PathBuf;
 use std::pin::Pin;
 
+use crate::compact_job::CompactJobStatus;
 use ai_memory_consolidate::{
     AutoImproveReviewConfig, AutoImproveTelemetryParams, AutoImproveTelemetryReport, Bootstrap,
     BootstrapConfig, BootstrapOutcome, BootstrapSource, ColdClusterDedup, CuratorParams,
@@ -68,7 +72,7 @@ use ai_memory_consolidate::{
     ObservationRetention, SourceCounts, prune_sources_to_budget,
     render_auto_improve_telemetry_report_markdown, render_curator_report_markdown,
     run_auto_improve_review, run_auto_improve_telemetry_report, run_curator_report_with_breadth,
-    run_embedding_backfill, run_lint, run_sweep_with_ledgers,
+    run_embedding_backfill, run_lint,
 };
 use ai_memory_core::{
     ActiveProject, AgentKind, AutoImproveProposalId, Capability, DEFAULT_PROJECT_NAME,
@@ -96,6 +100,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
@@ -110,6 +115,7 @@ const CONTRIBUTORS_WEBHOOK_NAME: &str = "contributors";
 struct SweepTuning {
     breadth_weight: f64,
     retention: ObservationRetention,
+    token_call_tool_retention_days: i64,
     /// Opt-in age bound for the hook event ledgers (disabled by default).
     ledger_retention: LedgerRetention,
     /// A2 opt-in: compact cold episodic pages instead of evicting them.
@@ -236,6 +242,13 @@ pub struct AdminState {
     /// approval; otherwise it approves them immediately through the normal wiki
     /// write path.
     pub auto_improve_require_approval: bool,
+    /// If non-blank, auto-improve leaves staged proposals pending for manual
+    /// approval when their stored target path starts with one of these
+    /// prefixes, while the rest are still approved
+    /// (`[auto_improve] require_approval_prefixes`). Blank entries are
+    /// ignored; `auto_improve_require_approval = true` holds every
+    /// proposal.
+    pub auto_improve_require_approval_prefixes: Vec<String>,
     /// Server-configured defaults used by direct admin auto-improvement.
     /// Request fields remain explicit overrides; omitted eval settings inherit
     /// this operator policy instead of disabling eval silently.
@@ -305,6 +318,9 @@ pub struct AdminState {
     /// proxy secret, which is what keeps single-operator servers on their
     /// historical behaviour.
     pub trusted_proxy_identity: bool,
+    /// Single-flight slot and last-run status for `/admin/compact`. Process
+    /// memory only, so it answers while the writer is busy compacting.
+    pub compact_jobs: crate::compact_job::CompactJobs,
 }
 
 /// Async hook-router project-cache invalidator installed by the serve command.
@@ -725,6 +741,25 @@ pub fn admin_router_with_sweep_tuning(
     ledger_retention: LedgerRetention,
     compact_cold_episodic: bool,
 ) -> Router {
+    admin_router_with_token_tool_retention(
+        state,
+        breadth_weight,
+        retention,
+        ledger_retention,
+        0,
+        compact_cold_episodic,
+    )
+}
+
+/// Build the admin router with an opt-in token call tool retention age.
+pub fn admin_router_with_token_tool_retention(
+    state: AdminState,
+    breadth_weight: f64,
+    retention: ObservationRetention,
+    ledger_retention: LedgerRetention,
+    token_call_tool_retention_days: i64,
+    compact_cold_episodic: bool,
+) -> Router {
     let state = Arc::new(state);
     let operational = Router::new()
         .route("/admin/backup", post(handle_backup))
@@ -784,6 +819,10 @@ pub fn admin_router_with_sweep_tuning(
         .route("/admin/restore-page", post(handle_restore_page))
         .route("/admin/purge-project", post(handle_purge_project))
         .route("/admin/purge-session", post(handle_purge_session))
+        .route(
+            "/admin/sessions/backfill-summaries",
+            post(handle_session_summary_backfill),
+        )
         .route("/admin/rename-project", post(handle_rename_project))
         .route(
             "/admin/adopt-project-identity",
@@ -797,7 +836,10 @@ pub fn admin_router_with_sweep_tuning(
             post(handle_repair_session_times),
         )
         .route("/admin/delete-workspace", post(handle_delete_workspace))
-        .route("/admin/compact", post(handle_compact))
+        .route(
+            "/admin/compact",
+            get(handle_compact_status).post(handle_compact),
+        )
         .route(
             "/admin/reclaim-ledger-versions",
             post(handle_reclaim_ledger_versions),
@@ -847,6 +889,7 @@ pub fn admin_router_with_sweep_tuning(
             breadth_weight,
             retention,
             ledger_retention,
+            token_call_tool_retention_days,
             compact_cold_episodic,
         }))
 }
@@ -987,11 +1030,12 @@ struct ExportOkfQuery {
 }
 
 /// `POST /admin/export-okf?workspace=…&project=…` — stream the project
-/// directory as an OKF v0.2 bundle tarball (docs/okf.md). The wiki files
-/// ARE the bundle (native conformance), so this is a validated copy with
-/// a freshly generated `index.md` (full listing + `okf_version`). Any
-/// non-conformant page file fails the export rather than shipping a
-/// bundle a strict reader would reject.
+/// directory as an OKF v0.3 bundle tarball (docs/okf.md; backward-compatible
+/// with OKF v0.2 source bundles). The wiki files ARE the bundle (native
+/// conformance), so this is a validated copy with a freshly generated
+/// `index.md` (`okf_version: "0.3"` + preserved bundle metadata per OKF v0.3
+/// §8.1 + full listing). Any non-conformant concept file fails the export
+/// rather than shipping a bundle a strict reader would reject.
 async fn handle_export_okf(
     State(state): State<Arc<AdminState>>,
     Query(q): Query<ExportOkfQuery>,
@@ -1037,56 +1081,134 @@ async fn build_okf_bundle_file(
         anyhow::bail!("project has no wiki directory yet");
     }
 
-    // Validate + collect: every non-reserved .md must be conformant. Keep
-    // the raw bytes read here (rather than re-reading from disk below) —
-    // the export augments a page's frontmatter/body only in the tarred
-    // copy, so the file is read exactly once.
-    let mut files: Vec<(std::path::PathBuf, String)> = Vec::new();
-    let mut families: Vec<String> = Vec::new();
+    let entry_with_type = |entry: std::io::Result<std::fs::DirEntry>| {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        Ok::<_, std::io::Error>((entry, file_type))
+    };
+    // Reuse the same root entries for root `index.md` inspection, family
+    // discovery, and the streaming archive walk (#2613).
+    let root_entries = std::fs::read_dir(&bundle_dir)?
+        .map(entry_with_type)
+        .collect::<std::io::Result<Vec<_>>>()?;
+
+    let mut existing_root_index_fm: Option<serde_json::Value> = None;
+    let mut declared_bundle_version: Option<String> = None;
+    if let Some((root_index_entry, _)) = root_entries
+        .iter()
+        .find(|(entry, ft)| ft.is_file() && entry.file_name() == "index.md")
+    {
+        let raw = std::fs::read_to_string(root_index_entry.path())?;
+        let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
+            anyhow::anyhow!("reserved file index.md has invalid YAML frontmatter: {e}")
+        })?;
+        if ai_memory_core::okf::is_conformant(&parsed.frontmatter) {
+            anyhow::bail!(
+                "page index.md occupies the OKF-reserved filename `index.md` \
+                 (OKF v0.3 §3.1 reserves `index.md` and `log.md` at every \
+                 level); rename it before exporting"
+            );
+        }
+        declared_bundle_version =
+            ai_memory_core::okf::validate_root_index_frontmatter(&parsed.frontmatter)
+                .map_err(|msg| anyhow::anyhow!("invalid root index.md: {msg}"))?;
+        existing_root_index_fm = Some(parsed.frontmatter);
+    }
+
+    let mut families: Vec<String> = root_entries
+        .iter()
+        .filter_map(|(entry, file_type)| {
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
+            (name != "_pending" && !name.starts_with('.')).then_some(name)
+        })
+        .collect();
+    families.sort();
+
+    let mut tar_file = tempfile::tempfile()?;
+    let encoder = GzEncoder::new(&mut tar_file, Compression::default());
+    let mut tar = tar::Builder::new(encoder);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
+    // Fresh bundle-root index.md: okf_version "0.3" + preserved §8.1
+    // metadata (`title`, `description`, `license`, `x-*`) + full listing,
+    // with no prose outside the list structure (issue #960 item 1).
+    let index = ai_memory_wiki::render_okf_bundle_index(
+        existing_root_index_fm.as_ref(),
+        "# Bundle index — concept files by directory",
+        None,
+        &families,
+    )?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(index.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, "index.md", index.as_bytes())?;
+
+    // Read, validate and archive each page before loading the next one.
+    // The completed temporary file is returned only after every page passes.
+    let mut root_entries = root_entries.into_iter();
     let mut stack = vec![bundle_dir.clone()];
     while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
+        let nested = (dir != bundle_dir)
+            .then(|| std::fs::read_dir(&dir))
+            .transpose()?;
+        let entries = root_entries
+            .by_ref()
+            .map(Ok)
+            .chain(nested.into_iter().flatten().map(entry_with_type));
+        for entry in entries {
+            let (entry, ft) = entry?;
             let path = entry.path();
-            let ft = entry.file_type()?;
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
+            if name.starts_with('.') {
+                continue;
+            }
             if ft.is_dir() {
                 // Only the project's root `_pending/` is proposal staging;
                 // nested names contain ordinary pages, as in the watcher
                 // and migration walks.
-                if dir == bundle_dir && entry.file_name() == "_pending" {
+                if dir == bundle_dir && name == "_pending" {
                     continue;
-                }
-                if dir == bundle_dir {
-                    families.push(entry.file_name().to_string_lossy().into_owned());
                 }
                 stack.push(path);
             } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
-                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if dir == bundle_dir && name == "index.md" {
+                    continue;
+                }
+                let rel_str = path
+                    .strip_prefix(&bundle_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
                 if name == "index.md" || name == "log.md" {
-                    // The bundle's own `index.md` is generated below and `log.md`
+                    // The bundle's own `index.md` is generated above and `log.md`
                     // is the raw event ledger (git is the log), so neither is
-                    // adopted. But a page with real frontmatter can legitimately
-                    // occupy one of these names at any depth (#1557), and OKF v0.2
-                    // §3.1 reserves both throughout the hierarchy — it cannot ship
-                    // under that name. Refuse with the path instead of silently
-                    // dropping the concept (#2233); a frontmatter-less ledger file
-                    // is still skipped.
+                    // adopted as a concept. A concept page with `type` frontmatter
+                    // cannot ship under either reserved name (OKF v0.3 §3.1, #2233).
                     let raw = std::fs::read_to_string(&path)?;
-                    let is_concept = ai_memory_wiki::parse(&raw)
-                        .map(|m| ai_memory_core::okf::is_conformant(&m.frontmatter))
-                        .unwrap_or(false);
-                    if is_concept {
+                    let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
+                        anyhow::anyhow!("reserved file {rel_str} has invalid YAML frontmatter: {e}")
+                    })?;
+                    if ai_memory_core::okf::is_conformant(&parsed.frontmatter) {
                         anyhow::bail!(
-                            "page {} occupies the OKF-reserved filename `{name}` \
-                             (OKF v0.2 §3.1 reserves `index.md` and `log.md` at every \
-                             level); rename it before exporting",
-                            path.strip_prefix(&bundle_dir)
-                                .unwrap_or(&path)
-                                .to_string_lossy()
-                                .replace('\\', "/")
+                            "page {rel_str} occupies the OKF-reserved filename `{name}` \
+                             (OKF v0.3 §3.1 reserves `index.md` and `log.md` at every \
+                             level); rename it before exporting"
                         );
                     }
-                    continue; // generated index.md / unadopted log ledger
+                    ai_memory_core::okf::classify_and_validate_okf_markdown(
+                        &rel_str,
+                        &parsed.frontmatter,
+                        None,
+                    )
+                    .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+                    continue;
                 }
                 // A rotated event ledger is the same raw hook capture as the
                 // `log.md` above, only past a month boundary — it carries no
@@ -1099,56 +1221,49 @@ async fn build_okf_bundle_file(
                     continue;
                 }
                 let raw = std::fs::read_to_string(&path)?;
-                let fm = ai_memory_wiki::parse(&raw)
-                    .map(|m| m.frontmatter)
-                    .unwrap_or_default();
+                let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
+                    anyhow::anyhow!("page {rel_str} has invalid YAML frontmatter: {e}")
+                })?;
+                let fm = parsed.frontmatter;
                 if !ai_memory_core::okf::is_conformant(&fm) {
+                    // OKF v0.3 §3.2 rule 2: non-concept repository docs like
+                    // `README.md` or `AGENTS.md` without `type` do not make a
+                    // bundle non-conformant and ship untouched.
+                    if ai_memory_core::okf::NON_CONCEPT_DOC_FILENAMES.contains(&name.as_ref()) {
+                        ai_memory_core::okf::classify_and_validate_okf_markdown(
+                            &rel_str, &fm, None,
+                        )
+                        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+                        let bytes = raw.into_bytes();
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(bytes.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_cksum();
+                        tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
+                        continue;
+                    }
                     anyhow::bail!(
-                        "page {} is not OKF-conformant; run the server once to migrate \
-                         before exporting",
-                        path.strip_prefix(&bundle_dir)
-                            .unwrap_or(&path)
-                            .to_string_lossy()
-                            .replace('\\', "/")
+                        "page {rel_str} is not OKF-conformant; run the server once to migrate \
+                         before exporting"
                     );
                 }
-                files.push((path, raw));
+                ai_memory_core::okf::validate_concept_frontmatter(
+                    &rel_str,
+                    &fm,
+                    declared_bundle_version.as_deref(),
+                )
+                .map_err(|msg| anyhow::anyhow!("page {rel_str} is not OKF-conformant: {msg}"))?;
+                let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_size(bytes.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
             }
         }
     }
 
-    let mut tar_file = tempfile::tempfile()?;
-    {
-        let encoder = GzEncoder::new(&mut tar_file, Compression::default());
-        let mut tar = tar::Builder::new(encoder);
-        tar.mode(tar::HeaderMode::Deterministic);
-        tar.follow_symlinks(false);
-        // Fresh bundle-root index.md: okf_version + full listing, with no
-        // prose outside the list structure (some strict OKF validators
-        // read §11.3 as rejecting a stray sentence — issue #960 item 1).
-        families.sort();
-        let listing = ai_memory_wiki::okf_directory_listing(&families);
-        let index = format!(
-            "---\nokf_version: \"0.2\"\n---\n\n# Bundle index — concept files by directory\n\n{listing}"
-        );
-        let mut header = tar::Header::new_gnu();
-        header.set_size(index.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, "index.md", index.as_bytes())?;
-        for (path, raw) in files {
-            let rel = path.strip_prefix(&bundle_dir).unwrap_or(&path);
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
-            let mut header = tar::Header::new_gnu();
-            header.set_size(bytes.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
-        }
-        let encoder = tar.into_inner()?;
-        encoder.finish()?;
-    }
+    tar.into_inner()?.finish()?;
     tar_file.sync_data()?;
     tar_file.rewind()?;
     Ok(tokio::fs::File::from_std(tar_file))
@@ -2891,6 +3006,7 @@ async fn handle_auto_improve(
             workspace_id: ws,
             project_id: proj,
             require_approval: state.auto_improve_require_approval,
+            require_approval_prefixes: state.auto_improve_require_approval_prefixes.clone(),
             actor,
             author_id,
             admission_ctx: Some(AdmissionContext {
@@ -2901,17 +3017,28 @@ async fn handle_auto_improve(
         },
     )
     .await?;
+    // Prefix-only retention leaves some proposals pending without the global
+    // switch: report the run as approval-required, and name the policy.
+    let approval_required =
+        state.auto_improve_require_approval || outcomes.iter().any(|o| o.status == "pending");
+    let approval_policy = if state.auto_improve_require_approval {
+        "manual".to_string()
+    } else if approval_required {
+        ai_memory_core::auto_improve_approval_policy(
+            false,
+            &state.auto_improve_require_approval_prefixes,
+        )
+        .to_string()
+    } else {
+        "auto_approve".to_string()
+    };
     Ok((
         StatusCode::OK,
         Json(
             serde_json::to_value(AutoImproveStageResponse {
                 run_id: staged.run_id.to_string(),
-                approval_required: state.auto_improve_require_approval,
-                approval_policy: if state.auto_improve_require_approval {
-                    "manual".into()
-                } else {
-                    "auto_approve".into()
-                },
+                approval_required,
+                approval_policy,
                 session_id: req.session_id.to_string(),
                 summary: report.summary,
                 warnings: report.warnings,
@@ -2937,7 +3064,15 @@ fn auto_improve_auto_approve_actor(
 struct AutoImproveFinalizeContext {
     workspace_id: WorkspaceId,
     project_id: ProjectId,
+    /// When true, staged proposals are left pending and never auto-approved
+    /// (`[auto_improve] require_approval`).
     require_approval: bool,
+    /// Path prefixes whose staged proposals stay pending even when
+    /// `require_approval` is false; the rest are auto-approved
+    /// (`[auto_improve] require_approval_prefixes`). Blank entries are
+    /// ignored; the decision reads the stored target path and fails closed
+    /// on an unreadable detail.
+    require_approval_prefixes: Vec<String>,
     actor: ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
     admission_ctx: Option<AdmissionContext>,
@@ -2949,8 +3084,31 @@ async fn finalize_auto_improve_proposals(
     ctx: AutoImproveFinalizeContext,
 ) -> Result<Vec<AutoImproveProposalOutcome>, (StatusCode, Json<serde_json::Value>)> {
     let mut outcomes = Vec::with_capacity(staged.proposal_ids.len());
+    // The prefixes only matter when the global switch is off; when it is on,
+    // every proposal is held without a store read (unchanged behaviour).
+    let prefix_hold = !ctx.require_approval
+        && ai_memory_core::auto_improve_prefixes_active(&ctx.require_approval_prefixes);
     for (proposal_id, sidecar_path) in staged.proposal_ids.iter().zip(staged.sidecar_paths.iter()) {
         if ctx.require_approval {
+            outcomes.push(AutoImproveProposalOutcome {
+                id: proposal_id.to_string(),
+                sidecar_path: sidecar_path.clone(),
+                status: "pending".into(),
+                page_id: None,
+            });
+            continue;
+        }
+
+        if prefix_hold
+            && auto_improve_held_by_prefixes(
+                state,
+                ctx.workspace_id,
+                ctx.project_id,
+                *proposal_id,
+                &ctx.require_approval_prefixes,
+            )
+            .await
+        {
             outcomes.push(AutoImproveProposalOutcome {
                 id: proposal_id.to_string(),
                 sidecar_path: sidecar_path.clone(),
@@ -2993,6 +3151,46 @@ async fn finalize_auto_improve_proposals(
         }
     }
     Ok(outcomes)
+}
+
+/// Decide whether one staged proposal is held by the configured prefixes,
+/// reading the STORED target path (the row an operator can audit) rather
+/// than the path the model claimed. Fails closed: a read error or a missing
+/// row holds the proposal as pending, and the warning carries the id and any
+/// store error, never proposal content.
+async fn auto_improve_held_by_prefixes(
+    state: &AdminState,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    proposal_id: AutoImproveProposalId,
+    prefixes: &[String],
+) -> bool {
+    match state
+        .reader
+        .auto_improve_proposal_detail(workspace_id, project_id, proposal_id)
+        .await
+    {
+        Ok(Some(detail)) => ai_memory_core::auto_improve_requires_approval(
+            false,
+            prefixes,
+            detail.summary.target_path.as_str(),
+        ),
+        Ok(None) => {
+            tracing::warn!(
+                %proposal_id,
+                "auto-improve approval check found no stored proposal; holding it pending"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                %proposal_id,
+                error = %e,
+                "auto-improve approval check could not read the stored proposal; holding it pending"
+            );
+            true
+        }
+    }
 }
 
 async fn auto_improve_new_proposals(
@@ -4041,7 +4239,14 @@ struct LintRequest {
     /// is configured).
     #[serde(default)]
     no_llm: bool,
+    /// Optional client-computed `source_files` drift from a local checkout.
+    /// Cross-checked against `(workspace, project)`'s live `source_files`.
+    #[serde(default)]
+    code_stale: Vec<ai_memory_consolidate::CodeStaleDrift>,
 }
+
+/// Cap on client-computed `code_stale` entries accepted per `POST /admin/lint`.
+pub const MAX_CLIENT_CODE_STALE: usize = 512;
 
 fn default_workspace() -> String {
     DEFAULT_WORKSPACE_NAME.to_string()
@@ -4055,6 +4260,16 @@ async fn handle_lint(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<LintRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if req.code_stale.len() > MAX_CLIENT_CODE_STALE {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "code_stale exceeds maximum of {MAX_CLIENT_CODE_STALE} items"
+                )
+            })),
+        ));
+    }
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
 
     run_lint(
@@ -4080,6 +4295,8 @@ async fn handle_lint(
             contradiction_band_min: state.contradiction_band_min,
             contradiction_band_max: state.contradiction_band_max,
             keep_llm_findings: false,
+            repo_root: None,
+            client_code_stale: req.code_stale,
         },
     )
     .await
@@ -4117,7 +4334,7 @@ async fn handle_forget_sweep(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
 
-    run_sweep_with_ledgers(
+    ai_memory_consolidate::run_sweep_with_token_tool_retention(
         &state.reader,
         &state.writer,
         Some(&state.wiki),
@@ -4129,6 +4346,7 @@ async fn handle_forget_sweep(
         tuning.compact_cold_episodic,
         ColdClusterDedup::default(),
         tuning.ledger_retention,
+        tuning.token_call_tool_retention_days,
         req.dry_run,
     )
     .await
@@ -4664,6 +4882,164 @@ pub struct PurgeSessionReport {
     /// was touched, no admission webhook ran, and no audit row was written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+}
+
+/// Request for `POST /admin/sessions/backfill-summaries`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct SessionSummaryBackfillRequest {
+    /// Select sessions ended strictly more than this many days ago.
+    pub ended_before_days: u64,
+    /// Maximum number of sessions selected in one request.
+    #[serde(default = "default_backfill_limit")]
+    pub limit: u32,
+    /// Resume after the last session examined by the preceding request.
+    pub after: Option<String>,
+    /// Restrict to this workspace, paired with `project`.
+    pub workspace: Option<String>,
+    /// Restrict to this project, paired with `workspace`.
+    pub project: Option<String>,
+    /// Apply changes. Defaults to preview.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+const fn default_backfill_limit() -> u32 {
+    200
+}
+
+/// Counts and bounded sample returned by the session summary backfill.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct SessionSummaryBackfillReport {
+    /// Number of sessions in the selection.
+    pub selected: usize,
+    /// Summaries planned in preview or applied in a confirmed request.
+    pub substantive: usize,
+    /// Selected sessions that contained only lifecycle markers.
+    pub lifecycle_only: usize,
+    /// Selected substantive sessions whose capture, page, or eligibility moved.
+    pub skipped_changed: usize,
+    /// Up to 20 selected session IDs in selection order.
+    pub sample_session_ids: Vec<SessionId>,
+    /// Pass this cursor as `after` to resume. A short or empty batch returns null.
+    pub next_cursor: Option<String>,
+}
+
+const MAX_SESSION_SUMMARY_BACKFILL_CURSOR_BYTES: usize = 256;
+
+fn decode_session_summary_backfill_cursor(encoded: &str) -> Option<(i64, SessionId)> {
+    if encoded.len() > MAX_SESSION_SUMMARY_BACKFILL_CURSOR_BYTES {
+        return None;
+    }
+    let json = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    serde_json::from_slice(&json).ok()
+}
+
+async fn handle_session_summary_backfill(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<SessionSummaryBackfillRequest>,
+) -> Result<Json<SessionSummaryBackfillReport>, (StatusCode, Json<serde_json::Value>)> {
+    let bad_request = |message| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": message})),
+        )
+    };
+    if req.ended_before_days == 0 {
+        return Err(bad_request("ended_before_days must be at least 1"));
+    }
+    if !(1..=2000).contains(&req.limit) {
+        return Err(bad_request("limit must be between 1 and 2000"));
+    }
+    let after = req
+        .after
+        .as_deref()
+        .map(|cursor| {
+            decode_session_summary_backfill_cursor(cursor).ok_or_else(|| {
+                bad_request("after must be a valid backfill cursor of at most 256 bytes")
+            })
+        })
+        .transpose()?;
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (Some(workspace), Some(project))
+            if !workspace.trim().is_empty() && !project.trim().is_empty() =>
+        {
+            Some(lookup_ws_proj_no_create(&state, workspace, project).await?)
+        }
+        (None, None) => None,
+        _ => {
+            return Err(bad_request(
+                "workspace and project must be provided together and cannot be empty",
+            ));
+        }
+    };
+    let day_us = 86_400_000_000_i128;
+    let now = i128::from(jiff::Timestamp::now().as_microsecond());
+    let cutoff =
+        i64::try_from(now - i128::from(req.ended_before_days) * day_us).unwrap_or(i64::MIN);
+    let candidates = state
+        .reader
+        .session_summary_backfill_candidates(cutoff, req.limit, scope, after)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "session summary backfill selection failed");
+            internal_err("session summary backfill selection failed")
+        })?;
+    let next_cursor = if candidates.len() == req.limit as usize {
+        candidates.last().map(|last| {
+            let position = serde_json::json!([last.ended_at, last.session_id]);
+            URL_SAFE_NO_PAD.encode(position.to_string())
+        })
+    } else {
+        None
+    };
+    let mut report = SessionSummaryBackfillReport {
+        next_cursor,
+        selected: candidates.len(),
+        sample_session_ids: candidates
+            .iter()
+            .take(20)
+            .map(|candidate| candidate.session_id)
+            .collect(),
+        ..Default::default()
+    };
+    // Each candidate uses its own writer transaction, so live ingestion can
+    // interleave throughout the batch.
+    let mut failure = None;
+    for candidate in candidates {
+        if !candidate.substantive {
+            report.lifecycle_only += 1;
+        } else if !req.confirm {
+            report.substantive += 1;
+        } else {
+            let session = candidate.session_id;
+            match ai_memory_hooks::idle_end::backfill_ended_session_summary(
+                &state.reader,
+                &state.writer,
+                &state.wiki,
+                candidate,
+            )
+            .await
+            {
+                Ok(true) => report.substantive += 1,
+                Ok(false) => report.skipped_changed += 1,
+                Err(error) => {
+                    tracing::error!(%session, %error, "session summary backfill failed");
+                    failure = Some(internal_err("session summary backfill failed"));
+                    break;
+                }
+            }
+        }
+    }
+    if req.confirm
+        && report.substantive > 0
+        && let Err(error) = state.wiki.commit_all("backfill ended session summaries")
+    {
+        tracing::warn!(%error, "session summary backfill wiki checkpoint failed");
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(Json(report)),
+    }
 }
 
 /// `POST /admin/purge-session` — delete one session and everything derived
@@ -5735,9 +6111,6 @@ pub struct DeleteWorkspaceResult {
     pub dry_run: bool,
 }
 
-/// `POST /admin/delete-workspace` — remove a workspace and, via cascade, every
-/// project/page under it. Guarded: refuses a non-empty workspace unless
-/// `force` (a typo shouldn't wipe live data). Orphan-workspace cleanup.
 /// JSON request body for `POST /admin/compact`.
 #[derive(Deserialize)]
 struct CompactRequest {
@@ -5749,10 +6122,14 @@ struct CompactRequest {
     /// instead of the extractor's bare 422.
     #[serde(default)]
     confirm: bool,
+    /// Answer `202` with the job's status at once instead of holding the
+    /// request until the `VACUUM` finishes. Poll `GET /admin/compact`.
+    #[serde(default)]
+    background: bool,
 }
 
 /// Wire-format summary returned by `POST /admin/compact`.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CompactReport {
     /// Database size in bytes before the rebuild + `VACUUM`.
     pub bytes_before: u64,
@@ -5765,10 +6142,15 @@ pub struct CompactReport {
 /// `POST /admin/compact` — rebuild the FTS indexes and `VACUUM`, deleting
 /// nothing. The on-demand form of what the destructive commands offer as
 /// `--compact`.
+///
+/// Both forms take the single-flight slot, so a second `VACUUM` can never queue
+/// behind the first. The work runs on its own task and records its result in
+/// [`AdminState::compact_jobs`]: a client that disconnects does not cancel it,
+/// and neither does a proxy's timeout.
 async fn handle_compact(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<CompactRequest>,
-) -> impl IntoResponse {
+) -> Response {
     if !req.confirm {
         return (
             StatusCode::BAD_REQUEST,
@@ -5776,25 +6158,110 @@ async fn handle_compact(
                 "error": "compact rewrites the whole database under an exclusive \
                           lock; pass confirm: true to proceed"
             })),
-        );
+        )
+            .into_response();
     }
-    match state.writer.compact().await {
-        Ok(summary) => {
-            let report = CompactReport {
-                bytes_before: summary.bytes_before,
-                bytes_after: summary.bytes_after,
-                bytes_reclaimed: summary.bytes_reclaimed(),
-            };
-            (
-                StatusCode::OK,
-                Json(serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}))),
-            )
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
+    if let Some(job) = state.compact_jobs.running_status() {
+        return compact_conflict_response(job);
+    }
+    // Read before claiming the slot, so the claim itself never awaits: a client
+    // that disconnects here leaves nothing marked running.
+    let (database_bytes, reclaimable_bytes) = match state.reader.storage_status().await {
+        Ok(storage) => (
+            Some(storage.database_bytes),
+            Some(storage.reclaimable_bytes),
         ),
+        Err(error) => {
+            warn!(%error, "compact job starts without storage figures");
+            (None, None)
+        }
+    };
+    let (job_id, started) = match state
+        .compact_jobs
+        .try_start(database_bytes, reclaimable_bytes)
+    {
+        Ok(claimed) => claimed,
+        Err(job) => return compact_conflict_response(*job),
+    };
+    let outcome = spawn_compaction(&state, job_id);
+    if req.background {
+        return (StatusCode::ACCEPTED, Json(started)).into_response();
     }
+    match outcome.await {
+        Ok(Ok(report)) => (StatusCode::OK, Json(report)).into_response(),
+        Ok(Err(error)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "compaction stopped before it reported" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Run one compaction for the job `job_id` already claimed. The returned
+/// receiver yields the outcome for a synchronous caller; a background caller
+/// drops it, and the result still lands in the job state.
+///
+/// The `VACUUM` runs on an inner task so that a panic surfaces as a recorded
+/// failure instead of leaving the slot claimed until the process restarts.
+fn spawn_compaction(
+    state: &AdminState,
+    job_id: String,
+) -> tokio::sync::oneshot::Receiver<Result<CompactReport, String>> {
+    let writer = state.writer.clone();
+    spawn_compaction_job(state.compact_jobs.clone(), job_id, async move {
+        writer.compact().await.map_or_else(
+            |error| Err(error.to_string()),
+            |summary| {
+                Ok(CompactReport {
+                    bytes_before: summary.bytes_before,
+                    bytes_after: summary.bytes_after,
+                    bytes_reclaimed: summary.bytes_reclaimed(),
+                })
+            },
+        )
+    })
+}
+
+/// Same task, with the compaction itself injectable so a panic can be tested
+/// without corrupting a database.
+fn spawn_compaction_job(
+    jobs: crate::compact_job::CompactJobs,
+    job_id: String,
+    work: impl std::future::Future<Output = Result<CompactReport, String>> + Send + 'static,
+) -> tokio::sync::oneshot::Receiver<Result<CompactReport, String>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let work = tokio::spawn(work);
+        let outcome = match work.await {
+            Ok(result) => result,
+            Err(join) => Err(format!("compaction stopped unexpectedly: {join}")),
+        };
+        jobs.finish(&job_id, outcome.clone());
+        let _ = tx.send(outcome);
+    });
+    rx
+}
+
+fn compact_conflict_response(job: CompactJobStatus) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "a compaction is already running",
+            "job": job,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /admin/compact` — status of the latest compaction job. Never touches
+/// the writer, so it answers while a `VACUUM` holds it.
+async fn handle_compact_status(State(state): State<Arc<AdminState>>) -> Json<CompactJobStatus> {
+    Json(state.compact_jobs.status())
 }
 
 /// JSON request body for `POST /admin/reclaim-ledger-versions`.
@@ -5893,6 +6360,9 @@ async fn handle_reclaim_ledger_versions(
     }
 }
 
+/// `POST /admin/delete-workspace` — remove a workspace and, via cascade, every
+/// project/page under it. Guarded: refuses a non-empty workspace unless
+/// `force` (a typo shouldn't wipe live data). Orphan-workspace cleanup.
 async fn handle_delete_workspace(
     State(state): State<Arc<AdminState>>,
     actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
@@ -9980,6 +10450,36 @@ mod tests {
     use tempfile::TempDir;
     use tower::ServiceExt;
 
+    #[tokio::test]
+    async fn a_panicking_compaction_leaves_a_failed_job_not_a_running_slot() {
+        use crate::compact_job::CompactJobState;
+
+        let jobs = crate::compact_job::CompactJobs::default();
+        let (job_id, started) = jobs.try_start(Some(42), None).expect("first claim");
+        assert_eq!(started.state, CompactJobState::Running);
+        // A background caller drops the receiver as soon as it gets 202.
+        drop(spawn_compaction_job(jobs.clone(), job_id.clone(), async {
+            panic!("boom in the compaction task")
+        }));
+
+        for _ in 0..500 {
+            let status = jobs.status();
+            if status.state != CompactJobState::Running {
+                assert_eq!(status.state, CompactJobState::Failed);
+                assert_eq!(status.job_id.as_deref(), Some(job_id.as_str()));
+                assert!(
+                    status
+                        .error
+                        .unwrap_or_default()
+                        .contains("boom in the compaction task")
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the panicking task left the slot running");
+    }
+
     fn bootstrap_gate_entries(gate: &BootstrapGate) -> usize {
         gate.projects.lock().unwrap().len()
     }
@@ -10593,6 +11093,77 @@ mod tests {
         assert_admin_blank_message_id_preserves_mail("cancel", "sender").await;
     }
 
+    /// Reviews one session into two `_rules/` proposals (a patch of an
+    /// existing page and a create) plus one `gotchas/` create, so the
+    /// approval-prefix decision is exercised on both sides of the match in a
+    /// single admin run.
+    struct PrefixHoldLlm;
+
+    #[async_trait::async_trait]
+    impl LlmProvider for PrefixHoldLlm {
+        fn name(&self) -> &'static str {
+            "fake-prefix-hold"
+        }
+
+        fn model(&self) -> &str {
+            "fake-model"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Ok(ChatResponse {
+                text: String::new(),
+                usage: None,
+                model: self.model().to_string(),
+            })
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "summary": "two rule proposals and one gotcha",
+                "proposals": [
+                    {
+                        "operation": "create_or_update",
+                        "path": "_rules/existing.md",
+                        "title": "Existing rule",
+                        "kind": "rule",
+                        "confidence": 0.93,
+                        "rationale": "The scope should be extended.",
+                        "evidence": [{"page": "session", "quote": "durable lesson"}],
+                        "edit_mode": "patch",
+                        "edits": [
+                            {"op": "append", "anchor": "## Scope", "content": "Added by the review."}
+                        ]
+                    },
+                    {
+                        "operation": "create_or_update",
+                        "path": "gotchas/y.md",
+                        "title": "Release Gotcha",
+                        "kind": "gotcha",
+                        "confidence": 0.9,
+                        "rationale": "A reproducible pitfall surfaced in the session.",
+                        "evidence": [{"page": "session", "quote": "the deploy failed"}],
+                        "body_markdown": "# Release Gotcha\n\nDeploy fails without the gate."
+                    },
+                    {
+                        "operation": "create_or_update",
+                        "path": "_rules/new-rule.md",
+                        "title": "New Rule",
+                        "kind": "rule",
+                        "confidence": 0.91,
+                        "rationale": "The session established a new rule.",
+                        "evidence": [{"page": "session", "quote": "always run the gate"}],
+                        "body_markdown": "# New Rule\n\nAlways run the gate before release."
+                    }
+                ],
+                "rejected_candidates": []
+            }))
+        }
+    }
+
     struct FakeAutoImproveLlm;
 
     #[async_trait::async_trait]
@@ -10655,6 +11226,7 @@ mod tests {
             .unwrap()
             .with_store_reader(store.reader.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -10662,6 +11234,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -10735,6 +11308,7 @@ mod tests {
                 ..Default::default()
             },
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health,
@@ -10750,6 +11324,7 @@ mod tests {
             active_project: ai_memory_core::ActiveProject::new(),
             scope_invalidator: None,
             trusted_proxy_identity: false,
+            compact_jobs: Default::default(),
         });
 
         let resp = router
@@ -10810,6 +11385,7 @@ mod tests {
             .unwrap();
 
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -10817,6 +11393,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -10940,6 +11517,7 @@ mod tests {
         }
 
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -10947,6 +11525,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -11181,6 +11760,7 @@ mod tests {
         }
 
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -11188,6 +11768,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -11380,6 +11961,7 @@ mod tests {
         store.writer.end_session(ended, None).await.unwrap();
 
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -11387,6 +11969,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -11605,6 +12188,7 @@ mod tests {
             .with_store_reader(store.reader.clone());
         let web = ai_memory_web::router(store.reader.clone(), wiki.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -11612,6 +12196,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -11631,8 +12216,8 @@ mod tests {
         (tmp, router.nest("/web", web))
     }
 
-    /// The exported tarball is a valid OKF v0.2 bundle: fresh index.md
-    /// with okf_version, every concept file conformant (docs/okf.md).
+    /// The exported tarball is a valid OKF v0.3 bundle: fresh index.md
+    /// with okf_version "0.3", every concept file conformant (docs/okf.md).
     #[tokio::test]
     async fn export_okf_streams_a_conformant_bundle() {
         let (_tmp, router) = read_page_test_router();
@@ -11680,12 +12265,147 @@ mod tests {
             }
             names.push(name);
         }
-        assert!(names.contains(&"index.md".to_string()), "{names:?}");
+        assert_eq!(names.first().map(String::as_str), Some("index.md"));
         assert!(names.contains(&"gotchas/build.md".to_string()), "{names:?}");
-        assert!(index_body.contains("okf_version: \"0.2\""));
+        assert!(index_body.contains("okf_version: \"0.3\""), "{index_body}");
         let fm = ai_memory_wiki::parse(&page_body).unwrap().frontmatter;
         assert!(ai_memory_core::okf::is_conformant(&fm));
         assert_eq!(fm["type"], "Gotcha");
+    }
+
+    /// OKF v0.3 §8.1: regenerating root `index.md` preserves existing bundle
+    /// metadata (`title`, `description`, `license`, and `x-*` extensions) from
+    /// both v0.2 and v0.3 `index.md` files while stamping `okf_version: "0.3"`,
+    /// accepts v0.3 concepts (`team:` actors, bare `YYYY-MM-DD` timestamps,
+    /// `superseded_by`), tolerates non-concept `README.md` (§3.2), and rejects
+    /// escaping `superseded_by` or unsupported `okf_version`.
+    #[tokio::test]
+    async fn export_okf_preserves_index_metadata_and_validates_v0_3_fields() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/seed.md", "seed").await;
+        let proj_dir = scratch_project_dir(tmp.path());
+        std::fs::create_dir_all(proj_dir.join("metrics")).unwrap();
+
+        for initial_version in ["0.2", "0.3"] {
+            std::fs::write(
+                proj_dir.join("index.md"),
+                format!(
+                    concat!(
+                        "---\n",
+                        "okf_version: \"{initial_version}\"\n",
+                        "title: Acme retail analytics\n",
+                        "description: Sanctioned metrics for sales and margin.\n",
+                        "license: CC-BY-4.0\n",
+                        "x-acme-owner: team:finance-fpa\n",
+                        "---\n\n",
+                        "# Old index\n",
+                    ),
+                    initial_version = initial_version,
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                proj_dir.join("README.md"),
+                "# Bundle README\n\nNon-concept documentation allowed by OKF v0.3 §3.2.\n",
+            )
+            .unwrap();
+            std::fs::write(
+                proj_dir.join("metrics/legacy-margin.md"),
+                concat!(
+                    "---\n",
+                    "type: Metric\n",
+                    "title: Legacy Margin\n",
+                    "status: deprecated\n",
+                    "superseded_by: gross-margin.md\n",
+                    "generated: { by: \"team:finance-fpa\", at: \"2026-06-20\" }\n",
+                    "verified: { by: \"human:ahormati\", at: \"2026-06-25\" }\n",
+                    "stale_after: \"2026-12-31\"\n",
+                    "---\n\n",
+                    "Replaced by gross margin.\n",
+                ),
+            )
+            .unwrap();
+
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "version {initial_version}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+            let mut ar = tar::Archive::new(dec);
+            let mut entries = std::collections::HashMap::new();
+            for entry in ar.entries().unwrap() {
+                let mut entry = entry.unwrap();
+                let name = entry.path().unwrap().display().to_string();
+                use std::io::Read as _;
+                let mut content = String::new();
+                entry.read_to_string(&mut content).unwrap();
+                entries.insert(name, content);
+            }
+
+            let index_parsed = ai_memory_wiki::parse(&entries["index.md"]).unwrap();
+            assert_eq!(index_parsed.frontmatter["okf_version"], "0.3");
+            assert_eq!(index_parsed.frontmatter["title"], "Acme retail analytics");
+            assert_eq!(
+                index_parsed.frontmatter["description"],
+                "Sanctioned metrics for sales and margin."
+            );
+            assert_eq!(index_parsed.frontmatter["license"], "CC-BY-4.0");
+            assert_eq!(index_parsed.frontmatter["x-acme-owner"], "team:finance-fpa");
+            assert!(index_parsed.body.contains("- [metrics/](metrics/)\n"));
+
+            // Non-concept README.md ships untouched with no injected frontmatter.
+            let readme_parsed = ai_memory_wiki::parse(&entries["README.md"]).unwrap();
+            assert!(readme_parsed.frontmatter.is_null());
+
+            // Bare dates and `superseded_by` survive export intact.
+            let metric_fm = ai_memory_wiki::parse(&entries["metrics/legacy-margin.md"])
+                .unwrap()
+                .frontmatter;
+            assert_eq!(metric_fm["superseded_by"], "gross-margin.md");
+            assert_eq!(metric_fm["stale_after"], "2026-12-31");
+            assert_eq!(
+                ai_memory_core::okf::derive_trust_tier(&metric_fm),
+                ai_memory_core::okf::OkfTrustTier::HumanReviewed
+            );
+        }
+
+        // Control 1: `superseded_by` escaping above the bundle root fails export.
+        std::fs::write(
+            proj_dir.join("metrics/legacy-margin.md"),
+            "---\ntype: Metric\nsuperseded_by: ../../secret.md\n---\n\nBad.\n",
+        )
+        .unwrap();
+        assert_eq!(
+            export_okf_status(&router).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // Control 2: unsupported `okf_version` in root `index.md` fails export.
+        std::fs::write(
+            proj_dir.join("metrics/legacy-margin.md"),
+            "---\ntype: Metric\n---\n\nFixed.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj_dir.join("index.md"),
+            "---\nokf_version: \"0.1\"\n---\n",
+        )
+        .unwrap();
+        assert_eq!(
+            export_okf_status(&router).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 
     #[tokio::test]
@@ -12183,6 +12903,51 @@ mod tests {
         );
     }
 
+    /// Streaming pages straight into the temporary tarball must still drop any
+    /// partial archive when a nested page visited in a later stack iteration
+    /// fails OKF conformance (#2613).
+    #[tokio::test]
+    async fn export_okf_drops_partial_bundle_when_a_nested_page_fails_conformance() {
+        let (tmp, router) = read_page_test_router();
+        // Conformant root-level page archived in stack iteration 1 (`bundle_dir`).
+        post_write_page(&router, "default", "scratch", "root.md", "conformant root").await;
+        let proj_dir = scratch_project_dir(tmp.path());
+        std::fs::create_dir_all(proj_dir.join("notes")).unwrap();
+        // Frontmatter-less nested page visited in stack iteration 2 (`bundle_dir/notes`).
+        std::fs::write(
+            proj_dir.join("notes/unmigrated.md"),
+            "# Unmigrated\n\nno frontmatter here\n",
+        )
+        .unwrap();
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/export-okf?workspace=default&project=scratch")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let err = payload["error"].as_str().unwrap_or_default();
+        assert!(
+            err.contains("notes/unmigrated.md") && err.contains("not OKF-conformant"),
+            "unexpected error payload: {payload}"
+        );
+    }
+
     /// The project root of any store that ever captured an observation
     /// holds a rotated hook ledger (`log-YYYY-MM.md`, no frontmatter).
     /// It is raw capture, not a concept file: the export drops it the
@@ -12615,6 +13380,7 @@ mod tests {
         llm: Option<Arc<dyn LlmProvider>>,
     ) -> AdminState {
         AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -12625,6 +13391,7 @@ mod tests {
                 ..Default::default()
             },
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -13731,6 +14498,412 @@ mod tests {
         );
     }
 
+    async fn seed_admin_review_session(
+        store: &Store,
+        ws: WorkspaceId,
+        proj: ProjectId,
+    ) -> SessionId {
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "durable lesson".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        session_id
+    }
+
+    /// Prefix-only retention holds the new rule and the patch under `_rules/`
+    /// while the gotcha is applied. The held page is untouched until an admin
+    /// approves it; rejecting the other held proposal writes nothing.
+    #[tokio::test]
+    async fn auto_improve_require_approval_prefixes_holds_matching_proposals() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("_rules/existing.md").unwrap(),
+            frontmatter: serde_json::json!({"kind": "rule"}),
+            body: "# Existing rule\n\nBase text.\n\n## Scope\n\nApplies here.\n".into(),
+            tier: Tier::Working,
+            pinned: false,
+            title: Some("Existing rule".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let base_body = store
+            .reader
+            .page_body_by_ids(ws, proj, "_rules/existing.md")
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = seed_admin_review_session(&store, ws, proj).await;
+
+        let mut state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(PrefixHoldLlm)));
+        state.auto_improve_require_approval_prefixes = vec!["_rules/".to_string()];
+        let router = admin_router(state);
+
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            json["approval_required"], true,
+            "a run with any held proposal reports approval_required"
+        );
+        assert_eq!(
+            json["approval_policy"], "manual_for_prefixes",
+            "prefix-only retention names its own policy"
+        );
+        let proposals = json["proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 3, "all three proposals must stage");
+
+        // Join the response ids against the stored rows to settle each
+        // proposal's status by its stored target path.
+        let stored = store
+            .reader
+            .list_auto_improve_proposals(ws, proj, None, 10)
+            .await
+            .unwrap();
+        let resp_status_by_id: std::collections::HashMap<String, String> = proposals
+            .iter()
+            .map(|p| {
+                (
+                    p["id"].as_str().unwrap().to_string(),
+                    p["status"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let status_of = |path: &str| -> String {
+            let stored_row = stored
+                .iter()
+                .find(|p| p.target_path.as_str() == path)
+                .unwrap_or_else(|| panic!("{path} must have staged"));
+            resp_status_by_id[&stored_row.id.to_string()].clone()
+        };
+        assert_eq!(status_of("_rules/existing.md"), "pending");
+        assert_eq!(status_of("gotchas/y.md"), "approved");
+        assert_eq!(status_of("_rules/new-rule.md"), "pending");
+        assert_eq!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "_rules/existing.md")
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            base_body.body,
+            "a held patch must not write its target page"
+        );
+
+        let patch_id = stored
+            .iter()
+            .find(|p| p.target_path.as_str() == "_rules/existing.md")
+            .unwrap()
+            .id;
+        let approve_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/admin/pending-writes/{}/approve?workspace=default&project=scratch",
+                        patch_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        let patched = store
+            .reader
+            .page_body_by_ids(ws, proj, "_rules/existing.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            patched.body.contains("Added by the review."),
+            "approving the held patch writes the patched body: {}",
+            patched.body
+        );
+
+        let create_id = stored
+            .iter()
+            .find(|p| p.target_path.as_str() == "_rules/new-rule.md")
+            .unwrap()
+            .id;
+        let reject_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/admin/pending-writes/{}/reject?workspace=default&project=scratch",
+                        create_id
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({"reason": "not wanted"})).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reject_resp.status(), StatusCode::OK);
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "_rules/new-rule.md")
+                .await
+                .unwrap()
+                .is_none(),
+            "a rejected proposal writes no page"
+        );
+    }
+
+    /// Control: with no prefixes configured the same path stays exactly as
+    /// before — everything auto-approves and the policy is `auto_approve`.
+    #[tokio::test]
+    async fn auto_improve_without_prefixes_still_auto_approves() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let session_id = seed_admin_review_session(&store, ws, proj).await;
+        let state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(FakeAutoImproveLlm)));
+        let router = admin_router(state);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["approval_required"], false);
+        assert_eq!(json["approval_policy"], "auto_approve");
+        let proposals = json["proposals"].as_array().unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert!(
+            proposals.iter().all(|p| p["status"] == "approved"),
+            "without prefixes every proposal auto-approves"
+        );
+    }
+
+    /// The decision uses the stored row, not the path the model claimed in
+    /// its rationale: a conflicting claim under the prefix must not hold a
+    /// proposal stored outside it, and a stored match must hold even when the
+    /// claim names another folder.
+    #[tokio::test]
+    async fn auto_improve_prefix_decision_reads_the_stored_path_not_the_claim() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let state = admin_state_for_store(
+            &tmp,
+            &store,
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+        );
+        let prefixes = vec!["_rules/".to_string()];
+        let mut ids = Vec::new();
+        for (path, claim) in [
+            ("gotchas/y.md", "_rules/claimed.md"),
+            ("_rules/x.md", "gotchas/claimed.md"),
+        ] {
+            let staged = store
+                .writer
+                .stage_auto_improve_run(StageAutoImproveRun {
+                    workspace_id: ws,
+                    project_id: proj,
+                    session_id: None,
+                    provider: None,
+                    model: None,
+                    summary: None,
+                    warnings_json: serde_json::json!([]),
+                    rejected_candidates_json: serde_json::json!([]),
+                    config_json: serde_json::json!({}),
+                    proposal_actor: ActorContext::default(),
+                    proposals: vec![NewAutoImproveProposal {
+                        operation: AutoImproveProposalOperation::Create,
+                        target_path: PagePath::new(path).unwrap(),
+                        kind: "note".into(),
+                        title: "Probe".into(),
+                        confidence: 0.9,
+                        rationale: claim.into(),
+                        evidence_json: serde_json::json!([]),
+                        body_markdown: "# Probe\n".into(),
+                        artifact_sha256: None,
+                        edit_mode: None,
+                        patch_json: None,
+                        expected_base_body_sha256: None,
+                    }],
+                })
+                .await
+                .unwrap();
+            ids.push(staged.proposal_ids[0]);
+        }
+        assert!(
+            !auto_improve_held_by_prefixes(&state, ws, proj, ids[0], &prefixes).await,
+            "a model claim under the prefix must not hold a proposal stored elsewhere"
+        );
+        assert!(
+            auto_improve_held_by_prefixes(&state, ws, proj, ids[1], &prefixes).await,
+            "the stored path under the prefix holds the proposal"
+        );
+    }
+
+    /// Fail closed at the admin decision point: a missing row or an
+    /// unreadable table holds the proposal pending, never approves it.
+    #[tokio::test]
+    async fn auto_improve_holds_a_proposal_whose_detail_is_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let state = admin_state_for_store(&tmp, &store, wiki);
+        let prefixes = vec!["_rules/".to_string()];
+
+        let missing = AutoImproveProposalId::new();
+        assert!(
+            auto_improve_held_by_prefixes(&state, ws, proj, missing, &prefixes).await,
+            "an unreadable detail must hold the proposal"
+        );
+
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE auto_improve_proposals RENAME TO auto_improve_proposals_broken",
+        )
+        .unwrap();
+        let broken = auto_improve_held_by_prefixes(&state, ws, proj, missing, &prefixes).await;
+        conn.execute_batch(
+            "ALTER TABLE auto_improve_proposals_broken RENAME TO auto_improve_proposals",
+        )
+        .unwrap();
+        assert!(
+            broken,
+            "a read error must hold the proposal, not approve it"
+        );
+    }
+
     #[tokio::test]
     async fn auto_improve_removed_mode_fields_fail_closed() {
         let (_tmp, router) = read_page_test_router();
@@ -14624,6 +15797,7 @@ mod tests {
             .with_admission_chain(chain)
             .with_store_reader(store.reader.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -14631,6 +15805,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -14739,6 +15914,7 @@ mod tests {
             .with_admission_chain(chain)
             .with_store_reader(store.reader.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -14746,6 +15922,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -14847,6 +16024,7 @@ mod tests {
             .with_admission_chain(chain)
             .with_store_reader(store.reader.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -14854,6 +16032,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -14961,6 +16140,7 @@ mod tests {
             .with_admission_chain(chain)
             .with_store_reader(store.reader.clone());
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -14968,6 +16148,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -15512,6 +16693,7 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let pepper = ai_memory_store::TokenPepper::new("test-pepper-admin");
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -15519,6 +16701,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -15581,6 +16764,7 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let pepper = ai_memory_store::TokenPepper::new("test-pepper-admin");
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -15588,6 +16772,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -15616,6 +16801,482 @@ mod tests {
             crate::human_auth::require_dual_auth,
         ));
         (tmp, store, router)
+    }
+
+    const BACKFILL_ROUTE: &str = "/admin/sessions/backfill-summaries";
+
+    async fn seed_summary_backfill_cursor_fixture(
+        store: &Store,
+        count: usize,
+    ) -> (WorkspaceId, ProjectId, Vec<SessionId>) {
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "backfill", None)
+            .await
+            .unwrap();
+        let old = jiff::Timestamp::now().as_microsecond() - 60 * 86_400_000_000;
+        let ids: Vec<SessionId> = (1..=count)
+            .map(|index| {
+                format!("00000000-0000-4000-8000-{index:012x}")
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        for (index, &id) in ids.iter().enumerate().rev() {
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: Some(old),
+                    id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: Some(old),
+                        session_id: id,
+                        workspace_id: ws,
+                        project_id: proj,
+                        kind: if index + 1 == count {
+                            ObservationKind::UserPrompt
+                        } else {
+                            ObservationKind::SessionStart
+                        },
+                        extension: None,
+                        source_event: None,
+                        title: "Cursor fixture".into(),
+                        body: "Synthetic work behind the lifecycle batch.".into(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store
+                .writer
+                .close_abandoned_sessions(old + 1)
+                .await
+                .unwrap(),
+            count as u64
+        );
+        (ws, proj, ids)
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_cursor_crosses_a_full_lifecycle_batch_with_tied_times() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (ws, proj, ids) = seed_summary_backfill_cursor_fixture(&store, 23).await;
+        let post = |body| admin_call(&router, "POST", BACKFILL_ROUTE, "root-token", Some(body));
+        let first_request = serde_json::json!({"ended_before_days": 30, "limit": 22});
+        let (status, first) = post(first_request.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["selected"], 22);
+        assert_eq!(first["lifecycle_only"], 22);
+        assert_eq!(first["sample_session_ids"], serde_json::json!(&ids[..20]));
+        let cursor = first["next_cursor"]
+            .as_str()
+            .expect("a full batch must return a cursor");
+        let (status, second) = post(serde_json::json!({
+            "ended_before_days": 30, "limit": 22, "after": cursor
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            second["sample_session_ids"],
+            serde_json::json!([ids[22]]),
+            "the cursor must go after the last examined row, even beyond the ID sample"
+        );
+        assert_eq!(second["selected"], 1);
+        assert_eq!(second["substantive"], 1);
+        assert_eq!(second["lifecycle_only"], 0);
+
+        let mut confirmed = first_request;
+        confirmed["workspace"] = "default".into();
+        confirmed["project"] = "backfill".into();
+        confirmed["confirm"] = true.into();
+        let (status, first_confirmed) = post(confirmed.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first_confirmed, first);
+        confirmed["after"] = cursor.into();
+        let (status, second_confirmed) = post(confirmed.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(second_confirmed, second);
+        assert!(
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, format!("sessions/{}.md", ids[22]))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .reader
+                .latest_page_id_by_ids(ws, proj, format!("sessions/{}.md", ids[21]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (status, repeat) = post(confirmed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(repeat["selected"], 0);
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_cursor_is_null_at_end_of_queue() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        seed_summary_backfill_cursor_fixture(&store, 1).await;
+        let post = |body| admin_call(&router, "POST", BACKFILL_ROUTE, "root-token", Some(body));
+
+        let (status, short) = post(serde_json::json!({"ended_before_days": 30, "limit": 2})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(short["selected"], 1);
+        assert_eq!(
+            short.get("next_cursor"),
+            Some(&serde_json::Value::Null),
+            "a short final batch must explicitly return a null cursor"
+        );
+
+        let (status, full) = post(serde_json::json!({"ended_before_days": 30, "limit": 1})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(full["selected"], 1);
+        let cursor = full["next_cursor"]
+            .as_str()
+            .expect("an exactly full batch returns a cursor");
+        let (status, empty) = post(serde_json::json!({
+            "ended_before_days": 30, "limit": 1, "after": cursor,
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty["selected"], 0);
+        assert_eq!(
+            empty.get("next_cursor"),
+            Some(&serde_json::Value::Null),
+            "an empty batch must explicitly return a null cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_cursor_rejects_malformed_values() {
+        let (_tmp, router) = user_admin_dual_auth_router("root-token");
+        let encode = |value: &str| URL_SAFE_NO_PAD.encode(value);
+        let valid_id = "00000000-0000-4000-8000-000000000001";
+        for cursor in [
+            String::new(),
+            "not base64!".into(),
+            encode("not JSON"),
+            URL_SAFE_NO_PAD.encode([0xff]),
+            encode("null"),
+            encode("[1]"),
+            encode(r#"[1,"bad UUID"]"#),
+            encode(&format!(r#"["1","{valid_id}"]"#)),
+            encode(&format!(r#"[9223372036854775808,"{valid_id}"]"#)),
+            encode(&format!(r#"[1,"{valid_id}",0]"#)),
+            encode(&format!("{:215}", format!(r#"[1,"{valid_id}"]"#))),
+        ] {
+            let (status, _) = admin_call(
+                &router,
+                "POST",
+                BACKFILL_ROUTE,
+                "root-token",
+                Some(serde_json::json!({"ended_before_days": 1, "after": cursor})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "cursor {cursor:?}");
+        }
+        let max_size = encode(&format!("{:192}", format!(r#"[1,"{valid_id}"]"#)));
+        assert_eq!(max_size.len(), 256);
+        let (status, _) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(serde_json::json!({"ended_before_days": 1, "after": max_size})),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a valid cursor may use up to 256 bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_route_shares_purge_authorization_and_rejects_invalid_requests() {
+        let (_tmp, router) = user_admin_dual_auth_router("root-token");
+        let db_user = issue_api_key(&router, "backfill-reader").await;
+        for (bearer, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(db_user.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            for uri in [BACKFILL_ROUTE, "/admin/purge-session"] {
+                let mut builder = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json");
+                if let Some(bearer) = bearer {
+                    builder = builder.header("authorization", format!("Bearer {bearer}"));
+                }
+                let response = router
+                    .clone()
+                    .oneshot(
+                        builder
+                            .body(Body::from(r#"{"ended_before_days":1}"#))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected, "{uri}");
+            }
+        }
+
+        for (body, expected) in [
+            (serde_json::json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+            (
+                serde_json::json!({"ended_before_days": -1}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1.5}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!({"ended_before_days": "1"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 0}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "limit": 0}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "limit": 2001}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "workspace": "default"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "project": "scratch"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "workspace": " ", "project": "scratch"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                serde_json::json!({"ended_before_days": 1, "workspace": "default", "project": "missing"}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _) = admin_call(
+                &router,
+                "POST",
+                BACKFILL_ROUTE,
+                "root-token",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, expected, "{body}");
+        }
+        let (status, json) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(serde_json::json!({"ended_before_days": u64::MAX, "limit": 2000})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "selected": 0, "substantive": 0, "lifecycle_only": 0,
+                "skipped_changed": 0, "sample_session_ids": [], "next_cursor": null
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_route_preview_is_read_only_then_confirm_writes_and_retries() {
+        let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "backfill", None)
+            .await
+            .unwrap();
+        let other = store
+            .writer
+            .get_or_create_project(ws, "other", None)
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::now().as_microsecond();
+        let day = 86_400_000_000_i64;
+        let mut ids = Vec::new();
+        for index in 0..24 {
+            let id = SessionId::new();
+            let project = if index == 23 { other } else { proj };
+            let ts = now - 60 * day + 10 * index;
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: Some(ts),
+                    id,
+                    workspace_id: ws,
+                    project_id: project,
+                    agent_kind: AgentKind::Codex,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                })
+                .await
+                .unwrap();
+            store
+                .writer
+                .insert_observation(Sanitized::new(
+                    NewObservation {
+                        occurred_at: Some(ts),
+                        session_id: id,
+                        workspace_id: ws,
+                        project_id: project,
+                        kind: if index == 22 {
+                            ObservationKind::SessionStart
+                        } else {
+                            ObservationKind::UserPrompt
+                        },
+                        extension: None,
+                        source_event: None,
+                        title: "private fixture title".into(),
+                        body: "Private fixture body for the summary.".into(),
+                        importance: 5,
+                        file_path: None,
+                        trust_class: None,
+                    },
+                    &Sanitizer::builtin(),
+                ))
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        assert_eq!(
+            store
+                .writer
+                .close_abandoned_sessions(now - 30 * day)
+                .await
+                .unwrap(),
+            24
+        );
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        db.execute("UPDATE sessions SET ended_observation_count = 0", [])
+            .unwrap();
+        let snapshot = || {
+            db.query_row(
+                "SELECT (SELECT COUNT(*) FROM pages), (SELECT COUNT(*) FROM handoffs),
+                        (SELECT COUNT(*) FROM session_consolidation_jobs),
+                        (SELECT COUNT(*) FROM sessions WHERE summary_page_id IS NOT NULL OR ended_observation_count != 0)",
+                [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)),
+            ).unwrap()
+        };
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let path = PagePath::new(format!("sessions/{}.md", ids[0])).unwrap();
+        let file = wiki.abs_path(ws, proj, &path);
+        let scoped = serde_json::json!({"ended_before_days": 30, "workspace": "default", "project": "backfill"});
+        let (status, preview) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(scoped.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            snapshot(),
+            (0, 0, 0, 0),
+            "preview must leave the database unchanged"
+        );
+        assert!(!file.exists(), "preview must leave the wiki unchanged");
+        assert_eq!(
+            preview,
+            serde_json::json!({
+                "selected": 23, "substantive": 22, "lifecycle_only": 1,
+                "skipped_changed": 0, "sample_session_ids": &ids[..20], "next_cursor": null
+            })
+        );
+
+        let mut confirm = scoped.clone();
+        confirm["confirm"] = true.into();
+        let (status, report) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(confirm.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report, preview);
+        assert_eq!(snapshot(), (22, 0, 0, 22));
+        assert_eq!(
+            wiki.read_page(ws, proj, &path).unwrap().frontmatter["session_id"],
+            ids[0].to_string()
+        );
+
+        let prune = store
+            .writer
+            .prune_consolidated_observations(ws, proj, now - 30 * day, 100)
+            .await
+            .unwrap();
+        assert_eq!(prune.deleted, 22);
+        let (status, retry) =
+            admin_call(&router, "POST", BACKFILL_ROUTE, "root-token", Some(confirm)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            retry,
+            serde_json::json!({
+                "selected": 1, "substantive": 0, "lifecycle_only": 1,
+                "skipped_changed": 0, "sample_session_ids": [ids[22]], "next_cursor": null
+            })
+        );
+        let (status, unscoped) = admin_call(
+            &router,
+            "POST",
+            BACKFILL_ROUTE,
+            "root-token",
+            Some(serde_json::json!({"ended_before_days": 30})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            unscoped["sample_session_ids"],
+            serde_json::json!(&ids[22..])
+        );
     }
 
     async fn post_disable_user(
@@ -15727,6 +17388,7 @@ mod tests {
                 serde_json::json!({"workspace": "default", "project": "scratch"}),
             ),
             ("GET", "/admin/status", serde_json::Value::Null),
+            ("GET", "/admin/compact", serde_json::Value::Null),
             ("POST", "/admin/llm-test", serde_json::Value::Null),
             ("GET", "/admin/metrics", serde_json::Value::Null),
             (
@@ -15819,6 +17481,11 @@ mod tests {
                 "POST",
                 "/admin/purge-project",
                 serde_json::json!({"workspace": "default", "project": "scratch", "confirm": true}),
+            ),
+            (
+                "POST",
+                "/admin/sessions/backfill-summaries",
+                serde_json::json!({"ended_before_days": 30}),
             ),
             (
                 "POST",
@@ -16284,6 +17951,7 @@ mod tests {
         let store = Store::open(tmp.path()).unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -16291,6 +17959,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -16419,6 +18088,7 @@ mod tests {
         let missing_db_reader =
             ai_memory_store::ReaderPool::new(&tmp.path().join("missing.sqlite"), 1).unwrap();
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -16426,6 +18096,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),
@@ -17598,6 +19269,7 @@ mod tests {
         let store = Store::open(tmp.path()).unwrap();
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
             ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
             mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
             writer: store.writer.clone(),
@@ -17605,6 +19277,7 @@ mod tests {
             wiki,
             llm_providers: LlmProviders::default(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: Default::default(),
             embedder: None,
             provider_health: ProviderHealth::default(),

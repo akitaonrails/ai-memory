@@ -1211,16 +1211,10 @@ pub fn truncate_utf8_bytes_head_tail(input: &str, max: usize) -> String {
     }
     // For small budgets the head-tail split produces tiny fragments with
     // a marker that is longer than the content. Fall back to head-only.
-    if max < 64 {
+    if max < HEAD_TAIL_MIN_BUDGET {
         return truncate_utf8_bytes(input, max);
     }
-    // Reserve bytes for the truncation marker: "\n...[truncated N bytes]...\n"
-    // where N is at most ~10 digits. Use a fixed 48-byte reservation —
-    // generous enough for the marker plus newlines, small enough to leave
-    // meaningful head/tail budgets.
-    const MARKER_RESERVE: usize = 48;
-    let usable = max.saturating_sub(MARKER_RESERVE);
-    let half = usable / 2;
+    let half = head_tail_half(max);
 
     // Walk forward for the head.
     let mut head_end = 0;
@@ -1250,6 +1244,52 @@ pub fn truncate_utf8_bytes_head_tail(input: &str, max: usize) -> String {
     output.push_str(&format!("\n...[truncated {omitted} bytes]...\n"));
     output.push_str(&input[tail_start..]);
     output
+}
+
+/// [`truncate_utf8_bytes_head_tail`] for text whose middle was never read:
+/// `head` and `tail` are its two ends and `skipped` the bytes between them.
+///
+/// The kept bytes come from the start of `head` and the end of `tail`, cut at
+/// the same places [`truncate_utf8_bytes_head_tail`] would cut the whole text,
+/// and the marker counts every byte left out, the skipped middle included. A
+/// caller that reads both ends of a large text, rather than all of it, still
+/// stores the same selection. Falls back to the head alone under the same
+/// small-budget floor.
+#[must_use]
+pub fn truncate_utf8_bytes_head_tail_around(
+    head: &str,
+    skipped: usize,
+    tail: &str,
+    max: usize,
+) -> String {
+    if skipped == 0 {
+        return truncate_utf8_bytes_head_tail(&format!("{head}{tail}"), max);
+    }
+    if max < HEAD_TAIL_MIN_BUDGET {
+        return truncate_utf8_bytes(head, max);
+    }
+    let half = head_tail_half(max);
+    let head_end = head.floor_char_boundary(half);
+    let tail_start = tail.floor_char_boundary(tail.len().saturating_sub(half));
+    let omitted = (head.len() - head_end) + skipped + tail_start;
+    let mut output = String::with_capacity(max);
+    output.push_str(&head[..head_end]);
+    output.push_str(&format!("\n...[truncated {omitted} bytes]...\n"));
+    output.push_str(&tail[tail_start..]);
+    output
+}
+
+/// Budget under which [`truncate_utf8_bytes_head_tail`] keeps the head only:
+/// smaller splits produce fragments shorter than the marker between them.
+const HEAD_TAIL_MIN_BUDGET: usize = 64;
+
+/// Bytes each end may keep out of a `max` budget. Reserves a fixed 48 bytes
+/// for the marker, "\n...[truncated N bytes]...\n" where N is at most ~10
+/// digits: generous enough for the marker plus newlines, small enough to
+/// leave meaningful head/tail budgets.
+fn head_tail_half(max: usize) -> usize {
+    const MARKER_RESERVE: usize = 48;
+    max.saturating_sub(MARKER_RESERVE) / 2
 }
 
 #[cfg(test)]
@@ -2134,6 +2174,68 @@ mod tests {
         // boundary and the result must be valid UTF-8.
         assert!(std::str::from_utf8(truncated.as_bytes()).is_ok());
         assert!(truncated.ends_with('T'));
+    }
+
+    /// Cutting from the two ends of a text stores exactly what cutting the
+    /// whole text stores, marker count included, for ASCII and for
+    /// multibyte text whose window edges fall inside a code point.
+    #[test]
+    fn head_tail_around_matches_a_cut_of_the_whole_text() {
+        for (text, window) in [
+            (format!("HEAD{}TAIL", "x".repeat(5_000)), 1_000),
+            (format!("H{}T", "é".repeat(5_000)), 1_002),
+            (format!("start {} 末尾", "語".repeat(4_000)), 998),
+        ] {
+            let head = &text[..text.floor_char_boundary(window)];
+            let tail = &text[text.ceil_char_boundary(text.len() - window)..];
+            let skipped = text.len() - head.len() - tail.len();
+            assert_eq!(
+                truncate_utf8_bytes_head_tail_around(head, skipped, tail, 512),
+                truncate_utf8_bytes_head_tail(&text, 512),
+                "window {window} over {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn head_tail_around_counts_the_skipped_middle() {
+        let cut = truncate_utf8_bytes_head_tail_around(
+            &format!("HEAD{}", "a".repeat(300)),
+            10_000,
+            &format!("{}TAIL", "b".repeat(300)),
+            128,
+        );
+        assert!(cut.starts_with("HEAD"));
+        assert!(cut.ends_with("TAIL"));
+        assert!(cut.len() <= 128);
+        // 40 bytes kept from each 304-byte end: 264 + 10,000 + 264 left out.
+        assert!(cut.contains("[truncated 10528 bytes]"), "{cut}");
+    }
+
+    #[test]
+    fn head_tail_around_without_a_gap_is_a_plain_head_tail_cut() {
+        assert_eq!(
+            truncate_utf8_bytes_head_tail_around("short ", 0, "body", 128),
+            "short body"
+        );
+        let joined = format!("HEAD{}TAIL", "x".repeat(200));
+        assert_eq!(
+            truncate_utf8_bytes_head_tail_around(&joined[..100], 0, &joined[100..], 128),
+            truncate_utf8_bytes_head_tail(&joined, 128)
+        );
+    }
+
+    #[test]
+    fn head_tail_around_small_budget_falls_back_to_head_only() {
+        let cut = truncate_utf8_bytes_head_tail_around(
+            "HEADxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            50,
+            "TAIL",
+            32,
+        );
+        assert!(cut.ends_with('…'));
+        assert!(!cut.contains("TAIL"));
     }
 
     #[test]

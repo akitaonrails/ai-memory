@@ -6322,7 +6322,19 @@ fn lease_owner() -> String {
 }
 
 fn lease_owner_label(host: Option<&str>, process_id: u32) -> String {
-    format!("{}:{process_id}", host.unwrap_or("localhost"))
+    let host = host
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("localhost");
+    if host.eq_ignore_ascii_case("hook-attach")
+        || host
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        format!("host-{host}:{process_id}")
+    } else {
+        format!("{host}:{process_id}")
+    }
 }
 
 const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
@@ -8456,6 +8468,22 @@ mod tests {
     fn lease_owner_uses_the_resolved_host_and_process() {
         assert_eq!(lease_owner_label(Some("workstation"), 42), "workstation:42");
         assert_eq!(lease_owner_label(None, 42), "localhost:42");
+        assert_eq!(
+            lease_owner_label(Some("hook-attach"), 42),
+            "host-hook-attach:42"
+        );
+        assert_eq!(
+            lease_owner_label(Some("HOOK-ATTACH"), 42),
+            "host-HOOK-ATTACH:42"
+        );
+        assert_eq!(
+            lease_owner_label(Some("  hook-attach  "), 42),
+            "host-hook-attach:42"
+        );
+        assert_eq!(
+            lease_owner_label(Some("hook-attach:dev"), 42),
+            "host-hook-attach:dev:42"
+        );
     }
 
     #[test]

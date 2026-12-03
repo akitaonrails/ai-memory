@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use crate::{StoreError, StoreResult};
 
 const LEASE_MICROS: i64 = 90 * 1_000_000;
+const ATTACH_LEASE_MIN_MICROS: i64 = 60_000_000;
+const ATTACH_LEASE_MAX_MICROS: i64 = 86_400_000_000;
 const MAX_WORKSTREAM_NAME_CHARS: usize = 128;
 /// Store-boundary bound on a workstream event's free-text `content`
 /// (16 KiB, matching the observation body). A backstop against unbounded
@@ -1096,6 +1098,369 @@ pub(crate) fn heartbeat(conn: &mut Connection, run_id: ManagedRunId) -> StoreRes
     Ok(changed > 0)
 }
 
+/// The active managed run a hook-attached session owns, after its lease was
+/// extended.
+#[derive(Debug, Clone)]
+pub struct RenewedAttachLease {
+    /// The attached run whose lease was extended.
+    pub run_id: ManagedRunId,
+    /// The workstream that run belongs to.
+    pub workstream_id: WorkstreamId,
+}
+
+/// Renew the lease of the active managed run a directly-launched (hook-attached,
+/// #2113) session owns, located by its native session id inside the caller's own
+/// scope and operator. A directly-launched session has no wrapper heartbeat, so
+/// every one of its hook events renews here instead, pushing the lease out by
+/// `lease_micros` (the marker's `lease_idle_secs`) so the run lapses only after
+/// that much idle time.
+///
+/// Returns `None` when no *still-live* active run exists for this exact
+/// `(workspace, project, agent, native session, owner)`. This is the attach
+/// isolation boundary: a foreign operator or a foreign `(workspace, project)`
+/// can neither locate nor extend another session's attach lease, and a lease
+/// that has already lapsed is not silently revived — the session must re-attach
+/// so a workstream another session has since claimed is never stolen back.
+pub(crate) fn renew_attached_lease(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    agent: AgentKind,
+    native_session_id: &str,
+    owner_user: Option<&str>,
+    lease_micros: i64,
+) -> StoreResult<Option<RenewedAttachLease>> {
+    let native_identity =
+        match NativeSessionIdentity::parse(native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(None),
+        };
+    let now = Timestamp::now().as_microsecond();
+    let lease_micros = lease_micros.clamp(ATTACH_LEASE_MIN_MICROS, ATTACH_LEASE_MAX_MICROS);
+    let renewed_expiry = now.saturating_add(lease_micros);
+    let tx = conn.transaction()?;
+    // Scope + operator + still-live are all guards, not conveniences: dropping
+    // the `owner_user` or workspace/project predicate would let any session renew
+    // (and thereby hold) another operator's or project's workstream lease.
+    let found: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT r.id, r.workstream_id FROM managed_runs r \
+             JOIN workstream_native_sessions s \
+               ON s.workstream_id = r.workstream_id AND s.agent_kind = r.agent_kind \
+             JOIN workstreams w ON w.id = r.workstream_id \
+             WHERE r.state = 'active' AND r.agent_kind = ?1 \
+               AND s.native_session_id = ?2 AND s.is_current = 1 \
+               AND w.workspace_id = ?3 AND w.project_id = ?4 \
+               AND r.owner_user IS ?5 \
+               AND r.lease_expires_at > ?6 \
+             LIMIT 1",
+            params![
+                agent.as_str(),
+                native_identity.as_str(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                owner_user,
+                now,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((run_id, workstream_id)) = found else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE managed_runs SET lease_expires_at = ?1 WHERE id = ?2 AND state = 'active'",
+        params![renewed_expiry, run_id],
+    )?;
+    tx.commit()?;
+    Ok(Some(RenewedAttachLease {
+        run_id: ManagedRunId::from_slice(&run_id)?,
+        workstream_id: WorkstreamId::from_slice(&workstream_id)?,
+    }))
+}
+
+/// Parameters for polling and renewing a hook-attached session's managed run (#2113).
+#[derive(Debug, Clone)]
+pub struct PollAttachedSession {
+    /// Authorized workspace id.
+    pub workspace_id: WorkspaceId,
+    /// Authorized project id.
+    pub project_id: ProjectId,
+    /// Host-computed repository fingerprint (64 lowercase hex chars).
+    pub repo_fingerprint: String,
+    /// Host-computed worktree fingerprint (64 lowercase hex chars).
+    pub worktree_fingerprint: String,
+    /// Harness kind (`claude-code`).
+    pub agent: AgentKind,
+    /// Native session identifier reported by the hook.
+    pub native_session_id: String,
+    /// Authenticated operator key, when operators are distinguished.
+    pub owner_user: Option<String>,
+    /// Idle lease duration in microseconds (clamped to `60s..=86400s`).
+    pub lease_micros: i64,
+}
+
+/// Inspect and renew a hook-attached session's managed run (#2113).
+///
+/// Enforces exact `(workspace_id, project_id, repo_fingerprint, worktree_fingerprint,
+/// agent_kind, native_session_id, owner_user)` isolation and only considers runs
+/// opened by hook attach (`lease_owner LIKE 'hook-attach:%'`).
+///
+/// - When the latest matching run is still live, extends its lease and returns
+///   [`ai_memory_core::AttachedSessionState::Active`] with the persisted `source_cursor`.
+/// - When its idle lease lapsed and a newer run opened on the same workstream,
+///   returns [`ai_memory_core::AttachedSessionState::Superseded`] without touching
+///   the newer run.
+/// - When its idle lease lapsed and NO newer run claimed the workstream, opens a
+///   fresh successor `hook-attach` run on that workstream so an idle session
+///   resuming after a pause keeps contributing to its own unclaimed workstream.
+pub(crate) fn poll_attached_session(
+    conn: &mut Connection,
+    input: &PollAttachedSession,
+) -> StoreResult<ai_memory_core::PollAttachedSessionResponse> {
+    let native_identity =
+        match NativeSessionIdentity::parse(&input.native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(ai_memory_core::PollAttachedSessionResponse::unattached()),
+        };
+    let now = Timestamp::now().as_microsecond();
+    let lease_micros = input
+        .lease_micros
+        .clamp(ATTACH_LEASE_MIN_MICROS, ATTACH_LEASE_MAX_MICROS);
+    let renewed_expiry = now.saturating_add(lease_micros);
+    let tx = conn.transaction()?;
+
+    type AttachedRow = (i64, Vec<u8>, Vec<u8>, String, String, i64, String);
+    let row: Option<AttachedRow> = tx
+        .query_row(
+            "SELECT r.rowid, r.id, w.id, w.name, r.state, r.lease_expires_at, r.lease_owner \
+             FROM managed_runs r \
+             JOIN workstreams w ON w.id = r.workstream_id \
+             WHERE w.workspace_id = ?1 AND w.project_id = ?2 \
+               AND w.repo_fingerprint = ?3 AND w.worktree_fingerprint = ?4 \
+               AND r.agent_kind = ?5 AND r.native_session_id = ?6 \
+               AND r.owner_user IS ?7 AND r.lease_owner LIKE 'hook-attach:%' \
+             ORDER BY r.rowid DESC LIMIT 1",
+            params![
+                input.workspace_id.as_bytes(),
+                input.project_id.as_bytes(),
+                input.repo_fingerprint,
+                input.worktree_fingerprint,
+                input.agent.as_str(),
+                native_identity.as_str(),
+                input.owner_user,
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((run_rowid, run_bytes, ws_bytes, ws_name, state, lease_expires_at, lease_owner)) = row
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    if state == "finished" {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    }
+    let workstream_id = WorkstreamId::from_slice(&ws_bytes)?;
+    let source_cursor: Option<String> = tx
+        .query_row(
+            "SELECT source_cursor FROM workstream_native_sessions \
+             WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
+            params![ws_bytes, input.agent.as_str(), native_identity.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+
+    if state == "active" && lease_expires_at > now {
+        let new_expiry = lease_expires_at.max(renewed_expiry);
+        tx.execute(
+            "UPDATE managed_runs SET lease_expires_at = ?1 WHERE id = ?2 AND state = 'active'",
+            params![new_expiry, run_bytes],
+        )?;
+        tx.commit()?;
+        return Ok(ai_memory_core::PollAttachedSessionResponse {
+            state: ai_memory_core::AttachedSessionState::Active,
+            run_id: Some(ManagedRunId::from_slice(&run_bytes)?),
+            workstream_id: Some(workstream_id),
+            workstream_name: Some(ws_name),
+            source_cursor,
+        });
+    }
+
+    if state == "active" {
+        tx.execute(
+            "UPDATE managed_runs SET state = 'expired', ended_at = COALESCE(ended_at, ?1) \
+             WHERE id = ?2 AND state = 'active'",
+            params![now, run_bytes],
+        )?;
+    }
+
+    let superseded: bool = tx.query_row(
+        "SELECT EXISTS( \
+             SELECT 1 FROM managed_runs r2 \
+             WHERE r2.workstream_id = ?1 \
+               AND (r2.rowid > ?2 OR (r2.state = 'active' AND r2.lease_expires_at > ?3)) \
+         )",
+        params![ws_bytes, run_rowid, now],
+        |row| row.get(0),
+    )?;
+    if superseded {
+        tx.commit()?;
+        return Ok(ai_memory_core::PollAttachedSessionResponse {
+            state: ai_memory_core::AttachedSessionState::Superseded,
+            run_id: None,
+            workstream_id: Some(workstream_id),
+            workstream_name: Some(ws_name),
+            source_cursor: None,
+        });
+    }
+
+    // Idle lapse with no superseding claim: expire any stale active rows and
+    // open a fresh successor run on the same workstream so this session keeps
+    // contributing seamlessly without reviving a terminal run id.
+    let latest_sequence: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sequence), 0) FROM workstream_events WHERE workstream_id = ?1",
+        params![ws_bytes],
+        |row| row.get(0),
+    )?;
+    let successor_id = ManagedRunId::new();
+    tx.execute(
+        "INSERT INTO managed_runs( \
+             id, workstream_id, agent_kind, lease_owner, native_session_id, \
+             native_session_linked_at, owner_user, state, sync_after, sync_through, \
+             context_delivered, lease_expires_at, started_at, scope_by_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?8, 1, ?9, ?6, 0)",
+        params![
+            successor_id.as_bytes(),
+            ws_bytes,
+            input.agent.as_str(),
+            lease_owner,
+            native_identity.as_str(),
+            now,
+            input.owner_user,
+            latest_sequence,
+            renewed_expiry,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE workstream_native_sessions SET is_current = 0, updated_at = ?1 \
+         WHERE workstream_id = ?2 AND agent_kind = ?3 AND native_session_id <> ?4",
+        params![
+            now,
+            ws_bytes,
+            input.agent.as_str(),
+            native_identity.as_str()
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO workstream_native_sessions( \
+             workstream_id, agent_kind, native_session_id, is_current, source_cursor, \
+             delivery_cursor, created_at, updated_at \
+         ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6) \
+         ON CONFLICT(workstream_id, agent_kind, native_session_id) DO UPDATE SET \
+             is_current = 1, \
+             delivery_cursor = MAX(workstream_native_sessions.delivery_cursor, excluded.delivery_cursor), \
+             updated_at = excluded.updated_at",
+        params![
+            ws_bytes,
+            input.agent.as_str(),
+            native_identity.as_str(),
+            source_cursor,
+            latest_sequence,
+            now,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE workstreams SET updated_at = ?1 WHERE id = ?2",
+        params![now, ws_bytes],
+    )?;
+    tx.commit()?;
+    Ok(ai_memory_core::PollAttachedSessionResponse {
+        state: ai_memory_core::AttachedSessionState::Active,
+        run_id: Some(successor_id),
+        workstream_id: Some(workstream_id),
+        workstream_name: Some(ws_name),
+        source_cursor,
+    })
+}
+
+/// Release any still-active hook-attached managed run for `(workspace, project,
+/// agent, native_session_id, owner_user)` on `SessionEnd` (#2113).
+///
+/// Returns `true` when the session ended as a non-superseded hook-attached
+/// session (either already `finished` by the host `SessionEnd` sync or released
+/// here), signaling `/hook` not to emit a duplicate legacy handoff baton.
+pub(crate) fn release_attached_lease(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    agent: AgentKind,
+    native_session_id: &str,
+    owner_user: Option<&str>,
+) -> StoreResult<bool> {
+    let native_identity =
+        match NativeSessionIdentity::parse(native_session_id, &Sanitizer::builtin()) {
+            Ok(id) => id,
+            Err(_) => return Ok(false),
+        };
+    let now = Timestamp::now().as_microsecond();
+    let tx = conn.transaction()?;
+    let row: Option<(i64, Vec<u8>, Vec<u8>, String)> = tx
+        .query_row(
+            "SELECT r.rowid, r.id, r.workstream_id, r.state \
+             FROM managed_runs r \
+             JOIN workstreams w ON w.id = r.workstream_id \
+             WHERE w.workspace_id = ?1 AND w.project_id = ?2 \
+               AND r.agent_kind = ?3 AND r.native_session_id = ?4 \
+               AND r.owner_user IS ?5 AND r.lease_owner LIKE 'hook-attach:%' \
+             ORDER BY r.rowid DESC LIMIT 1",
+            params![
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                agent.as_str(),
+                native_identity.as_str(),
+                owner_user,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+    let Some((run_rowid, run_bytes, ws_bytes, state)) = row else {
+        return Ok(false);
+    };
+    let superseded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_runs r2 WHERE r2.workstream_id = ?1 AND r2.rowid > ?2)",
+        params![ws_bytes, run_rowid],
+        |row| row.get(0),
+    )?;
+    if superseded {
+        return Ok(false);
+    }
+    match state.as_str() {
+        "finished" => Ok(true),
+        "active" => {
+            tx.execute(
+                "UPDATE managed_runs SET state = 'finished', ended_at = ?1, \
+                     lease_expires_at = ?1, exit_code = COALESCE(exit_code, 0) \
+                 WHERE id = ?2 AND state = 'active'",
+                params![now, run_bytes],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Release an active managed-run lease without importing any events.
 pub(crate) fn cancel_run(conn: &mut Connection, run_id: ManagedRunId) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
@@ -1510,8 +1875,11 @@ fn accept_context_in_transaction(
     let Some((workstream, agent, native_session, sync_through)) = run else {
         return Ok(false);
     };
+    // The attach hook already renewed its run using the configured idle lease.
     tx.execute(
-        "UPDATE managed_runs SET context_delivered = 1, lease_expires_at = ?1 WHERE id = ?2",
+        "UPDATE managed_runs SET context_delivered = 1, \
+             lease_expires_at = CASE WHEN lease_owner LIKE 'hook-attach:%' \
+                 THEN lease_expires_at ELSE ?1 END WHERE id = ?2",
         params![now + LEASE_MICROS, run_id.as_bytes()],
     )?;
     if let Some(native_session) = native_session {
@@ -1771,6 +2139,28 @@ fn finish_run_inner(
                 now,
             ],
         )?;
+    } else if !input.complete
+        && input.source_cursor.is_some()
+        && let Some(native_session) = native_session
+    {
+        tx.execute(
+            "INSERT INTO workstream_native_sessions( \
+                 workstream_id, agent_kind, native_session_id, is_current, source_cursor, \
+                 delivery_cursor, created_at, updated_at \
+             ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6) \
+             ON CONFLICT(workstream_id, agent_kind, native_session_id) DO UPDATE SET \
+                 source_cursor = COALESCE(excluded.source_cursor, workstream_native_sessions.source_cursor), \
+                 delivery_cursor = MAX(workstream_native_sessions.delivery_cursor, excluded.delivery_cursor), \
+                 updated_at = excluded.updated_at",
+            params![
+                workstream,
+                agent.as_str(),
+                native_session,
+                input.source_cursor,
+                known_through,
+                now,
+            ],
+        )?;
     }
     if input.complete {
         tx.execute(
@@ -1786,11 +2176,13 @@ fn finish_run_inner(
             ],
         )?;
     } else {
+        // Polling already renewed an attached run before the incremental upload.
         tx.execute(
             "UPDATE managed_runs SET native_session_id = COALESCE(?1, native_session_id), \
                  native_session_linked_at = CASE WHEN ?1 IS NULL OR ?1 = native_session_id \
                      THEN native_session_linked_at END, \
-                 lease_expires_at = ?2 WHERE id = ?3",
+                 lease_expires_at = CASE WHEN lease_owner LIKE 'hook-attach:%' \
+                     THEN lease_expires_at ELSE MAX(lease_expires_at, ?2) END WHERE id = ?3",
             params![native_session, now + LEASE_MICROS, input.run_id.as_bytes()],
         )?;
     }
@@ -2527,6 +2919,33 @@ pub(crate) fn search_events(
         for row in rows {
             events.push(stored_event(row?, sanitizer)?);
         }
+    }
+    Ok(events)
+}
+
+/// Return the page of events strictly older than `before_sequence`, newest
+/// first, without a text query.
+pub(crate) fn events_before(
+    conn: &Connection,
+    workstream_id: WorkstreamId,
+    before_sequence: i64,
+    limit: usize,
+    sanitizer: &Sanitizer,
+) -> StoreResult<Vec<WorkstreamEvent>> {
+    let limit = i64::try_from(limit.clamp(1, 100)).unwrap_or(100);
+    let mut statement = conn.prepare(
+        "SELECT sequence, event_id, agent_kind, native_session_id, kind, role, content, occurred_at, \
+                source_record_id, metadata_json \
+         FROM workstream_events WHERE workstream_id = ?1 AND sequence < ?2 \
+         ORDER BY sequence DESC LIMIT ?3",
+    )?;
+    let rows = statement.query_map(
+        params![workstream_id.as_bytes(), before_sequence, limit],
+        read_event_row,
+    )?;
+    let mut events = Vec::new();
+    for row in rows {
+        events.push(stored_event(row?, sanitizer)?);
     }
     Ok(events)
 }

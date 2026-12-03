@@ -11,7 +11,7 @@
 
 | | O que você pode fazer | O que você não pode fazer |
 |---|---|---|
-| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query`, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
+| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
 | `--web-ui-dir` | Hospedar qualquer SPA em `/web` (ou `--web-slug`), com a mesma origem da API, sob a mesma autenticação. O navegador `/web` embutido padrão continua como fallback quando a flag estiver ausente. | Hospedar a SPA em uma origem *diferente* sem um proxy reverso. Use hospedagem na mesma origem ou configure CORS deliberadamente (consulte §9). |
 
 ## 2. Modelo de autenticação
@@ -79,14 +79,16 @@ somente GET vê os comandos `ai-memory pending-writes` de cada proposta no
 lugar dos botões, visto que suas requisições POST seriam recusadas. A página `GET {web_slug}/health`,
 exclusiva de root, segue a mesma barreira: contadores de hook (aceitos,
 descartados, 429), fila do gravador, carretel e diário de recuperação sob o diretório
-de dados do servidor, fila de consolidação, estado do embedder e provedor e as
+de dados do servidor, fila de consolidação, estado do embedder e provedor (incluindo
+contadores ativos de slots de `llm_scheduler` e um anel limitado de 50 entradas sem conteúdo
+`recent_runs` quando tráfego de LLM está configurado ou registrado) e as
 checagens com falha do servidor com seus comandos de correção. É apenas HTML, responde
 `Cache-Control: private, no-store` e exibe contagens, carimbos de data/hora e rótulos
-configurados, nunca o texto de erro do provedor ou conteúdo de página.
+configurados, nunca o texto de erro do provedor, nomes de escopo ou conteúdo de página.
 `GET {web_slug}/search?q=…&workspace=…&project=…&explain=1` é a busca
 no projeto: o mesmo classificador híbrido e regra de leitura por projeto de um `/api/v1/search`
 com escopo (§4.5), e com `explain=1` um rastreamento de recall (classificações de fluxo por ocorrência,
-pontuações brutas, contribuições de RRF, pontuação fundida, autoridade, reforço de intenção,
+pontuações brutas, contribuições de RRF, pontuação fundida, autoridade, `trust_weight`, reforço de intenção,
 pontuação de rerank, mais tempos por fluxo). `limit` varia de `1..=100`, padrão
 `20`; sem um escopo, trata-se da busca FTS5 entre projetos (padrão `50`), cujo
 rastreamento é apenas o tempo de FTS. Comece
@@ -275,6 +277,7 @@ corpo JSON para múltiplos escopos.
 ```http
 GET /api/v1/search?q=karpathy&limit=20                                # global
 GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory     # one project
+GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory&kind=decision&path_prefix=decisions/
 ```
 
 ```http
@@ -287,6 +290,10 @@ Content-Type: application/json
     { "workspace": "default", "project": "ai-memory" },
     { "workspace": "default", "project": "shared-notes" }
   ],
+  "kind": "decision",
+  "tier": "semantic",
+  "path_prefix": "decisions/",
+  "tag": "adr",
   "limit": 20
 }
 ```
@@ -315,6 +322,13 @@ Regras:
   apenas `project` para manter o escopo inequívoco).
 - `scopes` (POST) tem limite máximo de `25` entradas; não pode ser combinado com
   `workspace`/`project` no nível superior.
+- Filtros opcionais de metadados de página `kind`, `tier`, `path_prefix` e `tag`
+  restringem o conjunto de candidatos **antes** do ranqueamento, em ambas as
+  formas. Eles exigem um projeto ou escopo explícito: uma requisição global que
+  defina um deles retorna `400`. `tier` deve ser `working`, `episodic`,
+  `semantic` ou `procedural` (sem distinção entre maiúsculas e minúsculas;
+  qualquer outro valor retorna `400`). `kind`, `path_prefix` e `tag` têm
+  espaços nas extremidades removidos, e um valor vazio significa sem filtro.
 - `snippet` contém marcadores HTML do FTS5 (`<mark>…</mark>`) ao redor dos
   termos correspondidos.
 - Uma busca **global** (sem escopo) é FTS5 sobre cada projeto que o chamador pode
@@ -322,7 +336,9 @@ Regras:
 - Uma busca **com escopo** (`workspace`+`project`, ou `scopes`) executa o ranqueador
   híbrido que `memory_query` usa para um projeto: FTS5, entidade, vetor (quando o
   servidor tem um embedder), streams de grafo e observação fundidos por RRF, o
-  ajuste de autoridade delimitado e o reclassificador opcional. A mesma consulta
+  ajuste de autoridade delimitado (incluindo o rebaixamento padrão `trust_weight` em
+  páginas `tool_result` via `[retrieval] tool_result_weight = 0.85`) e o
+  reclassificador opcional (`local` `hs-rerank-1`, `llm` ou `decisions-choice`). A mesma consulta
   retorna a mesma ordem que `memory_query`; `rank` é a pontuação fundida negada
   e ajustada por autoridade. Vários `scopes` são mesclados pela melhor classificação por
   página.
@@ -577,6 +593,40 @@ projeto que a lista de páginas se aplica.
 }
 ```
 
+### 4.9.2 Páginas vinculadas a arquivos do código-fonte
+
+```http
+GET /api/v1/source-files?workspace={workspace}&project={project}
+```
+
+Páginas mais recentes não expiradas em `{workspace}/{project}` cujo frontmatter declara ao
+menos uma entrada válida em `source_files` (`{ path, commit }`), ordenadas por `path`
+ascendente. Usado por `ai-memory check-diff` para cruzar arquivos alterados no git contra
+páginas vinculadas em `_rules/`, `decisions/`, `gotchas/` e demais páginas duráveis.
+
+Tanto `workspace` quanto `project` são obrigatórios (com espaços nas extremidades removidos;
+omitir qualquer um retorna `400`). Impõe a consulta protegida sem criação
+`ProjectAccess::Read` e `readable_repository_filter` (`404` / `403` para projeto inexistente
+ou restrito sem concessão) e define `Cache-Control: private, no-store`.
+
+**Resposta:** um array JSON simples, `[PageWithSourceFiles, …]`
+
+```json
+[
+  {
+    "path": "decisions/0014-storage.md",
+    "title": "Storage",
+    "tier": "semantic",
+    "kind": "decision",
+    "source_files": [
+      { "path": "crates/ai-memory-store/src/writer.rs", "commit": "d0b3749" }
+    ]
+  }
+]
+```
+
+`kind` traz o `kind` explícito do frontmatter da página, ou `null` quando omitido.
+
 ### 4.10 Ícone da aba do navegador
 
 ```http
@@ -788,15 +838,17 @@ ou `too_large`; `from` é `null` quando `to` não substituiu nada neste caminho.
 - `POST /api/v1/search`: no máximo **25 escopos** por requisição.
 - Limite máximo do corpo HTTP: **10 MB** (compartilhado com o limite de corpo do MCP; você não
   atingirá isso no tráfego normal da API).
-- **Cache-Control + ETag.** Endpoints de leitura independentes de identidade usam
-  `Cache-Control: private, max-age=N` com um TTL específico do endpoint; leituras de página
-  também carregam um `ETag` SHA-256, e um `If-None-Match` correspondente recebe `304 Not
-  Modified`. Respostas de briefing, overview, lista de handoffs, lista de sessões e
-  observações de sessão e histórico de página dependem do agente autenticado e, portanto, usam
-  `Cache-Control: private, no-store`, de modo que
-  um navegador não possa reutilizar a resposta derivada de prompt de Alice após as credenciais na
-  mesma URL mudarem para Bob. Respostas de busca não são armazenáveis em cache porque o
-  corpo da requisição afeta o resultado.
+- **Cache-Control + ETag.** Toda leitura em `/api/v1` é filtrada por concessão (#708):
+  o retorno depende de quem está autenticado, portanto nenhuma resposta pode ser servida
+  do cache do próprio navegador para um visualizador posterior na mesma URL. As leituras de
+  listagem, grafo, source-files e recentes (workspaces, projetos, páginas, grafo,
+  source-files, recentes) e as leituras com escopo de ator (briefing, overview, lista de
+  handoffs, lista de sessões, observações de sessão e histórico de página) usam
+  `Cache-Control: private, no-store`. A leitura de página única traz um `ETag` SHA-256 e
+  usa `Cache-Control: private, no-cache`: o navegador mantém o corpo, mas deve revalidar com
+  `If-None-Match` a cada requisição (aceitando tags fracas, listas de tags e `*`), e o
+  servidor verifica o acesso antes de avaliar a condição (`403` sem concessão). Respostas
+  de busca não são armazenáveis em cache porque o corpo da requisição afeta o resultado.
 
 ## 6. Hospedagem de UI customizada e caminhos base
 

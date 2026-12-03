@@ -588,6 +588,51 @@ impl WorkstreamEvent {
     }
 }
 
+/// State of a hook-attached session's managed-workstream lease (#2113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedSessionState {
+    /// The session holds an active (or renewed) lease on the workstream.
+    Active,
+    /// The session's idle lease lapsed and a newer run claimed the workstream.
+    Superseded,
+    /// No hook-attached run is bound to this session in this checkout.
+    Unattached,
+}
+
+/// Response from polling a hook-attached session's managed run (#2113).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollAttachedSessionResponse {
+    /// Current attachment state for this native session.
+    pub state: AttachedSessionState,
+    /// Active managed run id when `state == Active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<ManagedRunId>,
+    /// Workstream id when `state` is `Active` or `Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
+    /// Workstream name when `state` is `Active` or `Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_name: Option<String>,
+    /// Previously persisted native transcript cursor when `state == Active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cursor: Option<String>,
+}
+
+impl PollAttachedSessionResponse {
+    /// Construct an unattached poll outcome.
+    #[must_use]
+    pub fn unattached() -> Self {
+        Self {
+            state: AttachedSessionState::Unattached,
+            run_id: None,
+            workstream_id: None,
+            workstream_name: None,
+            source_cursor: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -138,7 +138,12 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
     phase: 1,
     sends: [...SCOPE, "handoff_id", "any_owner"],
   },
-  memory_recent: { status: "wrapped", methods: ["recent"], phase: 2, sends: [...SCOPE, "limit"] },
+  memory_recent: {
+    status: "wrapped",
+    methods: ["recent"],
+    phase: 2,
+    sends: [...SCOPE, "limit", "path_prefix"],
+  },
   memory_message_send: {
     status: "wrapped",
     methods: ["messages.send"],
@@ -209,11 +214,11 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
   },
   memory_consolidate: {
     status: "not_exposed",
-    reason: "maintenance job that needs the server's LLM; use callTool",
+    reason: "session consolidation maintenance job (rule-based or server LLM); use callTool",
   },
   memory_lint: {
     status: "not_exposed",
-    reason: "maintenance job that needs the server's LLM; use callTool",
+    reason: "wiki health audit (staleness, grounding, code_stale, and optional LLM checks); use callTool",
   },
   memory_auto_improve: {
     status: "not_exposed",

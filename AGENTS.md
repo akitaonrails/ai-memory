@@ -74,6 +74,9 @@ reach another project's inbox (send a report, notify, leave a message for
 that project's agent). A wiki page written into the target project is NOT a
 message and is never surfaced as one.
 
+The installed retrieval skill documents the literal `path_prefix` filter for
+recent-page listings. The filter applies before the result limit.
+
 For ranking diagnosis, opt-in query explanations add bounded score provenance
 to project/scopes hits. Cross-project search uses a distinct FTS-only ranker
 and reports that active stream without per-hit RRF details. The installed
@@ -185,8 +188,10 @@ Core design:
 - **Retrieval** is FTS5 + lexical entity-match + link-neighbor RRF, with
   optional vector RRF when an embedding provider is configured, an
   observation-evidence stream over `observations_fts` that votes for session
-  pages (on by default, `[retrieval] observation_stream`), plus bounded
-  raw-observation fallback.
+  pages (on by default, `[retrieval] observation_stream`), default
+  `[retrieval] tool_result_weight = 0.85` provenance demotion, optional
+  post-fusion `reranker` (`local` `hs-rerank-1`, `llm`, or `decisions-choice`),
+  plus bounded raw-observation fallback.
 - **LLM is opt-in.** Zero-LLM mode still captures, searches (FTS5), and
   writes rule-based summaries. Providers (Anthropic, Anthropic OAuth,
   OpenAI, OpenAI/Codex OAuth, GitHub Copilot, Gemini, Vertex AI, OpenCode,
@@ -246,7 +251,7 @@ crates/
 ├── ai-memory-test-support/ shared test helpers (dev-dependency only, no test binary).
 └── ai-memory-cli/         `ai-memory` binary entry point + thin HTTP subcommands.
 evals/                     live A/B harness; workspace member, not shipped.
-companions/ai-memory-importer/  standalone OMC, external-conversation, agentmemory and claude-mem importer; NOT a root
+companions/ai-memory-importer/  standalone OMC, external-conversation, agentmemory, claude-mem, and local document importer; NOT a root
                            workspace member — build/test it with
                            `--manifest-path companions/ai-memory-importer/Cargo.toml`.
 companions/ai-memory-client/    capture-privacy helpers shared by relay + importer; own workspace.
@@ -900,6 +905,13 @@ Additional boundary rules:
   `ai-memory run` cross-harness continuity.
 - [`docs/agent-messaging.md`](docs/agent-messaging.md) — cross-project
   agent-to-agent inbox/queue and the on-start hot-context notice.
+- [`docs/cross-project-profile.md`](docs/cross-project-profile.md) —
+  cross-project operator profile delivered as defaults below repository rules.
+- [`docs/local-embeddings.md`](docs/local-embeddings.md) — in-process Candle
+  embedding models (`all-MiniLM-L6-v2`, `multilingual-e5-small`,
+  `bge-small-en-v1.5`), SHA-256 pins, and offline pre-seeding.
+- [`docs/okf.md`](docs/okf.md) — Open Knowledge Format (OKF v0.3) bundle
+  layout, field mapping, and export behavior.
 - [`docs/companion-crates.md`](docs/companion-crates.md) — boundary for
   optional companion projects (e.g. the importer).
 - [`docs/desktop/`](docs/desktop/) — research notes and phased plan for

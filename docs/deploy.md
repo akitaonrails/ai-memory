@@ -101,9 +101,31 @@ services:
       AI_MEMORY_ALLOWED_HOSTS: "truenas.local,192.0.2.10,localhost,127.0.0.1"
 ```
 
-The image's healthcheck runs `ai-memory status`, so the app shows as healthy
-once the server answers. Point clients at `http://<nas>:49374` with the same
-token, as described below for any LAN server. Backups of the dataset follow
+The image's healthcheck runs `ai-memory healthcheck --timeout-ms 3000`. By
+default it takes the host and port from `AI_MEMORY_BIND` and the normalized
+base path from `AI_MEMORY_BASE_PATH`, then requests
+`http://<host>:<port><base-path>/healthz`. Wildcard binds map to loopback
+(`0.0.0.0` to `127.0.0.1`, `[::]` to `[::1]`); an IP literal or `localhost`
+keeps its host, so `bind = "[::1]:49374"` is probed on `::1`. Any other host
+name is rejected before resolution with an explicit error. `localhost` may use
+the system resolver. Use `--url <base-url>` for an explicit probe of a hostname
+binding, or set `bind` to an IP literal or a wildcard address.
+It ignores `AI_MEMORY_SERVER_URL` and environment proxies, does not resolve or
+send authentication, and does not create log files. If `serve` receives a
+command-line-only `--bind` or `--base-path` override, set the corresponding
+environment variable too so the separate probe process sees the same target.
+The timeout starts after configuration loading and covers the local request.
+
+For an explicitly remote probe, run `ai-memory healthcheck --url <base-url>`
+with an `http://` or `https://` base URL carrying a host and no embedded
+credentials. This mode uses normal client proxy settings, while keeping the
+probe unauthenticated: neither mode resolves or sends bearer/OIDC credentials
+or touches `auth.json`. Both modes require a positive `--timeout-ms`, run on
+the single-threaded runtime before file logging starts, accept only 2xx, and
+never follow redirects. All four Compose templates inherit the selected image's
+`HEALTHCHECK` instead of overriding it, so an older pinned image keeps its own
+working probe. Point clients at `http://<nas>:49374` with the same token, as
+described below for any LAN server. Backups of the dataset follow
 [Backups](#backups): take `ai-memory backup` snapshots, not a copy of a live
 SQLite file.
 
@@ -343,6 +365,35 @@ storage. They also measure the store, not the HTTP front door; an install that
 saturates this is far more likely to be limited by the agent side than by
 SQLite.
 
+### Bounding Tokio runtime threads
+
+`AI_MEMORY_WORKER_THREADS` and `AI_MEMORY_MAX_BLOCKING_THREADS` are process-level
+environment controls for commands that use the multi-thread Tokio runtime,
+including `serve`. They are read once before configuration loading. Current-thread
+commands such as `hook`, `hook-drain`, and `healthcheck` do not read or use them, and neither
+variable is a `config.toml` key.
+
+For workers, a valid `AI_MEMORY_WORKER_THREADS` overrides Tokio's native
+`TOKIO_WORKER_THREADS`; without that ai-memory override, Tokio uses its native
+variable and then `available_parallelism()`. The worker value sets an exact
+count from 1 through 256. `AI_MEMORY_MAX_BLOCKING_THREADS` sets an additional
+blocking-pool cap from 1 through 512; when unset, that cap remains Tokio's
+default of 512.
+
+Zero, malformed, non-Unicode, parse-overflowing, and over-limit ai-memory values
+are ignored independently and silently. In particular, a rejected worker value
+does not clamp the pool to 256: it leaves Tokio's native resolution untouched,
+and the result can exceed the accepted range. This early scheduler setup runs
+before localization and logging, so it does not emit a separate startup warning.
+
+When both ai-memory values are valid, their combined maximum is 256 worker plus
+512 additional blocking threads (768). That is not a hard process-thread limit:
+Tokio or other libraries can create other threads, and a native worker fallback
+can make the total larger. The blocking pool also serves stdio transport,
+DNS, and `spawn_blocking`. With stdio, a cap that is too low can leave work
+queued behind the stdin read; in particular, do not treat `1` as a recommended
+production setting without a workload-specific saturation test.
+
 ## Reclaiming disk space
 
 SQLite does not return deleted space to the filesystem. Deleted rows leave
@@ -364,6 +415,22 @@ ssh "$SERVER" "docker exec ai-memory /usr/local/bin/ai-memory compact --confirm"
 ```
 
 Compaction deletes nothing. It rebuilds the FTS indexes and `VACUUM`s.
+
+On a large store the `VACUUM` can outlast a reverse proxy's timeout (Cloudflare
+returns `524` after 120 s while the server keeps compacting). Start it in the
+background and follow it instead, with the root bearer token from
+[bearer-token auth](#security---bearer-token-auth--encrypted-transport):
+
+```bash
+curl -X POST http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+     -d '{"confirm": true, "background": true}'          # → 202, state: running
+curl http://homelab:49374/admin/compact \
+     -H "Authorization: Bearer $TOKEN"                   # state: running | succeeded | failed
+```
+
+The status lives in the server's memory: a restart reports `idle` again. The
+routes are root-only once the server has users, like every `/admin/*` route.
 
 ### Do not schedule an unconditional nightly VACUUM
 
@@ -446,9 +513,10 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
   container isn't up, or the port mapping is bound to `127.0.0.1`
   instead of `0.0.0.0`. Check `docker ps` on the homelab.
 - **`unhealthy`** status: the container is running but its embedded
-  `ai-memory status` healthcheck is failing. Most likely the data
-  dir's permissions don't match the container's user (uid 1000). Fix
-  with `sudo chown -R 1000:1000 $DEPLOY_DIR/data` on the host. A slower-onset
+  `ai-memory healthcheck` probe is failing. Most likely the server is not
+  accepting HTTP connections or the data dir's permissions don't match the
+  container's user (uid 1000). Fix the data-dir permissions with
+  `sudo chown -R 1000:1000 $DEPLOY_DIR/data` on the host. A slower-onset
   cause (days, not minutes) is fd exhaustion from dead-peer connections
   (laptop sleep, a VPN flap) accumulating without TCP keepalive; `serve`
   enables it by default (`tcp_keepalive_secs = 60`, `AI_MEMORY_TCP_KEEPALIVE_SECS`

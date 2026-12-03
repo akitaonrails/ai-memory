@@ -2,7 +2,7 @@
 
 *2.0 item 5.* `AI_MEMORY_EMBEDDING_PROVIDER=local` runs sentence
 embeddings in-process, with no API key, external server, or GPU
-required. It uses pure-Rust BERT inference (candle) and ships two
+required. It uses pure-Rust BERT inference (candle) and ships three
 checksum-pinned 384-dim models:
 
 - `all-MiniLM-L6-v2` (default, ~87 MB, Apache-2.0) — the English-focused
@@ -13,6 +13,12 @@ checksum-pinned 384-dim models:
   The loader applies E5's asymmetric `"query: "` and `"passage: "`
   prefixes automatically (no `embedding_query_prefix` /
   `embedding_document_prefix` setting needed).
+- `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`, ~128 MB, MIT) —
+  opt-in English model with better retrieval than the default, at about
+  20 ms more per query. The loader uses its `[CLS]` pooling and adds its
+  query instruction automatically. On the full LongMemEval-S set it
+  raised hit@5 from 0.945 to 0.957 and recall-all@3 from 0.662 to 0.717
+  against `all-MiniLM-L6-v2` (query p50 58 to 79 ms).
 
 **As of 2.0 this is the default**: an install with no
 `embedding_provider` configured gets local embeddings (`all-MiniLM-L6-v2`)
@@ -23,7 +29,7 @@ the model (or a slim build without the feature) keeps the FTS-only
 behaviour with a warning. Opt out with `embedding_provider = "none"`; an
 explicitly configured provider is never overridden.
 
-With no `embedding_provider`, `embedding_model` chooses between the two
+With no `embedding_provider`, `embedding_model` chooses between the
 local models. Any other name, such as a hosted model left behind after the
 provider line was removed, is ignored: the server logs a warning at startup
 and runs the default model, as releases before the multilingual model did.
@@ -34,6 +40,7 @@ the server instead.
 # config.toml — all optional as of 2.0
 embedding_provider = "local"                           # explicit: hard-fails if unavailable
 # embedding_model  = "intfloat/multilingual-e5-small"  # or alias "multilingual-e5-small"
+# embedding_model  = "BAAI/bge-small-en-v1.5"          # or alias "bge-small-en-v1.5"
 # embedding_provider = "none"                          # opt out of vectors entirely
 ```
 
@@ -112,6 +119,19 @@ Directory: `<data_dir>/models/multilingual-e5-small/`
 Offline base URL:
 `https://huggingface.co/intfloat/multilingual-e5-small/resolve/614241f622f53c4eeff9890bdc4f31cfecc418b3/`
 
+### `BAAI/bge-small-en-v1.5` (~128 MB, MIT)
+
+Directory: `<data_dir>/models/bge-small-en-v1.5/`
+
+| file | sha256 (pinned revision `5c38ec7c`) |
+|---|---|
+| `model.safetensors` | `3c9f3166…` |
+| `tokenizer.json` | `d241a60d…` |
+| `config.json` | `094f8e89…` |
+
+Offline base URL:
+`https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/`
+
 **Offline installs**: download the three files for your chosen model from
 its base URL above on any network-connected machine and drop them into its
 directory under `<data_dir>/models/`; the loader verifies the same
@@ -122,9 +142,8 @@ checksums and never touches the network.
 Nothing is forced. `(provider, model, dim)` is stored on every
 embedding row, and hybrid search ignores vectors whose triple does not
 match the configured embedder. Local vectors therefore sit beside any
-provider vectors you already have — and switching between
-`all-MiniLM-L6-v2` and `intfloat/multilingual-e5-small` triggers the same
-mismatch guard, because the stored `model` identity differs. Run
+provider vectors you already have — and switching between local models
+triggers the same mismatch guard, because the stored `model` identity differs. Run
 `ai-memory embed --force` to re-embed a project immediately under the new
 model (or wait for scheduled backfill).
 
