@@ -48,6 +48,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Corrected the air-gapped install guide's Cargo dependency preparation and
   linked the pinned local reranker files (#2633).
 
+### Fixed
+
+- Mapped absolute archive paths under the user's home to the existing
+  `/host-home` mount in the PowerShell Docker wrapper.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
