@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a TypeScript SDK race where a delayed capability probe could replace
+  the cached server capabilities after a newer refresh had completed.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added

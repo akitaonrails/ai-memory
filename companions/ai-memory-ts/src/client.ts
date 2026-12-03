@@ -863,7 +863,7 @@ export class MessagesNamespace {
  */
 export class AiMemoryClient {
   readonly #core: Core;
-  #capabilities: ServerCapabilities | undefined;
+  #capabilityCache: { result?: ServerCapabilities } = {};
 
   /** Page tools. */
   readonly pages: PagesNamespace;
@@ -907,14 +907,16 @@ export class AiMemoryClient {
     const { refresh, ...callOptions } = options;
     if (refresh === true) {
       this.#core.forgetToolIndex();
-      this.#capabilities = undefined;
+      this.#capabilityCache = {};
     }
-    if (this.#capabilities !== undefined) return this.#capabilities;
+    // A probe that spans a refresh can finish only into its original cache.
+    const cache = this.#capabilityCache;
+    if (cache.result !== undefined) return cache.result;
     const index = await this.#core.toolIndex(callOptions);
     const identity = await probeIdentity(this.#core.transport, callOptions);
     const apiMounted = await probeApi(this.#core.transport, callOptions);
     const write = index.tools["memory_write_page"];
-    this.#capabilities = {
+    cache.result = {
       server: index.server,
       protocolVersion: index.protocolVersion,
       statefulSession: index.statefulSession,
@@ -923,7 +925,7 @@ export class AiMemoryClient {
       apiMounted,
       meetsMinimumVersion: write?.properties.includes("expected_page_id") === true,
     };
-    return this.#capabilities;
+    return cache.result;
   }
 
   /** Who the server thinks the caller is. Calls `GET /identity` (server 2.6.0+). */
