@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The macOS menu bar's **Start Server** can start a stopped LaunchAgent
+  even when launchd still has its label registered after a failed launch.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed

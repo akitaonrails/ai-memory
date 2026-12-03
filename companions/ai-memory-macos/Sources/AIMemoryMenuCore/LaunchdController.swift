@@ -75,19 +75,22 @@ public struct LaunchdController: Sendable {
     }
 
     public func state() -> LaunchdState {
-        let plistExists = FileManager.default.fileExists(atPath: plistDestination.path)
-        let result = try? runner.run(
+        loadedState() ?? (FileManager.default.fileExists(atPath: plistDestination.path) ? .stopped : .notInstalled)
+    }
+
+    private func loadedState() -> LaunchdState? {
+        guard let result = try? runner.run(
             binary: URL(fileURLWithPath: "/bin/launchctl"),
             arguments: ["print", domainService],
             extraEnv: [:]
-        )
-        if let result, result.exitCode == 0 {
-            if result.stdout.contains("state = running") {
-                return .running
-            }
-            return .stopped
-        }
-        return plistExists ? .stopped : .notInstalled
+        ), result.exitCode == 0 else { return nil }
+        return result.stdout.contains("state = running") ? .running : .stopped
+    }
+
+    public func start(template: String, binary: URL, dataDir: URL?) throws {
+        let loaded = loadedState()
+        guard loaded != .running else { return }
+        try configureAndStart(template: template, binary: binary, dataDir: dataDir, loaded: loaded)
     }
 
     public func bootstrap() throws {
@@ -103,6 +106,10 @@ public struct LaunchdController: Sendable {
     }
 
     public func restart(template: String, binary: URL, dataDir: URL?) throws {
+        try configureAndStart(template: template, binary: binary, dataDir: dataDir, loaded: .running)
+    }
+
+    private func configureAndStart(template: String, binary: URL, dataDir: URL?, loaded: LaunchdState?) throws {
         let desired = Self.renderTemplate(template, binary: binary, home: home, dataDir: dataDir)
         guard let desired = Self.managedConfiguration(inPlist: desired),
               desired.arguments.first == binary.path
@@ -121,11 +128,23 @@ public struct LaunchdController: Sendable {
         if let installed = Self.managedConfiguration(inPlist: installed),
            installed == desired
         {
-            try kickstart()
+            switch loaded {
+            case .running:
+                try kickstart()
+            case .stopped:
+                // A failed KeepAlive job still owns its label. Bootstrapping
+                // after bootout starts it immediately even when launchd is
+                // throttling its automatic retry. Keep its installed plist.
+                try bootout()
+                try bootstrap()
+            default:
+                try bootstrap()
+            }
         } else {
-            try? bootout()
+            // Write the replacement atomically while the old job is still registered.
+            try writePlist(template: template, binary: binary, dataDir: dataDir)
             do {
-                try writePlist(template: template, binary: binary, dataDir: dataDir)
+                if loaded != nil { try? bootout() }
                 try bootstrap()
             } catch {
                 let failure = error
