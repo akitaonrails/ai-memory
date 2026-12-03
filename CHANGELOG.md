@@ -14,7 +14,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Recorded acknowledged wikisync imports before reading them back so retries
-  can reconcile the file with the server after a transient readback failure.
+  can reconcile the file with the server after a transient readback failure
+  (#2635).
 
 ## [3.7.0] - 2026-12-02
 
