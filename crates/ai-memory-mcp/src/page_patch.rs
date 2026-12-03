@@ -398,18 +398,12 @@ fn find_section<'a>(
 fn parse_sections(body: &str) -> Vec<Section> {
     let mut headings = Vec::new();
     let mut offset = 0usize;
-    let mut fence: Option<(char, usize)> = None;
+    let mut scanner = HeadingScanner::default();
     for line_with_newline in body.split_inclusive('\n') {
         let line = line_with_newline
             .strip_suffix('\n')
             .unwrap_or(line_with_newline);
-        if let Some((marker, width)) = fence {
-            if closes_fence(line, marker, width) {
-                fence = None;
-            }
-        } else if let Some(marker) = fence_marker(line) {
-            fence = Some(marker);
-        } else if let Some((level, anchor)) = heading(line) {
+        if let Some((level, anchor)) = scanner.scan_line(line) {
             headings.push((offset, offset + line_with_newline.len(), level, anchor));
         }
         offset += line_with_newline.len();
@@ -432,6 +426,46 @@ fn parse_sections(body: &str) -> Vec<Section> {
             }
         })
         .collect()
+}
+
+#[derive(Default)]
+enum HeadingScanner {
+    #[default]
+    Body,
+    Fence(char, usize),
+    Comment,
+}
+
+impl HeadingScanner {
+    fn scan_line(&mut self, line: &str) -> Option<(u8, String)> {
+        match *self {
+            Self::Fence(marker, width) => {
+                if closes_fence(line, marker, width) {
+                    *self = Self::Body;
+                }
+            }
+            Self::Comment => {
+                if line.contains("-->") {
+                    *self = Self::Body;
+                }
+            }
+            Self::Body => {
+                let trimmed = line.trim_start_matches(' ');
+                // Comment blocks can contain headings or fences that should
+                // not change the structure of the surrounding sections.
+                if line.len() - trimmed.len() <= 3 && trimmed.starts_with("<!--") {
+                    if !trimmed.contains("-->") {
+                        *self = Self::Comment;
+                    }
+                } else if let Some((marker, width)) = fence_marker(line) {
+                    *self = Self::Fence(marker, width);
+                } else {
+                    return heading(line);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn heading(line: &str) -> Option<(u8, String)> {
@@ -598,24 +632,13 @@ fn section_content(original: &str, content: &str, heading_crlf: bool) -> String 
     format!("{leading}{body}{line_ending}{trailing_blanks}")
 }
 
-/// True when `content` carries a heading line that normalizes to the section's
-/// own anchor (outside a code fence), which a replace would duplicate.
+/// True when `content` contains a parsed heading with the section's own anchor.
 fn content_repeats_heading(content: &str, normalized_anchor: &str) -> bool {
-    let mut fence: Option<(char, usize)> = None;
-    for line in content.lines() {
-        if let Some((marker, width)) = fence {
-            if closes_fence(line, marker, width) {
-                fence = None;
-            }
-        } else if let Some(marker) = fence_marker(line) {
-            fence = Some(marker);
-        } else if let Some((_, anchor)) = heading(line)
-            && normalize_anchor(&anchor) == normalized_anchor
-        {
-            return true;
-        }
-    }
-    false
+    let mut scanner = HeadingScanner::default();
+    content
+        .lines()
+        .filter_map(|line| scanner.scan_line(line))
+        .any(|(_, anchor)| normalize_anchor(&anchor) == normalized_anchor)
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -887,6 +910,42 @@ mod tests {
                 }]
             ),
             Err(PatchError::SectionContentRepeatsHeading("One".into()))
+        );
+    }
+
+    #[test]
+    fn standalone_html_comments_do_not_change_section_boundaries() {
+        let next_comment = "<!--\n## Status\nKeep this note with the next section.\n-->";
+        let body = format!(
+            "# Notes\n\n## Status\n\nOld status.\n\n<!--\n## Editor note\n```md\n-->\n\n\
+             ## Next\n\n{next_comment}\n\nKeep this section.\n\n<!-- End of notes -->\n\n## Later\n"
+        );
+        let (sections, _) = section_hashes(&body);
+        assert_eq!(
+            sections
+                .iter()
+                .map(|section| section.anchor.as_str())
+                .collect::<Vec<_>>(),
+            ["Notes", "Status", "Next", "Later"]
+        );
+
+        let content =
+            "Updated status.\n\n   <!--\n## Status\nKeep this comment in the replacement.\n-->";
+        let patched = apply(
+            &body,
+            &[PagePatchEdit::ReplaceSection {
+                anchor: "Status".into(),
+                section_sha256: sections[1].sha256.clone(),
+                content: content.into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            patched,
+            format!(
+                "# Notes\n\n## Status\n\n{content}\n\n## Next\n\n{next_comment}\n\n\
+                 Keep this section.\n\n<!-- End of notes -->\n\n## Later\n"
+            )
         );
     }
 

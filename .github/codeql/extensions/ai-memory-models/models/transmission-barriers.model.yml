@@ -6,9 +6,20 @@
 # beside the bearer token, which is the secret that actually needs TLS
 # (delegated to a proxy for non-loopback binds, docs/https-via-proxy.md).
 #
-# The barrier sits on this one function's return value, so a token or key
-# sent anywhere else is still reported. The CLI test
-# `codeql_model_targets_exist` fails if the modeled function is renamed or
+# `auth_bearer::resolve_bearer` is the one function that resolves the bearer
+# the CLI/hook client sends to authenticate to that operator-configured server
+# (a static CLI/config token, else a stored OIDC access token). Transmitting it
+# there is the documented posture, not a leak: the transport is the operator's
+# to secure (loopback needs none; a non-loopback bind sits behind a TLS proxy,
+# docs/https-via-proxy.md). CodeQL's name heuristic instead flags the bearer
+# reaching every `.post(url)` sink, so the same class kept reopening (GHSA #155
+# was dismissed, #254 reopened it on the new `post_attach_poll` sink). Barrier
+# the one resolver every one of those POSTs (and the thin HTTP clients and
+# backfill) draws its bearer from, so the class stops recurring at its source.
+#
+# Each barrier sits on one function's return value, so a credential reaching a
+# url by any other path is still reported. The CLI test
+# `codeql_model_targets_exist` fails if either modeled function is renamed or
 # moved.
 extensions:
   - addsTo:
@@ -16,3 +27,4 @@ extensions:
       extensible: barrierModel
     data:
       - ["ai_memory_cli::commands::hook::session_id_query_suffix", "ReturnValue", "transmission", "manual"]
+      - ["ai_memory_cli::auth_bearer::resolve_bearer", "ReturnValue", "transmission", "manual"]
