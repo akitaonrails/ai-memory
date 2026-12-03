@@ -184,10 +184,11 @@ pub(crate) async fn handler(
             if query.is_empty() {
                 let recent = match state
                     .reader
-                    .recent_pages_for_project(
+                    .recent_pages_for_project_filtered(
                         resolved.workspace_id,
                         resolved.project_id,
                         RECENT_LIMIT,
+                        filter,
                     )
                     .await
                 {
@@ -293,7 +294,11 @@ pub(crate) async fn handler(
             }
         }
         None => {
-            let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
+            let recent = match state
+                .reader
+                .recent_pages_global_filtered(RECENT_LIMIT, viewer, filter)
+                .await
+            {
                 Ok(recent) => recent,
                 Err(error) => return internal(error),
             };
