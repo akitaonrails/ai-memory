@@ -612,7 +612,7 @@ da requisição HTTP. Prompts de usuário e resumos pós-compactação são limi
 nativos `ai-memory hook` aplicam o limite específico de evento antes do spool local
 e transporte, e o servidor o repete ao analisar cada requisição para que clientes diretos
 e mais antigos não possam ignorá-lo. A fronteira tipada do sanitizador aplica então uma barreira
-de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do Claude Code, Codex, OpenCode, Antigravity CLI (checkpoint `Stop`, `#2581`) e Pi, controlado separadamente, permanece limitado a 2 KB. Clientes nativos higienizam o texto completo admitido antes de reter o início e o fim de prompts de usuário e trechos de assistente acima do limite, com um marcador explícito de bytes omitidos entre eles; entradas de assistente acima de 64 KiB continuam rejeitadas.
+de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do Claude Code, Codex, OpenCode, Antigravity CLI (checkpoint `Stop`, `#2581`) e Pi, controlado separadamente, permanece limitado a 2 KB. Clientes nativos higienizam o texto completo admitido antes de reter o início e o fim de prompts de usuário e trechos de assistente acima do limite, com um marcador explícito de bytes omitidos entre eles. O servidor também mantém as duas pontas de um prompt de usuário acima do limite, então hooks em script, plugins gerados, o relay e envios diretos guardam a mesma seleção; um prompt maior que duas janelas de higienização é higienizado só na primeira e na última janela. Entradas de assistente acima de 64 KiB continuam rejeitadas.
 
 Um `occurred_at` RFC 3339 opcional no corpo do hook permite que o cliente forneça o horário
 original do próprio evento. Atualmente apenas o `ai-memory backfill` faz isso,
