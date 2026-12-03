@@ -16,8 +16,11 @@ pub(super) struct View<'a> {
     pub windows_logon: Option<&'a super::super::user_service::MissingLogonBinary>,
 }
 
-pub(super) fn render(terminal: &crate::terminal::Terminal, view: View<'_>) {
-    let i18n = &terminal.i18n;
+pub(super) fn render(
+    i18n: &ai_memory_core::i18n::Localizer,
+    terminal: &mut crate::terminal::Terminal,
+    view: View<'_>,
+) {
     let View {
         report,
         ep,
