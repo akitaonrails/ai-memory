@@ -2384,6 +2384,24 @@ where
         None => payload_cwd,
     };
     let tool_event = is_tool_event(&args.event);
+    // Codex reports a tool call's `workdir` as the event's cwd. One that sits
+    // in no checkout routes by the session's directory instead (below).
+    let payload_cwd = match payload_cwd.as_deref().and_then(|cwd| {
+        (agent_kind == AgentKind::Codex && tool_event)
+            .then(|| {
+                codex_session_cwd_for_tool(cwd, || runtime_env.process_cwd().map(Path::to_path_buf))
+            })
+            .flatten()
+    }) {
+        Some(cwd) => {
+            if let Some(object) = json.as_object_mut() {
+                object.insert("cwd".into(), cwd.clone().into());
+                payload = serde_json::to_string(&json)?;
+            }
+            Some(cwd)
+        }
+        None => payload_cwd,
+    };
     // Some harnesses report a cwd other than where the tool ran: a subagent's
     // parent session (#932), or Hermes' own process cwd while its tools take
     // a per-call `workdir`/`path` (#1199). A recognized absolute location may
@@ -3599,6 +3617,37 @@ fn file_route_anchor(cwd: &Path) -> FileRouteAnchor {
         marker: crate::marker::find_marker(&cwd_text),
         repository: ai_memory_consolidate::discover_main_repo_root(cwd).ok(),
     }
+}
+
+/// The session's directory for a Codex tool event whose reported cwd is not a
+/// project, or `None` to keep the reported cwd.
+///
+/// Codex 0.166 and later report a tool call's resolved working directory (the
+/// command's `workdir`) as the hook input's `cwd`, and keep the hook process
+/// itself in the session's directory (openai/codex #57198 and #57203; source:
+/// `hooks/src/events/common.rs` `command_input_cwd`, and the dispatcher runs
+/// every handler in the turn's cwd). A command run in `/tmp/x` therefore
+/// reported `/tmp/x`, which named and created an `x` project and split the
+/// session across projects. A workdir under no `.git` and no marker is not a
+/// project, so the event routes by the process cwd, where Codex runs the hook.
+/// The checkout test is the lexical `.git` walk the script bundles mirror,
+/// which costs no repository discovery on the hook path. A workdir inside a
+/// checkout, the session's or another one, keeps the reported cwd as before.
+/// Older Codex reported the session's directory, which equals the process
+/// cwd, so nothing changes there.
+fn codex_session_cwd_for_tool(
+    reported: &str,
+    current_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<String> {
+    let session_dir = current_dir()?;
+    if Path::new(reported) == session_dir {
+        return None;
+    }
+    let is_project = existing_target_dir(Path::new(reported)).is_some_and(|dir| {
+        crate::marker::checkout_root(&dir).is_some()
+            || crate::marker::find_marker(&dir.to_string_lossy()).is_some()
+    });
+    (!is_project).then(|| session_dir.to_string_lossy().into_owned())
 }
 
 /// Pick a destination cwd only when a tool call's absolute location (file
