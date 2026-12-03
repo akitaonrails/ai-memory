@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped the macOS menu-bar app from following an HTTP redirect on its
+  `/admin/status` poll, which could carry the bearer token to another origin.
+  The client now refuses redirects, matching the TypeScript SDK.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
