@@ -742,9 +742,9 @@ const TEAM_DIGEST_PRECEDENCE: &str = "> Team defaults: choices several operators
      repository's rules file (`AGENTS.md`, `CLAUDE.md`), then this project's memory all take \
      precedence.\n";
 const DIGEST_BOUNDARY: &str = "> **Security boundary:** ";
-const DIGEST_FOOTER: &str = "\n_Each line is a summary: before relying on one for anything \
-     non-trivial, open it with `memory_read_page` for its reasoning and evidence; \
-     `memory_query` finds the rest of the profile._\n";
+const DIGEST_FOOTER: &str = "\n_Each line is a summary. Before relying on one for anything \
+     non-trivial, call `memory_read_page` with the exact `path` shown and `scope: \"profile\"` \
+     to read its reasoning and evidence. `memory_query` finds the rest of the profile._\n";
 const DIGEST_BASELINE: &str = "\n_This project has no memory yet, so this is the baseline from your \
      other projects. You can offer the user `ai-memory profile apply` to write these choices into \
      this repository's rules file._\n";
@@ -1457,6 +1457,19 @@ mod tests {
             render_digest(&entries, &tags, 100, false, false).is_none(),
             "no room for one line"
         );
+    }
+
+    #[test]
+    fn digest_shows_exact_paths_and_the_profile_read_scope() {
+        let entries = [
+            entry("profile/tools/pnpm.md", "Use pnpm", &[]),
+            entry("profile/older-entry", "Keep existing names", &[]),
+        ];
+        let digest = render_digest(&entries, &BTreeSet::new(), 3_000, false, false).unwrap();
+        assert!(digest.contains("(`profile/tools/pnpm.md`)"), "{digest}");
+        assert!(digest.contains("(`profile/older-entry`)"), "{digest}");
+        assert!(digest.contains("`memory_read_page`"), "{digest}");
+        assert!(digest.contains("`scope: \"profile\"`"), "{digest}");
     }
 
     #[test]

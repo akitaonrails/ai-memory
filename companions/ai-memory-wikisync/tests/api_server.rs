@@ -70,6 +70,8 @@ struct Fixture {
     /// Page advertised by the listing but missing on read, to simulate a
     /// delete/expiry racing the run.
     unreachable: Option<&'static str>,
+    /// Interrupt a single page read, including the readback after an import.
+    fail_on_read: Option<(&'static str, usize)>,
     /// Rewrite this page's body on its Nth read (1-based), to simulate an
     /// edit landing between a sync's classification and its write.
     edit_on_read: Option<(&'static str, usize)>,
@@ -122,6 +124,7 @@ impl Fixture {
             token: None,
             project_exists: true,
             unreachable: None,
+            fail_on_read: None,
             edit_on_read: None,
             edit_after_read: None,
             repository_edit_on_read: Mutex::new(None),
@@ -325,6 +328,9 @@ async fn page_handler(
         *count += 1;
         *count
     };
+    if fixture.fail_on_read == Some((path.as_str(), read_count)) {
+        return error_json(StatusCode::SERVICE_UNAVAILABLE, "temporary read failure");
+    }
     if let Some((target, nth)) = fixture.edit_on_read
         && target == path
         && nth == read_count
@@ -1351,6 +1357,76 @@ async fn sync_imports_a_repo_edit_with_its_metadata() {
 }
 
 #[tokio::test]
+async fn sync_recovers_an_acknowledged_import_with_failed_readback() {
+    const PATH: &str = "decisions/db.md";
+    let canonical = DECISION_FILE.replace("Use Postgres.", "Use SQLite.");
+    let edited = canonical.replace("title: \"DB\"", "title: DB");
+
+    for (local_edit, remote_edit) in [(false, false), (true, false), (true, true)] {
+        let (addr, fixture) = serve(Fixture {
+            // Initial export and classification complete. The readback
+            // from the acknowledged import then encounters a transient error.
+            fail_on_read: Some((PATH, 3)),
+            ..Fixture::with_pages(vec![decision()])
+        })
+        .await;
+        let (_tmp, dest) = temp_dest();
+        let local = dest.join(PATH);
+        sync(addr, &dest).await.expect("first sync");
+        fs::write(&local, &edited).unwrap();
+
+        let error = sync(addr, &dest).await.expect_err("readback failed");
+        let message = format!("{error:#}");
+        assert!(message.contains("503"), "{message}");
+        assert!(message.contains("server accepted the write"), "{message}");
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.page(PATH).unwrap().body, "# DB\nUse SQLite.\n");
+        assert_eq!(fs::read_to_string(&local).unwrap(), edited);
+        let state = state::load(&dest).unwrap();
+        let saved = &state.pages[PATH];
+        assert_eq!(saved.hash, state::sha256_hex(edited.as_bytes()));
+        assert_eq!(saved.page_id, Some(fixture.page(PATH).unwrap().id));
+        assert!(saved.etag.is_none());
+        assert!(saved.pending_readback);
+
+        let later = edited.replace("Use SQLite.", "Use DuckDB.");
+        if local_edit {
+            fs::write(&local, &later).unwrap();
+        }
+        if remote_edit {
+            fixture.update(PATH, |page| page.body = "# DB\nUse MySQL.\n".into());
+            let error = sync(addr, &dest).await.expect_err("real edits conflict");
+            assert!(format!("{error:#}").contains("refused"), "{error:#}");
+            assert_eq!(fs::read_to_string(&local).unwrap(), later);
+            assert_eq!(fixture.page(PATH).unwrap().body, "# DB\nUse MySQL.\n");
+            assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+        } else {
+            // The normal canonical rendering only differs in title quotes.
+            sync(addr, &dest)
+                .await
+                .expect("retry can reconcile a server version that did not change");
+            let expected = if local_edit {
+                assert_eq!(fixture.page(PATH).unwrap().body, "# DB\nUse DuckDB.\n");
+                canonical.replace("Use SQLite.", "Use DuckDB.")
+            } else {
+                canonical.clone()
+            };
+            assert_eq!(fs::read_to_string(&local).unwrap(), expected);
+            let state = state::load(&dest).unwrap();
+            let saved = &state.pages[PATH];
+            assert_eq!(saved.hash, state::sha256_hex(expected.as_bytes()));
+            assert_eq!(saved.page_id, Some(fixture.page(PATH).unwrap().id));
+            assert!(saved.etag.is_some());
+            assert!(!saved.pending_readback);
+            assert_eq!(
+                fixture.mcp_writes.load(Ordering::SeqCst),
+                if local_edit { 2 } else { 1 }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn sync_creates_new_repo_pages_only_with_frontmatter() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
@@ -2125,6 +2201,7 @@ async fn sync_upgrades_a_slice_one_export_without_importing() {
             hash: state::sha256_hex(b"# DB\nUse Postgres.\n"),
             etag: None,
             page_id: None,
+            pending_readback: false,
         },
     );
     state::save(&dest, &old).unwrap();
