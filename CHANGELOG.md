@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Web search now applies the selected kind and tier to recent pages when
+  the search box is empty, in both project and cross-project views.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
