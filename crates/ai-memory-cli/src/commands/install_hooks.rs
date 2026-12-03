@@ -2696,7 +2696,7 @@ fn bearer_token_from_header(header: &str) -> Option<String> {
 /// inside it is one of our legacy command strings or one of our exec-form native
 /// hook handlers. Used to replace our own entries on re-apply while preserving
 /// hooks that other tools registered under the same event.
-fn is_ai_memory_hook_entry(entry: &serde_json::Value) -> bool {
+pub(crate) fn is_ai_memory_hook_entry(entry: &serde_json::Value) -> bool {
     fn mentions_ai_memory(value: &serde_json::Value) -> bool {
         let Some(command) = value.get("command").and_then(|c| c.as_str()) else {
             return false;

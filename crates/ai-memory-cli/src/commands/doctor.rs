@@ -251,6 +251,10 @@ struct PluginReport {
     settings_mcp: Option<PathBuf>,
     /// A Claude Code setting that stops plugin hooks from running.
     hooks_disabled_by: Option<&'static str>,
+    /// Claude Code events whose installed ai-memory handler carries no
+    /// timeout, so the harness's 600-second default applies (#2621).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    hooks_without_timeout: Vec<String>,
     /// Codex: whether Codex will run the plugin's hooks.
     hook_trust: Option<super::codex_hook_trust::CodexHookTrust>,
 }
@@ -892,6 +896,7 @@ async fn plugin_reports(
             installed_skills: None,
             settings_mcp: None,
             hooks_disabled_by: None,
+            hooks_without_timeout: Vec::new(),
             hook_trust: None,
             plugin,
         };
@@ -912,6 +917,11 @@ async fn plugin_reports(
                     .join(".claude.json");
                 report.settings_mcp = json_mcp_entry(&mcp).then_some(mcp);
                 report.hooks_disabled_by = claude_hooks_disabled_by(&user);
+                report.hooks_without_timeout = report
+                    .settings_hooks
+                    .as_deref()
+                    .map(claude_events_without_timeout)
+                    .unwrap_or_default();
             }
             PluginHarness::Codex => {
                 let codex = super::agent_plugins::codex_home(home, env);
@@ -982,6 +992,57 @@ fn claude_hooks_disabled_by(settings: &Path) -> Option<&'static str> {
     }
 }
 
+/// Claude Code events whose installed ai-memory handler carries no timeout.
+///
+/// `install-hooks` writes a per-event timeout (issue #2621). An install made
+/// before that fix leaves every event on the harness's 600-second default,
+/// which is invisible from inside the app: capture still works, just late.
+/// Empty when the file is unreadable, holds no ai-memory hooks, or every
+/// handler is already bounded.
+fn claude_events_without_timeout(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(hooks) = doc.get("hooks").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let mut unbounded = Vec::new();
+    for (event, groups) in hooks {
+        let Some(groups) = groups.as_array() else {
+            continue;
+        };
+        let mut ours = false;
+        let mut bounded = true;
+        for group in groups {
+            let Some(handlers) = group.get("hooks").and_then(serde_json::Value::as_array) else {
+                continue;
+            };
+            for handler in handlers {
+                if !super::install_hooks::is_ai_memory_hook_entry(handler) {
+                    continue;
+                }
+                ours = true;
+                if handler
+                    .get("timeout")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_none()
+                {
+                    bounded = false;
+                }
+            }
+        }
+        if ours && !bounded {
+            unbounded.push(event.clone());
+        }
+    }
+    unbounded.sort();
+    unbounded.dedup();
+    unbounded
+}
+
 /// Human lines for the installed plugins; empty without any.
 fn render_plugins(i18n: &ai_memory_core::i18n::Localizer, plugins: &[PluginReport]) -> String {
     use super::agent_plugins::{PLUGIN_ID, PluginHarness};
@@ -1030,6 +1091,22 @@ fn render_plugins(i18n: &ai_memory_core::i18n::Localizer, plugins: &[PluginRepor
                 PluginHarness::Codex => "Codex runs both, so each event is captured twice",
             };
             out.push_str(&i18n.format("cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove", &[("value0", agent.to_string()), ("value1", format!("{}", path.display())), ("value2", consequence.to_string()), ("value3", uninstall_line(plugin.harness).to_string())]));
+            if !report.hooks_without_timeout.is_empty() {
+                out.push_str(&i18n.format(
+                    "cli-doctor-hook-events-have-no-bounded-timeout-in-value1-run-value2-to-add-one",
+                    &[
+                        ("value0", report.hooks_without_timeout.join(", ")),
+                        ("value1", format!("{}", path.display())),
+                        (
+                            "value2",
+                            format!(
+                                "ai-memory install-hooks --agent {} --apply",
+                                agent
+                            ),
+                        ),
+                    ],
+                ));
+            }
         }
         if let Some(path) = &report.installed_skills {
             out.push_str(&i18n.format("cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag", &[("value0", format!("{}", path.display())), ("value1", agent.to_string())]));
@@ -1385,6 +1462,30 @@ mod tests {
         assert!(text.contains("ignores every MCP server"), "{text}");
         assert!(text.contains("schema_version"), "{text}");
         assert!(text.contains("not wired"), "{text}");
+    }
+
+    /// Settings hooks written before per-event timeouts have none, and the
+    /// harness default can hold a tool call for minutes (#2621). Only our
+    /// entries count; a third-party handler without a timeout is its own
+    /// decision, and a bounded entry is silent.
+    #[test]
+    fn doctor_reports_claude_hooks_without_a_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"hooks":{
+                "PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"/bin/ai-memory hook --event pre-tool-use --agent claude-code --server-url http://h"}]}],
+                "SessionEnd":[{"matcher":"","hooks":[{"type":"command","command":"/bin/ai-memory hook --event session-end --agent claude-code --server-url http://h","timeout":15}]}],
+                "Stop":[{"matcher":"","hooks":[{"type":"command","command":"/bin/notify-send done"}]}]
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_events_without_timeout(&path),
+            vec!["PreToolUse".to_string()]
+        );
+        assert!(claude_events_without_timeout(&tmp.path().join("missing.json")).is_empty());
     }
 
     /// Doctor reports the plugin and every way the same harness is wired

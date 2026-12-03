@@ -341,7 +341,10 @@ configure ai-memory@ai-memory`:
   those win: the plugin skips every event they deliver, so nothing is
   captured twice. Only a hook with an empty or `*` matcher counts; one you
   narrowed to some tools leaves the plugin capturing the others. `ai-memory doctor` reports the double install and which
-  copy to remove. While the plugin is enabled, `ai-memory setup` and
+  copy to remove, and flags settings hooks that predate per-event timeouts:
+  without one, a starved host can hold a tool call for the harness's
+  600-second default. Re-run `ai-memory install-hooks --agent claude-code
+  --apply` to add them. While the plugin is enabled, `ai-memory setup` and
   `ai-memory run` stop writing Claude's settings hooks, MCP entry and
   skills; run `ai-memory install-hooks --agent claude-code --apply` (or
   `install-mcp`, `install-skills`) to add them anyway.
