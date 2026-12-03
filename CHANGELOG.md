@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Scheduled hollow-project cleanup preserves projects with recorded retrieval
+  history, including queries that returned no hits or have no session in the
+  queried project.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
