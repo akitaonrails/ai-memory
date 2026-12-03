@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Added
+
+- `ai-memory doctor` now reports installed Claude Code settings hooks that
+  carry no bounded timeout. An install made before `install-hooks` wrote one
+  leaves every event on the harness's 600-second default, which no other
+  signal shows (#2621).
+
 ### Fixed
 
 - Stopped the macOS menu-bar app from following an HTTP redirect on its
