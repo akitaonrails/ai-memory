@@ -126,6 +126,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved existing OKF path field targets when exporting legacy bundles
   as v0.3 by making bundle-root fallbacks explicit in the archive. (#2625)
 
+### Fixed
+
+- The Fedora RPM now installs the bundled hook scripts under
+  `/usr/share/ai-memory/hooks/` so `setup-agent` and script-based
+  `install-hooks` can find them on a fresh installation.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
