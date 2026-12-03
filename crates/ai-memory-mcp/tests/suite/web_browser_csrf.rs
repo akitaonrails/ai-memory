@@ -5,7 +5,7 @@
 //! management-form test covers a different mount. A wiring change that
 //! mounts `web.protected` without the layer would leave that pair untested.
 
-use ai_memory_core::{NewUser, UserRole};
+use ai_memory_core::{AgentKind, NewSession, NewUser, SessionId, UserRole};
 use ai_memory_mcp::{
     HumanAuthRuntime, auth::AuthState, human_auth::LoginLimiter, require_dual_auth,
 };
@@ -34,9 +34,26 @@ async fn fixture() -> (TempDir, Router, Browser) {
         .get_or_create_workspace("default")
         .await
         .unwrap();
-    store
+    let app = store
         .writer
         .get_or_create_project(ws, "app", None)
+        .await
+        .unwrap();
+    // The browser compose route only sends to an agent with a registered
+    // session in the recipient project, so the control request can reach the
+    // handler and succeed rather than being rejected as an unknown recipient.
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::from_native("11111111-1111-4111-8111-111111111111"),
+            workspace_id: ws,
+            project_id: app,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
         .await
         .unwrap();
 
@@ -161,7 +178,7 @@ async fn browser_write_without_csrf_is_refused_and_the_pair_is_the_control() {
     let accepted = app.oneshot(compose(&browser, true)).await.unwrap();
     assert_eq!(
         accepted.status(),
-        StatusCode::OK,
-        "the matching header/cookie pair must reach the handler"
+        StatusCode::CREATED,
+        "the matching header/cookie pair must reach the handler and send the message"
     );
 }
