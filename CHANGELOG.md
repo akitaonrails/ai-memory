@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Made the SessionStart profile digest tell agents to read each reference with
+  its exact path and `scope: "profile"`. (#2623)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
