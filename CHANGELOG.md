@@ -95,6 +95,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - The macOS menu bar's **Start Server** can start a stopped LaunchAgent
   even when launchd still has its label registered after a failed launch.
 
+### Fixed
+
+- Fixed `repair-backfill-timestamps --json` printing a human summary when
+  there are no local timestamps to send. It now returns an empty report array.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed

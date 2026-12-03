@@ -189,6 +189,10 @@ pub async fn run(config: &Config, args: RepairBackfillTimestampsArgs) -> Result<
     let (items, uncaptured) = build_candidates(&home, &cwd, &sessions).await;
 
     if items.is_empty() {
+        if args.json {
+            println!("[]");
+            return Ok(());
+        }
         println!(
             "{}",
             crate::localization::format(
