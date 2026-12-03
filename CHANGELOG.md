@@ -115,6 +115,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Reduced repeated session scans when resuming `backfill-session-summaries`
   with a cursor, including runs across all projects. (#2544)
 
+### Fixed
+
+- Documented the 30-day deduplication window for `external-conversation`
+  imports, including the risk of duplicate observations when rerunning a
+  timer over older conversations (#2626).
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
