@@ -537,6 +537,13 @@ com o nome verificado antes contra o padrão de id de perfil do Hermes) quando e
 contiver seu próprio `.ai-memory.toml`; caso contrário, mantém o cwd do processo. Todo
 evento do Hermes é roteado a partir daí, e os eventos de ferramenta ainda podem mudar pelas suas próprias
 localizações.
+O Codex 0.166 e posteriores informam o diretório de trabalho resolvido de uma chamada de
+ferramenta (o `workdir` do comando) como cwd do evento, enquanto executam o hook no diretório da
+sessão (openai/codex #57198, #57203). Quando o cwd informado por um evento de ferramenta do Codex
+não está em nenhum repositório nem sob nenhum marcador, o hook nativo e os pacotes de script o
+roteiam pelo próprio diretório de trabalho do hook, então um `workdir` por chamada como `/tmp/x`
+não cria um projeto `x`; um workdir dentro de um checkout mantém o cwd informado. Assim como o
+`workdir` do Hermes, é uma localização de ferramenta, não uma mudança da sessão.
 
 O ciclo de vida do Hermes mapeia por significado: `on_session_start` é `session-start` e
 registra apenas o início (o Hermes ignora seu stdout), `pre_llm_call` é
@@ -612,7 +619,7 @@ da requisição HTTP. Prompts de usuário e resumos pós-compactação são limi
 nativos `ai-memory hook` aplicam o limite específico de evento antes do spool local
 e transporte, e o servidor o repete ao analisar cada requisição para que clientes diretos
 e mais antigos não possam ignorá-lo. A fronteira tipada do sanitizador aplica então uma barreira
-de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do Claude Code, Codex, OpenCode, Antigravity CLI (checkpoint `Stop`, `#2581`) e Pi, controlado separadamente, permanece limitado a 2 KB. Clientes nativos higienizam o texto completo admitido antes de reter o início e o fim de prompts de usuário e trechos de assistente acima do limite, com um marcador explícito de bytes omitidos entre eles; entradas de assistente acima de 64 KiB continuam rejeitadas.
+de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do Claude Code, Codex, OpenCode, Antigravity CLI (checkpoint `Stop`, `#2581`) e Pi, controlado separadamente, permanece limitado a 2 KB. Clientes nativos higienizam o texto completo admitido antes de reter o início e o fim de prompts de usuário e trechos de assistente acima do limite, com um marcador explícito de bytes omitidos entre eles. O servidor também mantém as duas pontas de um prompt de usuário acima do limite, então hooks em script, plugins gerados, o relay e envios diretos guardam a mesma seleção; um prompt maior que duas janelas de higienização é higienizado só na primeira e na última janela. Entradas de assistente acima de 64 KiB continuam rejeitadas.
 
 Um `occurred_at` RFC 3339 opcional no corpo do hook permite que o cliente forneça o horário
 original do próprio evento. Atualmente apenas o `ai-memory backfill` faz isso,
