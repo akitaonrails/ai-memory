@@ -8,10 +8,10 @@ excludes. Models remain redownloadable and are not backed up.
 See [`docs/backup.md`](../../backup.md) for the walkthrough. The pieces in this
 directory are:
 
-- `ai-memory-snapshot.sh`: the rsync + git push + tarball loop, configurable
-  through six environment variables (`REPO_DIR`, `DATA_SRC`, `CFG_SRC`,
-  `TARBALL_DIR`, `LOG_DIR`, `SECRET_EXCLUDES`) with sensible defaults for a
-  single-user Linux/WSL/macOS install.
+- `ai-memory-snapshot.sh` mirrors a single-user Linux, WSL, or macOS install
+  with rsync and Git, then takes an online tarball. Configure its locations
+  with `REPO_DIR`, `DATA_SRC`, `CFG_SRC`, `TARBALL_DIR`, and `LOG_DIR`.
+  `SECRET_EXCLUDES` controls which filename patterns it skips.
 - `ai-memory-backup.service`: a `systemd --user` oneshot that runs the
   script. `%h` expands to the user's home directory.
 - `ai-memory-backup.timer`: a daily user timer with a small randomised delay
@@ -19,6 +19,13 @@ directory are:
 - `.gitignore`: the exclusion list to drop into the root of the mirror
   repository, as a second layer behind the rsync/tar exclude lists in the
   script itself.
+
+The script takes its data directory from `DATA_SRC` or `AI_MEMORY_DATA_DIR`,
+in that order. With neither set, it uses `~/Library/Application Support/ai-memory`
+on macOS, or `$XDG_DATA_HOME/ai-memory` on Linux and WSL when `XDG_DATA_HOME`
+is absolute. The Linux and WSL fallback is `~/.local/share/ai-memory`. If the
+server uses `--data-dir` or a custom directory in its config, set `DATA_SRC`
+to the server's directory in the scheduled job's environment.
 
 ## Quickstart
 
@@ -63,7 +70,8 @@ The script is a plain bash program; anything that runs a shell command on a
 schedule can drive it:
 
 - **macOS launchd:** wrap `ai-memory-snapshot.sh` in a `.plist` under
-  `~/Library/LaunchAgents/` with a `StartCalendarInterval` block.
+  `~/Library/LaunchAgents/` with a `StartCalendarInterval` entry. Include
+  the directory containing `ai-memory` in the job's `PATH`.
 - **Windows Task Scheduler:** run the script inside WSL via `wsl -e bash -lc
   'ai-memory-snapshot.sh'` on a daily trigger. On native Windows use the
   PowerShell equivalent of the rsync + `git add/commit/push` + tar sequence.

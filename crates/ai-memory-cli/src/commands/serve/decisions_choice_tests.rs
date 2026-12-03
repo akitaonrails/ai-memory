@@ -7,6 +7,7 @@ use axum::http::HeaderMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
+use tokio::sync::{Notify, Semaphore};
 
 type Seen = Arc<Mutex<Vec<(Option<String>, serde_json::Value)>>>;
 
@@ -20,6 +21,10 @@ enum Reply {
     Status(u16),
     Refusal,
     SlowPrefer(Duration, Vec<(&'static str, f64)>),
+    HeldPrefer {
+        arrived: Arc<Notify>,
+        release: Arc<Semaphore>,
+    },
 }
 
 fn preferred(order: &[(&'static str, f64)]) -> serde_json::Value {
@@ -65,6 +70,15 @@ async fn responder(mode: Reply) -> (String, Seen) {
                         Reply::SlowPrefer(delay, order) => {
                             tokio::time::sleep(delay).await;
                             (StatusCode::OK, axum::Json(preferred(&order))).into_response()
+                        }
+                        Reply::HeldPrefer { arrived, release } => {
+                            arrived.notify_one();
+                            release.acquire().await.unwrap().forget();
+                            (
+                                StatusCode::OK,
+                                axum::Json(preferred(&[("c", 0.7), ("b", 0.2), ("a", 0.1)])),
+                            )
+                                .into_response()
                         }
                         Reply::Status(status) => (
                             StatusCode::from_u16(status).unwrap(),
@@ -238,6 +252,59 @@ async fn decisions_choice_configured_server_reorders_through_loopback_decisions(
         .find(|row| row.workload == LlmWorkload::Rerank)
         .expect("the rerank workload row must record the Decisions call");
     assert_eq!((row.calls, row.successes, row.errors), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn decisions_choice_waits_for_the_configured_foreground_slot() {
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let (url, seen) = responder(Reply::HeldPrefer {
+        arrived: arrived.clone(),
+        release: release.clone(),
+    })
+    .await;
+    let health = ProviderHealth::default();
+    let config = Config {
+        llm_max_concurrent: 1,
+        ..choice_config(&url, 20)
+    };
+    let setup = configure(&config, fixture().await, &health).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    let first_stage = stage.clone();
+    let first = tokio::spawn(async move { rank(&first_stage).await });
+    tokio::time::timeout(Duration::from_secs(5), arrived.notified())
+        .await
+        .expect("first request reached the provider");
+
+    let second = tokio::spawn(async move { rank(&stage).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                1,
+                "provider exceeded one concurrent call"
+            );
+            if let Some(slots) = health.snapshot().llm_scheduler
+                && slots.waiting_foreground == 1
+            {
+                assert_eq!(slots.in_flight_foreground, 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second request queued behind the first");
+
+    release.add_permits(2);
+    assert_eq!(first.await.unwrap(), ["c", "b", "a"]);
+    assert_eq!(second.await.unwrap(), ["c", "b", "a"]);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    let slots = health.snapshot().llm_scheduler.unwrap();
+    assert_eq!(
+        (slots.in_flight_foreground, slots.waiting_foreground),
+        (0, 0)
+    );
 }
 
 #[tokio::test]

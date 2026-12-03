@@ -68,7 +68,9 @@ para a proteção de processo ativo.
 sessão desaparece da API, das contagens de `status` e da busca.
 Ela remove tanto versões de resumo anteriores quanto posteriores identificadas como pertencentes a
 essa sessão; versões escritas à mão no mesmo caminho permanecem, incluindo um arquivo de
-wiki ativo posterior.
+wiki ativo posterior. O texto das consultas da sessão também sai: seus sinais de consulta e o
+histórico de recuperação opcional ficam no projeto consultado, então o expurgo os apaga em
+todos os projetos. `purge-project` e `delete-workspace` fazem o mesmo com suas sessões.
 
 ```bash
 ai-memory purge-session \
