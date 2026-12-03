@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `repair-backfill-timestamps --json` printing a human summary when
+  there are no local timestamps to send. It now returns an empty report array.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed

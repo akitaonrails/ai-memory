@@ -44,6 +44,7 @@ mod plugins;
 mod portable_hook_paths;
 mod profile_e2e;
 mod removal;
+mod repair_backfill_timestamps;
 mod repo_layout;
 mod routing_instructions;
 mod routing_skills;
