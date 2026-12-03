@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 117);
+        assert_eq!(version, 118);
         run(&mut conn).unwrap();
     }
 
@@ -351,6 +351,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(after, 1);
+    }
+
+    #[test]
+    fn v118_indexes_ended_sessions_for_summary_backfill_on_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 117).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1,2);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let seek = "SELECT id FROM sessions
+                    WHERE summary_page_id IS NULL AND ended_at < 10
+                      AND (ended_at, id) > (2, X'')
+                    ORDER BY ended_at, id LIMIT 200";
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {seek}"))
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_sessions_summary_backfill_ended")),
+            "{plan:?}"
+        );
+        let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
+        assert_eq!(id, [0; 16]);
     }
 
     #[test]

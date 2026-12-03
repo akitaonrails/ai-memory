@@ -14,7 +14,47 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Lint now skips missing source files whose recorded commit is unavailable
-  in the checkout, avoiding false `code_stale` warnings in shallow clones.
+  in the checkout, avoiding false `code_stale` warnings in shallow clones. (#2641)
+
+## [3.7.1] - 2026-12-03
+
+### Fixed
+
+- Made the SessionStart profile digest tell agents to read each reference with
+  its exact path and `scope: "profile"`. (#2623)
+
+- Let the first Pi prompt wait up to three seconds for MCP tool discovery so
+  tools can appear on the first provider request when the bridge is ready. (#2622)
+
+- Stopped the local reranker from starting new candidate scores after its
+  request is canceled or times out (#2637).
+
+- Restore now checks the API-key pepper from the explicit `--config` file
+  that the server will keep using before replacing local data, even when
+  the backup's config is installed inside the data directory (#2636).
+
+- Recorded acknowledged wikisync imports before reading them back so retries
+  can reconcile the file with the server after a transient readback failure
+  (#2635).
+
+- Fixed `memory_read_page` and `memory_patch_page` treating lines inside
+  standalone HTML comments as Markdown headings. (#2630)
+
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
+
+- Corrected the air-gapped install guide's Cargo dependency preparation and
+  linked the pinned local reranker files (#2633).
+
+- Mapped absolute archive paths under the user's home to the existing
+  `/host-home` mount in the PowerShell Docker wrapper (#2628).
+
+- Reduced repeated session scans when resuming `backfill-session-summaries`
+  with a cursor, including runs across all projects. (#2544)
 
 ## [3.7.0] - 2026-12-02
 
@@ -7166,7 +7206,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...HEAD
+[3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
