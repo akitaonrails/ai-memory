@@ -6292,6 +6292,62 @@ mod tests {
         );
     }
 
+    /// Codex 0.166+ reports a tool call's `workdir` as the event's cwd and
+    /// keeps the hook process in the session's directory (openai/codex #57198,
+    /// #57203). A workdir in no checkout, existing or already deleted, routes
+    /// by that directory instead of minting a project.
+    #[test]
+    fn codex_tool_cwd_outside_any_checkout_routes_by_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        git2::Repository::init(&session).unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let expected = Some(session.to_string_lossy().into_owned());
+        assert_eq!(
+            codex_session_cwd_for_tool(scratch.to_str().unwrap(), || Some(session.clone())),
+            expected,
+            "a scratch workdir is not a project"
+        );
+        let gone = tmp.path().join("removed").join("build");
+        assert_eq!(
+            codex_session_cwd_for_tool(gone.to_str().unwrap(), || Some(session.clone())),
+            expected,
+            "a workdir that no longer exists is not a project either"
+        );
+    }
+
+    /// Controls for the Codex workdir rule: a workdir inside the session's
+    /// checkout, inside another repository or under another marker keeps the
+    /// reported cwd, and so does a report that already is the session's
+    /// directory or a process whose directory cannot be read.
+    #[test]
+    fn codex_tool_cwd_inside_a_checkout_keeps_the_reported_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        let subdir = session.join("crates").join("core");
+        git2::Repository::init(&session).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        let sibling = tmp.path().join("web");
+        git2::Repository::init(&sibling).unwrap();
+        let marked = repo_with_marker(tmp.path(), "notes", "project = \"notes\"\n");
+        for reported in [&subdir, &sibling, &marked, &session] {
+            assert_eq!(
+                codex_session_cwd_for_tool(reported.to_str().unwrap(), || Some(session.clone())),
+                None,
+                "{} keeps its own cwd",
+                reported.display()
+            );
+        }
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        assert_eq!(
+            codex_session_cwd_for_tool(scratch.to_str().unwrap(), || None),
+            None,
+            "without the process directory the reported cwd stays"
+        );
+    }
+
     /// Spool one native hook event and return what reached the spool.
     async fn spool_one(
         data_dir: &Path,
