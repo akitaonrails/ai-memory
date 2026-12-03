@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved empty TSV cells and blank lines or trailing spaces inside CSV
+  fields when importing a delimited text document.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
