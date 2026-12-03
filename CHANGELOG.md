@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Documented the 30-day deduplication window for `external-conversation`
+  imports, including the risk of duplicate observations when rerunning a
+  timer over older conversations (#2626).
+
 ## [3.7.0] - 2026-12-02
 
 ### Added

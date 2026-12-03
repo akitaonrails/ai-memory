@@ -255,8 +255,13 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
   fields are validated before any network write and forwarded as `occurred_at`
   in the hook payloads.
 - Event `ingest_key`s hash `(session_id, index, role, sanitized_content)`
-  without `occurred_at` or `ended_at`, so periodic timer reruns are idempotent
-  on unchanged prefix turns and trigger `ReEnd` (refreshing the session summary
-  and superseding the prior unclaimed auto-handoff) only when new messages
-  arrive. Pass `--no-handoff` (`auto_handoff=0`) when importing historical
-  archives that should not leave an open baton.
+  without `occurred_at` or `ended_at`. The server deduplicates unchanged prefix
+  turns for 30 days from the first acceptance of each event. Replays do not
+  renew that window. If a timer replays the full envelope, stop replaying a
+  conversation before 30 days have elapsed since its first import. Once a key
+  expires, replaying the envelope can insert duplicate observations into the
+  same session, even when the only change is an appended turn.
+- While the prefix keys are retained, new messages trigger `ReEnd`, which
+  refreshes the session summary and supersedes the prior unclaimed auto-handoff.
+  Pass `--no-handoff` (`auto_handoff=0`) when importing historical archives that
+  should not leave an open baton.

@@ -255,8 +255,13 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
   `occurred_at` nos payloads de hook.
 - Os `ingest_key`s de eventos calculam o hash sobre
   `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
-  `ended_at`, de modo que reexecuções periódicas por timer são idempotentes nos
-  turnos de prefixo inalterados e disparam `ReEnd` (atualizando o resumo da
-  sessão e substituindo o auto-handoff anterior ainda não reivindicado) apenas
-  quando novas mensagens chegam. Passe `--no-handoff` (`auto_handoff=0`) ao
-  importar arquivos históricos que não devam deixar um bastão aberto.
+  `ended_at`. O servidor deduplica os turnos inalterados do prefixo por 30 dias,
+  contados a partir da primeira aceitação de cada evento. Reexecuções não
+  renovam esse prazo. Se o timer reenvia o envelope completo, pare de reenviar
+  a conversa antes de completar 30 dias da primeira importação. Quando uma
+  chave expira, reenviar o envelope pode duplicar observações na mesma sessão,
+  mesmo que a única mudança seja um novo turno no final.
+- Enquanto as chaves do prefixo estiverem retidas, novas mensagens disparam
+  `ReEnd`, que atualiza o resumo da sessão e substitui o auto-handoff anterior
+  ainda não reivindicado. Passe `--no-handoff` (`auto_handoff=0`) ao importar
+  arquivos históricos que não devam deixar um bastão aberto.
