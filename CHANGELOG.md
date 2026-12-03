@@ -32,6 +32,11 @@ version in [`docs/changelog/`](docs/changelog/):
   that the server will keep using before replacing local data, even when
   the backup's config is installed inside the data directory (#2636).
 
+### Fixed
+
+- Recorded acknowledged wikisync imports before reading them back so retries
+  can reconcile the file with the server after a transient readback failure.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
