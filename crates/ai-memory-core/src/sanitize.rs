@@ -1211,16 +1211,10 @@ pub fn truncate_utf8_bytes_head_tail(input: &str, max: usize) -> String {
     }
     // For small budgets the head-tail split produces tiny fragments with
     // a marker that is longer than the content. Fall back to head-only.
-    if max < 64 {
+    if max < HEAD_TAIL_MIN_BUDGET {
         return truncate_utf8_bytes(input, max);
     }
-    // Reserve bytes for the truncation marker: "\n...[truncated N bytes]...\n"
-    // where N is at most ~10 digits. Use a fixed 48-byte reservation —
-    // generous enough for the marker plus newlines, small enough to leave
-    // meaningful head/tail budgets.
-    const MARKER_RESERVE: usize = 48;
-    let usable = max.saturating_sub(MARKER_RESERVE);
-    let half = usable / 2;
+    let half = head_tail_half(max);
 
     // Walk forward for the head.
     let mut head_end = 0;
@@ -1250,6 +1244,19 @@ pub fn truncate_utf8_bytes_head_tail(input: &str, max: usize) -> String {
     output.push_str(&format!("\n...[truncated {omitted} bytes]...\n"));
     output.push_str(&input[tail_start..]);
     output
+}
+
+/// Budget under which [`truncate_utf8_bytes_head_tail`] keeps the head only:
+/// smaller splits produce fragments shorter than the marker between them.
+const HEAD_TAIL_MIN_BUDGET: usize = 64;
+
+/// Bytes each end may keep out of a `max` budget. Reserves a fixed 48 bytes
+/// for the marker, "\n...[truncated N bytes]...\n" where N is at most ~10
+/// digits: generous enough for the marker plus newlines, small enough to
+/// leave meaningful head/tail budgets.
+fn head_tail_half(max: usize) -> usize {
+    const MARKER_RESERVE: usize = 48;
+    max.saturating_sub(MARKER_RESERVE) / 2
 }
 
 #[cfg(test)]
