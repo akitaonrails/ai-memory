@@ -1246,6 +1246,39 @@ pub fn truncate_utf8_bytes_head_tail(input: &str, max: usize) -> String {
     output
 }
 
+/// [`truncate_utf8_bytes_head_tail`] for text whose middle was never read:
+/// `head` and `tail` are its two ends and `skipped` the bytes between them.
+///
+/// The kept bytes come from the start of `head` and the end of `tail`, cut at
+/// the same places [`truncate_utf8_bytes_head_tail`] would cut the whole text,
+/// and the marker counts every byte left out, the skipped middle included. A
+/// caller that reads both ends of a large text, rather than all of it, still
+/// stores the same selection. Falls back to the head alone under the same
+/// small-budget floor.
+#[must_use]
+pub fn truncate_utf8_bytes_head_tail_around(
+    head: &str,
+    skipped: usize,
+    tail: &str,
+    max: usize,
+) -> String {
+    if skipped == 0 {
+        return truncate_utf8_bytes_head_tail(&format!("{head}{tail}"), max);
+    }
+    if max < HEAD_TAIL_MIN_BUDGET {
+        return truncate_utf8_bytes(head, max);
+    }
+    let half = head_tail_half(max);
+    let head_end = head.floor_char_boundary(half);
+    let tail_start = tail.floor_char_boundary(tail.len().saturating_sub(half));
+    let omitted = (head.len() - head_end) + skipped + tail_start;
+    let mut output = String::with_capacity(max);
+    output.push_str(&head[..head_end]);
+    output.push_str(&format!("\n...[truncated {omitted} bytes]...\n"));
+    output.push_str(&tail[tail_start..]);
+    output
+}
+
 /// Budget under which [`truncate_utf8_bytes_head_tail`] keeps the head only:
 /// smaller splits produce fragments shorter than the marker between them.
 const HEAD_TAIL_MIN_BUDGET: usize = 64;
