@@ -344,7 +344,9 @@ configure ai-memory@ai-memory`:
   copy to remove. While the plugin is enabled, `ai-memory setup` and
   `ai-memory run` stop writing Claude's settings hooks, MCP entry and
   skills; run `ai-memory install-hooks --agent claude-code --apply` (or
-  `install-mcp`, `install-skills`) to add them anyway.
+  `install-mcp`, `install-skills`) to add them anyway. Each settings hook
+  carries a bounded timeout: 30 seconds for the events that fetch a handoff,
+  15 for `SessionEnd`, and 10 for the tool, turn-end, and subagent events.
 - Folderless sessions (a desktop scratch workspace with no project folder)
   are not captured through the plugin.
 - Eleven events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
@@ -1049,8 +1051,9 @@ request limit. User prompts and post-compaction summaries retain up to 16 KiB;
 notifications and tool excerpts retain up to 2 KB. Native `ai-memory hook`
 commands truncate those fields UTF-8-safely before they enter the local spool
 or wire. The server repeats the event-specific caps for every integration,
-including script and generated clients, then applies a 16 KiB backstop after
-sanitization before any observation reaches SQLite or FTS. Native hook commands
+including script and generated clients, keeping both the beginning and the end
+of an oversized user prompt as native hooks do, then applies a 16 KiB backstop
+after sanitization before any observation reaches SQLite or FTS. Native hook commands
 invoke the installed binary directly, so upgrading that binary is enough to
 receive the client-side cap.
 
