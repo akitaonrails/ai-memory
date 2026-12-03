@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the changelog check reporting success when a branch restored an older
+  copy of the file and removed release notes it had already inherited.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
