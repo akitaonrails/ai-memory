@@ -142,6 +142,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - The web Agent inbox & messaging guide now shows the installation status
   cards and links to setup instructions, including the inbox guide.
 
+### Fixed
+
+- Lint now skips missing source files whose recorded commit is unavailable
+  in the checkout, avoiding false `code_stale` warnings in shallow clones.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added

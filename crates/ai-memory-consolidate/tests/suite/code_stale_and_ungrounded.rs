@@ -368,6 +368,12 @@ async fn code_stale_lint_detects_modified_and_missing_files_and_skips_clean_and_
             "src/clean.rs",
             "deadbeefcafe1234",
         ),
+        (
+            "notes/shallow-absent.md",
+            "File from an unfetched branch",
+            "src/other-branch.rs",
+            "deadbeefcafe1234",
+        ),
     ] {
         fx.wiki
             .write_page(WritePageRequest {
