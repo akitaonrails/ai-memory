@@ -18,7 +18,7 @@ use ai_memory_core::{
     IdentityKey, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedRunId, MidSessionRouting, NewHandoff,
     NewObservation, NewSession, NewSessionUsage, ObservationKind, PageId, PagePath, ProjectId,
     Sanitized, Sanitizer, SessionId, WorkspaceId, WorkstreamEvent, WorkstreamEventKind,
-    truncate_utf8_bytes,
+    truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
 };
 use ai_memory_store::{
     HookSessionAdmission, IngestObservationOutcome, InterruptedSessionCandidate, ObservationOrder,
@@ -6720,6 +6720,9 @@ fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) 
         return String::new();
     };
     let cap = durable_body_cap(event);
+    if event == HookEvent::UserPrompt {
+        return durable_prompt_body(excerpt, cap, sanitizer);
+    }
     let window_limit = cap.saturating_add(DURABLE_BODY_SCRUB_OVERLAP_BYTES);
     let window = if excerpt.len() <= window_limit || sanitizer.has_extra_patterns() {
         excerpt
@@ -6727,6 +6730,34 @@ fn durable_body(event: HookEvent, excerpt: Option<&str>, sanitizer: &Sanitizer) 
         &excerpt[..excerpt.floor_char_boundary(window_limit)]
     };
     truncate_utf8_bytes(&sanitizer.scrub(window), cap)
+}
+
+/// [`durable_body`] for a user prompt: keep its beginning AND its ending, so a
+/// correction at the end of a long prompt survives. Native hooks already make
+/// this selection before they spool (#2342), but script hooks, generated
+/// plugins, the relay and direct posts send the prompt whole, and a
+/// prefix-only cut here dropped their endings.
+///
+/// The scrub stays bounded the way #2452 bounds it for other events: a prompt
+/// longer than two windows of `cap + DURABLE_BODY_SCRUB_OVERLAP_BYTES` is
+/// scrubbed as its first and last window only, and the middle the cut drops
+/// anyway is never read. Each kept end lies at least the overlap inside its
+/// window, so a secret straddling the cut is still matched whole. Operator
+/// `extra_patterns` scrub the full prompt, as they do for every event.
+fn durable_prompt_body(excerpt: &str, cap: usize, sanitizer: &Sanitizer) -> String {
+    let window_limit = cap.saturating_add(DURABLE_BODY_SCRUB_OVERLAP_BYTES);
+    if excerpt.len() <= window_limit.saturating_mul(2) || sanitizer.has_extra_patterns() {
+        return truncate_utf8_bytes_head_tail(&sanitizer.scrub(excerpt), cap);
+    }
+    let head = &excerpt[..excerpt.floor_char_boundary(window_limit)];
+    let tail = &excerpt[excerpt.ceil_char_boundary(excerpt.len() - window_limit)..];
+    let skipped = excerpt.len() - head.len() - tail.len();
+    truncate_utf8_bytes_head_tail_around(
+        &sanitizer.scrub(head),
+        skipped,
+        &sanitizer.scrub(tail),
+        cap,
+    )
 }
 
 async fn process_authorized(
@@ -32423,12 +32454,16 @@ pub(crate) mod tests {
         );
     }
 
+    /// An oversized prompt is stored and indexed within the cap: its head and
+    /// its ending are kept, the selection native hooks make (#2342), and the
+    /// omitted middle is neither stored nor searchable.
     #[tokio::test]
     async fn oversized_prompt_is_bounded_in_storage_and_fts() {
-        const TAIL_SENTINEL: &str = "PROMPT_TAIL_MUST_NOT_BE_INDEXED_249";
+        const MIDDLE_SENTINEL: &str = "PROMPT_MIDDLE_MUST_NOT_BE_INDEXED_249";
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
         let session_id = "bounded-prompt";
+        let filler = "x".repeat(crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES);
         process(
             &state,
             HookEnvelope::from_query_and_body(
@@ -32441,8 +32476,7 @@ pub(crate) mod tests {
                     "session_id": session_id,
                     "cwd": "/repo",
                     "prompt": format!(
-                        "PROMPT_HEAD_IS_INDEXED {} {TAIL_SENTINEL}",
-                        "x".repeat(crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES)
+                        "PROMPT_HEAD_IS_INDEXED {filler} {MIDDLE_SENTINEL} {filler} PROMPT_TAIL_IS_INDEXED"
                     )
                 }),
             ),
@@ -32466,35 +32500,26 @@ pub(crate) mod tests {
             .find(|observation| observation.kind == ObservationKind::UserPrompt)
             .expect("prompt observation");
         assert!(prompt.body.len() <= ai_memory_core::OBSERVATION_BODY_MAX_BYTES);
-        assert!(prompt.body.ends_with('…'));
-        assert!(!prompt.body.contains(TAIL_SENTINEL));
-        assert!(
-            state
+        assert!(prompt.body.contains("...[truncated "));
+        assert!(!prompt.body.contains(MIDDLE_SENTINEL));
+        for (term, expected) in [
+            (MIDDLE_SENTINEL, 0),
+            ("PROMPT_HEAD_IS_INDEXED", 1),
+            ("PROMPT_TAIL_IS_INDEXED", 1),
+        ] {
+            let found = state
                 .reader
                 .search_observations_for_project(
                     prompt.workspace_id,
                     prompt.project_id,
-                    TAIL_SENTINEL.into(),
+                    term.into(),
                     10,
                 )
                 .await
                 .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            state
-                .reader
-                .search_observations_for_project(
-                    prompt.workspace_id,
-                    prompt.project_id,
-                    "PROMPT_HEAD_IS_INDEXED".into(),
-                    10,
-                )
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+                .len();
+            assert_eq!(found, expected, "{term}");
+        }
     }
 
     #[test]
