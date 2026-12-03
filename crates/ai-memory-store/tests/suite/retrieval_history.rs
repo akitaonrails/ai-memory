@@ -1,6 +1,7 @@
 //! Per-session retrieval history (#2038, Workstream 2): records and their hits
-//! round-trip, retention keeps the newest-N, a session purge removes them, and —
-//! the adversarial half — the history is keyed by the full
+//! round-trip, retention keeps the newest-N, a session, project or workspace
+//! purge removes them in every project its sessions queried, and — the
+//! adversarial half — the history is keyed by the full
 //! `(workspace_id, project_id, session_id)` coordinate, so a sibling project or
 //! a foreign workspace never reads another scope's rows through the same session
 //! id.
@@ -439,6 +440,67 @@ async fn purge_project_deletes_its_sessions_history_in_other_projects() {
         history_total(&store, ws, other, app_session).await,
         0,
         "purge-project must delete its sessions' query text from sibling projects"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
+/// Adversarial: deleting a workspace reaches the record one of its sessions
+/// left in a project of another workspace. Control: that project's own
+/// session keeps its record.
+#[tokio::test]
+async fn delete_workspace_deletes_its_sessions_history_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, other) = scope(&store, "default", "other").await;
+    let (far_ws, far) = scope(&store, "elsewhere", "far").await;
+    let far_session = SessionId::from_native(SESSION);
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(
+        &store,
+        far_ws,
+        far,
+        far_session,
+        "far notes",
+        "notes/f.md",
+        true,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    store
+        .writer
+        .record_retrieval_history(
+            record(
+                ws,
+                other,
+                far_session,
+                "private question about other",
+                vec![hit(0, "notes/o.md", Some(0.7))],
+            ),
+            500,
+        )
+        .await
+        .unwrap();
+    assert_eq!(history_total(&store, ws, other, far_session).await, 1);
+
+    store
+        .writer
+        .delete_workspace(
+            far_ws,
+            true,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_total(&store, ws, other, far_session).await,
+        0,
+        "deleting a workspace must delete its sessions' query text elsewhere"
     );
     assert_eq!(
         history_total(&store, ws, other, own).await,
