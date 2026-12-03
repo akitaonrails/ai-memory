@@ -711,7 +711,11 @@ impl CwdProbes {
 
     /// Test helper mirroring [`Self::run_with_home`]'s off-worker root-bucket
     /// classification without running a probe body.
-    #[cfg(test)]
+    ///
+    /// Gated to `unix` to match its only caller (a `#[cfg(unix)]` symlink test):
+    /// under a bare `#[cfg(test)]` it is dead code on Windows, which the
+    /// deny-warnings cross-build rejects.
+    #[cfg(all(test, unix))]
     async fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
         let effective_home = home_dir
             .filter(|s| !s.is_empty())

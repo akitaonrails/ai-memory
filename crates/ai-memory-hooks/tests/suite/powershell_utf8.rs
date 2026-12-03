@@ -3,7 +3,11 @@
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+// `Stdio` is only referenced by the `#[cfg(not(windows))]` pwsh probe below; a
+// bare import is an unused-import error on the Windows deny-warnings build.
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
