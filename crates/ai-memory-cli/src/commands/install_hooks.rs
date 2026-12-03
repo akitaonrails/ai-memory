@@ -7153,7 +7153,7 @@ fn build_pi_extension_with_options(
         ""
     };
     let export_injection = format!(
-        "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  try {{ void bootstrapMcpBridge(pi); }} catch (_e) {{}}",
+        "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  const mcpDiscovery = bootstrapMcpBridge(pi);\n  let mcpStartupGate: Promise<void> | undefined;",
         pi_session_usage_source(),
         pi_mcp_bridge_source(tool_options),
         capture_source,
@@ -7182,6 +7182,15 @@ fn build_pi_extension_with_options(
             &export_injection,
         )
         .replace("api.on(\"", "pi.on(\"");
+    const BEFORE_HANDOFF: &str = "    const id = sessionID(ctx);\n    // The baton belongs";
+    debug_assert_eq!(lifecycle.matches(BEFORE_HANDOFF).count(), 1);
+    lifecycle = lifecycle.replacen(
+        BEFORE_HANDOFF,
+        &format!(
+            "    await (mcpStartupGate ??= waitForMcpStartup(mcpDiscovery));\n\n{BEFORE_HANDOFF}"
+        ),
+        1,
+    );
     if direct_tools.is_some() && exposure == PiToolExposure::Direct {
         const SESSION_START_BODY: &str = "  pi.on(\"session_start\", (_event: any, ctx: any) => {\n    noteSubagent(ctx);\n    startSession(ctx);\n  });";
         debug_assert_eq!(lifecycle.matches(SESSION_START_BODY).count(), 1);
@@ -7368,7 +7377,18 @@ const PI_MCP_BRIDGE_SOURCE: &str = r#"
 // which every provider accepts; it changes nothing but `tools/list`.
 const MCP_SERVER = `${deriveMcpServer(SERVER)}?flavor=moonshot`;
 const MCP_REQUEST_TIMEOUT_MS = 10000;
+const MCP_STARTUP_WAIT_MS = 3000;
 let mcpRequestId = 0;
+
+// Give discovery one bounded wait on the first prompt. If it takes longer,
+// the bridge can still register tools in the background for later turns.
+function waitForMcpStartup(discovery: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, MCP_STARTUP_WAIT_MS);
+  });
+  return Promise.race([discovery, deadline]).finally(() => clearTimeout(timer));
+}
 
 function deriveMcpServer(server: string): string {
   const trimmed = server.replace(/\/+$/, "");
@@ -18650,7 +18670,8 @@ process.stdout.write(JSON.stringify({
     /// #2428 in Node: verifies direct vs deferred registration, single
     /// `promptGuidelines` placement (preferring `memory_query`, then first
     /// direct tool, then first tool fallback), and `session_start` activating
-    /// `tool_search` via `getActiveTools`/`setActiveTools`.
+    /// `tool_search` via `getActiveTools`/`setActiveTools`. The first prompt
+    /// waits for pending discovery before Pi starts its provider request (#2622).
     #[test]
     fn pi_direct_tools_registers_direct_and_deferred_tools_in_node() {
         let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
@@ -18658,11 +18679,14 @@ process.stdout.write(JSON.stringify({
         };
         const HARNESS: &str = r#"
 import { pathToFileURL } from "node:url";
+let releaseList!: () => void;
+const listReady = new Promise<void>((resolve) => { releaseList = resolve; });
 globalThis.fetch = async (url: any, options: any) => {
   const target = new URL(url);
   if (target.pathname !== "/mcp") return new Response(null, { status: 202 });
   const body = JSON.parse(options.body);
   if (body.id === undefined) return new Response(null, { status: 202 });
+  if (body.method === "tools/list") await listReady;
   const result = body.method === "tools/list"
     ? {
         tools: [
@@ -18684,8 +18708,15 @@ extension({
   getActiveTools: () => activeTools,
   setActiveTools: (next: string[]) => { activeTools = next; },
 });
-for (let i = 0; i < 200 && tools.length < 3; i++) await new Promise((r) => setTimeout(r, 10));
-handlers["session_start"]?.({}, { cwd: process.cwd(), sessionManager: { getSessionId: () => "pi-s1" } });
+const ctx = { cwd: process.cwd(), sessionManager: { getSessionId: () => "pi-s1" } };
+handlers["session_start"]({}, ctx);
+let turnStarted = false;
+const firstTurn = handlers["before_agent_start"]({ prompt: "hello" }, ctx)
+  .then(() => { turnStarted = true; });
+await new Promise(setImmediate);
+if (turnStarted) throw new Error("First Pi turn started before MCP tool discovery completed");
+releaseList();
+await firstTurn;
 process.stdout.write(JSON.stringify({
   tools: tools.map((t) => ({
     name: t.name,
