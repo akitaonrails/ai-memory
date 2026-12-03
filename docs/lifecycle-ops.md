@@ -1464,6 +1464,12 @@ Order of operations:
    data is deleted only after the swap and config placement succeed.
 5. Print a summary, including where the backup's config went.
 
+If you use `--config` to select a file outside the data directory, the
+archive's config still goes inside the data directory. A server started with
+the same `--config` will keep using that file, even after `--with-config`.
+Restore checks that the explicit config's effective pepper matches the backed
+up API keys before swapping the data.
+
 A backup's `config.toml` can run commands and redirect data. Restore it, with
 `--with-config` or by adopting `config.toml.from-backup`, only from an archive
 you trust; review it first otherwise.
@@ -1495,9 +1501,10 @@ Failure modes:
   `--force` does not bypass this check or repair the missing migration.
 - **The live config's pepper is missing or does not match the backup's API
   keys** (live config kept) → set the live `[auth].token_pepper` to the
-  original. If the backup contains `config.toml`, restoring it with
-  `--with-config` is another option. Without that file in the archive, carry
-  the original config separately. The live data is left as it was.
+  original. If the backup contains `config.toml` and the server reads it
+  from the data directory, restoring it with `--with-config` is another
+  option. Without that file in the archive, carry the original config
+  separately. The live data is left as it was.
 - **Legacy backup has API keys but no pepper verifier** → restore the original
   `[auth].token_pepper` through the current config/environment and rerun with
   `--accept-legacy-api-key-pepper`. This flag confirms provenance; it cannot
