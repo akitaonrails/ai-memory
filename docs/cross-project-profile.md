@@ -57,8 +57,9 @@ prompt that can be cached:
 - Keep integration tests in tests/suite. (`profile/testing/layout.md`)
 ```
 
-- **One line per entry**, each naming its page, so the agent can open it with
-  `memory_read_page` for your reasoning and the evidence behind it.
+- **One line per entry**, each naming its page. To read the reasoning and
+  evidence, call `memory_read_page` with the exact path shown and
+  `scope: "profile"`.
 - **Filtered by stack.** An entry with `applies_to: [rust]` only shows in a
   project whose activity touches Rust (detected from file names such as
   `Cargo.toml` and source extensions in its captured activity). A project with
