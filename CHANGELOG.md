@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Let the first Pi prompt wait up to three seconds for MCP tool discovery so
+  tools can appear on the first provider request when the bridge is ready. (#2622)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
