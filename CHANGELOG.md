@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed undercounted session totals for streamed Claude Code responses.
+  Repeated records for the same response can increase individual token counts
+  after the first record, including in subagent transcripts.
+
 - Stopped the macOS menu-bar app from following an HTTP redirect on its
   `/admin/status` poll, which could carry the bearer token to another origin.
   The client now refuses redirects, matching the TypeScript SDK. (#1930)
