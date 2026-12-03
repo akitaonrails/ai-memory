@@ -13,6 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept a Codex tool call that ran in a scratch directory with its session.
+  Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
+  while running the hook in the session's directory, so a command run in
+  `/tmp/x` created an `x` project and split the session across projects, and
+  escaped the session checkout's capture policy and server profile. A reported
+  `cwd` in no repository and under no marker now routes by the hook's own
+  directory, in the native hook and in the POSIX and PowerShell bundles; a
+  `workdir` inside a checkout keeps its `cwd`. (#2646)
+
 - Made the SessionStart profile digest tell agents to read each reference with
   its exact path and `scope: "profile"`. (#2623)
 
