@@ -1051,8 +1051,9 @@ request limit. User prompts and post-compaction summaries retain up to 16 KiB;
 notifications and tool excerpts retain up to 2 KB. Native `ai-memory hook`
 commands truncate those fields UTF-8-safely before they enter the local spool
 or wire. The server repeats the event-specific caps for every integration,
-including script and generated clients, then applies a 16 KiB backstop after
-sanitization before any observation reaches SQLite or FTS. Native hook commands
+including script and generated clients, keeping both the beginning and the end
+of an oversized user prompt as native hooks do, then applies a 16 KiB backstop
+after sanitization before any observation reaches SQLite or FTS. Native hook commands
 invoke the installed binary directly, so upgrading that binary is enough to
 receive the client-side cap.
 
