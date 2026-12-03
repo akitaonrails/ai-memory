@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved existing OKF path field targets when exporting legacy bundles
+  as v0.3 by making bundle-root fallbacks explicit in the archive. (#2625)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
