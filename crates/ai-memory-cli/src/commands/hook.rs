@@ -6423,6 +6423,52 @@ mod tests {
         assert_eq!(spooled_cwd(&data).0, scratch.to_string_lossy());
     }
 
+    /// Adversarial: a Codex tool call that ran in a scratch directory belongs
+    /// to the session's checkout, so that checkout's routing governs it.
+    /// Before the workdir rule it reported the scratch directory, which has no
+    /// marker, so a checkout whose marker names a server profile had the call
+    /// delivered to the install default instead. An unregistered profile now
+    /// drops the call; a plainly marked checkout is the control and spools it
+    /// under its own scope.
+    #[tokio::test]
+    async fn codex_scratch_workdir_cannot_escape_the_session_checkout_routing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let marked = repo_with_marker(tmp.path(), "marked", "project = \"marked\"\n");
+
+        let data = tmp.path().join("data-routed");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-routed", "ls"),
+            &routed_away,
+        )
+        .await;
+        assert!(
+            spooled_entries(&data).is_empty(),
+            "a call from a checkout routed to an unregistered profile must not \
+             fall back to the install-default server"
+        );
+
+        let data = tmp.path().join("data-marked");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-marked", "ls"),
+            &marked,
+        )
+        .await;
+        let entries = spooled_entries(&data);
+        assert_eq!(entries.len(), 1, "the control is spooled");
+        assert!(
+            entries[0].url.contains("project=marked"),
+            "the control routes by the session's marker: {}",
+            entries[0].url
+        );
+    }
+
     /// Spool one native hook event and return what reached the spool.
     async fn spool_one(
         data_dir: &Path,
