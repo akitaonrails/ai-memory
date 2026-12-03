@@ -631,12 +631,36 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
                 exit 1
             }
-            if ($ArchiveMode -ceq "read") {
-                $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
-            } else {
-                $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+            # Parity with the POSIX wrapper: when the archive's resolved host
+            # parent already lives under the mounted work dir (a relative
+            # target) or $HOME, the container reaches it through the existing
+            # mount, so add no separate /host-archive bind and leave the
+            # forwarded path untouched. A `..` segment always mounts explicitly.
+            $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
+            $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+            $NeedsArchiveMount = $true
+            if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
+                if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                        $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $NeedsArchiveMount = $false
+                    }
+                } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
+                    $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar
+                    if ($HostArchiveDir.Equals($CanonWorkDir, [StringComparison]::OrdinalIgnoreCase) -or
+                        $HostArchiveDir.StartsWith($CanonWorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $NeedsArchiveMount = $false
+                    }
+                }
             }
-            $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
+            if ($NeedsArchiveMount) {
+                if ($ArchiveMode -ceq "read") {
+                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
+                } else {
+                    $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
+                }
+                $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
+            }
             if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
                 $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
             }
