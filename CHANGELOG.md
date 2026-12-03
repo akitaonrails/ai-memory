@@ -81,6 +81,8 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Made Decisions Choice reranking respect the server-wide LLM concurrency limit.
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit
+  (#2664).
 
 ## [3.7.1] - 2026-12-03
 
