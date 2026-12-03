@@ -2060,7 +2060,7 @@ fn powershell_wrapper_trims_paths_with_single_character_separators() {
 
     assert_eq!(
         wrapper.matches(r"TrimEnd([char[]]@('/', '\'))").count(),
-        2,
+        4,
         "PowerShell TrimEnd arguments must contain individual characters"
     );
     assert!(
