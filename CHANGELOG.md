@@ -15,30 +15,20 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Stopped the macOS menu-bar app from following an HTTP redirect on its
   `/admin/status` poll, which could carry the bearer token to another origin.
-  The client now refuses redirects, matching the TypeScript SDK.
-
-### Fixed
+  The client now refuses redirects, matching the TypeScript SDK. (#1930)
 
 - Scrubbed credential material from provider error bodies before they are
   kept in the `/admin/status` and `/web/health` provider snapshot. The
   actionable status and message still show; a rejected key or auth header
-  quoted in the upstream body no longer does.
-
-### Fixed
+  quoted in the upstream body no longer does. (#2649)
 
 - Gave every installed Claude Code hook event a bounded timeout so a starved
   host cannot hold a tool call for the harness's 600-second default.
   `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
   30, and the tool, turn-end, and subagent events get 10. (#2621)
 
-### Fixed
-
 - `status` and `doctor` now exit quietly when a pipe reader closes stdout
   before the report is fully written. (#2653)
-
-## [3.7.1] - 2026-12-03
-
-### Fixed
 
 - Kept a Codex tool call that ran in a scratch directory with its session.
   Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
@@ -48,6 +38,28 @@ version in [`docs/changelog/`](docs/changelog/):
   `cwd` in no repository and under no marker now routes by the hook's own
   directory, in the native hook and in the POSIX and PowerShell bundles; a
   `workdir` inside a checkout keeps its `cwd`. (#2646)
+
+- Deleted a purged session's opt-in retrieval history in every project it
+  searched. A record is filed under the queried project, so `purge-session`,
+  which deleted only the rows in the session's own project, and
+  `purge-project` and `delete-workspace`, which relied on the cascade, left
+  the query text a session had sent to a sibling project, while its query
+  signals were already removed there. The three now remove those records too;
+  a `purge-project` whose workspace and project ids do not belong together
+  still deletes nothing. (#2642)
+
+- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
+  on the server, as the native hook already does before it spools (#2342).
+  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
+  and direct posts send the prompt whole, and the server cut it to its first
+  16 KiB, so a correction at the end of a long prompt was lost for all of
+  them. A prompt over two scrub windows is scrubbed as its first and last
+  window only, so the #2452 bound on scrub work still holds, and the marker
+  counts every omitted byte. (#2644)
+
+## [3.7.1] - 2026-12-03
+
+### Fixed
 
 - Made the SessionStart profile digest tell agents to read each reference with
   its exact path and `scope: "profile"`. (#2623)
@@ -84,28 +96,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Reduced repeated session scans when resuming `backfill-session-summaries`
   with a cursor, including runs across all projects. (#2544)
-
-### Fixed
-
-- Deleted a purged session's opt-in retrieval history in every project it
-  searched. A record is filed under the queried project, so `purge-session`,
-  which deleted only the rows in the session's own project, and
-  `purge-project` and `delete-workspace`, which relied on the cascade, left
-  the query text a session had sent to a sibling project, while its query
-  signals were already removed there. The three now remove those records too;
-  a `purge-project` whose workspace and project ids do not belong together
-  still deletes nothing. (#2642)
-
-### Fixed
-
-- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
-  on the server, as the native hook already does before it spools (#2342).
-  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
-  and direct posts send the prompt whole, and the server cut it to its first
-  16 KiB, so a correction at the end of a long prompt was lost for all of
-  them. A prompt over two scrub windows is scrubbed as its first and last
-  window only, so the #2452 bound on scrub work still holds, and the marker
-  counts every omitted byte. (#2644)
 
 ## [3.7.0] - 2026-12-02
 
