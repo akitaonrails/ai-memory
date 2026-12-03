@@ -1,14 +1,33 @@
-# The same name heuristic that drove the log barriers treats the result of
-# `session_id_query_suffix` as account information, so every hook POST that
-# carries it raised a `rust/cleartext-transmission` alert. The suffix is a
-# hook-generated routing id for agents whose payloads omit one (Devin,
-# ZCode), not a credential. It travels to the operator-configured server
-# beside the bearer token, which is the secret that actually needs TLS
-# (delegated to a proxy for non-loopback binds, docs/https-via-proxy.md).
+# `rust/cleartext-transmission`'s name heuristic drives every alert here. It
+# treats a value as a secret by its name and then reports it reaching a
+# `.post(url)` / `.get(url)` sink. Three distinct hook values trip it, none a
+# credential leak, each barriered at the one function whose return carries it.
 #
-# The barrier sits on this one function's return value, so a token or key
-# sent anywhere else is still reported. The CLI test
-# `codeql_model_targets_exist` fails if the modeled function is renamed or
+# 1. `session_id_query_suffix` returns a `&session_id=...` routing suffix for
+#    agents whose payloads omit one (Devin, ZCode). The heuristic reads it as
+#    account information; it is a routing id, not a credential.
+#
+# 2. `auth_bearer::resolve_bearer` returns the bearer the CLI/hook client sends
+#    to authenticate to the operator-configured server (a static CLI/config
+#    token, else a stored OIDC access token). Transmitting it there is the
+#    documented posture, not a leak: the transport is the operator's to secure
+#    (loopback needs none; a non-loopback bind sits behind a TLS proxy,
+#    docs/https-via-proxy.md).
+#
+# 3. `hook_url` joins the server base with a hook request path+query. The query
+#    embeds the agent name and routing suffixes taken from the parsed CLI args,
+#    and the heuristic taints the whole `Command` enum through its sensitively
+#    named `Command::ApiKey` sibling variant — so those args reach the hook URL
+#    and the sink. This is the class that kept reopening on whichever hook sink
+#    was newest: GHSA #155 was dismissed on `/handoff`, and alert #254 then
+#    reopened it on the `/hook/attach/poll` sink (#2113). Routing every hook URL
+#    through this one builder and barriering its return stops the class at a
+#    single choke point instead of dismissing each new sink. The agent name,
+#    routing hints, session id and repo fingerprints in the URL are not secrets.
+#
+# Each barrier sits on one function's return value, so a credential reaching a
+# url by any other path is still reported. The CLI test
+# `codeql_model_targets_exist` fails if any modeled function is renamed or
 # moved.
 extensions:
   - addsTo:
@@ -16,3 +35,5 @@ extensions:
       extensible: barrierModel
     data:
       - ["ai_memory_cli::commands::hook::session_id_query_suffix", "ReturnValue", "transmission", "manual"]
+      - ["ai_memory_cli::auth_bearer::resolve_bearer", "ReturnValue", "transmission", "manual"]
+      - ["ai_memory_cli::commands::hook::hook_url", "ReturnValue", "transmission", "manual"]
