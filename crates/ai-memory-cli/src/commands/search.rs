@@ -48,9 +48,11 @@ pub async fn run(config: &Config, args: SearchArgs) -> Result<()> {
     let hits: Vec<Hit> = get_json(&ep, "/admin/search", &query).await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        let json = serde_json::to_string_pretty(&hits)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        print!("{}", render_text(&config.i18n, &args.query, &hits));
+        let text = render_text(&config.i18n, &args.query, &hits);
+        crate::terminal::write_stdout(format_args!("{text}"))?;
     }
     Ok(())
 }

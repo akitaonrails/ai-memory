@@ -30,6 +30,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - `status` and `doctor` now exit quietly when a pipe reader closes stdout
   before the report is fully written. (#2653)
 
+- `read-page`, `search`, `recent` and `list-projects` now exit quietly too
+  when a pipe reader such as `head` closes stdout early, in text and `--json`
+  output. They panicked with exit code 101 before. (#PR)
+
 - Kept a Codex tool call that ran in a scratch directory with its session.
   Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
   while running the hook in the session's directory, so a command run in

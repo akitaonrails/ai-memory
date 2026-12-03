@@ -105,9 +105,11 @@ pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&page)?);
+        let json = serde_json::to_string_pretty(&page)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        print!("{}", render_text(&config.i18n, &page));
+        let text = render_text(&config.i18n, &page);
+        crate::terminal::write_stdout(format_args!("{text}"))?;
     }
     Ok(())
 }
