@@ -26,6 +26,12 @@ version in [`docs/changelog/`](docs/changelog/):
 - Stopped the local reranker from starting new candidate scores after its
   request is canceled or times out (#2637).
 
+### Fixed
+
+- Restore now checks the API-key pepper from the explicit `--config` file
+  that the server will keep using before replacing local data, even when
+  the backup's config is installed inside the data directory.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
