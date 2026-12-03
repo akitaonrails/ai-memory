@@ -1009,6 +1009,30 @@ describe("capability gating", () => {
     assert.equal(count("initialize"), 2);
   });
 
+  it("keeps the refreshed capabilities when an earlier probe finishes last", async () => {
+    const { server, memory } = setup();
+    let started!: () => void;
+    let finish!: (response: Response) => void;
+    const requested = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    server.routes.set("GET /api/v1/workspaces", () => {
+      started();
+      return pending;
+    });
+    const earlier = memory.capabilities();
+    await requested;
+
+    server.routes.set("GET /api/v1/workspaces", () => json([]));
+    const refreshed = await memory.capabilities({ refresh: true });
+    assert.equal(refreshed.apiMounted, true);
+    finish(json({ error: "not found" }, 404));
+    await earlier;
+
+    const requests = server.requests.length;
+    assert.equal((await memory.capabilities()).apiMounted, true);
+    assert.equal(server.requests.length, requests);
+  });
+
   it("reports apiMounted false and identity null on 404", async () => {
     const { memory } = setup();
     const caps = await memory.capabilities();
