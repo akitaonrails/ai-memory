@@ -31402,6 +31402,54 @@ pub(crate) mod tests {
         assert!(body.ends_with('…'));
     }
 
+    /// A user prompt over the cap keeps its beginning and its ending, the
+    /// selection native hooks make before they spool (#2342), so the server
+    /// stores the same thing for clients that send the prompt whole. Control:
+    /// a tool excerpt stays prefix-only.
+    #[test]
+    fn durable_body_keeps_both_ends_of_a_long_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        let prompt = format!(
+            "update the parser {} FINAL_CORRECTION: only touch the lexer",
+            "a".repeat(20_000)
+        );
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        assert!(body.starts_with("update the parser"), "{body:.80}");
+        assert!(
+            body.ends_with("FINAL_CORRECTION: only touch the lexer"),
+            "the ending of the prompt was dropped"
+        );
+        assert!(body.contains("...[truncated "), "no omitted-bytes marker");
+        assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
+
+        let tool = format!("tool: Read\n---\n{} TOOL_END", "b".repeat(5_000));
+        let body = durable_body(HookEvent::PostToolUse, Some(&tool), &sanitizer);
+        assert!(!body.contains("TOOL_END"), "tool excerpts stay prefix-only");
+        assert!(body.ends_with('…'));
+    }
+
+    /// A multi-MiB prompt keeps both ends without scrubbing the middle: the
+    /// #2452 bound holds, and the marker still counts every byte left out.
+    #[test]
+    fn durable_body_bounds_the_scrub_of_a_multi_mb_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        // Backslashes make `Sanitizer::scrub` build its shadow view too.
+        let prompt = format!("START {} FINAL", "a\\b".repeat(2 * 1024 * 1024));
+        let start = std::time::Instant::now();
+        let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "durable_body took {elapsed:?} on a multi-MiB prompt"
+        );
+        assert!(body.starts_with("START "));
+        assert!(body.ends_with(" FINAL"));
+        assert!(body.len() <= cap, "body exceeded the cap: {}", body.len());
+        assert_eq!(body, truncate_utf8_bytes_head_tail(&prompt, cap));
+    }
+
     /// Regression for #2452: a multi-MiB `PostToolUse` `tool_response` must
     /// finish `durable_body` and ingest well under 1s instead of running every
     /// sanitizer regex and shadow-view pass over megabytes that are immediately
