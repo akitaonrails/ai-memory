@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Deleted a purged session's opt-in retrieval history in every project it
+  searched. A record is filed under the queried project, so `purge-session`,
+  which deleted only the rows in the session's own project, and
+  `purge-project` and `delete-workspace`, which relied on the cascade, left
+  the query text a session had sent to a sibling project, while its query
+  signals were already removed there. The three now remove those records too;
+  a `purge-project` whose workspace and project ids do not belong together
+  still deletes nothing. (#2642)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
