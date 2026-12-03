@@ -68,6 +68,11 @@ version in [`docs/changelog/`](docs/changelog/):
   history, including queries that returned no hits or have no session in the
   queried project (#2660).
 
+### Fixed
+
+- Hook spool draining now keeps batching for other servers when one endpoint
+  requires per-event delivery.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
