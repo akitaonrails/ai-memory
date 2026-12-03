@@ -9346,11 +9346,12 @@ pub fn purge_project(
         });
     }
 
-    // Query signals this project's sessions filed under OTHER projects carry
-    // their query text; the cascade below only reaches this project's rows.
+    // Query signals and retrieval history this project's sessions filed under
+    // OTHER projects carry their query text; the cascade below only reaches
+    // this project's rows.
     // Must run before the cascade removes the sessions it matches against.
     // A project id paired with another workspace deletes no project, so it
-    // must not take that live project's signals either.
+    // must not take that live project's signals or history either.
     let owned: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
         rusqlite::params![&pid[..], workspace_id.as_bytes()],
@@ -9358,6 +9359,7 @@ pub fn purge_project(
     )?;
     if owned {
         delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+        delete_retrieval_history_of_sessions(&tx, "project_id = ?1", &pid[..])?;
     }
 
     // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
@@ -9443,6 +9445,26 @@ fn delete_query_signals_of_sessions(
                      || substr(hex(id), 13, 4) || '-' || substr(hex(id), 17, 4) || '-' \
                      || substr(hex(id), 21, 12)) \
              FROM sessions WHERE {sessions_where})"
+    );
+    Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
+}
+
+/// Delete the retrieval-history records (#2038) of the sessions
+/// `sessions_where` selects, in any project.
+///
+/// Like a query signal, a record is filed under the project that was queried,
+/// so a purge's own cascade misses the records its sessions left in sibling
+/// scopes, and each still holds the session's query text. The per-hit rows
+/// cascade from the delete. No index leads with `session_id`; this rare path
+/// scans the opt-in table rather than make every record maintain one.
+fn delete_retrieval_history_of_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    sessions_where: &str,
+    id: &[u8],
+) -> StoreResult<u64> {
+    let sql = format!(
+        "DELETE FROM retrieval_history WHERE session_id IN ( \
+           SELECT id FROM sessions WHERE {sessions_where})"
     );
     Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
 }
