@@ -13,8 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Restored CLI builds from source when a fresh Cargo resolution selects
-  rustls 0.23.48, which deprecated the bridge's configured ring provider.
+- Restored CLI builds from source with warnings treated as errors when Cargo
+  selects rustls 0.23.48, which deprecated the bridge's configured ring provider.
 
 ## [3.7.1] - 2026-12-03
 
