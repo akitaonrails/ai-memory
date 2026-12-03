@@ -7,18 +7,43 @@ public enum HealthError: Error, Equatable, Sendable {
     case transport(String)
 }
 
+/// Refuses every HTTP redirect so a `3xx` response can never carry the
+/// Bearer header to another origin. The TypeScript client does the same with
+/// `redirect: "error"`; the menu bar polls this endpoint once a second, so a
+/// redirect would repeat the exposure.
+final class HealthRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public struct HealthClient: Sendable {
     public var timeout: TimeInterval
     private let session: URLSession
 
     public init(timeout: TimeInterval = 3) {
+        self.init(timeout: timeout, configuration: .ephemeral)
+    }
+
+    /// Test seam: callers can supply a configuration with a stubbed URL
+    /// protocol, while the client still installs the redirect refusal.
+    init(timeout: TimeInterval, configuration: URLSessionConfiguration) {
         self.timeout = timeout
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.waitsForConnectivity = false
-        session = URLSession(configuration: config)
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = timeout
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.waitsForConnectivity = false
+        session = URLSession(
+            configuration: configuration,
+            delegate: HealthRedirectDelegate(),
+            delegateQueue: nil
+        )
     }
 
     public func fetch(baseURL: URL, token: String?) async throws -> StatusReport {

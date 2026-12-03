@@ -257,6 +257,28 @@ assert_eq "extract cwd prefers cursor workspace_roots over shell cwd" "/checkout
 PAYLOAD_CURSOR_EMPTY_ROOTS_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":[]}'
 assert_eq "extract cwd falls back to cwd when cursor workspace_roots is empty" "/home/u/.config/foo" \
     "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_EMPTY_ROOTS_CWD")"
+# Codex 0.166+ reports a tool call's `workdir` as `cwd` and runs the hook in
+# the session's directory (openai/codex #57198, #57203). A workdir in no
+# repository and under no marker routes by the hook's own directory; a
+# workdir inside a checkout keeps its cwd. Mirrors codex_session_cwd_for_tool.
+CODEX_SESSION="$TMP/codex/api"
+mkdir -p "$CODEX_SESSION/.git" "$CODEX_SESSION/crates/core" "$TMP/codex/scratch1" \
+    "$TMP/codex/web/.git" "$TMP/codex/notes"
+printf 'project = "notes"\n' > "$TMP/codex/notes/.ai-memory.toml"
+codex_cwd() { (cd "$CODEX_SESSION" && ai_memory_codex_tool_cwd "$1"); }
+assert_eq "codex scratch workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/scratch1")"
+assert_eq "codex removed workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/removed/build")"
+assert_eq "codex workdir inside the session checkout keeps its cwd" "$CODEX_SESSION/crates/core" \
+    "$(codex_cwd "$CODEX_SESSION/crates/core")"
+assert_eq "codex workdir in another checkout keeps its cwd" "$TMP/codex/web" \
+    "$(codex_cwd "$TMP/codex/web")"
+assert_eq "codex workdir under a marker keeps its cwd" "$TMP/codex/notes" \
+    "$(codex_cwd "$TMP/codex/notes")"
+assert_eq "codex session directory reported as-is" "$CODEX_SESSION" \
+    "$(codex_cwd "$CODEX_SESSION")"
+assert_eq "codex empty cwd stays empty" "" "$(codex_cwd "")"
 PAYLOAD_NON_CURSOR_BOTH='{"session_id":"x","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}'
 assert_eq "extract cwd keeps cwd for non-cursor payload" "/home/u/.config/foo" \
     "$(ai_memory_extract_cwd "$PAYLOAD_NON_CURSOR_BOTH")"

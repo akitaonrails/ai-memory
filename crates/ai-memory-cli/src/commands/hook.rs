@@ -979,6 +979,22 @@ fn session_id_query_suffix(
     format!("&session_id={}", url_encode(&session_id))
 }
 
+/// Join the server base with a hook request path and query.
+///
+/// Every hook URL embeds values taken from the parsed CLI args (the agent
+/// name, routing hints, a session id, repository fingerprints). CodeQL's
+/// `rust/cleartext-transmission` name heuristic taints the whole `Command`
+/// enum through its sensitively-named `Command::ApiKey` sibling variant, so
+/// those args reach each `.post(url)` / `.get(url)` and the query keeps
+/// reopening the same false positive on whichever hook sink is newest (GHSA
+/// #155 on `/handoff`, alert #254 on `/hook/attach/poll`). None of the joined
+/// values is a secret. Routing every hook URL through this one builder and
+/// barriering its return (transmission-barriers.model.yml) stops the class
+/// recurring at a single choke point, instead of dismissing each new sink.
+fn hook_url(base: &str, path_and_query: &str) -> String {
+    format!("{base}{path_and_query}")
+}
+
 fn resolve_hook_cwd_with(
     agent: &str,
     raw: &serde_json::Value,
@@ -2384,6 +2400,24 @@ where
         None => payload_cwd,
     };
     let tool_event = is_tool_event(&args.event);
+    // Codex reports a tool call's `workdir` as the event's cwd. One that sits
+    // in no checkout routes by the session's directory instead (below).
+    let payload_cwd = match payload_cwd.as_deref().and_then(|cwd| {
+        (agent_kind == AgentKind::Codex && tool_event)
+            .then(|| {
+                codex_session_cwd_for_tool(cwd, || runtime_env.process_cwd().map(Path::to_path_buf))
+            })
+            .flatten()
+    }) {
+        Some(cwd) => {
+            if let Some(object) = json.as_object_mut() {
+                object.insert("cwd".into(), cwd.clone().into());
+                payload = serde_json::to_string(&json)?;
+            }
+            Some(cwd)
+        }
+        None => payload_cwd,
+    };
     // Some harnesses report a cwd other than where the tool ran: a subagent's
     // parent session (#932), or Hermes' own process cwd while its tools take
     // a per-call `workdir`/`path` (#1199). A recognized absolute location may
@@ -3015,9 +3049,12 @@ where
             } else {
                 String::new()
             };
-            let handoff_url = format!(
-                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}{attach_fp_qs}",
-                args.agent
+            let handoff_url = hook_url(
+                base,
+                &format!(
+                    "/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}{attach_fp_qs}",
+                    args.agent
+                ),
             );
             if let Some(handoff) =
                 get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await
@@ -3238,10 +3275,13 @@ where
         if !fp_qs.is_empty() {
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let poll_url = format!(
-                "{base}/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
-                args.agent,
-                url_encode(session_id),
+            let poll_url = hook_url(
+                base,
+                &format!(
+                    "/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
+                    args.agent,
+                    url_encode(session_id),
+                ),
             );
             if let Some(poll) =
                 post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
@@ -3599,6 +3639,37 @@ fn file_route_anchor(cwd: &Path) -> FileRouteAnchor {
         marker: crate::marker::find_marker(&cwd_text),
         repository: ai_memory_consolidate::discover_main_repo_root(cwd).ok(),
     }
+}
+
+/// The session's directory for a Codex tool event whose reported cwd is not a
+/// project, or `None` to keep the reported cwd.
+///
+/// Codex 0.166 and later report a tool call's resolved working directory (the
+/// command's `workdir`) as the hook input's `cwd`, and keep the hook process
+/// itself in the session's directory (openai/codex #57198 and #57203; source:
+/// `hooks/src/events/common.rs` `command_input_cwd`, and the dispatcher runs
+/// every handler in the turn's cwd). A command run in `/tmp/x` therefore
+/// reported `/tmp/x`, which named and created an `x` project and split the
+/// session across projects. A workdir under no `.git` and no marker is not a
+/// project, so the event routes by the process cwd, where Codex runs the hook.
+/// The checkout test is the lexical `.git` walk the script bundles mirror,
+/// which costs no repository discovery on the hook path. A workdir inside a
+/// checkout, the session's or another one, keeps the reported cwd as before.
+/// Older Codex reported the session's directory, which equals the process
+/// cwd, so nothing changes there.
+fn codex_session_cwd_for_tool(
+    reported: &str,
+    current_dir: impl FnOnce() -> Option<PathBuf>,
+) -> Option<String> {
+    let session_dir = current_dir()?;
+    if Path::new(reported) == session_dir {
+        return None;
+    }
+    let is_project = existing_target_dir(Path::new(reported)).is_some_and(|dir| {
+        crate::marker::checkout_root(&dir).is_some()
+            || crate::marker::find_marker(&dir.to_string_lossy()).is_some()
+    });
+    (!is_project).then(|| session_dir.to_string_lossy().into_owned())
 }
 
 /// Pick a destination cwd only when a tool call's absolute location (file
@@ -6218,6 +6289,205 @@ mod tests {
             tool_location_routing_cwd(AgentKind::ClaudeCode, &mixed, cwd),
             None,
             "one event cannot be attributed to two projects"
+        );
+    }
+
+    /// Codex 0.166+ reports a tool call's `workdir` as the event's cwd and
+    /// keeps the hook process in the session's directory (openai/codex #57198,
+    /// #57203). A workdir in no checkout, existing or already deleted, routes
+    /// by that directory instead of minting a project.
+    #[test]
+    fn codex_tool_cwd_outside_any_checkout_routes_by_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        git2::Repository::init(&session).unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let expected = Some(session.to_string_lossy().into_owned());
+        assert_eq!(
+            codex_session_cwd_for_tool(scratch.to_str().unwrap(), || Some(session.clone())),
+            expected,
+            "a scratch workdir is not a project"
+        );
+        let gone = tmp.path().join("removed").join("build");
+        assert_eq!(
+            codex_session_cwd_for_tool(gone.to_str().unwrap(), || Some(session.clone())),
+            expected,
+            "a workdir that no longer exists is not a project either"
+        );
+    }
+
+    /// Controls for the Codex workdir rule: a workdir inside the session's
+    /// checkout, inside another repository or under another marker keeps the
+    /// reported cwd, and so does a report that already is the session's
+    /// directory or a process whose directory cannot be read.
+    #[test]
+    fn codex_tool_cwd_inside_a_checkout_keeps_the_reported_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        let subdir = session.join("crates").join("core");
+        git2::Repository::init(&session).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        let sibling = tmp.path().join("web");
+        git2::Repository::init(&sibling).unwrap();
+        let marked = repo_with_marker(tmp.path(), "notes", "project = \"notes\"\n");
+        for reported in [&subdir, &sibling, &marked, &session] {
+            assert_eq!(
+                codex_session_cwd_for_tool(reported.to_str().unwrap(), || Some(session.clone())),
+                None,
+                "{} keeps its own cwd",
+                reported.display()
+            );
+        }
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        assert_eq!(
+            codex_session_cwd_for_tool(scratch.to_str().unwrap(), || None),
+            None,
+            "without the process directory the reported cwd stays"
+        );
+    }
+
+    /// Run one Codex hook event as a process started in `session_dir` would.
+    async fn run_codex(data_dir: &Path, event: &str, payload: String, session_dir: &Path) {
+        let mut args = devin_hook_args(event);
+        args.agent = "codex".into();
+        run_with_payload_in_home(
+            Some(data_dir.to_path_buf()),
+            args,
+            payload,
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            None,
+            RuntimeEnv::default().with_process_cwd(session_dir),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A Codex `PostToolUse` whose reported cwd is the command's workdir.
+    fn codex_tool_payload(cwd: &Path, call: &str, command: &str) -> String {
+        serde_json::json!({
+            "session_id": "codex-session",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_name": "Bash",
+            "tool_use_id": call,
+            "tool_input": {"command": command},
+            "tool_response": "SENTINEL_OUTPUT"
+        })
+        .to_string()
+    }
+
+    /// End to end through the native hook: a Codex tool event that ran in a
+    /// scratch directory is spooled with the session's directory as its cwd,
+    /// one that ran in another checkout keeps that checkout, and another
+    /// agent's scratch cwd is left as reported.
+    #[tokio::test]
+    async fn codex_tool_event_from_a_scratch_workdir_spools_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        git2::Repository::init(&session).unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let checkout = tmp.path().join("web");
+        git2::Repository::init(&checkout).unwrap();
+        let spooled_cwd = |data_dir: &Path| {
+            let entries = spooled_entries(data_dir);
+            assert_eq!(entries.len(), 1, "one event spooled");
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            (
+                body["cwd"].as_str().unwrap().to_owned(),
+                entries[0].url.clone(),
+            )
+        };
+
+        let data = tmp.path().join("data-scratch");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-scratch", "ls"),
+            &session,
+        )
+        .await;
+        let (cwd, url) = spooled_cwd(&data);
+        assert_eq!(cwd, session.to_string_lossy());
+        assert!(
+            !url.contains("scratch1"),
+            "the route must not name the scratch directory: {url}"
+        );
+
+        let data = tmp.path().join("data-checkout");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&checkout, "call-checkout", "ls"),
+            &session,
+        )
+        .await;
+        assert_eq!(spooled_cwd(&data).0, checkout.to_string_lossy());
+
+        let data = tmp.path().join("data-other-agent");
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = "claude-code".into();
+        run_with_payload_in_home(
+            Some(data.clone()),
+            args,
+            codex_tool_payload(&scratch, "call-other", "ls"),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            None,
+            RuntimeEnv::default().with_process_cwd(&session),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spooled_cwd(&data).0, scratch.to_string_lossy());
+    }
+
+    /// Adversarial: a Codex tool call that ran in a scratch directory belongs
+    /// to the session's checkout, so that checkout's routing governs it.
+    /// Before the workdir rule it reported the scratch directory, which has no
+    /// marker, so a checkout whose marker names a server profile had the call
+    /// delivered to the install default instead. An unregistered profile now
+    /// drops the call; a plainly marked checkout is the control and spools it
+    /// under its own scope.
+    #[tokio::test]
+    async fn codex_scratch_workdir_cannot_escape_the_session_checkout_routing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let routed_away = repo_with_marker(tmp.path(), "routed", "server = \"nobody\"\n");
+        let marked = repo_with_marker(tmp.path(), "marked", "project = \"marked\"\n");
+
+        let data = tmp.path().join("data-routed");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-routed", "ls"),
+            &routed_away,
+        )
+        .await;
+        assert!(
+            spooled_entries(&data).is_empty(),
+            "a call from a checkout routed to an unregistered profile must not \
+             fall back to the install-default server"
+        );
+
+        let data = tmp.path().join("data-marked");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-marked", "ls"),
+            &marked,
+        )
+        .await;
+        let entries = spooled_entries(&data);
+        assert_eq!(entries.len(), 1, "the control is spooled");
+        assert!(
+            entries[0].url.contains("project=marked"),
+            "the control routes by the session's marker: {}",
+            entries[0].url
         );
     }
 

@@ -13,8 +13,110 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped the macOS menu-bar app from following an HTTP redirect on its
+  `/admin/status` poll, which could carry the bearer token to another origin.
+  The client now refuses redirects, matching the TypeScript SDK. (#1930)
+
+- Scrubbed credential material from provider error bodies before they are
+  kept in the `/admin/status` and `/web/health` provider snapshot. The
+  actionable status and message still show; a rejected key or auth header
+  quoted in the upstream body no longer does. (#2649)
+
+- Gave every installed Claude Code hook event a bounded timeout so a starved
+  host cannot hold a tool call for the harness's 600-second default.
+  `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
+  30, and the tool, turn-end, and subagent events get 10. (#2621)
+
+- `status` and `doctor` now exit quietly when a pipe reader closes stdout
+  before the report is fully written. (#2653)
+
+- Kept a Codex tool call that ran in a scratch directory with its session.
+  Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
+  while running the hook in the session's directory, so a command run in
+  `/tmp/x` created an `x` project and split the session across projects, and
+  escaped the session checkout's capture policy and server profile. A reported
+  `cwd` in no repository and under no marker now routes by the hook's own
+  directory, in the native hook and in the POSIX and PowerShell bundles; a
+  `workdir` inside a checkout keeps its `cwd`. (#2646)
+
+- Deleted a purged session's opt-in retrieval history in every project it
+  searched. A record is filed under the queried project, so `purge-session`,
+  which deleted only the rows in the session's own project, and
+  `purge-project` and `delete-workspace`, which relied on the cascade, left
+  the query text a session had sent to a sibling project, while its query
+  signals were already removed there. The three now remove those records too;
+  a `purge-project` whose workspace and project ids do not belong together
+  still deletes nothing. (#2642)
+
+- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
+  on the server, as the native hook already does before it spools (#2342).
+  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
+  and direct posts send the prompt whole, and the server cut it to its first
+  16 KiB, so a correction at the end of a long prompt was lost for all of
+  them. A prompt over two scrub windows is scrubbed as its first and last
+  window only, so the #2452 bound on scrub work still holds, and the marker
+  counts every omitted byte. (#2644)
+
+- Restored building the CLI from source with warnings treated as errors when
+  Cargo resolves rustls 0.23.48, which deprecated the `ring` crypto provider
+  the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
+  the build. (#2665)
+
+- Scheduled hollow-project cleanup preserves projects with recorded retrieval
+  history, including queries that returned no hits or have no session in the
+  queried project (#2660).
+
+- Hook spool draining now keeps batching for other servers when one endpoint
+  requires per-event delivery (#2661).
+
+- Made the scheduled backup example use the configured data directory and
+  the native macOS default so it can find the data to mirror and snapshot (#2662).
+
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit
+  (#2664).
+
 - Restored `backup-agents --dry-run` previews in Docker wrappers when the
   destination's parent directory has yet to be created. ([#2608])
+
+## [3.7.1] - 2026-12-03
+
+### Fixed
+
+- Made the SessionStart profile digest tell agents to read each reference with
+  its exact path and `scope: "profile"`. (#2623)
+
+- Let the first Pi prompt wait up to three seconds for MCP tool discovery so
+  tools can appear on the first provider request when the bridge is ready. (#2622)
+
+- Stopped the local reranker from starting new candidate scores after its
+  request is canceled or times out (#2637).
+
+- Restore now checks the API-key pepper from the explicit `--config` file
+  that the server will keep using before replacing local data, even when
+  the backup's config is installed inside the data directory (#2636).
+
+- Recorded acknowledged wikisync imports before reading them back so retries
+  can reconcile the file with the server after a transient readback failure
+  (#2635).
+
+- Fixed `memory_read_page` and `memory_patch_page` treating lines inside
+  standalone HTML comments as Markdown headings. (#2630)
+
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
+
+- Corrected the air-gapped install guide's Cargo dependency preparation and
+  linked the pinned local reranker files (#2633).
+
+- Mapped absolute archive paths under the user's home to the existing
+  `/host-home` mount in the PowerShell Docker wrapper (#2628).
+
+- Reduced repeated session scans when resuming `backfill-session-summaries`
+  with a cursor, including runs across all projects. (#2544)
 
 ## [3.7.0] - 2026-12-02
 
@@ -7166,7 +7268,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...HEAD
+[3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
