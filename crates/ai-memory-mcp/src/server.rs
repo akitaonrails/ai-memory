@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use ai_memory_consolidate::{
     AutoImproveReviewConfig, ColdClusterDedup, Consolidator, LedgerRetention, ObservationRetention,
-    projection::cap_text_with_marker, run_auto_improve_review, run_lint, run_sweep_with_ledgers,
+    projection::cap_text_with_marker, run_auto_improve_review, run_lint,
 };
 use ai_memory_core::{
     ActiveProject, AgentKind, FeedbackKind, HandoffId, HandoffState, NewHandoff, PageId, PagePath,
@@ -86,6 +86,45 @@ fn default_auto_improve_review_config() -> AutoImproveReviewConfig {
             ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS,
         eval: ai_memory_consolidate::AutoImproveEvalConfig::default(),
         output_language: None,
+    }
+}
+
+/// Decide whether one staged auto-improve proposal is held by the configured
+/// prefixes, reading the STORED target path (the row an operator can audit)
+/// rather than the path the model claimed. Fails closed: a read error or a
+/// missing row holds the proposal as pending, and the warning carries the id
+/// and any store error, never proposal content.
+async fn auto_improve_held_by_prefixes(
+    reader: &ReaderPool,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    proposal_id: ai_memory_core::AutoImproveProposalId,
+    prefixes: &[String],
+) -> bool {
+    match reader
+        .auto_improve_proposal_detail(ws, proj, proposal_id)
+        .await
+    {
+        Ok(Some(detail)) => ai_memory_core::auto_improve_requires_approval(
+            false,
+            prefixes,
+            detail.summary.target_path.as_str(),
+        ),
+        Ok(None) => {
+            tracing::warn!(
+                %proposal_id,
+                "auto-improve approval check found no stored proposal; holding it pending"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                %proposal_id,
+                error = %e,
+                "auto-improve approval check could not read the stored proposal; holding it pending"
+            );
+            true
+        }
     }
 }
 
@@ -321,7 +360,8 @@ Tool index (each tool's full routing follows):\n\
   project/scopes ranking; it adds score provenance, while global search \
   reports only its distinct FTS stream.\n\
 - `memory_recent` — at session start, or when the user asks 'what's \
-  been going on lately'. Returns the N most-recent pages.\n\
+  been going on lately'. Use a literal `path_prefix` such as `decisions/` \
+  to list only matching pages, newest first. The prefix applies before the limit.\n\
 - `memory_status` — when the user asks 'is ai-memory healthy' or \
   'how big is the knowledge base'. Returns lifetime counts.\n\
 - `memory_briefing` — when the user wants a STRUCTURED snapshot \
@@ -531,12 +571,14 @@ should be proposed from a completed session, or at explicit wrap-up \
 - `memory_lint` — when the user asks to audit the wiki for stale \
   pages, contradictions, or rule suggestions.\n\
 - `memory_forget_sweep` — when the user wants to prune old / cold \
-  pages. Five passes: expired pages are hard-deleted even when \
+  pages. Six passes: expired pages are hard-deleted even when \
   pinned, cold episodic pages decay to tombstones (pinned exempt), \
-  old tombstones are purged, old raw observations are pruned, and \
-  old hook event ledgers (log-YYYY-MM.md) are deleted — the last two \
-  only when their opt-in retention is configured (decay \
-  `observation_retention_days` / `ledger_retention_months`), and the \
+  old tombstones are purged, old raw observations are pruned, old \
+  hook event ledgers (log-YYYY-MM.md) are deleted, and the tool \
+  context of old token calls in closed sessions is deleted (the calls \
+  and session totals are kept) — the last three only when their opt-in \
+  retention is configured (decay `observation_retention_days` / \
+  `ledger_retention_months` / `token_call_tool_retention_days`), and the \
   ledger pass never touches the current or previous month. \
   Idempotent; `dry_run=true` reports what every pass would delete \
   without deleting anything.\n\
@@ -669,6 +711,7 @@ pub struct AiMemoryServer {
     /// Opt-in bound on how long raw observations outlive their consolidation.
     /// Default is disabled, so `memory_forget_sweep` deletes no raw capture.
     observation_retention: ObservationRetention,
+    token_call_tool_retention_days: i64,
     /// Opt-in age bound for the hook event ledgers. Default is disabled, so
     /// `memory_forget_sweep` deletes no ledger file.
     ledger_retention: LedgerRetention,
@@ -712,6 +755,12 @@ pub struct AiMemoryServer {
     /// otherwise it immediately approves validated proposals through the normal
     /// wiki write path.
     auto_improve_require_approval: bool,
+    /// If non-blank, `memory_auto_improve` stages proposals for manual
+    /// approval when their stored target path starts with one of these
+    /// prefixes, while the rest are still approved
+    /// (`[auto_improve] require_approval_prefixes`). Blank entries are
+    /// ignored; `auto_improve_require_approval = true` holds every proposal.
+    auto_improve_require_approval_prefixes: Vec<String>,
     /// Server-configured defaults used by manual MCP auto-improvement. This
     /// keeps manual runs at least as strict as the operator's configured
     /// Phase 1/2 budgets instead of falling back to compiled defaults.
@@ -725,6 +774,11 @@ pub struct AiMemoryServer {
     /// raise it further, never lower it. Runtime validation is unchanged in
     /// every dialect.
     schema_dialect: SchemaDialect,
+    /// Operator-configured floor for the exposed MCP tool surface (`full` by
+    /// default, `core` for the compact 8-tool daily coding surface). Per-request
+    /// `?profile=` markers combine with [`Ord::max`], so a request can narrow
+    /// `full` to `core`, never widen a `core` server floor back to `full`.
+    tool_profile: McpToolProfile,
     /// Cooldown clock for the M8 access-bump reinforcement: the last
     /// instant each page's access counter was bumped. A page returned by
     /// many searches in quick succession is bumped at most once per
@@ -956,6 +1010,11 @@ struct RecentArgs {
     /// Maximum number of recent pages to return (default 10, max 100).
     #[serde(default, alias = "n")]
     limit: Option<usize>,
+    /// Keep only pages whose project-relative path starts with this literal
+    /// prefix, such as `decisions/`, before the cut to `limit`. `%`, `_`, and
+    /// backslash have no wildcard meaning.
+    #[serde(default)]
+    path_prefix: Option<String>,
     /// Project to read. Session-aware clients may omit it for the current
     /// project. Static MCP clients must pass it together with `workspace` for
     /// every project-scoped call.
@@ -1031,7 +1090,19 @@ fn bounded_query_filter<'a>(
     value: Option<&'a str>,
     max_len: usize,
 ) -> Result<Option<&'a str>, McpError> {
-    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+    validate_query_filter(
+        name,
+        value.map(str::trim).filter(|value| !value.is_empty()),
+        max_len,
+    )
+}
+
+fn validate_query_filter<'a>(
+    name: &str,
+    value: Option<&'a str>,
+    max_len: usize,
+) -> Result<Option<&'a str>, McpError> {
+    let Some(value) = value else {
         return Ok(None);
     };
     if value.chars().take(max_len + 1).count() > max_len || value.chars().any(char::is_control) {
@@ -2438,6 +2509,7 @@ impl AiMemoryServer {
             decay_params: DecayParams::default(),
             decay_breadth_weight: 0.0,
             observation_retention: ObservationRetention::default(),
+            token_call_tool_retention_days: 0,
             ledger_retention: LedgerRetention::default(),
             compact_cold_episodic: false,
             contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
@@ -2451,8 +2523,10 @@ impl AiMemoryServer {
             ),
             sanitizer: ai_memory_core::Sanitizer::builtin(),
             auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
             auto_improve_review_config: default_auto_improve_review_config(),
             schema_dialect: SchemaDialect::default(),
+            tool_profile: McpToolProfile::default(),
             access_bump_seen: Arc::new(Mutex::new(HashMap::new())),
             pending_query_signals: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxy_identity: false,
@@ -2617,6 +2691,17 @@ impl AiMemoryServer {
         self
     }
 
+    /// Set the operator-configured floor for the exposed MCP tool surface.
+    ///
+    /// Per-request `?profile=` markers combine via [`Ord::max`], so a request
+    /// may narrow `Full` to `Core`, while `?profile=full` cannot widen a server
+    /// configured with [`McpToolProfile::Core`].
+    #[must_use]
+    pub fn with_tool_profile(mut self, profile: McpToolProfile) -> Self {
+        self.tool_profile = profile;
+        self
+    }
+
     /// Raise the configured dialect floor, never lower it: the two opt-ins are
     /// independent switches over one ordered dialect, so `false` must leave a
     /// stricter setting from the other switch alone.
@@ -2630,6 +2715,15 @@ impl AiMemoryServer {
     #[must_use]
     pub fn with_auto_improve_require_approval(mut self, require_approval: bool) -> Self {
         self.auto_improve_require_approval = require_approval;
+        self
+    }
+
+    /// Configure the path prefixes whose auto-improve proposals wait for
+    /// manual approval while the rest are approved automatically
+    /// (`[auto_improve] require_approval_prefixes`).
+    #[must_use]
+    pub fn with_auto_improve_require_approval_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.auto_improve_require_approval_prefixes = prefixes;
         self
     }
 
@@ -3441,6 +3535,13 @@ impl AiMemoryServer {
     pub fn with_contradiction_band(mut self, min: f32, max: f32) -> Self {
         self.contradiction_band_min = min;
         self.contradiction_band_max = max;
+        self
+    }
+
+    /// Set the opt-in age for token call tools from closed sessions.
+    #[must_use]
+    pub fn with_token_call_tool_retention_days(mut self, days: i64) -> Self {
+        self.token_call_tool_retention_days = days;
         self
     }
 
@@ -4322,9 +4423,10 @@ impl AiMemoryServer {
         description = "Return the N most-recently-updated wiki pages \
         for this project (descending by updated_at). Call this at the \
         START of any session to see what the previous session was \
-        working on — even when no explicit handoff exists. Cheap, fast, \
-        no LLM cost. Pair with memory_query when you need to drill into \
-        specifics."
+        working on — even when no explicit handoff exists. Pass a literal \
+        `path_prefix` such as `decisions/` to list one page family, newest \
+        first; it applies before the limit. Cheap, fast, no LLM cost. Pair \
+        with memory_query when you need to drill into specifics."
     )]
     async fn memory_recent(
         &self,
@@ -4333,6 +4435,15 @@ impl AiMemoryServer {
     ) -> Result<CallToolResult, McpError> {
         let aps_actor = Self::actor_key_from_parts(Some(&parts));
         let limit = args.limit.unwrap_or(self.default_limit).clamp(1, 100);
+        let filter = ai_memory_store::PageFilter {
+            path_prefix: validate_query_filter(
+                "path_prefix",
+                args.path_prefix.as_deref(),
+                MAX_QUERY_PATH_PREFIX_LEN,
+            )?
+            .filter(|prefix| !prefix.trim().is_empty()),
+            ..ai_memory_store::PageFilter::default()
+        };
         // A repo that opted into `[recall] default_global` broadens an
         // unscoped `memory_recent` to "most recent across every project", each
         // hit annotated with its workspace + project. An explicit
@@ -4342,7 +4453,7 @@ impl AiMemoryServer {
         if !explicit_scoping && self.active_project.default_global_for(&aps_actor) {
             let global_hits = self
                 .reader
-                .recent_pages_global(limit, Self::caller_from_parts(Some(&parts)))
+                .recent_pages_global_filtered(limit, Self::caller_from_parts(Some(&parts)), filter)
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?;
             return ok_json(&MemoryRecentResponse {
@@ -4360,7 +4471,7 @@ impl AiMemoryServer {
             .await?;
         let hits = self
             .reader
-            .recent_pages_for_project(ws, proj, limit)
+            .recent_pages_for_project_filtered(ws, proj, limit, filter)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         self.spawn_access_bump(
@@ -4769,7 +4880,7 @@ impl AiMemoryServer {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Run the retention sweep. FIVE passes, and they \
+        description = "Run the retention sweep. SIX passes, and they \
         differ on what they will delete. (1) TTL: pages whose frontmatter \
         expires_at is in the past are hard-deleted (file + rows) REGARDLESS \
         OF TIER OR PIN — an explicit expiry overrides a pin, so a pinned \
@@ -4791,10 +4902,17 @@ impl AiMemoryServer {
         at least decay.ledger_retention_months whole months ago are deleted \
         from disk permanently (never the current or previous month, never a \
         file that does not open like a ledger). DISABLED by default \
-        (ledger_retention_months = 0); when off, ledgers_pruned is 0. The \
-        report's expired / hard_deleted / observations_pruned counts come \
+        (ledger_retention_months = 0); when off, ledgers_pruned is 0. (6) Token \
+        call tools: the tool context rows of token calls older than \
+        decay.token_call_tool_retention_days are deleted permanently, in \
+        bounded batches, for closed sessions only; the calls themselves and \
+        the session token totals are kept. DISABLED by default \
+        (token_call_tool_retention_days = 0); when off, token_call_tools_pruned \
+        is 0. The report's expired / hard_deleted / observations_pruned counts come \
         from passes 1, 3 and 4; ledgers_prunable / ledgers_pruned and their \
-        byte counts from pass 5. Pass dry_run=true to preview."
+        byte counts from pass 5; token_call_tools_prunable / \
+        token_call_tools_pruned / token_call_tool_prune_batches from pass 6. \
+        Pass dry_run=true to preview."
     )]
     async fn memory_forget_sweep(
         &self,
@@ -4814,7 +4932,7 @@ impl AiMemoryServer {
                 Self::caller_from_parts(Some(&parts)),
             )
             .await?;
-        let report = run_sweep_with_ledgers(
+        let report = ai_memory_consolidate::run_sweep_with_token_tool_retention(
             &self.reader,
             &self.writer,
             self.wiki.as_ref(),
@@ -4826,6 +4944,7 @@ impl AiMemoryServer {
             self.compact_cold_episodic,
             ColdClusterDedup::default(),
             self.ledger_retention,
+            self.token_call_tool_retention_days,
             args.dry_run.unwrap_or(false),
         )
         .await
@@ -4891,6 +5010,8 @@ impl AiMemoryServer {
                 contradiction_band_min: self.contradiction_band_min,
                 contradiction_band_max: self.contradiction_band_max,
                 keep_llm_findings: false,
+                repo_root: None,
+                client_code_stale: Vec::new(),
             },
         )
         .await
@@ -5228,7 +5349,7 @@ impl AiMemoryServer {
             idempotent_hint = false,
             open_world_hint = true
         ),
-        description = "Run manual auto-improvement for one completed session and apply or stage validated wiki edit proposals through the auto-improvement approval path. Use when the user asks what durable lessons should be captured, what memory pages this session suggests, or at explicit wrap-up when a learning review is useful. Omit `session_id` to review the latest completed session that has not already produced an auto-improvement run in the current project; repeated implicit calls advance through the remaining sessions, including after a preflight skip. Pass `session_id` to rerun a specific session. The server also schedules background review for newly completed sessions in every project when an LLM provider is configured. Admins can set `[auto_improve.scheduler] enabled = false` to stop automatic review, or `[auto_improve] require_approval = true` to leave scheduled and manual proposals pending for review."
+        description = "Run manual auto-improvement for one completed session and apply or stage validated wiki edit proposals through the auto-improvement approval path. Use when the user asks what durable lessons should be captured, what memory pages this session suggests, or at explicit wrap-up when a learning review is useful. Omit `session_id` to review the latest completed session that has not already produced an auto-improvement run in the current project; repeated implicit calls advance through the remaining sessions, including after a preflight skip. Pass `session_id` to rerun a specific session. The server also schedules background review for newly completed sessions in every project when an LLM provider is configured. Admins can set `[auto_improve.scheduler] enabled = false` to stop automatic review, or `[auto_improve] require_approval = true` to leave scheduled and manual proposals pending for review, or `[auto_improve] require_approval_prefixes = [\"_rules/\"]` to leave only the proposals whose target path starts with a configured prefix pending while the rest are auto-approved."
     )]
     async fn memory_auto_improve(
         &self,
@@ -5449,8 +5570,33 @@ impl AiMemoryServer {
             sidecar_paths.push(path.display().to_string());
         }
         let mut outcomes = Vec::with_capacity(staged.proposal_ids.len());
+        // The prefixes only matter when the global switch is off; when it is
+        // on, every proposal is held without a store read (unchanged
+        // behaviour).
+        let prefix_hold = !self.auto_improve_require_approval
+            && ai_memory_core::auto_improve_prefixes_active(
+                &self.auto_improve_require_approval_prefixes,
+            );
         for (proposal_id, sidecar_path) in staged.proposal_ids.iter().zip(sidecar_paths.iter()) {
             if self.auto_improve_require_approval {
+                outcomes.push(serde_json::json!({
+                    "id": proposal_id.to_string(),
+                    "sidecar_path": sidecar_path,
+                    "status": "pending",
+                    "page_id": null,
+                }));
+                continue;
+            }
+            if prefix_hold
+                && auto_improve_held_by_prefixes(
+                    &self.reader,
+                    ws,
+                    proj,
+                    *proposal_id,
+                    &self.auto_improve_require_approval_prefixes,
+                )
+                .await
+            {
                 outcomes.push(serde_json::json!({
                     "id": proposal_id.to_string(),
                     "sidecar_path": sidecar_path,
@@ -5494,10 +5640,26 @@ impl AiMemoryServer {
                 }
             }
         }
+        // Prefix-only retention leaves some proposals pending without the
+        // global switch: report the run as approval-required, and name the
+        // policy.
+        let approval_required =
+            self.auto_improve_require_approval || outcomes.iter().any(|o| o["status"] == "pending");
+        let approval_policy = if self.auto_improve_require_approval {
+            "manual".to_string()
+        } else if approval_required {
+            ai_memory_core::auto_improve_approval_policy(
+                false,
+                &self.auto_improve_require_approval_prefixes,
+            )
+            .to_string()
+        } else {
+            "auto_approve".to_string()
+        };
         ok_json(&serde_json::json!({
             "run_id": staged.run_id.to_string(),
-            "approval_required": self.auto_improve_require_approval,
-            "approval_policy": if self.auto_improve_require_approval { "manual" } else { "auto_approve" },
+            "approval_required": approval_required,
+            "approval_policy": approval_policy,
             "session_id": session_id.to_string(),
             "summary": report.summary,
             "warnings": report.warnings,
@@ -5763,6 +5925,7 @@ impl AiMemoryServer {
                 None,
             ));
         }
+        let is_direct_write = resolved.is_none();
         let resolved_scope = match resolved {
             Some(resolved) => resolved,
             None => match args.scope.as_deref().map(str::trim) {
@@ -5982,6 +6145,24 @@ impl AiMemoryServer {
             None
         };
 
+        let viewer = Self::caller_from_parts(Some(&parts));
+        let eligible_for_similar_hint = is_direct_write
+            && !profile_scope
+            && !session_page
+            && !is_ephemeral_or_internal_hint_path(&path)
+            && match precondition {
+                Some(ai_memory_store::PagePrecondition::Absent) => true,
+                Some(ai_memory_store::PagePrecondition::Latest(_)) => false,
+                None => matches!(
+                    self.reader
+                        .latest_page_id_by_ids(ws, proj, path.to_string())
+                        .await,
+                    Ok(None)
+                ),
+            };
+        let similarity_seed = eligible_for_similar_hint
+            .then(|| similarity_seed_for_new_page(title.as_deref(), &frontmatter, &body, &path));
+
         let request = WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -6006,22 +6187,34 @@ impl AiMemoryServer {
                 .into_iter()
                 .collect(),
             // Operator-authored writes without a `session_id` set
-            // `operator_authored`; checkpoint restores pass their bounded
-            // `trust_override` (#2600); writes tied to a session derive their
-            // class from the session's observations recorded in `page_sources`
-            // (#2164).
+            // `operator_authored` on fresh paths while `write_page_non_escalating`
+            // caps overwrites and tombstone/delete recreations to prior lineage;
+            // checkpoint restores pass their bounded `trust_override` (#2600);
+            // writes tied to a session derive their class from the session's
+            // observations recorded in `page_sources` (#2164).
             trust_class: trust_override.or_else(|| {
                 session_id
                     .is_none()
                     .then_some(ai_memory_core::TrustClass::OperatorAuthored)
             }),
         };
-        let written = match precondition {
-            None => wiki
+        let written = match (
+            session_id.is_none() && trust_override.is_none(),
+            precondition,
+        ) {
+            (true, None) => wiki
+                .write_page_non_escalating(request)
+                .await
+                .map(ai_memory_wiki::ConditionalWrite::Written),
+            (false, None) => wiki
                 .write_page(request)
                 .await
                 .map(ai_memory_wiki::ConditionalWrite::Written),
-            Some(precondition) => wiki.write_page_if(request, precondition).await,
+            (true, Some(precondition)) => {
+                wiki.write_page_if_non_escalating(request, precondition)
+                    .await
+            }
+            (false, Some(precondition)) => wiki.write_page_if(request, precondition).await,
         }
         .map_err(|e| {
             Self::with_manifest_warning(
@@ -6052,6 +6245,36 @@ impl AiMemoryServer {
         }
         if let Some(warning) = digest_warning {
             result["digest_warning"] = serde_json::Value::String(warning);
+        }
+        if let Some(seed) = similarity_seed {
+            let similar = self
+                .reader
+                .similar_existing_pages(
+                    ws,
+                    proj,
+                    page_id,
+                    path.as_str(),
+                    &seed,
+                    viewer,
+                    SIMILAR_EXISTING_PAGES_LIMIT,
+                )
+                .await
+                .unwrap_or_default();
+            if !similar.is_empty() {
+                result["similar_existing_pages"] = serde_json::Value::Array(
+                    similar
+                        .into_iter()
+                        .map(|h| {
+                            serde_json::json!({
+                                "page_id": h.page_id.to_string(),
+                                "path": h.path,
+                                "title": h.title,
+                                "rank": h.rank,
+                            })
+                        })
+                        .collect(),
+                );
+            }
         }
         ok_json(&result)
     }
@@ -6264,7 +6487,7 @@ impl AiMemoryServer {
         }
 
         let written = wiki
-            .apply_batch_if(requests)
+            .apply_batch_if_non_escalating(requests)
             .await
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
         let ids = match written {
@@ -9000,6 +9223,17 @@ impl ServerHandler for AiMemoryServer {
         request: rmcp::model::CallToolRequestParams,
         mut context: rmcp::service::RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let profile = self.effective_tool_profile(&context)?;
+        if !profile.allows_tool(request.name.as_ref()) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "tool '{}' is not enabled in MCP tool profile '{}'",
+                    request.name,
+                    profile.as_str()
+                ),
+                None,
+            ));
+        }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
         let request = self.fill_launch_scope_on_pointer_miss(request, &context);
@@ -9015,7 +9249,11 @@ impl ServerHandler for AiMemoryServer {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self.tool_router.list_all();
+        let profile = self.effective_tool_profile(&context)?;
+        let mut tools = self.tool_router.list_all();
+        if profile != McpToolProfile::Full {
+            tools.retain(|tool| profile.allows_tool(tool.name.as_ref()));
+        }
         // rmcp injects `http::request::Parts` into request extensions in
         // both stateless and stateful modes, so the flavor marker is
         // available even without peer clientInfo.
@@ -9042,7 +9280,112 @@ impl ServerHandler for AiMemoryServer {
     }
 }
 
+/// Compact 8-tool daily agent surface enabled by [`McpToolProfile::Core`].
+pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
+    "memory_query",
+    "memory_read_page",
+    "memory_recent",
+    "memory_write_page",
+    "memory_patch_page",
+    "memory_handoff_list",
+    "memory_handoff_accept",
+    "memory_feedback",
+];
+
+/// Exposed MCP tool surface profile.
+///
+/// Ordered by restrictiveness (`Full < Core`) so [`Ord::max`] combines an
+/// operator-configured floor with a per-request `?profile=` marker without ever
+/// widening the floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum McpToolProfile {
+    /// Default 27-tool surface.
+    #[default]
+    Full,
+    /// Compact 8-tool daily agent surface (~70%+ lower tool-schema context).
+    Core,
+}
+
+impl McpToolProfile {
+    /// Canonical query/CLI marker string (`"full"` or `"core"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Core => "core",
+        }
+    }
+
+    /// Parse a canonical MCP tool profile marker (`"full"` or `"core"`).
+    #[must_use]
+    pub fn parse_marker(value: &str) -> Option<Self> {
+        match value {
+            "full" => Some(Self::Full),
+            "core" => Some(Self::Core),
+            _ => None,
+        }
+    }
+
+    /// Return whether `tool_name` may be listed or invoked under this profile.
+    #[must_use]
+    pub fn allows_tool(self, tool_name: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Core => CORE_MCP_TOOL_NAMES.contains(&tool_name),
+        }
+    }
+}
+
+/// Parse an optional MCP HTTP query string's `profile=` parameters.
+///
+/// Unrelated query pairs (`?flavor=moonshot`, `?client=kiro`) are ignored and
+/// return `Ok(None)`. Multiple `profile=` pairs combine via [`Ord::max`] so
+/// [`McpToolProfile::Core`] wins over [`McpToolProfile::Full`].
+///
+/// # Errors
+/// Fails closed with `invalid_params` (`-32602`) on any unknown, blank, or
+/// bare `profile` query parameter so a typo never falls back to [`McpToolProfile::Full`].
+pub fn parse_request_tool_profile(query: Option<&str>) -> Result<Option<McpToolProfile>, McpError> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut resolved: Option<McpToolProfile> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if pair == "profile" {
+            return Err(McpError::invalid_params(
+                "unknown MCP tool profile '': expected 'full' or 'core'",
+                None,
+            ));
+        }
+        if let Some(("profile", val)) = pair.split_once('=') {
+            let Some(profile) = McpToolProfile::parse_marker(val) else {
+                return Err(McpError::invalid_params(
+                    format!("unknown MCP tool profile '{val}': expected 'full' or 'core'"),
+                    None,
+                ));
+            };
+            resolved = Some(resolved.map_or(profile, |prev| prev.max(profile)));
+        }
+    }
+    Ok(resolved)
+}
+
 impl AiMemoryServer {
+    fn effective_tool_profile(
+        &self,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<McpToolProfile, McpError> {
+        let query = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.uri.query());
+        Ok(self
+            .tool_profile
+            .max(parse_request_tool_profile(query)?.unwrap_or_default()))
+    }
     /// Fill a session-aware bridge's launch-directory scope into an unscoped
     /// call when the caller's own keyed active-project pointer does not
     /// resolve (#2005; see [`crate::launch_scope`]). A pointer the hooks
@@ -9552,6 +9895,15 @@ impl AiMemoryServer {
         names
     }
 
+    /// All MCP tool definitions compiled into this server.
+    ///
+    /// Used offline by CLI validation (such as `pi_tool_overrides` in
+    /// `install-hooks`) without instantiating a server or opening a store.
+    #[must_use]
+    pub fn tool_definitions() -> Vec<rmcp::model::Tool> {
+        Self::tool_router().list_all()
+    }
+
     /// The latest version id of a page in an already-authorized scope.
     async fn latest_page_id(
         &self,
@@ -9843,6 +10195,146 @@ fn profile_page_path(path: PagePath) -> Result<PagePath, McpError> {
         path.as_str()
     ))
     .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))
+}
+
+const SIMILAR_EXISTING_PAGES_LIMIT: usize = 3;
+
+fn is_ephemeral_or_internal_hint_path(path: &PagePath) -> bool {
+    let s = path.as_str();
+    s.starts_with("sessions/")
+        || s.starts_with("_lint/")
+        || s.starts_with("_pending/")
+        || s.starts_with("_slots/")
+        || s.starts_with("_prompts/")
+        || s.starts_with("profile/")
+}
+
+fn step_markdown_fence(
+    current: Option<(char, usize)>,
+    line: &str,
+) -> (Option<(char, usize)>, bool) {
+    let in_fence = current.is_some();
+    let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return (current, in_fence);
+    }
+    let trimmed = &line[leading_spaces..];
+    let Some(glyph @ ('`' | '~')) = trimmed.chars().next() else {
+        return (current, in_fence);
+    };
+    let count = trimmed.chars().take_while(|&c| c == glyph).count();
+    if count < 3 {
+        return (current, in_fence);
+    }
+    let info = &trimmed[count..];
+    match current {
+        None if glyph == '`' && info.contains('`') => (None, false),
+        None => (Some((glyph, count)), true),
+        Some((open_glyph, open_len))
+            if open_glyph == glyph && count >= open_len && info.trim().is_empty() =>
+        {
+            (None, true)
+        }
+        Some(open) => (Some(open), true),
+    }
+}
+
+/// Build a lexical similarity seed for a newly created page without falling
+/// back to directory prefixes (so `notes/webhook-retry.md` seeds
+/// `"webhook retry"`, never `"notes"`).
+fn similarity_seed_for_new_page(
+    explicit_title: Option<&str>,
+    frontmatter: &serde_json::Value,
+    body: &str,
+    path: &PagePath,
+) -> String {
+    let mut fence = None;
+    let mut first_h1: Option<&str> = None;
+    let mut first_prose: Option<&str> = None;
+    for line in body.lines() {
+        let (next, in_code) = step_markdown_fence(fence, line);
+        fence = next;
+        if in_code {
+            continue;
+        }
+        if first_h1.is_none()
+            && let Some(rest) = line.strip_prefix("# ")
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                first_h1 = Some(trimmed);
+                continue;
+            }
+        }
+        if first_prose.is_none() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !trimmed.starts_with("---")
+                && !trimmed.starts_with("***")
+                && !trimmed.starts_with("___")
+            {
+                first_prose = Some(trimmed);
+            }
+        }
+        if first_h1.is_some() && first_prose.is_some() {
+            break;
+        }
+    }
+
+    let primary = explicit_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            frontmatter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| first_h1.map(str::to_owned))
+        .unwrap_or_else(|| {
+            let stem = path
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or(path.as_str())
+                .trim_end_matches(".md");
+            stem.chars()
+                .map(|c| if matches!(c, '-' | '_') { ' ' } else { c })
+                .collect::<String>()
+        });
+
+    let primary_word_count = primary.split_whitespace().count();
+    let mut parts: Vec<String> = Vec::new();
+    if !primary.trim().is_empty() {
+        parts.push(primary);
+    }
+    if let Some(entities) = frontmatter
+        .get("entities")
+        .and_then(serde_json::Value::as_array)
+    {
+        for entity in entities
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(10)
+        {
+            parts.push(entity.to_owned());
+        }
+    }
+    if primary_word_count < 3
+        && let Some(prose) = first_prose
+    {
+        let words: Vec<&str> = prose.split_whitespace().take(12).collect();
+        if !words.is_empty() {
+            parts.push(words.join(" "));
+        }
+    }
+    parts.join(" ")
 }
 
 /// The precondition a conditional page write or delete asked for, `None` for
@@ -14862,6 +15354,13 @@ mod tests {
             "description must state that observation pruning is off by default; \
              got: {desc}"
         );
+        // The sixth pass deletes token call tool context; an agent must be
+        // able to tell that calls and session totals survive it.
+        assert!(
+            desc.contains("token_call_tool_retention_days")
+                && desc.contains("session token totals are kept"),
+            "description must name the token call tool pass and what it keeps; got: {desc}"
+        );
         assert!(
             !desc.contains("THREE passes"),
             "the three-pass wording must not come back now there are four; got: {desc}"
@@ -14889,6 +15388,12 @@ mod tests {
         assert!(
             MEMORY_INSTRUCTIONS.contains("dry_run=true"),
             "MEMORY_INSTRUCTIONS must say a dry run reports without deleting"
+        );
+        assert!(
+            MEMORY_INSTRUCTIONS.contains("token_call_tool_retention_days")
+                && MEMORY_INSTRUCTIONS.contains("Six passes")
+                && !MEMORY_INSTRUCTIONS.contains("Five passes"),
+            "MEMORY_INSTRUCTIONS must count and name the token call tool pass"
         );
         assert!(
             !MEMORY_INSTRUCTIONS.contains("Three passes"),
@@ -15190,6 +15695,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(5),
+                    path_prefix: None,
                     project: Some("sibling".to_string()),
                     workspace: None,
                 }),
@@ -18162,6 +18668,102 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn core_mcp_tool_names_all_exist_in_registered_27_tools() {
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let registered: HashSet<String> = server
+            .tool_router
+            .list_all()
+            .into_iter()
+            .map(|tool| tool.name.into_owned())
+            .collect();
+        assert_eq!(
+            registered.len(),
+            27,
+            "default tool router must keep all 27 tools"
+        );
+        let mut unique_core = HashSet::new();
+        for name in CORE_MCP_TOOL_NAMES {
+            assert!(
+                unique_core.insert(name),
+                "duplicate entry in CORE_MCP_TOOL_NAMES: {name}"
+            );
+            assert!(
+                registered.contains(name),
+                "CORE_MCP_TOOL_NAMES entry '{name}' is missing from registered tools: {registered:?}"
+            );
+            assert!(McpToolProfile::Core.allows_tool(name));
+            assert!(McpToolProfile::Full.allows_tool(name));
+        }
+        assert_eq!(unique_core.len(), 8);
+        assert!(!McpToolProfile::Core.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full.allows_tool("memory_delete_page"));
+        assert!(McpToolProfile::Full < McpToolProfile::Core);
+        assert_eq!(
+            McpToolProfile::Full.max(McpToolProfile::Core),
+            McpToolProfile::Core
+        );
+        assert_eq!(
+            McpToolProfile::Core.max(McpToolProfile::Full),
+            McpToolProfile::Core
+        );
+    }
+
+    #[test]
+    fn parse_request_tool_profile_parses_known_markers_and_fails_closed_on_unknown() {
+        assert_eq!(parse_request_tool_profile(None).unwrap(), None);
+        assert_eq!(parse_request_tool_profile(Some("")).unwrap(), None);
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=gemini")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("note=profile=unknown&client=kiro")).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full")).unwrap(),
+            Some(McpToolProfile::Full)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("flavor=moonshot&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=full&profile=core")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+        assert_eq!(
+            parse_request_tool_profile(Some("profile=core&profile=full")).unwrap(),
+            Some(McpToolProfile::Core)
+        );
+
+        for invalid in [
+            "profile=unknown",
+            "profile=light",
+            "profile=",
+            "profile",
+            "flavor=gemini&profile=bogus",
+            "profile=core&profile=unknown",
+        ] {
+            let err = parse_request_tool_profile(Some(invalid)).unwrap_err();
+            assert_eq!(
+                err.code,
+                rmcp::model::ErrorCode::INVALID_PARAMS,
+                "invalid query `{invalid}` must fail closed with INVALID_PARAMS: {err:?}"
+            );
+            assert!(
+                err.message.contains("unknown MCP tool profile"),
+                "unexpected error message for `{invalid}`: {}",
+                err.message
+            );
+        }
+    }
+
     // Issue #155: the neither-arg error must teach a looping model what a
     // valid retry looks like, naming both args and a concrete example.
     #[tokio::test]
@@ -21124,6 +21726,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(5),
+                    path_prefix: None,
                     project: None,
                     workspace: None,
                 }),
@@ -21185,6 +21788,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(10),
+                    path_prefix: None,
                     project: None,
                     workspace: None,
                 }),
@@ -21210,6 +21814,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(10),
+                    path_prefix: None,
                     project: Some("runbooks".into()),
                     workspace: Some("ops".into()),
                 }),
@@ -21227,6 +21832,209 @@ mod tests {
         assert!(
             !scoped_text.contains("cluster.md"),
             "explicit scope must not broaden: {scoped_text}"
+        );
+    }
+
+    async fn seed_recent_pages(store: &Store, ws: WorkspaceId, proj: ProjectId, paths: &[&str]) {
+        for path in paths {
+            store
+                .writer
+                .upsert_page(NewPage {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(*path).unwrap(),
+                    title: (*path).into(),
+                    body: "recent body".into(),
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: None,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn recent_with_prefix(
+        server: &AiMemoryServer,
+        limit: usize,
+        path_prefix: Option<&str>,
+    ) -> Result<serde_json::Value, McpError> {
+        server
+            .memory_recent(
+                Parameters(RecentArgs {
+                    limit: Some(limit),
+                    path_prefix: path_prefix.map(str::to_owned),
+                    project: None,
+                    workspace: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .map(|result| tool_json(&result))
+    }
+
+    fn recent_paths(response: &serde_json::Value, key: &str) -> Vec<String> {
+        response[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["path"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// The prefix applies before the limit, literally and case-sensitively:
+    /// the one matching page comes back even though newer pages outside the
+    /// family would fill the limit, and so would a newer page that `%` and
+    /// `_` match only as wildcards.
+    #[tokio::test]
+    async fn memory_recent_path_prefix_keeps_one_literal_family_before_the_limit() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        seed_recent_pages(
+            &store,
+            ws,
+            proj,
+            &[
+                "reports/percent%_literal.md",
+                "reports/percentXYwildcard.md",
+                "reports/weekly news.md",
+                "reports/weekly-summary.md",
+                "decisions/newer.md",
+                "notes/newest.md",
+            ],
+        )
+        .await;
+
+        let unfiltered = recent_with_prefix(&server, 1, None).await.unwrap();
+        assert_ne!(
+            recent_paths(&unfiltered, "hits"),
+            vec!["reports/percent%_literal.md"],
+            "without the prefix, newer pages must crowd the report out: {unfiltered}"
+        );
+
+        let literal = recent_with_prefix(&server, 1, Some("reports/percent%_"))
+            .await
+            .unwrap();
+        assert_eq!(
+            recent_paths(&literal, "hits"),
+            vec!["reports/percent%_literal.md"],
+            "the prefix must apply before the limit and match literally: {literal}"
+        );
+
+        let differently_cased = recent_with_prefix(&server, 10, Some("REPORTS/"))
+            .await
+            .unwrap();
+        assert!(
+            recent_paths(&differently_cased, "hits").is_empty(),
+            "literal path prefixes are case-sensitive: {differently_cased}"
+        );
+
+        let with_space = recent_with_prefix(&server, 10, Some("reports/weekly "))
+            .await
+            .unwrap();
+        assert_eq!(
+            recent_paths(&with_space, "hits"),
+            vec!["reports/weekly news.md"],
+            "the trailing space is part of the prefix: {with_space}"
+        );
+
+        let blank = recent_with_prefix(&server, 1, Some("  ")).await.unwrap();
+        assert_eq!(
+            recent_paths(&blank, "hits"),
+            recent_paths(&unfiltered, "hits"),
+            "a blank prefix must read as omitted"
+        );
+
+        let error = recent_with_prefix(&server, 10, Some("reports/\nprivate/"))
+            .await
+            .expect_err("control characters must be rejected");
+        assert!(error.to_string().contains("control characters"), "{error}");
+
+        let overlong = "é".repeat(MAX_QUERY_PATH_PREFIX_LEN + 1);
+        let error = recent_with_prefix(&server, 10, Some(&overlong))
+            .await
+            .expect_err("an overlong prefix must be rejected by character count");
+        assert!(
+            error.to_string().contains("at most 1024 characters"),
+            "{error}"
+        );
+    }
+
+    /// A repository that opted into `[recall] default_global` lists recent
+    /// pages across projects; the prefix narrows that listing too instead of
+    /// being dropped on the global branch.
+    #[tokio::test]
+    async fn memory_recent_path_prefix_narrows_the_default_global_listing() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let infra = store
+            .writer
+            .get_or_create_project(ws, "infra", None)
+            .await
+            .unwrap();
+        seed_recent_pages(
+            &store,
+            ws,
+            proj,
+            &["reports/scratch.md", "notes/scratch.md"],
+        )
+        .await;
+        seed_recent_pages(&store, ws, infra, &["reports/infra.md", "notes/infra.md"]).await;
+        server
+            .active_project
+            .set_for(&ai_memory_core::ActorKey::default(), ws, infra, true);
+
+        let response = recent_with_prefix(&server, 10, Some("reports/"))
+            .await
+            .unwrap();
+        let mut global_paths = recent_paths(&response, "global_hits");
+        global_paths.sort();
+        assert_eq!(
+            global_paths,
+            vec!["reports/infra.md", "reports/scratch.md"],
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_recent_prompts_and_schema_document_path_prefix() {
+        let installed = installed_ai_memory_prompt_surface();
+        for (label, prompt) in [
+            ("MCP handshake instructions", MEMORY_INSTRUCTIONS),
+            ("installed routing and managed skills", installed.as_str()),
+        ] {
+            let entry = prompt
+                .lines()
+                .find(|line| line.starts_with("- `memory_recent`"))
+                .expect("prompt must document memory_recent");
+            assert!(entry.contains("path_prefix"), "{label}: {entry}");
+        }
+        assert!(ai_memory_core::SNIPPET_BODY.contains("literal `path_prefix` filter for"));
+
+        let (_tmp, _store, server, _ws, _pj) = setup_server().await;
+        let tools = server.tool_router.list_all();
+        let recent = tools
+            .iter()
+            .find(|tool| tool.name == "memory_recent")
+            .expect("memory_recent must be registered");
+        assert!(
+            recent
+                .input_schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|properties| properties.contains_key("path_prefix")),
+            "memory_recent schema must expose path_prefix"
+        );
+        assert!(
+            recent
+                .description
+                .as_deref()
+                .is_some_and(|description| description.contains("path_prefix")),
+            "memory_recent description must explain path_prefix"
         );
     }
 
@@ -21945,6 +22753,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(5),
+                    path_prefix: None,
                     project: None,
                     workspace: None,
                 }),
@@ -25715,6 +26524,7 @@ mod tests {
                     .memory_recent(
                         Parameters(RecentArgs {
                             limit: Some(10),
+                            path_prefix: None,
                             project: None,
                             workspace: None,
                         }),
@@ -26395,6 +27205,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(10),
+                    path_prefix: None,
                     project: None,
                     workspace: None,
                 }),
@@ -27324,6 +28135,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(5),
+                    path_prefix: None,
                     project: Some("other".into()),
                     workspace: None,
                 }),
@@ -27346,6 +28158,7 @@ mod tests {
             .memory_recent(
                 Parameters(RecentArgs {
                     limit: Some(5),
+                    path_prefix: None,
                     project: None,
                     workspace: None,
                 }),
@@ -29633,6 +30446,79 @@ mod tests {
 
     /// A provider that fails the auto-improve review with a private body:
     /// the `McpError` must carry only the redacted class/status summary.
+    /// Reviews one session into a patch/create under `_rules/` and a create
+    /// under `gotchas/`, so the MCP decision point sees both sides of the
+    /// prefix match in one call.
+    struct PrefixHoldMcpLlm;
+
+    #[async_trait::async_trait]
+    impl ai_memory_llm::LlmProvider for PrefixHoldMcpLlm {
+        fn name(&self) -> &'static str {
+            "fake-prefix-hold"
+        }
+
+        fn model(&self) -> &str {
+            "fake-model"
+        }
+
+        async fn complete(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            Ok(ai_memory_llm::ChatResponse {
+                text: String::new(),
+                usage: None,
+                model: self.model().to_string(),
+            })
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            Ok(serde_json::json!({
+                "summary": "one rule and one gotcha",
+                "proposals": [
+                    {
+                        "operation": "create_or_update",
+                        "path": "_rules/existing.md",
+                        "title": "Existing rule",
+                        "kind": "rule",
+                        "confidence": 0.93,
+                        "rationale": "The scope should be extended.",
+                        "evidence": [{"page": "session", "quote": "durable lesson"}],
+                        "edit_mode": "patch",
+                        "edits": [
+                            {"op": "append", "anchor": "## Scope", "content": "Added by the review."}
+                        ]
+                    },
+                    {
+                        "operation": "create_or_update",
+                        "path": "_rules/x.md",
+                        "title": "Durable Rule",
+                        "kind": "rule",
+                        "confidence": 0.92,
+                        "rationale": "The session established an explicit rule.",
+                        "evidence": [{"page": "sessions/test.md", "quote": "always run the gate"}],
+                        "body_markdown": "# Durable Rule\n\nAlways run the gate before release."
+                    },
+                    {
+                        "operation": "create_or_update",
+                        "path": "gotchas/y.md",
+                        "title": "Release Gotcha",
+                        "kind": "gotcha",
+                        "confidence": 0.9,
+                        "rationale": "A reproducible pitfall surfaced in the session.",
+                        "evidence": [{"page": "sessions/test.md", "quote": "the deploy failed"}],
+                        "body_markdown": "# Release Gotcha\n\nDeploy fails without the gate."
+                    }
+                ],
+                "rejected_candidates": []
+            }))
+        }
+    }
+
     struct AutoImproveSentinelLlm;
 
     fn auto_improve_sentinel_error() -> ai_memory_llm::LlmError {
@@ -29986,6 +30872,192 @@ mod tests {
     /// only `proposal_ids` shows a successful run of N-1 proposals with nothing
     /// saying the Nth ever existed — the silent drop the per-proposal skip was
     /// introduced to end.
+    /// `memory_auto_improve` honors the prefix policy the same way the admin
+    /// route does: prefix-matching proposals stay pending and write no page,
+    /// the sibling is applied, and the response names the policy.
+    #[tokio::test]
+    async fn memory_auto_improve_holds_prefix_matching_proposal_and_applies_the_rest() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        wiki.write_page(ai_memory_wiki::WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: ai_memory_core::PagePath::new("_rules/existing.md").unwrap(),
+            frontmatter: serde_json::json!({"kind": "rule"}),
+            body: "# Existing rule\n\nBase text.\n\n## Scope\n\nApplies here.\n".into(),
+            tier: ai_memory_core::Tier::Working,
+            pinned: false,
+            title: Some("Existing rule".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let base_body = store
+            .reader
+            .page_body_by_ids(ws, proj, "_rules/existing.md")
+            .await
+            .unwrap()
+            .unwrap();
+        let session_id = seeded_auto_improve_session(&store, ws, proj).await;
+
+        let llm: Arc<dyn LlmProvider> = Arc::new(PrefixHoldMcpLlm);
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            llm.clone(),
+            ws,
+            proj,
+        ));
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_consolidator_arc(wiki, llm, consolidator)
+            .with_auto_improve_require_approval_prefixes(vec!["_rules/".to_string()]);
+
+        let json = call_tool_json(
+            server
+                .memory_auto_improve(
+                    Parameters(AutoImproveArgs {
+                        session_id: Some(session_id.to_string()),
+                        dry_run: None,
+                        stage: None,
+                        mode: None,
+                        project: None,
+                        workspace: None,
+                        min_observations: Some(1),
+                        min_session_duration_secs: Some(0),
+                        min_confidence: Some(0.75),
+                        max_input_tokens: None,
+                        max_proposals: Some(5),
+                        include_raw_fallback: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .expect("a prefix hold must not fail the run"),
+        );
+        assert_eq!(
+            json["approval_required"], true,
+            "a run with any held proposal reports approval_required"
+        );
+        assert_eq!(
+            json["approval_policy"], "manual_for_prefixes",
+            "prefix-only retention names its own policy"
+        );
+        let proposals = json["proposals"].as_array().expect("proposals array");
+        assert_eq!(proposals.len(), 3, "every proposal must stage");
+        let stored = store
+            .reader
+            .list_auto_improve_proposals(ws, proj, None, 10)
+            .await
+            .unwrap();
+        let resp_status: std::collections::HashMap<String, String> = proposals
+            .iter()
+            .map(|p| {
+                (
+                    p["id"].as_str().unwrap().to_string(),
+                    p["status"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        let status_of = |path: &str| -> String {
+            let row = stored
+                .iter()
+                .find(|p| p.target_path.as_str() == path)
+                .unwrap_or_else(|| panic!("{path} must have staged"));
+            resp_status[&row.id.to_string()].clone()
+        };
+        assert_eq!(status_of("_rules/x.md"), "pending");
+        assert_eq!(status_of("_rules/existing.md"), "pending");
+        assert_eq!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "_rules/existing.md")
+                .await
+                .unwrap()
+                .map(|page| page.body),
+            Some(base_body.body),
+            "a held patch must not write its target page"
+        );
+        assert_eq!(status_of("gotchas/y.md"), "approved");
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "_rules/x.md")
+                .await
+                .unwrap()
+                .is_none(),
+            "a held proposal must not write its target page"
+        );
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "gotchas/y.md")
+                .await
+                .unwrap()
+                .is_some(),
+            "the sibling proposal is applied"
+        );
+    }
+
+    /// Fail closed at the MCP decision point: a missing row or an unreadable
+    /// table holds the proposal pending, never approves it.
+    #[tokio::test]
+    async fn memory_auto_improve_holds_a_proposal_whose_detail_is_unreadable() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj);
+        let prefixes = vec!["_rules/".to_string()];
+
+        let missing = ai_memory_core::AutoImproveProposalId::new();
+        assert!(
+            auto_improve_held_by_prefixes(&server.reader, ws, proj, missing, &prefixes).await,
+            "an unreadable detail must hold the proposal"
+        );
+
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE auto_improve_proposals RENAME TO auto_improve_proposals_broken",
+        )
+        .unwrap();
+        let broken =
+            auto_improve_held_by_prefixes(&server.reader, ws, proj, missing, &prefixes).await;
+        conn.execute_batch(
+            "ALTER TABLE auto_improve_proposals_broken RENAME TO auto_improve_proposals",
+        )
+        .unwrap();
+        assert!(
+            broken,
+            "a read error must hold the proposal, not approve it"
+        );
+    }
+
     #[tokio::test]
     async fn memory_auto_improve_reports_a_collided_proposal_instead_of_dropping_it() {
         // The default parts carry no operator, matching the unattributed

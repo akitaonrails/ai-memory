@@ -18,12 +18,15 @@ Os arquivos são pesquisáveis via grep, abrem no Obsidian e são importados par
 qualquer ferramenta compatível com OKF. Nada fica preso: a exportação é uma cópia validada dos
 arquivos nos quais o ai-memory já armazena sua memória.
 
-Rótulos de wikilinks locais contendo colchetes ou barras invertidas permanecem como links Markdown
-comuns em um bundle exportado. A reindexação dos arquivos de conceitos extraídos
-preserva seus destinos de link.
+Wikilinks locais tornam-se links Markdown comuns em um bundle exportado,
+incluindo links que nomeiam explicitamente o espaço de trabalho e o projeto do
+bundle. Rótulos contendo colchetes ou barras invertidas permanecem como texto de
+link válido. A reindexação dos arquivos de conceitos extraídos preserva seus
+destinos de link.
 
 Downloads de backup e de exportação OKF substituem sua saída somente após a chegada de toda
-a resposta. Um download interrompido mantém o arquivo anterior intacto.
+a resposta e a confirmação de que os primeiros bytes coincidem com a assinatura gzip.
+Um download interrompido ou uma resposta sem essa assinatura mantém o arquivo anterior intacto.
 Novos arquivos e symlinks de substituição são privados; arquivos regulares existentes mantêm
 suas permissões e ainda exigem acesso de escrita. Arquivos somente leitura e
 destinos de diretório são recusados. O destino de um symlink nunca é alterado.
@@ -40,22 +43,47 @@ conforme ao OKF, e o diretório de wiki de um projeto é um bundle conforme.
 bifurca a verdade (um par `export --okf` / `import --okf` ainda existe
 para mover bundles entre ferramentas).
 
-## Alvo: OKF v0.2
+## Alvo: OKF v0.3
 
-Especificação: `GoogleCloudPlatform/knowledge-catalog`, `okf/SPEC.md` (verificado
-em 2026-09-01). v0.2 substitui v0.1 com duas alterações incompatíveis
-(`timestamp` → `generated: {by, at}`; a seção do corpo `# Citations` →
-frontmatter `sources`) e famílias aditivas de confiança/ciclo de vida/proveniência.
-Resumo do que a conformidade exige:
+Especificação: `open-knowledge-format/open-knowledge-format`, `SPEC.md` (OKF
+v0.3, 2026-11-18; promovida a partir de `GoogleCloudPlatform/knowledge-catalog`
+`okf/SPEC.md`). As projeções nativas de bundle e o `export-okf` emitem OKF v0.3
+mantendo compatibilidade retroativa com bundles OKF v0.2 em disco (§12.1).
+Resumo do que a conformidade e a validação cobrem:
 
-- todo arquivo `.md` não reservado: frontmatter YAML analisável com um
-  **`type`** não vazio;
-- `index.md` na raiz do bundle declara **`okf_version: "0.2"`** (o único
-  frontmatter de index.md permitido) e lista o diretório;
-- nomes reservados `index.md` / `log.md` seguem a estrutura da especificação quando
-  presentes;
-- consumidores DEVEM tolerar chaves desconhecidas, portanto todos os campos de extensão
-  do ai-memory são seguros perante a especificação como estão.
+- todo arquivo `.md` de conceito: frontmatter de mapeamento YAML 1.2 analisável
+  com um **`type`** não vazio (§3.2, §4.1);
+- arquivos `.md` que não são conceitos e não têm `type` (`README.md`,
+  `AGENTS.md`, `CONTRIBUTING.md`, `SKILL.md` e registros `log.md` /
+  `log-YYYY-MM.md` sem frontmatter) não geram falsos erros de conformidade
+  (§3.2, §9, §11.1);
+- o `index.md` na raiz do bundle declara **`okf_version: "0.3"`** (a validação
+  aceita tanto `"0.2"` quanto `"0.3"`) e **preserva** quaisquer campos `title`,
+  `description`, `license` e extensões `x-*` existentes sempre que o `index.md`
+  for regenerado ou exportado (§8.1, §13.3);
+- nomes reservados `index.md` / `log.md` seguem §8 e §9 quando presentes
+  (`index.md` em subdiretórios e `log.md` não carregam frontmatter);
+- campos de ator (`generated.by`, `verified[].by`, `sources[].author`) aceitam
+  `human:<id>`, `team:<id>`, `process:<id>`, `<scheme>:<id>` e
+  `<producer>/<version>` (§7, §13.2);
+- níveis dinâmicos de confiança (`unverified`, `machine-confirmed`,
+  `human-reviewed`) avaliam **apenas eventos de verificação atuais**
+  (`verified.at >= generated.at`), e somente verificadores individuais
+  `human:<id>` concedem `human-reviewed` (`team:`, `process:` e
+  `<producer>/<version>` concedem no máximo `machine-confirmed`, §5.3, §7,
+  §13.1);
+- timestamps aceitam tanto `date-time` RFC 3339 com deslocamento UTC explícito
+  quanto datas simples `YYYY-MM-DD` (`00:00:00Z`, início do dia em UTC, §5,
+  §13.2), rejeitando data-hora sem deslocamento;
+- links e campos de caminho da §6.2 (`superseded_by`, `resource`,
+  `sources[].resource`, `computation`, `executor.resource`,
+  `attester.resource`) resolvem caminhos prefixados com `/` a partir da raiz do
+  bundle e caminhos sem prefixo a partir do diretório do próprio conceito, com
+  fallback para a raiz em bundles `"0.2"` (§12.1) e rejeição estrita de escapes
+  `..` acima da raiz do bundle;
+- consumidores DEVEM tolerar chaves desconhecidas (incluindo extensões `x-*`),
+  portanto todos os campos de extensão do ai-memory permanecem seguros (§4.1,
+  §13.3).
 
 ## Mapeamento de campos
 
@@ -63,6 +91,9 @@ Links Markdown comuns usam codificação de caminho de URL: `notes/my%20note.md`
 para `notes/my note.md`. A importação e a interface web decodificam esse caminho uma vez antes
 de resolvê-lo. Uma sequência literal de porcentagem em um nome de arquivo usa `%25` em uma
 URL Markdown, enquanto `[[wikilinks]]` continuam nomeando caminhos literais de página.
+Destinos de wikilinks exportados também codificam `&` como `%26`, para que um nome de
+arquivo como `notes/a&copy;.md` mantenha sua grafia literal quando um leitor Markdown
+interpreta referências de caracteres.
 
 | Chave OKF | Origem ai-memory |
 |---|---|
@@ -70,11 +101,13 @@ URL Markdown, enquanto `[[wikilinks]]` continuam nomeando caminhos literais de p
 | `title` | não é gravado por `conform_frontmatter` no caminho de escrita geral; apenas um valor explícito de frontmatter `title:` sobrevive lá. `export-okf` preenche um `title` ausente/vazio no momento da exportação a partir de `derive_title` (título H1, ou base do caminho); o arquivo da wiki no disco nunca é alterado |
 | `description` | `conform_frontmatter` o preenche a partir de `summary` no momento da escrita, quando presente. `export-okf` adicionalmente recorre a `abstract` como fallback quando `summary` estiver ausente, mas apenas na cópia exportada, portanto uma página sem nenhum dos dois na escrita ainda não terá `description` até ser exportada |
 | `tags` | já gravado |
-| `generated.by` | convenção de ator: `process:ai-memory/<version>` para o consolidador sem LLM (zero-LLM) e gravadores do sistema; `<provider-model>` (ex: `openai-compat/qwen3:32b`) para páginas geradas por LLM; `human:<user>` para edições de wiki atribuídas pelo watcher |
-| `generated.at` | o `updated_at` da versão da página |
-| `sources` | proveniência da sessão: páginas já carimbadas com `session_id`/`agent` recebem `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, a forma de ator `process:<id>` (§5.1), já que uma versão semântica por harness não pode ser derivada de maneira confiável |
-| `stale_after` | `expires_at` (TTL) existente, quando presente: um valor RFC 3339 literal, um simples `YYYY-MM-DD` como o final daquele dia em UTC (`2026-10-01T23:59:59.999999Z`), já que os timestamps do OKF trazem um deslocamento explícito |
-| `status` | `deprecated` quando expirado por TTL mas retido; caso contrário omitido (padrão da especificação `stable`) |
+| `generated.by` | convenção de ator (§7): `process:ai-memory/<version>` para o consolidador sem LLM (zero-LLM) e gravadores do sistema; `<provider>/<model>` (ex: `openai-compat/qwen3:32b`) para páginas geradas por LLM; `human:<user>` para edições de wiki atribuídas pelo watcher; `team:<id>` e outros atores `<scheme>:<id>` preservados em conceitos importados ou editados manualmente |
+| `generated.at` | o `updated_at` da versão da página (ou timestamp RFC 3339 / `YYYY-MM-DD` válido preservado em conceitos importados) |
+| `verified` | eventos de verificação `{ by, at }` ou `[{ by, at }, ...]` opcionais (§5.2); `okf::derive_trust_tier` contabiliza apenas eventos atuais (`verified.at >= generated.at`) e concede `human-reviewed` somente a `human:<id>` (`team:`, `process:` e `<producer>/<version>` limitam-se a `machine-confirmed`, §5.3) |
+| `sources` | proveniência da sessão: páginas já carimbadas com `session_id`/`agent` recebem `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, a forma de ator `process:<id>` (§7), já que uma versão semântica por harness não pode ser derivada de maneira confiável |
+| `stale_after` | `expires_at` (TTL) existente, quando presente: um valor RFC 3339 literal, ou um `expires_at` simples `YYYY-MM-DD` renderizado como o final daquele dia em UTC (`2026-10-01T23:59:59.999999Z`) para que varreduras de TTL e leitores OKF concordem (já que o OKF v0.3 §5 lê uma data simples `YYYY-MM-DD` como `00:00:00Z`, início do dia); valores `stale_after` com data simples autônomos ou importados são válidos e preservados literalmente |
+| `status` | `deprecated` quando expirado por TTL ou aposentado; caso contrário omitido (padrão da especificação `stable`) |
+| `superseded_by` | caminho relativo opcional da §5.4 / §6.2 (prefixado com `/` a partir da raiz do bundle ou relativo ao diretório do conceito) apontando o conceito substituto de uma página `deprecated`; validado contra escapes `..` acima da raiz do bundle |
 
 Campos de extensão mantidos literalmente (chaves desconhecidas são conformes): `tier`,
 `kind`, `slot_kind`, `entities`, `pinned`, `consolidated`,
@@ -87,11 +120,25 @@ da sessão da página, e os dois nunca compartilham entradas.
 
 Um **diretório de escopo de projeto = um bundle**: a unidade portátil de
 conhecimento é um projeto. Cada diretório de projeto recebe um `index.md` gerado
-(frontmatter `okf_version: "0.2"`, corpo = listagem do diretório). O
+(frontmatter `okf_version: "0.3"` mais quaisquer chaves `title`, `description`,
+`license` e `x-*` preservadas de um `index.md` raiz existente conforme §8.1;
+corpo = listagem do diretório). O
 manifesto de escopo `_meta.md` existente não é alterado: ele é o registro de
-identidade do ai-memory, e `index.md` é a descrição voltada ao OKF. Nada na
-árvore atual grava `index.md`, portanto esse nome reservado está livre.
+identidade do ai-memory, e `index.md` é a descrição voltada ao OKF.
 `log.md` não é adotado: o git é o log.
+
+O OKF v0.3 §3.1 reserva `index.md` e `log.md` em todos os níveis. Se uma página
+de conceito (com frontmatter `type`) ocupar um desses nomes em qualquer
+profundidade, a exportação recusa informando o caminho da página em vez de
+descartá-la silenciosamente; renomeie a página e exporte novamente. Um arquivo
+sem frontmatter em nome reservado é captura bruta e é ignorado; documentos de
+repositório sem `type` (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`,
+`SKILL.md`, §3.2) seguem intocados sem falsos erros de conformidade, e entradas
+iniciadas por `.` são ignoradas (§3.2).
+
+A exportação exclui o diretório raiz `_pending/` de preparação de propostas do
+projeto. Um diretório de mesmo nome abaixo de uma família de conceitos, como
+`notes/_pending/`, contém páginas comuns de conceito e é incluído.
 
 Os hooks *realmente* gravam um registro bruto de eventos por mês na raiz do projeto
 (`log-YYYY-MM.md`: linhas `## [ts] event | title`, sem frontmatter). Trata-se
@@ -138,8 +185,12 @@ A ordem é fixa; cada etapa condiciona a seguinte:
    além de "tudo parece correto → exclua o arquivo" e "algo
    está faltando → passos de restauração" (com link para `MIGRATION-2.0.md`).
 
-Reversão (rollback): restaure o arquivo de backup (direto, sem necessidade de conhecimento de git), ou o
-checkpoint git pré-migração + `reindex` (cirúrgico).
+Reversão (rollback): pare o servidor e execute `ai-memory restore --from
+<archive> --pre-migration-package --force` (direto, sem necessidade de
+conhecimento de git; extrai `wiki/`, `db/memory.sqlite`,
+`db/memory.sqlite-wal` e `config.toml` enquanto ignora entradas que não são de
+dados do snapshot completo do diretório de dados), ou restaure o checkpoint git
+pré-migração + `reindex` (cirúrgico).
 
 ### Reparos em bases já migradas
 
@@ -223,9 +274,16 @@ mutação automática a um loop de segundo plano:
 - Barreira de backup: etapa de arquivamento quebrada → migração se recusa a executar.
 - Aviso na página inicial renderiza o caminho gravado do arquivo e limpa quando
   o arquivo sumir.
-- Bundle OKF v0.2 externo é importado para um projeto; `export-okf`
-  emite um bundle que um leitor estrito aceita (uma página não conforme falha
-  a exportação). A importação não possui comando dedicado, por design: o formato é
+- Bundles OKF v0.2 e v0.3 externos são importados para um projeto; `export-okf`
+  emite um bundle OKF v0.3 (`okf_version: "0.3"`, preservando `title`,
+  `description`, `license` e `x-*` do `index.md` raiz) que um leitor estrito
+  aceita (uma página não conforme ou campo de caminho com escape falha a
+  exportação). Testes unitários e de integração também cobrem validação de
+  atores `team:<id>`, atualidade dinâmica de `derive_trust_tier`
+  (`verified.at >= generated.at` vs verificações obsoletas), datas simples
+  `YYYY-MM-DD` e resolução de caminhos relativos ao diretório (`superseded_by`
+  / §6.2) com fallback para a raiz em v0.2 (§12.1). A importação não possui
+  comando dedicado, por design: o formato é
   nativo, portanto descompactar os arquivos de conceitos de um bundle no diretório de
   wiki de um projeto e deixar o watcher (ou `reindex`) ingeri-los É o
   caminho de importação. Sobrescrever um arquivo de conceito já importado tem sua nova
@@ -233,5 +291,5 @@ mutação automática a um loop de segundo plano:
   `ai-memory embed` manual. Excluir um arquivo não o remove do índice por
   padrão: o watcher só reconcilia eventos de criação/modificação, de modo que um
   arquivo de conceito excluído precisa de um `ai-memory delete-page` explícito a menos que a rede de segurança
-  opcional abaixo esteja ativada (#929).
+  opcional acima esteja ativada (#929).
 - Regressão de recuperação: linha de base LongMemEval reexecutada; nenhuma queda substancial.

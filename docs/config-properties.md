@@ -1,6 +1,6 @@
 # Configuration properties
 
-Every key ai-memory accepts in `config.toml`, one table per section. Each row gives the default as shipped in code, the environment variable that sets the same key, and a one-line purpose. For commented examples and longer explanations, read `crates/ai-memory-cli/templates/config.default.toml`, which `ai-memory init` writes into a new data directory.
+Every key ai-memory accepts in `config.toml`, one table per section. Each row gives the default as shipped in code, the environment variable that sets the same key, and a one-line purpose. For commented examples and longer explanations, read `crates/ai-memory-cli/templates/config.default.toml`, which `ai-memory init` writes into a new data directory. Per-repository `.ai-memory.toml` marker keys (such as `[workstream] attach_direct_launches`, `[briefing]`, and `[capture] ignore_paths`) live in the repository rather than `config.toml` and are documented in [`marker-file.md`](marker-file.md).
 
 Environment variables use the prefix `AI_MEMORY_`. A top-level key `bind` is `AI_MEMORY_BIND`, and a key inside a section uses a double underscore, so `decay.lambda` is `AI_MEMORY_DECAY__LAMBDA`. A list is set from the environment as an array, for example `["a","b"]`. The keys `allowed_hosts`, `cors_allow_origins`, `ingest.drop_events` and `auth.trusted_proxy_cidrs` also accept a comma separated string. Where a key reads a different variable, the Env column names it. A dash in the Env column means the key has no environment form. Order of precedence: built-in defaults, then `config.toml`, then the environment, then command-line flags.
 
@@ -22,7 +22,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `cors_allow_origins` | `[]` | `AI_MEMORY_CORS_ALLOW_ORIGINS` | Origins allowed to make cross-origin requests to `/api/v1`. Empty means same-origin only. |
 | `hook_rate_per_sec` | `0.0` | `AI_MEMORY_HOOK_RATE_PER_SEC` | Hook ingest tokens per second per actor and session source. 0 disables the limiter. |
 | `hook_rate_burst` | `0.0` (falls back to the rate, minimum one token, when the limiter is on) | `AI_MEMORY_HOOK_RATE_BURST` | Burst size of the hook ingest limiter. |
-| `capture_assistant` | `false` | `AI_MEMORY_CAPTURE_ASSISTANT` | Server side half of the assistant turn capture opt-in on native `Stop` events (Claude Code, Codex, OpenCode 2, and Pi). |
+| `capture_assistant` | `false` | `AI_MEMORY_CAPTURE_ASSISTANT` | Server side half of the assistant turn capture opt-in on native `Stop` events (Claude Code, Codex, OpenCode 2, Antigravity CLI, and Pi). |
 | `assistant_excerpt_max_bytes` | `2000` | `AI_MEMORY_ASSISTANT_EXCERPT_MAX_BYTES` | Byte cap on the stored assistant excerpt when `capture_assistant` is on. Clamped to 16 KiB. |
 | `consolidate_on_session_end` | `false` | `AI_MEMORY_CONSOLIDATE_ON_SESSION_END` | Queue LLM consolidation on SessionEnd when an LLM provider is configured. |
 | `backfill_on_start` | `true` | `AI_MEMORY_BACKFILL_ON_START` | Import a project's existing local harness history once, when SessionStart finds its store empty. |
@@ -30,9 +30,10 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `claude_true_yolo` | `false` | `AI_MEMORY_CLAUDE_TRUE_YOLO` | Deprecated and ignored since 3.4.3: `ai-memory run --yolo` on Claude always forces `bypassPermissions` now. Still loads; `ai-memory run` asks you to remove it. |
 | `pi_tool_exposure` | `"direct"` | `AI_MEMORY_PI_TOOL_EXPOSURE` | How the generated Pi extension registers ai-memory's MCP tools: `direct` (declared to the model) or `codemode` (reached through Pi's codemode tool). |
 | `pi_direct_tools` | unset | `AI_MEMORY_PI_DIRECT_TOOLS` | Optional list of ai-memory MCP tool names kept `direct` in the generated Pi extension while deferring all other tools (`exposure: "deferred"`) and activating Pi's `tool_search` on `session_start`. `[]` defers all tools. Mutually exclusive with `pi_tool_exposure = "codemode"`. |
+| `pi_tool_overrides` | unset | `AI_MEMORY_PI_TOOL_OVERRIDES` | Optional relative path inside the config directory to a JSON file (max 64 KiB) that shortens declared `description` and/or filters declared `params` for chosen ai-memory tools in the generated Pi extension. Validated offline against the compiled MCP tool catalog. Orthogonal to `pi_tool_exposure` and `pi_direct_tools`. |
 | `strip_root_combinators` | `false` | `AI_MEMORY_STRIP_ROOT_COMBINATORS` | Strip root level `anyOf`, `oneOf` and `allOf` from MCP tool input schemas on every `tools/list`. |
 | `gemini_safe_schemas` | `false` | `AI_MEMORY_GEMINI_SAFE_SCHEMAS` | Serve MCP tool schemas in the subset Vertex and Gemini accept. Implies `strip_root_combinators`. |
-| `reranker` | unset | `AI_MEMORY_RERANKER` | Post-fusion reranker for `memory_query`: `llm` needs a generative provider; `decisions-choice` needs `OPENAI_API_KEY` and explicit `llm_model`, without a generative provider. Case-insensitive; other values refuse startup. Choice probabilities are relative: leave `min_relevance` unset. |
+| `reranker` | unset | `AI_MEMORY_RERANKER` | Post-fusion reranker for `memory_query`: `local` (alias `hs-rerank-1`) runs the SHA-256-pinned `hindsight-ai/hs-rerank-1` cross-encoder in process on CPU (~250 MB fetched once into `<data_dir>/models/hs-rerank-1/`, calibrated `[0, 1]` scores, no API key or egress); `llm` needs a generative provider; `decisions-choice` needs `OPENAI_API_KEY` and explicit `llm_model`, without a generative provider (choice probabilities are relative, so leave `min_relevance` unset). Case-insensitive; other values refuse startup. |
 | `rerank_timeout_secs` | `20` (`ai_memory_llm::reranker::RERANK_TIMEOUT`) | `AI_MEMORY_RERANK_TIMEOUT_SECS` | Seconds one rerank call may take before `memory_query` keeps the pre-rerank order. Must be at least 1. |
 | `llm_provider` | unset | `AI_MEMORY_LLM_PROVIDER` | LLM provider: `anthropic`, `openai`, `gemini`, `openai-compat`, `openai-oauth`, `anthropic-oauth`, `codex`, `copilot`, `opencode`, `cursor` or `vertex`. |
 | `llm_model` | unset | `AI_MEMORY_LLM_MODEL` | Model override for the LLM provider; required explicitly by `decisions-choice`. |
@@ -43,12 +44,14 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `llm_timeout_secs` | `300` (`ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS`) | `AI_MEMORY_LLM_TIMEOUT_SECS` | Per-request timeout for chat completions and the Copilot token exchange. The openai-oauth token refresh keeps its own ceiling. |
 | `llm_request_metadata_headers` | `false` | `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS` | Add `x-ai-memory-workload` (`consolidation`, `profile`, `dream`, `lint`, ...) to every `openai-compat` chat attempt, plus `x-ai-memory-workspace`, `x-ai-memory-project` and `x-ai-memory-user` when the operation reads one scope or acts for one user. Values are names, never page content. Other providers never send them. |
 | `bootstrap_max_concurrent` | `1` | `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT` | How many live `bootstrap` runs may call the LLM at once across projects. Runs for the same project always wait for each other. Must be at least 1. |
+| `llm_max_concurrent` | `4` (`ai_memory_llm::DEFAULT_LLM_MAX_CONCURRENT`) | `AI_MEMORY_LLM_MAX_CONCURRENT` | Server-wide cap on concurrent LLM calls across all workloads (`0` disables gating). When `>= 2`, one slot stays reserved for foreground interactive calls (`query_answer`, `rerank`) and queued foreground calls wake before background calls. |
+| `llm_max_background_per_project` | `2` (`ai_memory_llm::DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT`) | `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT` | Maximum concurrent background LLM calls for one `(workspace, project)` scope (`consolidation`, `auto_improve`, `bootstrap`, `lint`, `profile`, `dream`, `experience`). Must be at least 1 when `llm_max_concurrent > 0`. |
 | `llm_reasoning_effort` | unset (the model default applies) | `AI_MEMORY_LLM_REASONING_EFFORT` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` or `persistent`. |
 | `llm_api_key_file` | unset | `AI_MEMORY_LLM_API_KEY_FILE` | `openai-compat` only: read the API key from this file instead of `LLM_API_KEY`, on first use and once more after a `401`, so a rotated token reaches a running server. Relative paths resolve against the data dir. Wins over an ambient `LLM_API_KEY`. |
 | `llm_headers` | `[]` | `AI_MEMORY_LLM_HEADERS` | Extra HTTP headers on every LLM chat request, as `Name: Value` or `Name=Value` entries. |
 | `llm_quota_cooldown_secs` | `900` (`ai_memory_llm::DEFAULT_QUOTA_COOLDOWN`) | `AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS` | How long a fallback chain (`[[llm_fallbacks]]` or a task's `[[llm.<task>.fallbacks]]`) skips a candidate that reported exhausted credit, quota or billing before the next call tries it again. Accepted range 30 to 86400. |
-| `embedding_provider` | unset (in-process local embeddings) | `AI_MEMORY_EMBEDDING_PROVIDER` | Embedding provider: `none`, `openai`, `voyage`, `google` or `gemini`, or `openai-compat`. |
-| `embedding_model` | unset | `AI_MEMORY_EMBEDDING_MODEL` | Provider-specific embedding model override. For `local`, accepts `all-MiniLM-L6-v2` (default) or `intfloat/multilingual-e5-small` (alias `multilingual-e5-small`). With no `embedding_provider` set, any other name is ignored with a startup warning and the default local model runs. |
+| `embedding_provider` | unset (in-process local embeddings) | `AI_MEMORY_EMBEDDING_PROVIDER` | Embedding provider: `local`, `none`, `openai`, `voyage`, `google` or `gemini`, `openai-compat`, or `copilot`. |
+| `embedding_model` | unset | `AI_MEMORY_EMBEDDING_MODEL` | Provider-specific embedding model override. For `local`, accepts `all-MiniLM-L6-v2` (default), `intfloat/multilingual-e5-small` (alias `multilingual-e5-small`), or `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`). With no `embedding_provider` set, any other name is ignored with a startup warning and the default local model runs. |
 | `embedding_dim` | unset | `AI_MEMORY_EMBEDDING_DIM` | Embedding dimension override. It must match the model. |
 | `embedding_base_url` | unset | `AI_MEMORY_EMBEDDING_BASE_URL` | Embedding endpoint override. Required when `embedding_provider` is `openai-compat`. |
 | `embedding_query_prefix` | unset | `AI_MEMORY_EMBEDDING_QUERY_PREFIX` | Text prepended to every embedding query for the `openai` and `openai-compat` embedders. Kept verbatim. |
@@ -66,6 +69,7 @@ An array of tables. Each entry is tried in order after the primary provider, onl
 | `model` | empty (required) | - | Model id for this candidate. |
 | `base_url` | unset | - | Endpoint override for this candidate. Required for `openai-compat`. |
 | `api_key_env` | unset | - | Name of the environment variable holding this candidate's key. Required unless the provider has a native credential source. `copilot` and `anthropic-oauth` use the named key instead of their native token; `openai-oauth`, `codex`, `cursor` and `vertex` reject it. |
+| `headers` | `[]` | - | Extra HTTP headers for this candidate only, in the `llm_headers` format. They are layered over `llm_headers`, and a header named in both takes this entry's value (names compare case-insensitively). Validated like `llm_headers`, and values are never logged. |
 
 ## `[llm.<task>]`
 
@@ -82,18 +86,21 @@ which uses the `lint` provider.
 | `model` | selected provider's default | `AI_MEMORY_LLM__<TASK>__MODEL` | Model override for this task; required for `openai-compat`. |
 | `base_url` | selected provider's default | `AI_MEMORY_LLM__<TASK>__BASE_URL` | Endpoint override; required for `openai-compat`. The global endpoint is not inherited. |
 | `api_key_env` | provider's normal credential source | `AI_MEMORY_LLM__<TASK>__API_KEY_ENV` | Name of the environment variable holding the credential, never the credential itself. |
+| `headers` | `[]` | - | Extra HTTP headers for this task's primary, layered over `llm_headers` like a fallback entry's `headers`. |
 | `fallbacks` | `[]` | - | Ordered fallback profiles, with the same fields and requirements as `[[llm_fallbacks]]`. |
 
 Replace `<TASK>` with an uppercase task key, for example
 `AI_MEMORY_LLM__BOOTSTRAP__PROVIDER`. Fallback lists are config-only.
-`openai-compat` requires both `model` and `base_url`. OpenAI OAuth, Codex and
-Cursor use their native login files or CLI and reject `api_key_env`.
+`openai-compat` requires both `model` and `base_url`. OpenAI OAuth, Codex,
+Cursor and Vertex use their native login files, CLI or ADC and reject
+`api_key_env`.
 An unset task shares the same default provider instance and chain; if no default
 exists, it has no provider. A task profile works independently when the global
 provider is unset. Its chain contains only its primary and its own fallbacks;
 global fallbacks are not appended. A missing explicitly named credential fails
 `ai-memory serve` startup instead of inheriting the default credential. Timeout,
-compatibility settings, headers and reasoning effort remain global. See
+compatibility settings and reasoning effort remain global, while global
+`llm_headers` is layered under per-task and per-fallback `headers`. See
 [`llm-provider-fallback.md`](llm-provider-fallback.md) for an example.
 
 ## `[[admission_webhooks]]`
@@ -143,6 +150,7 @@ The defaults for `lambda` through `hard_delete_after_days` come from `ai_memory_
 | `hard_delete_after_days` | `180` | `AI_MEMORY_DECAY__HARD_DELETE_AFTER_DAYS` | Grace period before an evicted version chain is deleted permanently. |
 | `breadth_weight` | `0.0` | `AI_MEMORY_DECAY__BREADTH_WEIGHT` | Weight for the number of distinct authenticated readers of a page. |
 | `observation_retention_days` | `0` (off) | `AI_MEMORY_DECAY__OBSERVATION_RETENTION_DAYS` | Age past which a consolidated session's raw observations may be pruned, in each project only while it holds a live page of that session. Irreversible. |
+| `token_call_tool_retention_days` | `0` (off) | `AI_MEMORY_DECAY__TOKEN_CALL_TOOL_RETENTION_DAYS` | Age past which tool references of calls in closed sessions are pruned within the project. Calls and session totals remain. |
 | `observation_prune_batch` | `5000` (`DEFAULT_OBSERVATION_PRUNE_BATCH`) | `AI_MEMORY_DECAY__OBSERVATION_PRUNE_BATCH` | Observation rows deleted per prune transaction. |
 | `ledger_retention_months` | `0` (off) | `AI_MEMORY_DECAY__LEDGER_RETENTION_MONTHS` | Whole UTC months after a month ends before the sweep deletes its `log-YYYY-MM.md` ledger. |
 | `compact_cold_episodic` | `false` | `AI_MEMORY_DECAY__COMPACT_COLD_EPISODIC` | Compact a cold episodic page to its abstract, summary and keep-token set instead of evicting it. |
@@ -199,6 +207,7 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `observation_stream` | `true` | `AI_MEMORY_RETRIEVAL__OBSERVATION_STREAM` | Add the observation evidence stream, where matching observation bodies vote for their session's page. |
 | `feedback_demotion` | `0.0` | `AI_MEMORY_RETRIEVAL__FEEDBACK_DEMOTION` | Authority subtracted from a page whose current version carries open `stale`/`wrong` feedback, until a rewrite clears it. 0 is inert and negatives clamp to 0. |
 | `query_signal_weight` | `0.0` | `AI_MEMORY_RETRIEVAL__QUERY_SIGNAL_WEIGHT` | Similarity-capped authority boost from (query → page) associations captured when a session-aware caller with write access read a query hit or marked it helpful; `not_helpful` withdraws one and a session purge deletes its rows. 0 disables both capture and boost. |
+| `tool_result_weight` | `0.85` | `AI_MEMORY_RETRIEVAL__TOOL_RESULT_WEIGHT` | Bounded authority multiplier (`0.0..=1.0`; rejected at startup if out of range) applied to pages whose stored `trust_class` is `tool_result`, keeping `operator_authored` and `model_generated` pages ahead of equally-matching tool-output pages while keeping sole-matching `tool_result` pages reachable. `1.0` disables demotion. |
 | `default_result_limit` | _unset_ | `AI_MEMORY_RETRIEVAL__DEFAULT_RESULT_LIMIT` | Default number of hits `memory_query` returns when a call gives no explicit `limit`. `1..=100`; rejected at startup if out of range. Unset keeps the built-in 10. A project's own `[retrieval] default_result_limit` marker value overrides this, and an explicit per-call `limit` overrides both. |
 | `min_relevance` | _unset_ | `AI_MEMORY_RETRIEVAL__MIN_RELEVANCE` | Lowest calibrated reranker relevance a `memory_query` hit may have when a call gives no explicit `min_relevance`; lower-scoring hits are excluded before the count limit. `0.0..=1.0`; rejected at startup if out of range. Unset applies no floor. Needs a configured reranker — a query that resolves a floor with none available is rejected. A project's own `[retrieval] min_relevance` marker value overrides this, and an explicit per-call `min_relevance` overrides both. |
 | `record_history` | `false` | `AI_MEMORY_RETRIEVAL__RECORD_HISTORY` | Record each single-project `memory_query` call to a per-session retrieval history the read-only `/web` dashboard renders (query, scope, streams, effective filters, duration, result count, and each returned page's path/version/relevance/explanation). Off by default; turning it off never disables retrieval. |
@@ -229,6 +238,7 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `verbatim_residue` | `false` | `AI_MEMORY_CONSOLIDATION__VERBATIM_RESIDUE` | Add bounded literal excerpts of observations the normal projection omitted or truncated. |
 | `max_input_tokens` | `100000` (`DEFAULT_CONSOLIDATION_MAX_INPUT_TOKENS`) | `AI_MEMORY_CONSOLIDATION__MAX_INPUT_TOKENS` | Approximate token target for the whole consolidation prompt. |
 | `max_output_tokens` | `32000` (`DEFAULT_CONSOLIDATION_MAX_OUTPUT_TOKENS`) | `AI_MEMORY_CONSOLIDATION__MAX_OUTPUT_TOKENS` | Maximum tokens the provider may generate for one consolidation response. |
+| `chunk_input_tokens` | `0` (off) | `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS` | Per-stage map-reduce packing target in the same approximate token unit as `max_input_tokens`; every call stays under the `max_input_tokens` ceiling, and the pipeline runs only when the projection would lose evidence. |
 | `input_token_safety_margin` | `0.8` (`DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN`) | `AI_MEMORY_CONSOLIDATION__INPUT_TOKEN_SAFETY_MARGIN` | Multiplier on the input budget, above 0 and at most 1. |
 | `output_language` | unset (follows the input's dominant language) | `AI_MEMORY_CONSOLIDATION__OUTPUT_LANGUAGE` | Force the natural language of generated memory prose (for example `English`); evidence, code and paths stay verbatim. At most 40 characters, single line. |
 
@@ -239,6 +249,7 @@ The defaults named `DEFAULT_AUTO_IMPROVE_*` are constants in `ai-memory-consolid
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `require_approval` | `false` | `AI_MEMORY_AUTO_IMPROVE__REQUIRE_APPROVAL` | Keep proposals pending until an admin approves them. |
+| `require_approval_prefixes` | `[]` | `AI_MEMORY_AUTO_IMPROVE__REQUIRE_APPROVAL_PREFIXES` (JSON array, e.g. `["_rules/"]`; a bare string or comma list is refused at load) | Path prefixes whose proposals stay pending even with `require_approval` false; the rest are approved. Entries must end with `/` and not start with `/` (refused at load); blank entries are ignored. |
 | `on_session_end` | `false` | `AI_MEMORY_AUTO_IMPROVE__ON_SESSION_END` | Has no effect; accepted so existing configs keep loading. `[auto_improve.scheduler]` reviews completed sessions. |
 | `min_observations` | `8` (`DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS`) | `AI_MEMORY_AUTO_IMPROVE__MIN_OBSERVATIONS` | Observations a session needs before it is reviewed. |
 | `min_session_duration_secs` | `120` (`DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS`) | `AI_MEMORY_AUTO_IMPROVE__MIN_SESSION_DURATION_SECS` | Minimum span between first and last observation before review. |
@@ -319,6 +330,8 @@ Defined by `ProfileSettings` in `ai-memory-core`.
 | `enabled` | `auto` | `AI_MEMORY_PROFILE__ENABLED` | `auto`, `true` or `false`. Auto turns the profile on for a single-operator server and off for a multi-user one. |
 | `share` | `auto` | `AI_MEMORY_PROFILE__SHARE` | Where the profile lives: `auto`, `global`, `workspace`, `user` or `off`. |
 | `min_projects` | `2` (`DEFAULT_MIN_PROJECTS`) | `AI_MEMORY_PROFILE__MIN_PROJECTS` | Distinct projects a choice must appear in to become an entry. |
+| `min_sessions` | `2` (`DEFAULT_MIN_SESSIONS`) | `AI_MEMORY_PROFILE__MIN_SESSIONS` | Distinct corroborating sessions or curated sources (`>= 1`) a project-scoped statement needs before automatic harvesting promotes it into `profile/`. |
+| `do_not_record` | `[]` | `AI_MEMORY_PROFILE__DO_NOT_RECORD` | Server-wide topics or phrases (TOML list or comma-separated env string) that automatic profile harvesting never sends to the LLM classifier, stores in `profile_candidates`, or converges into `profile/`. Per-profile exclusions can also live in `profile/_do_not_record.md`. |
 | `inject_on_session_start` | `true` | `AI_MEMORY_PROFILE__INJECT_ON_SESSION_START` | Deliver the profile digest at SessionStart. |
 | `digest_max_bytes` | `3000` (`DEFAULT_DIGEST_MAX_BYTES`) | `AI_MEMORY_PROFILE__DIGEST_MAX_BYTES` | Digest budget in UTF-8 bytes, clamped to 1500 through 12000. |
 | `baseline_max_bytes` | `6000` (`DEFAULT_BASELINE_MAX_BYTES`) | `AI_MEMORY_PROFILE__BASELINE_MAX_BYTES` | Digest budget for a project with no pages yet, clamped to 2000 through 20000. |
@@ -351,6 +364,12 @@ Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns alw
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `max_attempts` | `8` (`DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS`) | `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS` | Failed drain passes before a spooled hook event is dropped. 0 disables the limit. |
+
+## `[capture]`
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `antigravity_transcript_roots` | `[]` | `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` | Additional operator-owned root directories where Antigravity hooks may read `<root>/<conversationId>/.system_generated/logs/transcript.jsonl` or `transcript_full.jsonl` (for Antigravity ACP agents outside `~/.gemini/<app>/brain`). Each entry must be absolute (or `~`-prefixed), contain no `.` or `..` components, and canonicalize to a real directory; at most 16 roots are checked. Env uses OS path-list separation (`:` on Unix, `;` on Windows). Never read from `.ai-memory.toml` or hook payloads. |
 
 ## `[routing]`
 

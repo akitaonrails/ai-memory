@@ -8,13 +8,12 @@
 //! session-less bridge's own rule (#1979): a call that names no scope gets the
 //! current project's `workspace` + `project` when its tool takes both.
 
-use anyhow::{Context, Result};
-use rmcp::ServiceExt;
+use anyhow::Result;
 use rmcp::model::CallToolRequestParams;
 
 use super::mcp_bridge::{
-    SERVER_WAIT, SERVER_WAIT_POLL, launch_dir, launch_project, launch_scope, upstream_transport,
-    wait_for_server,
+    SERVER_WAIT, SERVER_WAIT_POLL, connect_upstream_mcp, launch_dir, launch_project, launch_scope,
+    upstream_transport, wait_for_server,
 };
 use super::show::terminal_body;
 use crate::cli::CallArgs;
@@ -33,12 +32,17 @@ pub async fn run(config: &Config, args: CallArgs) -> Result<i32> {
     let server_url = mcp_server_url_from_base(&format!("{}{}", endpoint.url, endpoint.base_path));
     wait_for_server(&server_url, SERVER_WAIT, SERVER_WAIT_POLL).await?;
     let transport = upstream_transport(&server_url, None, endpoint.auth_token.as_deref(), None)?;
-    let client = ().serve(transport).await.with_context(|| {
-        format!(
-            "connecting to the MCP endpoint at {}",
-            display_url(&server_url)
-        )
-    })?;
+    let client = connect_upstream_mcp(
+        transport,
+        || {
+            format!(
+                "connecting to the MCP endpoint at {}",
+                display_url(&server_url)
+            )
+        },
+        None,
+    )
+    .await?;
 
     let outcome = call(config, &client, args).await;
     // The reply is already in hand; a failed goodbye changes nothing.

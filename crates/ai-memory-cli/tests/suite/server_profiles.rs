@@ -282,54 +282,61 @@ struct RealServer {
 
 impl RealServer {
     async fn start(token: &'static str) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        let port = free_port();
-        let base = format!("http://127.0.0.1:{port}");
-        let guard = ServerGuard(
-            hermetic(BIN)
-                .args([
-                    "serve",
-                    "--transport",
-                    "http",
-                    "--bind",
-                    &format!("127.0.0.1:{port}"),
-                    "--no-watcher",
-                ])
-                .env("AI_MEMORY_DATA_DIR", data.path())
-                .env("AI_MEMORY_HOME", data.path())
-                .env("AI_MEMORY_AUTH_TOKEN", token)
-                .env("AI_MEMORY_EMBEDDING_PROVIDER", "none")
-                .env("RUST_LOG", "off")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn serve"),
-        );
         let client = reqwest::Client::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            if client
-                .get(format!("{base}/mcp"))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .is_ok()
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "server on {base} never became reachable"
+        for attempt in 0..5 {
+            let data = tempfile::tempdir().unwrap();
+            let port = free_port();
+            let base = format!("http://127.0.0.1:{port}");
+            let mut guard = ServerGuard(
+                hermetic(BIN)
+                    .args([
+                        "serve",
+                        "--transport",
+                        "http",
+                        "--bind",
+                        &format!("127.0.0.1:{port}"),
+                        "--no-watcher",
+                    ])
+                    .env("AI_MEMORY_DATA_DIR", data.path())
+                    .env("AI_MEMORY_HOME", data.path())
+                    .env("AI_MEMORY_AUTH_TOKEN", token)
+                    .env("AI_MEMORY_EMBEDDING_PROVIDER", "none")
+                    .env("RUST_LOG", "off")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn serve"),
             );
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            loop {
+                if guard.0.try_wait().expect("try_wait").is_some() {
+                    assert!(attempt < 4, "server exited on all 5 port attempts");
+                    break;
+                }
+                if let Ok(resp) = client
+                    .get(format!("{base}/admin/status"))
+                    .bearer_auth(token)
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .await
+                    && resp.status().is_success()
+                {
+                    return Self {
+                        _guard: guard,
+                        _data: data,
+                        base,
+                        token,
+                    };
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "server on {base} never became reachable"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
-        Self {
-            _guard: guard,
-            _data: data,
-            base,
-            token,
-        }
+        unreachable!()
     }
 
     /// The server's session count for one scope as seen with `token`, or the

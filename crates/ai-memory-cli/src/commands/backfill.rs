@@ -44,8 +44,8 @@ use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::payload::BACKFILL_EXTENSION;
 use ai_memory_workstream::{
     LaunchRoots, ManagedHarness, OVERSIZED_RECORD_LOSS, build_launch_plan_with_env,
-    export_transcript, export_transcript_delta, export_transcript_range, find_native_session,
-    list_native_sessions, wait_for_transcript_flush,
+    export_transcript, export_transcript_delta, export_transcript_prompts, export_transcript_range,
+    find_native_session, list_native_sessions, wait_for_transcript_flush,
 };
 
 use super::doctor::{SCANNED_HARNESSES, relocated_session_dir};
@@ -922,7 +922,7 @@ async fn import_exported_transcript(
     let i18n = &endpoint.i18n;
     let sid = native_session_id;
     let agent = harness.agent_kind().as_str();
-    let resolved = resolve_occurred_at(&transcript.events);
+    let resolved = resolve_import_occurred_at(harness, &transcript.events);
     let mut items = Vec::with_capacity(transcript.events.len() + 2);
     items.push(hook_item(
         endpoint,
@@ -1011,7 +1011,7 @@ pub(crate) async fn replay_session_prompts(
     harness: ManagedHarness,
     native_session_id: &str,
 ) -> Result<usize> {
-    let transcript = export_transcript(harness, home, cwd, None, native_session_id, None)
+    let transcript = export_transcript_prompts(harness, home, cwd, None, native_session_id)
         .await
         .with_context(|| format!("reading the {} transcript", harness.as_str()))?;
     let items = prompt_hook_items(
@@ -1040,7 +1040,7 @@ fn prompt_hook_items(
     events: &[NewWorkstreamEvent],
 ) -> Result<Vec<HookItem>> {
     let agent = harness.agent_kind().as_str();
-    let resolved = resolve_occurred_at(events);
+    let resolved = resolve_import_occurred_at(harness, events);
     let mut items = Vec::new();
     for (event, occurred_at) in events.iter().zip(&resolved.per_event) {
         // Only user prompts are forwarded below, and `[capture] ignore_paths`
@@ -1086,6 +1086,43 @@ struct ResolvedOccurredAt {
     /// The latest valid event time — the session-end's `occurred_at`, same
     /// reasoning as `earliest`.
     latest: Option<String>,
+}
+
+// Antigravity used to export only prompts. Adding older model records must
+// not change the retained boundary ingest identity of an existing import.
+// Keep prompt-derived boundaries and inherited prompt times: inserting model
+// events must not change a prompt's previously retained replay identity.
+fn resolve_import_occurred_at(
+    harness: ManagedHarness,
+    events: &[NewWorkstreamEvent],
+) -> ResolvedOccurredAt {
+    let mut resolved = resolve_occurred_at(events);
+    if harness == ManagedHarness::Antigravity {
+        let prompts: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.kind == WorkstreamEventKind::Message && event.role.as_deref() == Some("user")
+            })
+            .cloned()
+            .collect();
+        if !prompts.is_empty() {
+            let previous = resolve_occurred_at(&prompts);
+            resolved.earliest = previous.earliest;
+            resolved.latest = previous.latest;
+            for ((index, _), occurred_at) in events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| {
+                    event.kind == WorkstreamEventKind::Message
+                        && event.role.as_deref() == Some("user")
+                })
+                .zip(previous.per_event)
+            {
+                resolved.per_event[index] = occurred_at;
+            }
+        }
+    }
+    resolved
 }
 
 /// Resolve each event's effective `occurred_at`, letting one missing or
@@ -1722,6 +1759,52 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_expansion_preserves_prompt_boundary_replay_identity() {
+        let mut prompt = event(WorkstreamEventKind::Message, Some("user"), "prompt");
+        prompt.occurred_at = Some("2026-09-10T12:00:00Z".into());
+        let mut earlier = event(WorkstreamEventKind::Message, Some("assistant"), "earlier");
+        earlier.occurred_at = Some("2026-09-10T11:00:00Z".into());
+        let mut later = earlier.clone();
+        later.occurred_at = Some("2026-09-10T13:00:00Z".into());
+        let old = resolve_occurred_at(std::slice::from_ref(&prompt));
+        let events = [earlier, prompt, later];
+        let expanded = resolve_import_occurred_at(ManagedHarness::Antigravity, &events);
+        assert_eq!(expanded.earliest, old.earliest);
+        assert_eq!(expanded.latest, old.latest);
+        assert_eq!(expanded.per_event, resolve_occurred_at(&events).per_event);
+        let other = resolve_import_occurred_at(ManagedHarness::Codex, &events);
+        assert_ne!(other.earliest, old.earliest);
+        assert_ne!(other.latest, old.latest);
+        let response_only = resolve_import_occurred_at(ManagedHarness::Antigravity, &events[..1]);
+        assert_eq!(response_only.earliest, expanded.per_event[0]);
+    }
+
+    #[test]
+    fn antigravity_expansion_preserves_missing_and_invalid_prompt_times() {
+        let mut earlier = event(WorkstreamEventKind::Message, Some("assistant"), "answer");
+        earlier.occurred_at = Some("2026-09-10T11:00:00Z".into());
+        let missing = event(WorkstreamEventKind::Message, Some("user"), "missing time");
+        let mut invalid = missing.clone();
+        invalid.occurred_at = Some("invalid".into());
+        let mut valid = missing.clone();
+        valid.occurred_at = Some("2026-09-10T12:00:00Z".into());
+        let previous = resolve_occurred_at(&[missing.clone(), invalid.clone(), valid.clone()]);
+        let expanded = resolve_import_occurred_at(
+            ManagedHarness::Antigravity,
+            &[earlier.clone(), missing.clone(), invalid.clone(), valid],
+        );
+        assert_eq!(expanded.earliest, previous.earliest);
+        assert_eq!(expanded.latest, previous.latest);
+        assert_eq!(expanded.per_event[1..], previous.per_event);
+        assert_eq!(expanded.per_event[0], earlier.occurred_at);
+        let unresolved =
+            resolve_import_occurred_at(ManagedHarness::Antigravity, &[earlier, missing, invalid]);
+        assert_eq!(unresolved.earliest, None);
+        assert_eq!(unresolved.latest, None);
+        assert_eq!(unresolved.per_event[1..], [None, None]);
+    }
+
+    #[test]
     fn user_message_maps_to_the_canonical_user_prompt() {
         let m = map_event(
             None,
@@ -1837,6 +1920,185 @@ mod tests {
             );
             assert_eq!(item.body["prompt"], prompt);
         }
+    }
+
+    #[test]
+    fn antigravity_prompt_hook_items_preserve_inherited_prompt_timestamps() {
+        let endpoint = ServerEndpoint::for_hook_target("http://127.0.0.1:1".into(), None);
+        let mut earlier = event(WorkstreamEventKind::Message, Some("assistant"), "answer");
+        earlier.event_id = "a0".into();
+        earlier.occurred_at = Some("2026-09-10T11:00:00Z".into());
+        let mut missing = event(WorkstreamEventKind::Message, Some("user"), "first ask");
+        missing.event_id = "p1".into();
+        let mut valid = event(WorkstreamEventKind::Message, Some("user"), "second ask");
+        valid.event_id = "p2".into();
+        valid.occurred_at = Some("2026-09-10T12:00:00Z".into());
+
+        let items = prompt_hook_items(
+            &endpoint,
+            "ws",
+            "proj",
+            ManagedHarness::Antigravity,
+            "sid",
+            &[earlier, missing, valid],
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].body["occurred_at"], "2026-09-10T12:00:00Z",
+            "missing prompt timestamp must inherit from prompts-only sequence, not earlier model events"
+        );
+        assert_eq!(items[1].body["occurred_at"], "2026-09-10T12:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn antigravity_replay_session_prompts_succeeds_past_4096_brain_events() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+            push_varint(out, (field << 3) | 2);
+            push_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let cwd = home.join("checkout");
+        let conv_dir = home.join(".gemini/antigravity-cli/conversations");
+        let sid = "a0d5ac62-2501-4780-b783-76d159c56cb3";
+        let logs_dir = home
+            .join(".gemini/antigravity-cli/brain")
+            .join(sid)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let uri = format!("file://{}", cwd.to_string_lossy().replace('\\', "/"));
+        let mut nested = Vec::new();
+        push_bytes(&mut nested, 1, uri.as_bytes());
+        let mut outer = Vec::new();
+        push_bytes(&mut outer, 1, &nested);
+        let conn = rusqlite::Connection::open(conv_dir.join(format!("{sid}.db"))).unwrap();
+        conn.execute(
+            "CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+            rusqlite::params![outer],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut lines = Vec::with_capacity(2_105);
+        lines.push(
+            serde_json::json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "opening prompt"
+            })
+            .to_string(),
+        );
+        for idx in 2..=2_101 {
+            lines.push(
+                serde_json::json!({
+                    "step_index": idx,
+                    "type": "RUN_COMMAND",
+                    "source": "MODEL",
+                    "content": "command output"
+                })
+                .to_string(),
+            );
+        }
+        lines.push(
+            serde_json::json!({
+                "step_index": 2_102,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "final trailing prompt"
+            })
+            .to_string(),
+        );
+        std::fs::write(
+            logs_dir.join("transcript.jsonl"),
+            format!("{}\n", lines.join("\n")),
+        )
+        .unwrap();
+
+        let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let app = Router::new().route(
+            "/hook/batch",
+            post(move |Json(items): Json<Vec<serde_json::Value>>| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    let mut guard = sink.lock().unwrap();
+                    let results: Vec<serde_json::Value> = items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            if let Some(p) = item
+                                .get("body")
+                                .and_then(|b| b.get("prompt"))
+                                .and_then(|p| p.as_str())
+                            {
+                                guard.push(p.to_owned());
+                            }
+                            serde_json::json!({"index": index, "outcome": "stored"})
+                        })
+                        .collect();
+                    Json(serde_json::json!({
+                        "accepted": results.len(),
+                        "results": results,
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let endpoint = ServerEndpoint::for_hook_target(format!("http://{addr}"), None);
+        let count = replay_session_prompts(
+            &endpoint,
+            "ws",
+            "proj",
+            home,
+            &cwd,
+            ManagedHarness::Antigravity,
+            sid,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(count, 2);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                "opening prompt".to_string(),
+                "final trailing prompt".to_string()
+            ]
+        );
     }
 
     #[test]

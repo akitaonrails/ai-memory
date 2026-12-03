@@ -257,6 +257,28 @@ assert_eq "extract cwd prefers cursor workspace_roots over shell cwd" "/checkout
 PAYLOAD_CURSOR_EMPTY_ROOTS_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":[]}'
 assert_eq "extract cwd falls back to cwd when cursor workspace_roots is empty" "/home/u/.config/foo" \
     "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_EMPTY_ROOTS_CWD")"
+# Codex 0.166+ reports a tool call's `workdir` as `cwd` and runs the hook in
+# the session's directory (openai/codex #57198, #57203). A workdir in no
+# repository and under no marker routes by the hook's own directory; a
+# workdir inside a checkout keeps its cwd. Mirrors codex_session_cwd_for_tool.
+CODEX_SESSION="$TMP/codex/api"
+mkdir -p "$CODEX_SESSION/.git" "$CODEX_SESSION/crates/core" "$TMP/codex/scratch1" \
+    "$TMP/codex/web/.git" "$TMP/codex/notes"
+printf 'project = "notes"\n' > "$TMP/codex/notes/.ai-memory.toml"
+codex_cwd() { (cd "$CODEX_SESSION" && ai_memory_codex_tool_cwd "$1"); }
+assert_eq "codex scratch workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/scratch1")"
+assert_eq "codex removed workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/removed/build")"
+assert_eq "codex workdir inside the session checkout keeps its cwd" "$CODEX_SESSION/crates/core" \
+    "$(codex_cwd "$CODEX_SESSION/crates/core")"
+assert_eq "codex workdir in another checkout keeps its cwd" "$TMP/codex/web" \
+    "$(codex_cwd "$TMP/codex/web")"
+assert_eq "codex workdir under a marker keeps its cwd" "$TMP/codex/notes" \
+    "$(codex_cwd "$TMP/codex/notes")"
+assert_eq "codex session directory reported as-is" "$CODEX_SESSION" \
+    "$(codex_cwd "$CODEX_SESSION")"
+assert_eq "codex empty cwd stays empty" "" "$(codex_cwd "")"
 PAYLOAD_NON_CURSOR_BOTH='{"session_id":"x","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}'
 assert_eq "extract cwd keeps cwd for non-cursor payload" "/home/u/.config/foo" \
     "$(ai_memory_extract_cwd "$PAYLOAD_NON_CURSOR_BOTH")"
@@ -602,6 +624,16 @@ printf '[messaging]\ninbox_notice_on_prompt = true\n' >"$TMP/inbox-scope/inner/.
 assert_eq "inbox-notice-only marker is a settings boundary" \
     "$TMP/inbox-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/inbox-scope/inner")"
+mkdir -p "$TMP/attach-scope/inner"
+printf 'workspace = "acme"\n' >"$TMP/attach-scope/.ai-memory.toml"
+printf '[workstream]\nattach_direct_launches = true\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "workstream-attach-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
+printf '[retrieval]\ndefault_result_limit = 5\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "retrieval-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
     "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
@@ -2238,7 +2270,85 @@ if [ -n "$PSH" ]; then
     ps_origin_hook unset
     assert_eq "powershell omits session_origin when AI_MEMORY_SESSION_ORIGIN is unset" "no" \
         "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+
+    # Issue #2617: forcing CP850 on [Console]::OutputEncoding before dot-sourcing
+    # hooks/lib/ai-memory-hook.ps1 must still emit valid BOM-less UTF-8 JSON on
+    # stdout with zero 0x1A bytes for non-ASCII arrows/em-dashes/emoji/CJK.
+    PS_CP850_OUT="$TMP/ps-cp850-stdout.bin"
+    PS_CP850_PAYLOAD="{\"session_id\":\"ps-cp850\",\"cwd\":\"$PS_DEVIN_REPO_ESC\"}"
+    PS_CP850_HANDOFF='a → b — decisões 🧠 中文'
+    (
+        HOME="$TMP"
+        USERPROFILE="$TMP"
+        AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-cp850-data")"
+        AI_MEMORY_TEST_PAYLOAD="$PS_CP850_PAYLOAD"
+        AI_MEMORY_TEST_HANDOFF="$PS_CP850_HANDOFF"
+        export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_PAYLOAD AI_MEMORY_TEST_HANDOFF
+        "$PSH" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+            "try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }; [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(850); . '$PS_LIB'; function Read-AiMemoryStdin { \$env:AI_MEMORY_TEST_PAYLOAD }; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) if (\$Method -eq 'Post') { return [pscustomobject]@{ StatusCode = 202; Content = '' } }; return [pscustomobject]@{ StatusCode = 200; Content = \$env:AI_MEMORY_TEST_HANDOFF } }; Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff -SessionStartEnvelope" \
+            >"$PS_CP850_OUT"
+    )
+    PS_CP850_CHECK=$("$HTTP_PYTHON" - "$(host_path "$PS_CP850_OUT")" "$PS_CP850_HANDOFF" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+expected = sys.argv[2]
+if raw.startswith(b"\xef\xbb\xbf"):
+    print("has-bom")
+elif b"\x1a" in raw:
+    print("has-0x1a")
+else:
+    data = json.loads(raw.decode("utf-8"))
+    actual = data.get("hookSpecificOutput", {}).get("additionalContext")
+    print("ok" if actual == expected else f"mismatch:{actual!r}")
+PY
+    )
+    assert_eq "powershell CP850 stdout round-trips UTF-8 JSON without BOM or 0x1A" "ok" "$PS_CP850_CHECK"
 fi
+
+# Static UTF-8 stdout & BOM/CRLF contract for PowerShell hook scripts (#2617).
+PS_UTF8_STATIC=$("$HTTP_PYTHON" - <<'PY'
+import glob, sys
+
+lib_bytes = open("hooks/lib/ai-memory-hook.ps1", "rb").read()
+if lib_bytes.startswith(b"\xef\xbb\xbf") or b"\xef\xbb\xbf" in lib_bytes or b"\r" in lib_bytes:
+    print("bad-lib-bytes"); sys.exit(0)
+lib = lib_bytes.decode("utf-8")
+if "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }" not in lib:
+    print("missing-output-encoding"); sys.exit(0)
+if "function Write-AiMemoryStdout {" not in lib:
+    print("missing-helper"); sys.exit(0)
+if lib.count('-ContentType "application/json; charset=utf-8"') != 2:
+    print("missing-charset-utf8"); sys.exit(0)
+if lib.count(r"(?m)^[\s\uFEFF]*server\s*=") != 2:
+    print("missing-escaped-bom-regex"); sys.exit(0)
+
+outside = []
+in_helper = False
+for line in lib.splitlines():
+    if line.startswith("function Write-AiMemoryStdout {"):
+        in_helper = True
+        continue
+    if in_helper:
+        if line == "}":
+            in_helper = False
+        continue
+    outside.append(line)
+outside_text = "\n".join(outside)
+if "[Console]::Out.Write" in outside_text:
+    print("raw-console-out-in-lib"); sys.exit(0)
+
+for p in sorted(glob.glob("hooks/**/*.ps1", recursive=True)):
+    p = p.replace("\\", "/")  # glob yields OS separators; normalize for the lib exclusion on Windows
+    b = open(p, "rb").read()
+    if b.startswith(b"\xef\xbb\xbf") or b"\r" in b:
+        print(f"bom-or-crlf:{p}"); sys.exit(0)
+    if p != "hooks/lib/ai-memory-hook.ps1" and b"[Console]::Out.Write" in b:
+        print(f"raw-console-out:{p}"); sys.exit(0)
+
+print("ok")
+PY
+)
+assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

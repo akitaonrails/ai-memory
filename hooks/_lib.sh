@@ -151,13 +151,13 @@ ai_memory_profile_flag() {
 ai_memory_marker_declares_settings() {
     file="$1"
     [ -f "$file" ] || return 1
-    for key in workspace project project_strategy drop_subagent_captures identity identity_style; do
+    for key in workspace project project_strategy drop_subagent_captures identity identity_style select; do
         [ -n "$(ai_memory_parse_toml_key "$file" "$key")" ] && return 0
     done
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -327,6 +327,41 @@ ai_memory_extract_cwd() {
             return 0
         fi
     done
+}
+
+# The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
+# working directory (the command's `workdir`) as the hook input's `cwd` and
+# runs the hook in the session's directory (openai/codex #57198, #57203). A
+# reported cwd ("$1") in no repository and under no marker is not a project,
+# so the event routes by the hook's own directory instead; a workdir inside a
+# checkout keeps its cwd. Mirrors `codex_session_cwd_for_tool` in hook.rs.
+ai_memory_codex_tool_cwd() {
+    _amct_cwd="$1"
+    _amct_here="${PWD:-}"
+    if [ -z "$_amct_cwd" ] || [ -z "$_amct_here" ] || [ "$_amct_cwd" = "$_amct_here" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
+    fi
+    # The nearest existing directory: a removed workdir still says where it was.
+    _amct_dir="$_amct_cwd"
+    while [ ! -d "$_amct_dir" ] && [ "$_amct_dir" != "/" ] && [ -n "$_amct_dir" ]; do
+        _amct_dir=$(dirname "$_amct_dir")
+    done
+    _amct_probe="$_amct_dir"
+    while [ -n "$_amct_probe" ] && [ "$_amct_probe" != "/" ]; do
+        if [ -e "$_amct_probe/.git" ]; then
+            printf '%s' "$_amct_cwd"
+            return 0
+        fi
+        _amct_parent=$(dirname "$_amct_probe")
+        [ "$_amct_parent" = "$_amct_probe" ] && break
+        _amct_probe="$_amct_parent"
+    done
+    if [ -n "$(ai_memory_find_marker "$_amct_dir")" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
+    fi
+    printf '%s' "$_amct_here"
 }
 
 # True when the payload carries a non-whitespace string at the top level

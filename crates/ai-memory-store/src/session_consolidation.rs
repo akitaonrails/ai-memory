@@ -235,7 +235,8 @@ fn enqueue_eligible_in_tx(
     Ok(inserted == 1)
 }
 
-/// Claim the oldest due job, including a running job whose lease expired.
+/// Claim the next due job in fair per-`(workspace_id, project_id)` round-robin
+/// order, including a running job whose lease expired.
 pub fn claim_next(
     conn: &mut Connection,
     now: i64,
@@ -244,14 +245,42 @@ pub fn claim_next(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Failure at the cap is terminal and records an error. A pending job at
     // the cap without an error is a released final attempt and can resume.
+    // Ordering alternates across projects by each project's latest `started_at`
+    // (0 when never started), breaking same-microsecond ties by per-project
+    // started count, then intra-project FIFO (`requested_at ASC, generation ASC`).
+    // Materialize the ordering keys for each eligible project so the writer
+    // scans that project's history once even when it has many due jobs.
     let row = tx
         .query_row(
-            "SELECT session_id, workspace_id, project_id, generation, attempts, state \
-             FROM session_consolidation_jobs \
-             WHERE (state = 'pending' AND next_attempt_at <= ?2 \
-                    AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
-                OR (state = 'running' AND attempts <= ?1 AND started_at <= ?3) \
-             ORDER BY requested_at ASC, generation ASC \
+            "WITH due_jobs AS MATERIALIZED ( \
+                 SELECT session_id, workspace_id, project_id, generation, attempts, state, requested_at \
+                 FROM session_consolidation_jobs \
+                 WHERE (state = 'pending' AND next_attempt_at <= ?2 \
+                        AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
+                    OR (state = 'running' AND attempts <= ?1 AND started_at <= ?3) \
+             ), project_history AS MATERIALIZED ( \
+                 SELECT job.workspace_id, job.project_id, \
+                        COALESCE(( \
+                            SELECT MAX(prior.started_at) \
+                            FROM session_consolidation_jobs AS prior \
+                            WHERE prior.workspace_id = job.workspace_id \
+                              AND prior.project_id = job.project_id \
+                              AND prior.started_at IS NOT NULL \
+                        ), 0) AS last_started, \
+                        ( \
+                            SELECT COUNT(*) \
+                            FROM session_consolidation_jobs AS prior \
+                            WHERE prior.workspace_id = job.workspace_id \
+                              AND prior.project_id = job.project_id \
+                              AND prior.started_at IS NOT NULL \
+                        ) AS started_count \
+                 FROM due_jobs AS job \
+                 GROUP BY job.workspace_id, job.project_id \
+             ) \
+             SELECT job.session_id, job.workspace_id, job.project_id, job.generation, job.attempts, job.state \
+             FROM due_jobs AS job \
+             JOIN project_history AS history USING (workspace_id, project_id) \
+             ORDER BY history.last_started ASC, history.started_count ASC, job.requested_at ASC, job.generation ASC \
              LIMIT 1",
             params![
                 i64::from(TRANSPORT_RECOVERY_MAX_ATTEMPTS),
@@ -1523,6 +1552,186 @@ mod tests {
             assert_eq!(
                 state, "failed",
                 "capped and non-transport failed jobs must remain untouched"
+            );
+        }
+    }
+
+    async fn enqueue_ended_session_at(
+        store: &Store,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        requested_at: i64,
+    ) -> SessionId {
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        insert_observation(store, workspace_id, project_id, session_id).await;
+        store.writer.end_session(session_id, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(workspace_id, project_id, session_id)
+                .await
+                .unwrap()
+        );
+        let db = Connection::open(store.db_path()).unwrap();
+        db.execute(
+            "UPDATE session_consolidation_jobs \
+             SET requested_at = ?1, next_attempt_at = ?1 \
+             WHERE session_id = ?2",
+            params![requested_at, session_id.as_bytes()],
+        )
+        .unwrap();
+        session_id
+    }
+
+    #[test]
+    fn claim_next_work_grows_linearly_with_one_projects_backlog_and_history() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let steps = |jobs_per_state: i64| {
+            let mut conn = Connection::open_in_memory().unwrap();
+            crate::migrations::run(&mut conn).unwrap();
+            let ws = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+            let busy = crate::ops::get_or_create_project(&mut conn, &ws, "busy", None).unwrap();
+            let peer = crate::ops::get_or_create_project(&mut conn, &ws, "peer", None).unwrap();
+            let busy_jobs = jobs_per_state * 2;
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n <= ?4) \
+                 INSERT INTO sessions (id, workspace_id, project_id, agent_kind, started_at, ended_at) \
+                 SELECT randomblob(16), ?1, CASE WHEN n <= ?4 THEN ?2 ELSE ?3 END, \
+                        'codex', n, n FROM seq",
+                params![ws.as_bytes(), busy.as_bytes(), peer.as_bytes(), busy_jobs],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_consolidation_jobs \
+                    (session_id, workspace_id, project_id, generation, state, requested_at, \
+                     next_attempt_at, started_at, completed_at, attempts) \
+                 SELECT id, workspace_id, project_id, 1, \
+                        CASE WHEN ended_at <= ?1 THEN 'completed' ELSE 'pending' END, \
+                        ended_at, ended_at, CASE WHEN ended_at <= ?1 THEN ended_at END, \
+                        CASE WHEN ended_at <= ?1 THEN ended_at END, ended_at <= ?1 \
+                 FROM sessions",
+                [jobs_per_state],
+            )
+            .unwrap();
+
+            let steps = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&steps);
+            conn.progress_handler(
+                1,
+                Some(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            let job = claim_next(&mut conn, busy_jobs + 1, 0).unwrap().unwrap();
+            assert_eq!(job.project_id(), peer);
+            steps.load(Ordering::Relaxed)
+        };
+
+        let small = steps(250);
+        let large = steps(500);
+        println!("SQLite work for 250 and 500 jobs per state: {small} -> {large} VM steps");
+        assert!(
+            large < 3 * small,
+            "doubling history and the backlog must not triple claim work: {small} -> {large} VM steps"
+        );
+    }
+
+    /// Multi-project round-robin anti-starvation: a 5-session backfill in
+    /// Project A (`requested_at = 1..=5`) must not starve Project B's newly
+    /// ended sessions (`requested_at = 6..=7`), under both advancing wall-clock
+    /// `now` and same-microsecond constant `now`.
+    #[tokio::test]
+    async fn claim_next_round_robins_fairly_across_projects_under_advancing_and_constant_now() {
+        for advance_clock in [true, false] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let workspace_id = store
+                .writer
+                .get_or_create_workspace("default")
+                .await
+                .unwrap();
+            let project_a = store
+                .writer
+                .get_or_create_project(workspace_id, "project-a", None)
+                .await
+                .unwrap();
+            let project_b = store
+                .writer
+                .get_or_create_project(workspace_id, "project-b", None)
+                .await
+                .unwrap();
+
+            let mut a_sessions = Vec::new();
+            for req_at in 1..=5 {
+                a_sessions
+                    .push(enqueue_ended_session_at(&store, workspace_id, project_a, req_at).await);
+            }
+            let mut b_sessions = Vec::new();
+            for req_at in 6..=7 {
+                b_sessions
+                    .push(enqueue_ended_session_at(&store, workspace_id, project_b, req_at).await);
+            }
+
+            let expected = [
+                a_sessions[0],
+                b_sessions[0],
+                a_sessions[1],
+                b_sessions[1],
+                a_sessions[2],
+                a_sessions[3],
+                a_sessions[4],
+            ];
+
+            let mut claimed = Vec::new();
+            let base_now = 1_000_i64;
+            for step in 0..expected.len() {
+                let now = if advance_clock {
+                    base_now + i64::try_from(step).unwrap()
+                } else {
+                    base_now
+                };
+                let job = store
+                    .writer
+                    .claim_session_consolidation(now, 0)
+                    .await
+                    .unwrap()
+                    .expect("expected eligible job");
+                claimed.push(job.session_id());
+                store
+                    .writer
+                    .complete_session_consolidation(job)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                claimed, expected,
+                "advance_clock={advance_clock}: expected fair A1,B1,A2,B2,A3,A4,A5 round-robin"
+            );
+            assert!(
+                store
+                    .writer
+                    .claim_session_consolidation(base_now + 100, 0)
+                    .await
+                    .unwrap()
+                    .is_none()
             );
         }
     }

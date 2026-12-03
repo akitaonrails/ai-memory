@@ -344,7 +344,9 @@ configure ai-memory@ai-memory`:
   copy to remove. While the plugin is enabled, `ai-memory setup` and
   `ai-memory run` stop writing Claude's settings hooks, MCP entry and
   skills; run `ai-memory install-hooks --agent claude-code --apply` (or
-  `install-mcp`, `install-skills`) to add them anyway.
+  `install-mcp`, `install-skills`) to add them anyway. Each settings hook
+  carries a bounded timeout: 30 seconds for the events that fetch a handoff,
+  15 for `SessionEnd`, and 10 for the tool, turn-end, and subagent events.
 - Folderless sessions (a desktop scratch workspace with no project folder)
   are not captured through the plugin.
 - Eleven events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
@@ -1049,8 +1051,9 @@ request limit. User prompts and post-compaction summaries retain up to 16 KiB;
 notifications and tool excerpts retain up to 2 KB. Native `ai-memory hook`
 commands truncate those fields UTF-8-safely before they enter the local spool
 or wire. The server repeats the event-specific caps for every integration,
-including script and generated clients, then applies a 16 KiB backstop after
-sanitization before any observation reaches SQLite or FTS. Native hook commands
+including script and generated clients, keeping both the beginning and the end
+of an oversized user prompt as native hooks do, then applies a 16 KiB backstop
+after sanitization before any observation reaches SQLite or FTS. Native hook commands
 invoke the installed binary directly, so upgrading that binary is enough to
 receive the client-side cap.
 
@@ -1156,6 +1159,7 @@ opt-in**: enable the server first, then the client:
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
    ai-memory install-hooks --agent codex --capture-assistant --apply
    ai-memory install-hooks --agent opencode --capture-assistant --apply
+   ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1166,12 +1170,14 @@ stays empty. Re-running `install-hooks` without `--capture-assistant` preserves
 an existing opt-in. To remove it, run `ai-memory uninstall --only hooks
 --apply --yes`, then reinstall without the flag. `--capture-assistant` supports
 Claude Code, Codex, OpenCode 2 (`--agent opencode`, or `--agent opencode2`
-without probing), and Pi (`--agent pi`)
-on native hook platforms. The installer rejects the flag for other agents or
-when using the compatibility scripts. Pi reaches the reply
-differently from the others — it has no raw assistant field, so its extension reads the final
+without probing), Antigravity CLI (`--agent antigravity-cli`, alias `antigravity`),
+and Pi (`--agent pi`) on native hook platforms. The installer rejects the flag for
+other agents or when using the compatibility scripts. Pi and Antigravity CLI reach
+the reply differently from Claude Code and Codex — Pi has no raw assistant field, so its extension reads the final
 `role: "assistant"` message from the saved session and pipes it through the native `ai-memory hook`
-binary (never over the extension's own HTTP), which is the only path that runs the sanitizer.
+binary (never over the extension's own HTTP), which is the only path that runs the sanitizer, while
+Antigravity CLI reads the turn's final `DONE` `PLANNER_RESPONSE` `content` (`thinking` is never read)
+from the conversation's validated `transcriptPath` on a completed turn-checkpoint `Stop`.
 Assistant text is
 privacy-sensitive. Read the `SECURITY.md` notes on what it can contain and where
 it flows (consolidation/reviewer prompts, and out to a cloud LLM provider if one
@@ -1560,10 +1566,21 @@ antigravity-cli` wires five of its
   `Stop`, so the checkpoint includes them. A cancelled, failed or
   budget-limited loop is not a checkpoint.
 
+Global CLI installs also configure the `statusLine` token observer in
+`~/.gemini/antigravity-cli/settings.json`. Antigravity launches the observer
+through `cmd.exe` on Windows and `sh` on macOS and Linux. The observer uses
+the same shell for an existing status line command.
+
 The transcript is read only when `transcriptPath` names the conversation's own
 `~/.gemini/<app>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
 (or the `transcript_full.jsonl` beside it, which the CLI reports), with
-`<app>` one of `antigravity`, `antigravity-cli` or `antigravity-ide`. Another
+`<app>` one of `antigravity`, `antigravity-cli` or `antigravity-ide`. For
+Antigravity ACP agents whose brain directory lives outside
+`~/.gemini/<app>/brain`, operators may opt in to additional local roots via
+`[capture] antigravity_transcript_roots` in `<data_dir>/config.toml` or
+`AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list separated, capped at 16
+absolute roots with no `.`/`..` components; never read from `.ai-memory.toml`
+or hook payloads). Another
 file, another conversation's transcript and a symlinked directory that leads
 out of the conversation are refused. One hook reads at most 8 MiB under a
 100 ms filesystem deadline; a timeout leaves the cursor untouched so the next
@@ -2637,6 +2654,17 @@ unions to `"type": "integer"` plus `nullable: true` for every client, or append
 either way. Gemini CLI and Antigravity CLI normalize schemas client-side and
 need neither.
 
+**For tight context budgets, select the compact 8-tool `core` MCP profile.**
+Default `/mcp` exposes all 27 tools. Pass `--tool-profile core` to
+`ai-memory install-mcp` (which appends `?profile=core` on HTTP URLs, composes
+with `?flavor=`, and passes `--profile core` on `mcp-bridge` entries), run
+`ai-memory mcp-bridge --profile core`, or set a server-wide floor with
+`ai-memory serve --mcp-tool-profile core`. The `core` profile lists and permits
+only `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
+`memory_feedback`; calling any other tool or passing an unknown `?profile=`
+value fails closed with JSON-RPC `-32602`.
+
 ### Oh My Pi / OMP
 
 ```bash
@@ -2772,9 +2800,46 @@ register with `exposure: "deferred"`, a concise `promptGuidelines` hint is
 attached once so the model knows to use `tool_search` for deferred memory
 tools, and `session_start` activates `tool_search` when Pi exposes
 `getActiveTools`/`setActiveTools`. Set `pi_direct_tools = []` to defer every
-ai-memory tool while still activating `tool_search`. `pi_direct_tools` is
-mutually exclusive with `pi_tool_exposure = "codemode"`. Remove the key to
+ai-memory tool while still activating `tool_search`. `pi_direct_tools` is mutually exclusive with `pi_tool_exposure = "codemode"`. Remove the key to
 return to the default extension output.
+
+#### Pi tool description and parameter overrides (`pi_tool_overrides`)
+
+To shorten the declared descriptions or trim optional parameters of chosen
+ai-memory tools in the generated Pi extension without modifying the MCP server,
+point `pi_tool_overrides` in `config.toml` (or `AI_MEMORY_PI_TOOL_OVERRIDES`)
+at a JSON file inside the config directory and regenerate the extension:
+
+```toml
+pi_tool_overrides = "pi-tool-overrides.json"
+```
+
+```json
+{
+  "memory_recent": {
+    "description": "List this project's most recently updated wiki pages, newest first.",
+    "params": {
+      "limit": "Max pages (default 10, max 100).",
+      "project": "Omit with workspace for the current project; otherwise pass both.",
+      "workspace": "Omit with project for the current project; otherwise pass both."
+    }
+  }
+}
+```
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+For each listed tool, the bridge declares the given `description` (when set)
+and, when `params` is set, keeps only those parameters in `inputSchema.properties`
+with their replacement descriptions while preserving parameter types, enums,
+`required`, and `additionalProperties`. Unlisted tools are unchanged, and the
+server still accepts every parameter. `install-hooks` validates the file offline
+against the compiled tool catalog (rejecting path escapes, files over 64 KiB,
+unknown tools or parameters, missing required parameters, and empty or
+overlong descriptions). Works alongside `pi_tool_exposure` and
+`pi_direct_tools`. Remove the key to return to the default extension output.
 
 ### Bind mounts vs docker cp
 
@@ -3725,7 +3790,11 @@ those once; they are sent on every chat request, whatever the provider:
 
 Entries are `Name=Value` or `Name: Value`, comma separated. A header *value*
 cannot contain a comma through the env var; use `llm_headers = [...]` in
-`config.toml` when one must. Headers ai-memory sets itself (`authorization`,
+`config.toml` when one must (and optional per-profile `headers` maps under
+`[[llm_fallbacks]]`, `[llm.<task>]`, or `[[llm.<task>.fallbacks]]` layer
+case-insensitively over `llm_headers`; on NixOS, supply any header carrying
+secrets via `environmentFile` rather than `services.ai-memory.settings`).
+Headers ai-memory sets itself (`authorization`,
 `content-type`, `x-api-key`, `x-goog-api-key`, `anthropic-version`,
 `anthropic-beta`, `openai-beta`, `host`, `content-length`) are refused at
 startup rather than duplicated onto the request. An entry for `user-agent`
@@ -3798,7 +3867,7 @@ Two ways to invoke a subcommand against the docker deploy:
 
 ```bash
 # A) Against the running container (stateful: status, search, backup,
-#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, embed).
+#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, check-diff, embed).
 docker exec ai-memory ai-memory status --json
 docker exec ai-memory ai-memory search "karpathy"
 docker exec ai-memory ai-memory backup --to /data/snapshot.tar.gz
@@ -3835,7 +3904,9 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `backup --to` / `restore --from` | `docker exec` | Snapshot or restore the data dir |
 | `checkpoints` / `restore-page` | `docker exec` | List wiki git checkpoints or restore one markdown page and reindex it |
 | `audit-contamination` | `docker exec` | Read-only structural audit for likely cross-project contamination |
+| `check-diff [--base REF]` | host wrapper or native binary | Fast local git diff check against `GET /api/v1/source-files` to list pages whose cited repository files changed (no LLM call) |
 | `forget-sweep` / `lint` / `embed` | `docker exec` | Manual maintenance; sweep + lint also run on the server schedule by default |
+| `healthcheck` | `docker exec` (container `HEALTHCHECK`) | Built-in HTTP probe for `/healthz` without external `curl` |
 | `commit -m "…"` | `docker exec` | Stage + commit the wiki tree |
 | `reset --confirm` | `docker exec` | Wipe data (refuses while siblings alive) |
 | `generate-auth-token` | `docker run --rm` | Print a random hex bearer token |
@@ -4276,7 +4347,7 @@ docker compose -f docker/docker-compose.yml up -d
 ```
 
 The bundled compose file already has `restart: unless-stopped`, a
-healthcheck, and the named volume wired up. Agent setup is the same as
+healthcheck (`ai-memory healthcheck`), and the named volume wired up. Agent setup is the same as
 the regular Docker path.
 
 ---

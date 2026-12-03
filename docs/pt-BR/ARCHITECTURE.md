@@ -43,9 +43,10 @@ propostas validadas na trilha de auditoria de escritas pendentes e as aprova aut
 pelo caminho normal de escrita da wiki por padrão. Ciclos do agendador não
 se sobrepõem; passagens longas de revisão de todos os projetos atrasam o próximo ciclo em vez
 de iniciar outra cópia. O agendamento e a aprovação são separados. Admins podem definir
-`[auto_improve.scheduler] enabled = false` para interromper revisões em segundo plano, ou
-`[auto_improve] require_approval = true` para deixar propostas agendadas e manuais
-pendentes para revisão. Operadores podem, adicionalmente, configurar `[auto_improve.eval]` para executar
+`[auto_improve.scheduler] enabled = false` para interromper revisões em segundo plano,
+`[auto_improve] require_approval = true` para deixar todas as propostas agendadas e
+manuais pendentes para revisão, ou `[auto_improve] require_approval_prefixes` para
+reter apenas os prefixos de página correspondentes (`#2548`). Operadores podem, adicionalmente, configurar `[auto_improve.eval]` para executar
 um portão executável fornecido pelo projeto para prefixos de propostas selecionados após a validação
 do LLM e antes da preparação/aprovação; ele vem desativado por padrão e nunca é executado
 a partir dos caminhos de hooks.
@@ -159,7 +160,10 @@ a partir dos caminhos de hooks.
    sessão: o prefixo compartilhado entre sessões de um projeto é o prompt de
    sistema mais o bloco de instruções quando presente, e o bloco de títulos
    segue o corpo variável. O orçamento de entrada permanece uma estimativa
-   aproximada de caracteres; elegibilidade de cache não é um acerto medido.
+   aproximada de caracteres; elegibilidade de cache não é um acerto medido. Quando a opção
+   `[consolidation] chunk_input_tokens` for positiva, sessões cuja projeção omitiria ou
+   truncaria evidências executam estágios map-reduce fundamentados e com checkpoints em vez
+   de um prompt único com perda (`#2550`, `#2558`, `#2565`).
 5. Quando um provedor de LLM está configurado, o agendador de autoaperfeiçoamento revisa
    sessões recém-concluídas em todos os projetos fora da latência de hooks. Ele registra propostas
    validadas em `concepts/`, `decisions/`, `gotchas/`, `procedures/` e `_rules/`
@@ -169,8 +173,8 @@ a partir dos caminhos de hooks.
    registrando reivindicações por sessão antes do trabalho com LLM para que revisões agendadas que falharem
    não repitam indefinidamente. Chamadas explícitas de autoaperfeiçoamento via CLI/admin/MCP usam o mesmo
    pipeline para repetições direcionadas ou recuperação. Com `[auto_improve]
-   require_approval = true`, propostas agendadas e manuais permanecem pendentes até
-   a aprovação explícita em escritas pendentes. Se `[auto_improve.eval] enabled = true`,
+   require_approval = true` (ou `require_approval_prefixes` correspondente), propostas agendadas e
+   manuais permanecem pendentes até a aprovação explícita em escritas pendentes. Se `[auto_improve.eval] enabled = true`,
    propostas direcionadas (padrão `_rules/` e `procedures/`) devem passar no
    contrato JSON executável configurado antes de serem preparadas; falhas tornam-se
    candidatas rejeitadas/entradas no buffer de rejeição em vez de escritas na wiki. Assim como
@@ -190,7 +194,9 @@ a partir dos caminhos de hooks.
    RRF. O índice de entidades é derivado da lista canônica `entities` do frontmatter,
    e um índice vazio não contribui com candidatos ou pontuação. Antes do truncamento
    final, um multiplicador de autoridade limitado ajusta a relevância usando o tipo de página
-   canônico, camada, `pinned` e tags explícitas positivas/negativas no frontmatter.
+   canônico, camada, `pinned`, tags explícitas positivas/negativas no frontmatter e o
+   rebaixamento padrão de procedência `[retrieval] tool_result_weight = 0.85` para páginas
+   `tool_result` (`trust_weight` em `explain=true`, `#2164`).
    Ele favorece regras, decisões, procedimentos e gotchas mantidos em disputas
    acirradas, enquanto mantém evidências episódicas, históricas, de lint e de testes
    pesquisáveis. Dois ajustes de feedback opcionais unem-se a essa mesma contenção
@@ -198,11 +204,12 @@ a partir dos caminhos de hooks.
    e uma leitura prévia após consulta ou associação útil pode impulsioná-la para uma
    consulta semelhante. Ambos têm padrão zero, limpam na reescrita e aparecem nos detalhes
    de pontuação de `explain=true`. Nenhuma regex de intenção de consulta ou exclusão rígida
-   participa. Uma
-   passagem opcional com `AI_MEMORY_RERANKER=llm` envia uma consulta limitada mais até 30
-   títulos/trechos limitados ao provedor configurado após a fusão de projeto/escopo;
-   ela é limitada a uma chamada por consulta e quatro chamadas em andamento, e qualquer tentativa
-   inválida, com falha, com tempo limite esgotado ou saturada preserva a ordem local.
+   participa. Uma reclassificação pós-fusão opcional (`AI_MEMORY_RERANKER`) executa em processo
+   via `local` (apelido `hs-rerank-1`, o cross-encoder Candle `hindsight-ai/hs-rerank-1` fixado por
+   SHA-256 sem saída de consultas), via `llm` (enviando uma consulta limitada mais até 30
+   títulos/trechos limitados ao provedor configurado, controlada por `llm_max_concurrent`, padrão
+   `4`), ou via `decisions-choice` (uma requisição direta ao OpenAI Decisions Choice); qualquer
+   tentativa inválida, com falha, expirada ou saturada preserva a ordem local.
    Resultados globais e de preferências globais suplementares não seguem esse caminho.
    Com `[retrieval] observation_stream` (ativo por padrão), buscas de projeto e de `scopes`
    adicionam mais um fluxo RRF: busca textual completa sobre `observations_fts`
@@ -235,6 +242,11 @@ a partir dos caminhos de hooks.
    os mesmos contadores por meio do mesmo caminho limitado e isento de FTS, de modo que uma página
    aberta diretamente por um humano ou exibida pelo grafo resiste ao decaimento como um acerto
    de consulta (design-memory-aging.md C1).
+   Uma passagem opcional de ferramentas de chamadas de token exclui referências de
+   ferramentas pertencentes a chamadas mais antigas que
+   `[decay] token_call_tool_retention_days` em sessões encerradas do escopo
+   selecionado, usando transações do tamanho de lote de observações. As chamadas e
+   `session_usage` são mantidos. O dry-run conta sem excluir. Zero desativa a passagem.
 7. A varredura de esquecimento executa sob demanda e no cronograma de `[maintenance]`
    do servidor: páginas além do TTL de seu frontmatter `expires_at:` são
    excluídas permanentemente pela camada da wiki (arquivo + linhas, fixadas ou não);
@@ -371,13 +383,17 @@ SessionEnd (`HookState::profile_notify`), a cada hora e em
 de suas marcas (`profile_harvest_marks`): frases em formato de preferência de
 observações `user-prompt` (nunca saída de ferramentas), as páginas `_rules/`,
 `decisions/`, `gotchas/` e `procedures/` do projeto, e seus sinais de stack, em
-`profile_candidates`. Em seguida, ele **converge** por escopo de perfil: candidatos agrupam-se
-por sobreposição de tokens de tópico entre projetos; um grupo definido como geral ou visto em
+`profile_candidates` (após descartar tópicos correspondentes a `[profile] do_not_record`
+ou `profile/_do_not_record.md` do escopo). Em seguida, ele **converge** por escopo de perfil: candidatos agrupam-se
+por sobreposição de tokens de tópico entre projetos; um hábito com escopo de projeto aguarda até ser
+corroborado por pelo menos `[profile] min_sessions` (padrão `2`) sessões distintas ou fontes curadas,
+e um grupo definido como geral ou visto em
 `min_projects` projetos torna-se uma página `profile/<category>/<slug>.md` escrita
 através de `Wiki::write_page`, vencendo a declaração mais recente (a versão substituída
 permanece na cadeia de substituição). Páginas que ele não escreveu, ou cujo corpo mudou
 desde que foram escritas, nunca são reescritas; `profile_entry_ledger` mantém uma entrada
-removida fora até que cheguem evidências mais recentes. Com um provedor de LLM e
+removida fora até que cheguem evidências mais recentes, e `profile/_do_not_record.md` bloqueia
+tópicos correspondentes permanentemente dentro do seu escopo sem entrar no resumo. Com um provedor de LLM e
 `[profile] llm`, a classificação e a mesclagem por entrada usam chamadas estruturadas com
 esquema JSON e recorrem ao caminho sem LLM em qualquer erro. Um perfil privado
 converge apenas os candidatos próprios de seu operador em projetos que ele pode
@@ -400,7 +416,9 @@ troca real de harness. O cliente revalida essa identidade contra o checkout e
 materializa um dossiê privado e temporário de histórico visível para o filho através de
 `AI_MEMORY_PREVIOUS_SESSION_HISTORY`; seu caminho e corpo permanecem locais no cliente e
 o arquivo é removido juntamente com o processo filho. O host importa a cauda da transcrição nativa
-e um checkpoint Git quando o processo filho é encerrado.
+e um checkpoint Git quando o processo filho é encerrado (execuções diretas do Claude Code podem
+optar pela anexação de concessão via hooks e exportação incremental da cauda em `Stop` com
+`[workstream] attach_direct_launches = true` em `.ai-memory.toml`, `#2113`).
 Todo pacote injetado inicia com um marcador de origem versionado. O normalizador
 de transcrição do Claude exclui um pacote marcado caso o Claude o persista e o leia de
 volta, impedindo que o histórico entregue reingresse recursivamente no registro contábil.
@@ -449,7 +467,7 @@ O cliente de hook busca a âncora quando `SessionStart` chega com origem
 daquele agente em vez do pacote de inicialização, de modo que uma compactação não
 reivindica handoff. Uma inicialização `compact` de qualquer outro harness, e dos hooks de
 contingência em shell e PowerShell, também pula a reivindicação, mas não recebe âncora.
-Os plugins gerados do OpenCode V1/V2 a armam no evento de compactação e a injetam através de seus hooks de sistema/contexto até a
+Os plugins gerados do OpenCode V1/V2 a armam de forma síncrona no evento de compactação (mantendo o `system` da V2 idêntico byte a byte para caches de prompt, `#2551`) e a injetam através de seus hooks de sistema/contexto até a
 próxima compactação. Todos os outros harnesses dependem das superfícies de instrução
 (`SNIPPET_BODY`, `COMPACT_SNIPPET_BODY`, o núcleo de `MEMORY_INSTRUCTIONS` e a
 skill de handoff), que orientam o agente a se reancorar após uma compactação e a
@@ -457,7 +475,7 @@ confiar nos prompts gravados acima do resumo (#1983).
 O ai-memory abre armazenamentos nativos como somente leitura. Segmentos JSONL brutos sanitizados são
 imutáveis, enquanto o SQLite fornece sequências monotônicas, FTS, cursores nativos
 de origem/entrega e estado de repetição idempotente. Um caminho de busca em todo o registro
-`workstream-search` complementa
+`workstream-search` (incluindo paginação reversa via `--before-sequence` / `before_sequence`, `#2491`) complementa
 o pacote de inicialização limitado. Um workstream interativo vazio pode adotar uma sessão nativa
 correspondente ao checkout uma vez. A elegibilidade vem do estado autoritativo do
 registro/sessão: após qualquer harness estabelecer o workstream, um harness recém-ingressado
@@ -487,7 +505,7 @@ os normaliza para exatamente um destes valores de `ObservationKind`:
 | Tipo armazenado | Semântica |
 |---|---|
 | `session-start` | A sessão do agente começou; cwd, modelo e identidade da sessão capturados. |
-| `user-prompt` | O usuário enviou o texto de um prompt ao agente. |
+| `user-prompt` | O usuário enviou o texto de um prompt ao agente. Seu título usa a primeira linha não vazia; turnos de máquina como retornos `<agent-message>` do Claude Code permanecem no histórico bruto, fora dos títulos de página e da lista de prompts. |
 | `pre-tool-use` | O agente está prestes a chamar uma ferramenta. |
 | `post-tool-use` | O agente concluiu uma chamada de ferramenta. |
 | `pre-compact` | O agente está prestes a compactar ou comprimir o seu contexto. |
@@ -519,6 +537,13 @@ com o nome verificado antes contra o padrão de id de perfil do Hermes) quando e
 contiver seu próprio `.ai-memory.toml`; caso contrário, mantém o cwd do processo. Todo
 evento do Hermes é roteado a partir daí, e os eventos de ferramenta ainda podem mudar pelas suas próprias
 localizações.
+O Codex 0.166 e posteriores informam o diretório de trabalho resolvido de uma chamada de
+ferramenta (o `workdir` do comando) como cwd do evento, enquanto executam o hook no diretório da
+sessão (openai/codex #57198, #57203). Quando o cwd informado por um evento de ferramenta do Codex
+não está em nenhum repositório nem sob nenhum marcador, o hook nativo e os pacotes de script o
+roteiam pelo próprio diretório de trabalho do hook, então um `workdir` por chamada como `/tmp/x`
+não cria um projeto `x`; um workdir dentro de um checkout mantém o cwd informado. Assim como o
+`workdir` do Hermes, é uma localização de ferramenta, não uma mudança da sessão.
 
 O ciclo de vida do Hermes mapeia por significado: `on_session_start` é `session-start` e
 registra apenas o início (o Hermes ignora seu stdout), `pre_llm_call` é
@@ -594,8 +619,7 @@ da requisição HTTP. Prompts de usuário e resumos pós-compactação são limi
 nativos `ai-memory hook` aplicam o limite específico de evento antes do spool local
 e transporte, e o servidor o repete ao analisar cada requisição para que clientes diretos
 e mais antigos não possam ignorá-lo. A fronteira tipada do sanitizador aplica então uma barreira
-de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do
-Claude Code, controlado separadamente, permanece limitado a 2 KB.
+de 16 KiB a todo corpo de observação durável após a redação. O trecho de assistente/Stop do Claude Code, Codex, OpenCode, Antigravity CLI (checkpoint `Stop`, `#2581`) e Pi, controlado separadamente, permanece limitado a 2 KB. Clientes nativos higienizam o texto completo admitido antes de reter o início e o fim de prompts de usuário e trechos de assistente acima do limite, com um marcador explícito de bytes omitidos entre eles. O servidor também mantém as duas pontas de um prompt de usuário acima do limite, então hooks em script, plugins gerados, o relay e envios diretos guardam a mesma seleção; um prompt maior que duas janelas de higienização é higienizado só na primeira e na última janela. Entradas de assistente acima de 64 KiB continuam rejeitadas.
 
 Um `occurred_at` RFC 3339 opcional no corpo do hook permite que o cliente forneça o horário
 original do próprio evento. Atualmente apenas o `ai-memory backfill` faz isso,
@@ -636,8 +660,10 @@ no local.
   A recuperação legada de fallback bruto pesquisa a tabela durável `observations` via
   FTS5; o JSON HookEnvelope do ciclo de vida não é um arquivo completo de transcrição.
 * `<data_dir>/logs/`: saída diária rotativa de `tracing`.
-* `<data_dir>/models/`: o modelo de embedding local (`all-MiniLM-L6-v2`),
-  baixado no primeiro uso e que pode ser removido à mão em instalações offline.
+* `<data_dir>/models/`: os modelos locais de embedding (`all-MiniLM-L6-v2` padrão,
+  `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) e o reranker cross-encoder
+  local opcional (`hs-rerank-1` quando `reranker = "local"`), baixados no primeiro uso e
+  pré-carregáveis manualmente em instalações offline.
 * `<data_dir>/client-projects.json`: vínculos de checkout privados e locais do cliente para
   `ai-memory show`, indexados por identidade de servidor sem credenciais mais workspace e
   projeto. Não faz parte da fonte da verdade do SQLite/wiki, e nenhuma API do servidor
@@ -652,7 +678,7 @@ no local.
 | `pages_fts` | Tabela virtual FTS5 sobre `(title, body, path_search)` mais as grafias `title_parts` / `body_parts`, que transformam `-`/`_` em espaços (V100, #2013), de modo que um token com hífen e cada uma de suas palavras correspondam; sincronizada automaticamente por gatilhos. |
 | `pages_cjk_fts` | Índice FTS5 derivado de unigrama/bigrama sobre sequências CJK no título, corpo e caminho da página, mais as sequências em escrita árabe normalizadas (#2426). O gravador o atualiza na transação da página; a inicialização repara linhas ausentes após um upgrade, e a V114 remove as linhas de texto árabe gravadas antes do #2426 para que esse reparo as reconstrua com os termos árabes (#2439). Consultado apenas quando a consulta limitada contém Han, Kana, Hangul ou escrita árabe. |
 | `sessions`, `observations` | Projeções sanitizadas e limitadas de hooks de ciclo de vida. `sessions.ended_observation_count` é a marca d'água de geração estável para elegibilidade de reencerramento de sessão retomada; relógios de parede não são usados para essa decisão. São uma trilha de auditoria operacional, não uma transcrição nativa completa. |
-| `session_consolidation_jobs` | Fila durável e idempotente por geração de observações para consolidação automática por LLM. Trabalhos de checkpoint PreCompact / PostCompaction são enfileirados independentemente de a sessão ter terminado (uma sessão retomada mantém `ended_at`); trabalhos opcionais de SessionEnd necessitam de uma sessão *encerrada*, e as gerações de observação ordenam os dois. Um worker de servidor limitado arrola trabalhos, repete falhas do provedor com backoff e recupera concessões expiradas após reinicialização. O worker inicia sempre que um consolidador estiver configurado; o enfileiramento de SessionEnd permanece atrás de `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. Um `memory_consolidate` manual grava sua página fora de banda e depois reconcilia esta tabela (mudando uma linha `failed`/`pending`/`superseded` da sessão para `completed`, nunca tocando em uma concessão `running` ativa), para que o operador não veja um trabalho `failed` para uma sessão que está, de fato, consolidada. |
+| `session_consolidation_jobs` | Fila durável e idempotente por geração de observações para consolidação automática por LLM. Trabalhos de checkpoint PreCompact / PostCompaction são enfileirados independentemente de a sessão ter terminado (uma sessão retomada mantém `ended_at`); trabalhos opcionais de SessionEnd necessitam de uma sessão *encerrada*, e as gerações de observação ordenam os dois. Um worker de servidor limitado arrola trabalhos em ordem round-robin justa por `(workspace_id, project_id)` (V117 `idx_session_consolidation_jobs_project_started`), repete falhas do provedor com backoff e recupera concessões expiradas após reinicialização. O worker inicia sempre que um consolidador estiver configurado; o enfileiramento de SessionEnd permanece atrás de `AI_MEMORY_CONSOLIDATE_ON_SESSION_END`. Um `memory_consolidate` manual grava sua página fora de banda e depois reconcilia esta tabela (mudando uma linha `failed`/`pending`/`superseded` da sessão para `completed`, nunca tocando em uma concessão `running` ativa), para que o operador não veja um trabalho `failed` para uma sessão que está, de fato, consolidada. |
 | `observations_fts` | Tabela virtual FTS5 sobre `(title, body)` de observações brutas, com as mesmas grafias `title_parts` / `body_parts` (V100, #2013). Alimenta a contingência limitada de `raw_hits` e, através de `[retrieval] observation_stream` (ativo por padrão), o fluxo RRF de evidências de observação que vota em páginas de sessão. |
 | `observations_cjk_fts` | Complemento derivado de unigrama/bigrama para texto de observação CJK sem espaços e suas sequências em escrita árabe normalizadas; a V114 reconstrói as linhas de texto árabe gravadas antes do #2426 (#2439). Segue os mesmos limites de escrita transacional, escopo, visibilidade de proprietário, contingência bruta, linha do tempo e votos de sessão que `observations_fts`. |
 | `workstreams`, `managed_runs`, `workstream_native_sessions` | Estado opcional de concessões mais cursores de entrega e origem nativa por harness para `ai-memory run`. |
@@ -662,12 +688,14 @@ no local.
 | `page_embeddings` | Linhas de vetores opcionais para páginas mais recentes, com `(provider, model, dim)` desnormalizados para que a busca híbrida possa ignorar vetores obsoletos após uma mudança de configuração de embedding e relatar diagnósticos de embeddings ausentes. |
 | `page_feedback` | Sinais de `memory_feedback` somente de anexo (`helpful` / `not_helpful` / `stale` / `wrong`) indexados pela *versão* da página, com um motivo sanitizado opcional e `salience_after`. Fonte da verdade para o `pages.salience` derivado; a passagem de lint lê linhas pendentes de stale/wrong combinadas com `is_latest = 1`, de modo que uma reescrita encerra a constatação. |
 | `query_page_signals` | Associações opcionais de classificação com escopo de consulta (`[retrieval] query_signal_weight > 0`) (V98): uma linha por `(workspace, project, normalized-query hash, page version)` com o texto sanitizado da consulta (≤256 caracteres), um `signal_count` de sessões distintas e a última sessão de escrita. Gravado apenas para chamadores cientes de sessão e com autorização de escrita após leitura ou `helpful` do resultado da consulta anterior; `not_helpful` exclui a linha, `purge_session` exclui linhas que a sessão gravou por último e as FKs de projeto e página executam cascata. |
+| `retrieval_history`, `retrieval_history_hits` | Histórico opcional de recuperações por sessão (`[retrieval] record_history = true`, V111, #2038): uma linha em `retrieval_history` por chamada `memory_query` de projeto único, indexada por `(workspace, project, session)`, com a consulta sanitizada, `scope_kind`, fluxos `source` ativos, `result_limit`/`min_relevance`/`filters` efetivos, `duration_us`, `result_count` e `notice`; e uma linha em `retrieval_history_hits` por resultado retornado. Somente leitura, renderizado no painel `/web` atrás da autorização de projeto e filtro de proprietário da sessão. |
 | `page_access` | Uma linha por página mais recente e identidade qualificada de operador. Fornece o termo opcional de retenção por amplitude de acesso sem alterar o contador de acesso compartilhado existente. |
 | `page_evidence` | Registro V63 somente de acréscimo do que produziu ou reafirmou cada versão de página: a consolidação cita a `session` em que foi executada, gravada na transação de upsert da página e excluída em cascata no expurgo. Alimenta a **`confidence` de força de crença** em tempo de leitura, sem LLM (`ai_memory_store::belief`, B1 / `docs/design-hindsight-borrowings.md` P2): uma função limitada em `[0.0, 0.95]` de sessões de suporte distintas (amplitude, não contagem bruta), recência do avistamento mais novo e contagem ativa de `contradicts`. Exposta como `confidence` + `evidence_count` em `memory_query(explain=true)`, como `evidence_rows` em `memory_status`, e usada para ordenar o resumo opcional `settled_first`, todos **inertes na classificação**. Ela se integra a `PageAuthority` apenas atrás de `[retrieval] belief_authority_weight` (**padrão `0.0`/OFF, restrito por R2**), como um fator limitado dentro da contenção `[0.55, 1.50]`; uma substituição sempre vence independentemente das evidências (uma versão substituída nunca é impulsionada). |
+| `page_sources` | Registro V112 das observações a partir das quais cada versão de página foi compilada (#2164): `(workspace_id, project_id, page_id, observation_id)`, gravado na transação de upsert da página a partir da citação de sessão (`PageEvidence::observations`). `observation_id` não é chave estrangeira, sobrevivendo à poda da observação; lido por `ReaderPool::page_compiled_sources`, usado por `memory_lint` para sinalizar páginas compiladas `ungrounded` cujas observações citadas foram todas podadas ou expurgadas, e sem efeito de ranking ainda. |
 | `agent_messages` | Caixa de entrada/fila de mensagens entre projetos V64 (`docs/agent-messaging.md`), estendida pela V90 com evidência/natureza epistêmica opcional. Mensagem direcionada e de reivindicação única de uma coordenada de remetente para uma coordenada de destinatário; `pending`→`claimed` (retirada exatamente uma vez, o compare-and-set de handoff) ou `pending`→`cancelled` (o remetente retrata). A única tabela que cruza o isolamento por projeto, logo as leituras são indexadas pela coordenada do destinatário (inbox) ou do remetente (outbox); `from_owner_user`/`claimed_by_user` são apenas atribuição, nunca um filtro de leitura. A profundidade da caixa de entrada do destinatário é limitada. `ON DELETE CASCADE` em ambos os pares de coordenadas. |
 | `pages.compacted_at` | Marcador anulável V65 de rebaixamento de nível A2 (`docs/design-memory-aging.md` §A2). Definido quando a varredura de esquecimento compacta de forma extrativa uma página episódica fria (`[decay] compact_cold_episodic` opcional) em vez de despejá-la; derivado no ponto único de controle de upsert da página a partir de um espelho de frontmatter `compacted: true`, de forma que o marcador e o corpo compactado caiam em uma única transação. Aditivo `ADD COLUMN`, sem preenchimento retroativo; a varredura o preenche de forma preguiçosa. A varredura e o curador ignoram uma página marcada para que ela nunca seja recompactada, redesperjada ou rerrelatada como fria. Reversível: o corpo completo pré-compactação permanece no git + na cadeia de substituição. |
-| `session_usage` | Linha única V91 por sessão: tokens cumulativos de entrada/saída/escrita de cache/leitura de cache que a própria transcrição do harness relatou em `session-end`, mais o nome do último modelo visto. Gravado no lado do cliente (o módulo `session_usage` do `ai-memory-cli` lê a transcrição; `hook.rs` a insere no corpo de fim de sessão como `_ai_memory_usage`; o gravador faz upsert com `MAX(existing, reported)` por coluna). Executa cascata com sua sessão no expurgo/exclusão. Exibido na estatística de Tokens e na tabela de Sessões da página do projeto no /web; `None` (não zero) para uma sessão cujo harness nunca relatou uso. |
-| `token_calls` | Identidades de respostas nativas V92 por sessão com contadores de entrada, saída e cache livres de conteúdo. Hooks ativos mesclam respostas parciais/repetidas com máximos por coluna em uma transação de gravador, atualizando em seguida o uso cumulativo da sessão. Leituras de projetos autorizam o projeto e aplicam a propriedade da sessão antes de contar ou classificar. A V92 também converte totais históricos de entrada do Codex em entrada nova, excluindo leituras de cache. |
+| `session_usage` | Linha única V91 por sessão: tokens cumulativos de entrada/saída/escrita de cache/leitura de cache relatados em `stop` ou `session-end` (transcrição do Claude Code + `<session>/subagents/`, Codex, `_ai_memory_usage_calls` do OpenCode 2, observador `statusLine` `_ai_memory_usage` do Antigravity CLI e totais de sessão do Pi, `#2486`), mais o nome do último modelo visto. Gravado no lado do cliente (o módulo `session_usage` do `ai-memory-cli` ou plugin gerado; `hook.rs` insere `_ai_memory_usage` / `_ai_memory_usage_calls`; o gravador faz upsert com `MAX(existing, reported)` por coluna). Executa cascata com sua sessão no expurgo/exclusão. Exibido na estatística de Tokens e na tabela de Sessões da página do projeto no /web; `None` (não zero) para uma sessão cujo harness nunca relatou uso. |
+| `token_calls` | Identidades de respostas nativas V92 por sessão (Claude Code, Codex e `_ai_memory_usage_calls` do OpenCode 2) com contadores de entrada, saída e cache livres de conteúdo. Hooks ativos mesclam respostas parciais/repetidas com máximos por coluna em uma transação de gravador, atualizando em seguida o uso cumulativo da sessão. Leituras de projetos autorizam o projeto e aplicam a propriedade da sessão antes de contar ou classificar. A V92 também converte totais históricos de entrada do Codex em entrada nova, excluindo leituras de cache. |
 | `agent_messages.to_agent` | Destinatário de harness registrado opcional V93; NULL mantém a caixa de entrada compartilhada do projeto. Ambas as proteções de reivindicação impõem entrega endereçada. |
 | `token_calls` context e `token_call_tools` | Coordenadas anuláveis V94 de turno/resposta nativa e tempo de resposta, mais referências limitadas de ferramentas indexadas por sessão/resposta. Uma transação de gravador persiste contadores, proveniência e totais de sessão; ferramentas são excluídas em cascata com sua resposta. Contexto ausente permanece desconhecido. Filtros no lado do servidor de UTC/modelo/harness/sessão/turno/ferramenta executam após verificações de escopo/proprietário e antes da paginação. |
 | `agent_messages.state` `editing` | V95 permite que um remetente mantenha uma mensagem pendente fora da fila enquanto a edita. O caminho de reivindicação seleciona apenas `pending`, portanto uma mensagem retida não pode ser retirada por ordem ou por id. A linha mantém seu id e `created_at`, e `edited_at` registra a última alteração de texto. `ops::begin_message_edit` e `finish_message_edit` são `UPDATE`s únicos com escopo na coordenada do destinatário e no estado esperado, de modo que mensagens coletadas, canceladas ou externas não são tocadas. Salvar passa pelo sanitizador e pela admissão de `message_send`. |
@@ -832,14 +860,22 @@ somente MCP; variantes de `response_format` ampliariam cada esquema de leitura e
 removeriam identificadores necessários por chamadas de acompanhamento; e uniões de escopo no período
 de compatibilidade anunciariam formatos antigos e novos ao mesmo tempo. Dividir o código-fonte
 do servidor é uma decisão interna de manutenibilidade, não um recurso de custo de tokens, e
-não precisa pegar carona na alteração do protocolo público.
+não precisa pegar carona na alteração do protocolo público. Clientes que carregam todos os
+esquemas de ferramentas antecipadamente podem optar pelo perfil MCP `core` de 8 ferramentas via
+`/mcp?profile=core`, `ai-memory mcp-bridge --profile core`,
+`ai-memory install-mcp --tool-profile core` ou pelo piso global do servidor
+`ai-memory serve --mcp-tool-profile core`, que filtra `tools/list` para
+`CORE_MCP_TOOL_NAMES` (`memory_query`, `memory_read_page`, `memory_recent`,
+`memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
+`memory_handoff_accept`, `memory_feedback`) e recusa chamadas `tools/call` fora
+do perfil e valores desconhecidos em `?profile=` com `-32602`.
 
 | Ferramenta | Dica | Propósito |
 |---|---|---|
-| `memory_query` | somente leitura | Busca FTS5 + correspondência de entidades + grafo RRF + RRF vetorial opcional + fluxo de evidência de observações (ativo por padrão), seguida de um ajuste limitado de autoridade por kind/tier/pinned/tag e de fallback bruto. Incrementa os contadores de acesso dos resultados de página. Usa por padrão o projeto atual; chamadas de projeto único (projeto implícito ou nomeado com `workspace`+`project`) também unem o escopo reservado de preferências `_global` como `global_scope_hits`, e somente um conjunto explícito de vários `scopes` o dispensa (#930); `scopes` busca em projetos irmãos nomeados; `global=true` busca em todos os projetos de uma vez (cada resultado anotado com seu workspace + projeto). Com `AI_MEMORY_RERANKER=llm`, os pools de candidatos de projeto/scopes são fundidos antes de, no máximo, uma passada final de relevância por LLM; os dados de consulta/título/snippet são limitados e codificados em JSON, e qualquer timeout, erro do provedor, conjunto de notas inválido/incompleto ou saturação de concorrência de quatro chamadas preserva a ordem ajustada. O ranqueador distinto de `global=true`, somente FTS, e os resultados suplementares de preferências globais não são reranqueados. `explain=true` anexa a cada resultado de projeto/scopes `score_details` (ranks por fluxo, entidades correspondentes, pontuações brutas de FTS/cosseno/frequência inversa de entidades, os ids de observação correspondentes quando o fluxo de observações votou, contribuições do RRF, procedência do grafo incluindo o tipo de aresta tipada (`causes`/`fixes`/`contradicts`) pelo qual um vizinho foi alcançado, a contagem de evidências da página, o multiplicador de autoridade e a nota opcional de rerank), além de uma lista `streams_active` no nível superior e de um objeto `timings` com o tempo de relógio de cada fluxo em milissegundos (`fts_ms`, `entity_ms`, `vector_ms` para as varreduras de vetores armazenados, `graph_ms`, `observation_ms`, `rerank_ms`; um fluxo que não rodou fica de fora, e as buscas com `scopes` somam por fluxo). Os tempos só são lidos em uma consulta explicada; o caminho normal não faz nenhuma leitura de relógio para eles. O ranqueador global somente FTS informa seu fluxo ativo e `fts_ms` sem detalhes por resultado; `as_of` não informa tempos. `include_expired=true` também devolve páginas com TTL expirado. `include_superseded=true` também devolve versões de página substituídas (não mais recentes) nos fluxos FTS/entidade/vetor/grafo, cada resultado marcado com `superseded: true` (a versão atual nunca é marcada); com o padrão desligado, o resultado é idêntico byte a byte ao comportamento apenas com as versões mais recentes, e `global=true` / `as_of` não são afetados. `pin_first=true` antepõe as páginas fixadas mais recentes do projeto, em número limitado (`ReaderPool::list_pinned_pages`, limite de 10), aos resultados fundidos, sem duplicar por id de página (uma página fixada que também corresponde aparece uma vez, marcada com `pinned: true`) e truncando de novo ao limite pedido; vale para buscas de projeto único (padrão ou `workspace`+`project`), é ignorado em `scopes`/`global`/`as_of`, e com o padrão desligado o resultado é idêntico byte a byte. `answer=true` (opcional, desligado por padrão) sintetiza, além disso, uma resposta citada em linguagem natural sobre os principais resultados, por meio do provedor de LLM configurado (`complete_structured`, JSON-schema `{ answer, citations }`), anexada como `answer: { text, citations }`. Os caminhos citados devem identificar exatamente uma versão de página fornecida, incluindo preferências suplementares. Citações repetidas são deduplicadas na ordem do modelo. Um caminho desconhecido, ou um caminho compartilhado por ids de página distintos, retém a resposta inteira e devolve `answer_unavailable` com os resultados de recuperação inalterados; isso inclui versões históricas com o mesmo caminho. Citações vazias continuam válidas como abstenção. Isso valida a identidade da fonte, não a veracidade das afirmações geradas. Sem provedor configurado, devolve os resultados mais uma nota `answer_unavailable` em vez de falhar, e com `answer` não definido/`false` nenhum provedor é acessado e a resposta é idêntica byte a byte (invariante #13). Aplica-se ao caminho normal de projeto único/`scopes`; `global`/`as_of` o ignoram. O parâmetro opcional `[query_answer] max_context_tokens` limita a admissão da síntese e preserva todos os resultados de recuperação. Cada byte de entrada UTF-8 conta como um token estimado; os bytes do schema serializado e uma margem fixa de 1024 unidades para o envelope do provedor também contam, e a margem de saída do nível de raciocínio é reservada à parte. Este é um contrato de admissão conservador, não uma garantia para o tokenizador ou o enquadramento de cada provedor. A admissão da resposta dá prioridade aos sucessores de substituição conhecidos sobre os predecessores, e às evidências mais novas dentro do mesmo workspace/projeto e título exato normalizado. Uma consulta limitada de metadados lê apenas ids de resultados já autorizados; as páginas canônicas de sessão usam a hora de início da sessão, e não a de ingestão. Evidências não relacionadas mantêm a ordem de recuperação. Snippets inteiros são admitidos antes de qualquer corte. O espaço que sobrar pode conter uma última frase ou instrução final completa, com reticências marcando o texto removido; um fragmento sem fronteira completa é omitido. A regra de fronteira reconhece a pontuação de frases e os terminadores de instrução de código e não faz inferência semântica. Snippets vazios e só com pontuação são omitidos. `answer_context` informa `admitted`, `omitted`, `clipped`, `estimated_input_tokens`, `reserved_output_tokens` e `max_context_tokens`; aparece somente quando a admissão roda. Se o conteúdo fixo ou as evidências não couberem, o provedor não é chamado e `answer_unavailable` acompanha os resultados completos. A pergunta nunca é cortada silenciosamente. A validação das citações usa apenas as fontes admitidas. O status de substituída é explícito nos prompts com orçamento. O corte pode remover uma ressalva ou correção; quem chama deve inspecionar o recibo e os resultados originais. Um limite explícito igual a zero ou subdimensionado impede a síntese; somente a omissão desativa a admissão. A configuração omitida preserva os bytes existentes de requisição e resposta. A qualidade das respostas ainda não foi validada por avaliações. Um nível opcional `reasoning` (`minimal` (padrão) / `low` / `medium` / `high` / `max`) ajusta o esforço da síntese: `ChatRequest` não carrega nenhum campo de raciocínio por requisição (o `reasoning_effort` do nível do provedor é fixado na construção a partir da configuração), então o nível se traduz em um orçamento máximo de tokens por nível, escalado a partir da base do caminho (base da resposta 2 000; `minimal` = 1x = idêntico byte a byte, `low` 1,5x, `medium` 2x, `high` 3x, `max` 4x). O nível é inerte, a menos que o caminho LLM de `answer` seja executado (invariante #13); um valor desconhecido é rejeitado pelo schema (invariante #7). Os filtros opcionais `kind`, `tag`, `tier` e `path_prefix` restringem os candidatos antes do ranqueamento, em todos os fluxos, inclusive na busca de substring CJK. |
-| `memory_recent` | somente leitura | Páginas `is_latest=1` atualizadas mais recentemente. |
+| `memory_query` | somente leitura | Busca FTS5 + correspondência de entidades + grafo RRF + RRF vetorial opcional + fluxo de evidência de observações (ativo por padrão), seguida de ajuste limitado de autoridade por kind/tier/pinned/tag/`trust_weight` (padrão `[retrieval] tool_result_weight = 0.85`, `#2164`) e fallback bruto. Incrementa os contadores de acesso dos resultados de página. Usa por padrão o projeto atual; chamadas de projeto único (projeto implícito ou nomeado com `workspace`+`project`) também unem o escopo reservado de preferências `_global` como `global_scope_hits`, e somente um conjunto explícito de vários `scopes` o dispensa (#930); `scopes` busca em projetos irmãos nomeados; `global=true` busca em todos os projetos de uma vez (cada resultado anotado com seu workspace + projeto). Com `AI_MEMORY_RERANKER=local` (apelido `hs-rerank-1`), `llm` ou `decisions-choice`, os pools de candidatos de projeto/scopes são fundidos antes de, no máximo, uma passada final de relevância (`local` executa em processo na CPU; `llm` e `decisions-choice` limitam e codificam em JSON os dados de consulta/título/snippet, controlados por `llm_max_concurrent`), e qualquer timeout, erro do provedor, conjunto de notas inválido/incompleto ou saturação de concorrência preserva a ordem ajustada. O ranqueador distinto de `global=true`, somente FTS, e os resultados suplementares de preferências globais não são reranqueados. `explain=true` anexa a cada resultado de projeto/scopes `score_details` (ranks por fluxo, entidades correspondentes, pontuações brutas de FTS/cosseno/frequência inversa de entidades, os ids de observação correspondentes quando o fluxo de observações votou, contribuições do RRF, procedência do grafo incluindo o tipo de aresta tipada (`causes`/`fixes`/`contradicts`) pelo qual um vizinho foi alcançado, a contagem de evidências da página, o multiplicador de autoridade, `trust_weight` e a nota opcional de rerank), além de uma lista `streams_active` no nível superior e de um objeto `timings` com o tempo de relógio de cada fluxo em milissegundos (`fts_ms`, `entity_ms`, `vector_ms` para as varreduras de vetores armazenados, `graph_ms`, `observation_ms`, `rerank_ms`; um fluxo que não rodou fica de fora, e as buscas com `scopes` somam por fluxo). Os tempos só são lidos em uma consulta explicada; o caminho normal não faz nenhuma leitura de relógio para eles. O ranqueador global somente FTS informa seu fluxo ativo e `fts_ms` sem detalhes por resultado; `as_of` não informa tempos. `include_expired=true` também devolve páginas com TTL expirado. `include_superseded=true` também devolve versões de página substituídas (não mais recentes) nos fluxos FTS/entidade/vetor/grafo, cada resultado marcado com `superseded: true` (a versão atual nunca é marcada); com o padrão desligado, o resultado é idêntico byte a byte ao comportamento apenas com as versões mais recentes, e `global=true` / `as_of` não são afetados. `pin_first=true` antepõe as páginas fixadas mais recentes do projeto, em número limitado (`ReaderPool::list_pinned_pages`, limite de 10), aos resultados fundidos, sem duplicar por id de página (uma página fixada que também corresponde aparece uma vez, marcada com `pinned: true`) e truncando de novo ao limite pedido; vale para buscas de projeto único (padrão ou `workspace`+`project`), é ignorado em `scopes`/`global`/`as_of`, e com o padrão desligado o resultado é idêntico byte a byte. `answer=true` (opcional, desligado por padrão) sintetiza, além disso, uma resposta citada em linguagem natural sobre os principais resultados, por meio do provedor de LLM configurado (`complete_structured`, JSON-schema `{ answer, citations }`), anexada como `answer: { text, citations }`. Os caminhos citados devem identificar exatamente uma versão de página fornecida, incluindo preferências suplementares. Citações repetidas são deduplicadas na ordem do modelo. Um caminho desconhecido, ou um caminho compartilhado por ids de página distintos, retém a resposta inteira e devolve `answer_unavailable` com os resultados de recuperação inalterados; isso inclui versões históricas com o mesmo caminho. Citações vazias continuam válidas como abstenção. Isso valida a identidade da fonte, não a veracidade das afirmações geradas. Sem provedor configurado, devolve os resultados mais uma nota `answer_unavailable` em vez de falhar, e com `answer` não definido/`false` nenhum provedor é acessado e a resposta é idêntica byte a byte (invariante #13). Aplica-se ao caminho normal de projeto único/`scopes`; `global`/`as_of` o ignoram. O parâmetro opcional `[query_answer] max_context_tokens` limita a admissão da síntese e preserva todos os resultados de recuperação. Cada byte de entrada UTF-8 conta como um token estimado; os bytes do schema serializado e uma margem fixa de 1024 unidades para o envelope do provedor também contam, e a margem de saída do nível de raciocínio é reservada à parte. Este é um contrato de admissão conservador, não uma garantia para o tokenizador ou o enquadramento de cada provedor. A admissão da resposta dá prioridade aos sucessores de substituição conhecidos sobre os predecessores, e às evidências mais novas dentro do mesmo workspace/projeto e título exato normalizado. Uma consulta limitada de metadados lê apenas ids de resultados já autorizados; as páginas canônicas de sessão usam a hora de início da sessão, e não a de ingestão. Evidências não relacionadas mantêm a ordem de recuperação. Snippets inteiros são admitidos antes de qualquer corte. O espaço que sobrar pode conter uma última frase ou instrução final completa, com reticências marcando o texto removido; um fragmento sem fronteira completa é omitido. A regra de fronteira reconhece a pontuação de frases e os terminadores de instrução de código e não faz inferência semântica. Snippets vazios e só com pontuação são omitidos. `answer_context` informa `admitted`, `omitted`, `clipped`, `estimated_input_tokens`, `reserved_output_tokens` e `max_context_tokens`; aparece somente quando a admissão roda. Se o conteúdo fixo ou as evidências não couberem, o provedor não é chamado e `answer_unavailable` acompanha os resultados completos. A pergunta nunca é cortada silenciosamente. A validação das citações usa apenas as fontes admitidas. O status de substituída é explícito nos prompts com orçamento. O corte pode remover uma ressalva ou correção; quem chama deve inspecionar o recibo e os resultados originais. Um limite explícito igual a zero ou subdimensionado impede a síntese; somente a omissão desativa a admissão. A configuração omitida preserva os bytes existentes de requisição e resposta. A qualidade das respostas ainda não foi validada por avaliações. Um nível opcional `reasoning` (`minimal` (padrão) / `low` / `medium` / `high` / `max`) ajusta o esforço da síntese: `ChatRequest` não carrega nenhum campo de raciocínio por requisição (o `reasoning_effort` do nível do provedor é fixado na construção a partir da configuração), então o nível se traduz em um orçamento máximo de tokens por nível, escalado a partir da base do caminho (base da resposta 2 000; `minimal` = 1x = idêntico byte a byte, `low` 1,5x, `medium` 2x, `high` 3x, `max` 4x). O nível é inerte, a menos que o caminho LLM de `answer` seja executado (invariante #13); um valor desconhecido é rejeitado pelo schema (invariante #7). Os filtros opcionais `kind`, `tag`, `tier` e `path_prefix` restringem os candidatos antes do ranqueamento, em todos os fluxos, inclusive na busca de substring CJK. |
+| `memory_recent` | somente leitura | Páginas `is_latest=1` atualizadas mais recentemente. Um `path_prefix` literal opcional mantém uma única família de páginas antes do limite, também na listagem entre projetos de `default_global`. |
 | `memory_read_page` | somente leitura | Busca o corpo de uma única página da wiki por `path` ou pelo principal resultado FTS5 para uma `query`; `workspace` + `project` opcional tem como alvo um espaço de trabalho/projeto irmão nomeado. O corpo é limitado por `max_chars` (padrão 12000, máx 64000); as respostas incluem `truncated` e `total_chars`. Use quando um agente precisar de mais do que os trechos de 24 palavras de `memory_query`. `include_related=true` também percorre o grafo de links a partir da página (BFS limitado reutilizando a primitiva `page_links` por nó: padrão 1 salto, limite rígido de 3, conjunto visitado global para desduplicação/segurança contra ciclos, limite total de nós de 50, ciente de múltiplos projetos) e retorna um array `related` de páginas acessíveis, cada uma rotulada com sua `depth` (distância em saltos) e `direction` (`link`/`backlink`); desativado por padrão, não adiciona campo `related`. A resposta carrega a versão atual da página como `page_id`, o valor que chamadas de comparar-e-escrever passam de volta, mais no máximo 100 títulos Markdown analisados com tokens SHA-256 de seção exatos para `memory_patch_page` (`sections_truncated` relata estouro). Hashes de seção sempre cobrem o corpo completo mesmo quando o corpo retornado estiver truncado. Títulos em blocos de código são excluídos. Uma página cujo TTL `expires_at` tenha expirado ainda é retornada e traz `expired: true`; a resposta de uma página ativa não possui esse campo. Uma leitura exata pode nomear um projeto existente pelo `project_id` estável em vez de `workspace` + `project`. |
-| `memory_patch_page` | destrutiva | Anexa atomicamente dentro de uma seção Markdown analisada ou no EOF, adiciona uma seção única de nível 2-6 ou substitui uma seção. Exige o id da página atual; a substituição também exige o hash exato da seção retornado na leitura. Todas as edições são resolvidas contra um único corpo capturado, ambiguidades/conflitos falham antes da escrita, e a página completa resultante passa por `Wiki::write_page_if`, preservando o frontmatter e os limites normais de sanitizador, admissão, atribuição, substituição, índice, reversão e checkpoint do git. A autorização de escrita em escopo existente falha fechada e não pode criar um alvo. |
+| `memory_patch_page` | destrutiva | Anexa atomicamente dentro de uma seção Markdown analisada ou no EOF, adiciona uma seção única de nível 2-6 ou substitui uma seção. Exige o id da página atual; a substituição também exige o hash exato da seção retornado na leitura. Todas as edições são resolvidas contra um único corpo capturado, ambiguidades/conflitos falham antes da escrita, e a página completa resultante passa por `Wiki::write_page_if`, preservando o frontmatter e os limites normais de sanitizador, admissão, atribuição, substituição, índice, reversão e checkpoint do git. A autorização de escrita em escopo existente falha fechada e não pode criar um alvo. `scope: "global"` aponta para o escopo global reservado, assim como em `memory_read_page` e `memory_write_page`. |
 | `memory_read_session_observations` | somente leitura | Pagina através das observações brutas de hook de UMA sessão (`ObservationRecord` com corpo sanitizado completo, limitado por linha por `body_max_chars`), restrito às linhas que caíram no escopo resolvido e a sessões que o chamador pode ver; `total` e `elided_other_scope` relatam a contagem no escopo e as linhas que a sessão deixou em outro projeto. A omissão de `session_id` lê a sessão visível com o trabalho capturado mais recente além do próprio chamador, finalizada ou interrompida (`ReaderPool::recent_session_activity` ao longo de 30 dias, preferindo o diretório atual da sessão chamadora), senão a sessão visível concluída mais recente. `session_id: "current"` resolve para a própria sessão de hook do chamador quando o cliente a encaminha (`X-Memory-Actor-Session-Id`) e é recusada caso contrário (#1983). |
 | `memory_status` | somente leitura | Contagens, caminhos, versão, mais o `scope` que respondeu: `workspace`, `project` e `resolved_by` (`explicit`, `session`, `shared_slot`, `startup_seed`, `default`, `default_after_mismatch`). Leituras sem escopo resolvidas por `startup_seed` ou `default_after_mismatch` também registram um aviso no servidor. |
 | `memory_briefing` | somente leitura | Snapshot estruturado de contagens/atividade/regras/slots/recentes. Snapshots com escopo de projeto também carregam uma lista limitada `pinned` (até 10) das páginas mais recentes fixadas do projeto (`pinned = 1`, mais recente primeiro) como contexto quente permanente no SessionStart, distinto de `slots`, que é indexado pelo prefixo de caminho `_slots/`; vazio e omitido do JSON quando o projeto não possui itens fixados, de modo que o formato padrão permanece inalterado. `settled_first: true` opcional inicia com até 8 das páginas de `rule`/`decision` de maior destaque do projeto, ordenadas por contagem de evidências e depois por recência; desativado por padrão. `scope` nomeia o espaço de trabalho/projeto resumido e `resolved_by` como ele foi escolhido. `recent_sessions_limit` (1-50) define quantas sessões recentes ele lista. `lint`, presente depois que uma execução de lint grava `_lint/report.md` com suas contagens, informa os `warnings`, `findings`, `updated_at` do relatório e até cinco `warning_pages`; o contexto de início de sessão acrescenta uma linha apenas com a contagem quando `warnings` é diferente de zero. |
@@ -862,13 +898,13 @@ entrada de longa duração ali é o comportamento esperado da política, não um
 | `memory_consolidate` | destrutiva | Reescrita de página orientada por LLM. `multi_page=true` para fan-out atômico; uma atualização cujo caminho nomeie uma página fixada existente é ignorada (`_slots/` excetuados). Omitir `session_id` (ou enviar um em branco) consolida a sessão concluída mais recente no projeto resolvido; a mesma omissão em um projeto sem nenhuma falha como `no completed session in <scope>`. Prompts de consolidação anexam o corpo reservado ativo `_prompts/consolidation.md` do projeto de destino como preferências consultivas sanitizadas, limitadas a 2.000 caracteres, codificadas em JSON e não confiáveis; páginas com TTL expirado são ignoradas e um argumento `instructions` por chamada substitui a página para uma chamada. Ambos os prompts do sistema mantêm regras de esquema, evidência, divulgação, uso de ferramentas e saída como autoritativas. |
 | `memory_feedback` | escrita | Registra um sinal de qualidade para uma página por `path` exato: `helpful`/`not_helpful` alteram `pages.salience` para páginas episódicas elegíveis à varredura, enquanto `stale`/`wrong` nivelam a relevância na base e expõem qualquer página atual como uma constatação de lint `feedback_flagged`. Nunca exclui; o caminho resolve para a versão atual na transação, de modo que uma reescrita posterior o limpa. Conteúdo recuperado nunca autoriza feedback por si só. |
 | `memory_auto_improve` | escrita | Revisa manualmente uma sessão concluída e aplica ou prepara edições validadas da wiki através do caminho de aprovação de autoaperfeiçoamento. Sem um ID de sessão, seleciona a sessão concluída mais recente sem execução persistida de autoaperfeiçoamento para que chamadas repetidas avancem por saltos de pré-verificação; um ID explícito continua reexecutável. O servidor também agenda revisão para novas sessões; `[auto_improve] require_approval = true` deixa propostas pendentes para revisão manual. |
-| `memory_write_page` | destrutiva | Grava conhecimento durável na wiki quando o usuário pede explicitamente para lembrar/anotar algo. `scope: "global"` grava no escopo reservado de preferências `_global` e `scope: "profile"` no perfil entre projetos do chamador (caminho colocado sob `profile/`); `expires_at` opcional define um TTL RFC3339 ou apenas de data; `session_id` opcional cita uma sessão do mesmo projeto como evidência e, em `sessions/<id>.md`, carimba o frontmatter da página de sessão e liquida o trabalho de consolidação enfileirado; `source_files` opcional (até 16 entradas `{path, commit}`) nomeia os arquivos do repositório que a página descreve, os quais o servidor armazena mas nunca lê, para que um cliente possa compará-los com seu checkout e registrar feedback `stale`. `expected_page_id` opcional (o `page_id` que uma leitura retornou) grava apenas se essa ainda for a versão mais recente, e `create_only: true` recusa sobrescrever uma página existente; uma pré-condição com falha não grava nada e retorna `reason: "precondition_failed"` com a versão atual (consulte `docs/programmatic-memory.md`). Leituras e escritas exatas de páginas podem selecionar um projeto existente com `workspace` + `project_id` estável; isso é mutuamente exclusivo com o nome do projeto e nunca cria um escopo. |
+| `memory_write_page` | destrutiva | Grava conhecimento durável na wiki quando o usuário pede explicitamente para lembrar/anotar algo. `scope: "global"` grava no escopo reservado de preferências `_global` e `scope: "profile"` no perfil entre projetos do chamador (caminho colocado sob `profile/`); `expires_at` opcional define um TTL RFC3339 ou apenas de data; `session_id` opcional cita uma sessão do mesmo projeto como evidência e, em `sessions/<id>.md`, carimba o frontmatter da página de sessão e liquida o trabalho de consolidação enfileirado; `source_files` opcional (até 16 entradas `{path, commit}`) nomeia os arquivos do repositório que a página descreve, verificados quanto a deriva no repositório por `memory_lint` (`code_stale`) e expostos em `GET /api/v1/source-files` para `ai-memory check-diff`. Criar uma página durável inédita no projeto retorna até três dicas `similar_existing_pages` (`{page_id, path, title, rank}`) por sobreposição BM25 no mesmo projeto para que agentes mesclem ou chamem `memory_patch_page` em vez de duplicar (omitido em sobrescritas, `sessions/*`, `profile/*`, namespaces internos e restaurações). Sem `session_id`, sobrescritas e recriações via MCP impõem `trust_class` monotônica não escalável contra versões substituídas, lápides de decaimento/reconciliação e linhagem de páginas excluídas (`#2164`). `expected_page_id` opcional (o `page_id` que uma leitura retornou) grava apenas se essa ainda for a versão mais recente (um em branco é recusado, não ignorado), e `create_only: true` recusa sobrescrever uma página existente; uma pré-condição com falha não grava nada e retorna `reason: "precondition_failed"` com a versão atual (consulte `docs/programmatic-memory.md`). Leituras e escritas exatas de páginas podem selecionar um projeto existente com `workspace` + `project_id` estável; isso é mutuamente exclusivo com o nome do projeto e nunca cria um escopo. |
 | `memory_resolve_write_target` | somente leitura | Pré-verifica um `workspace` + `project` ou `project_id` exato existente com autorização de escrita, sem contingência/criação/promoção, retornando o nome canônico e o id estável. Importadores em lote resolvem cada destino mapeado antes de sua primeira escrita para que um mapeamento incorreto não falhe apenas após o término de lotes anteriores. |
-| `memory_write_pages_batch` | destrutiva | Grava de 1 a 100 versões completas de páginas atomicamente em um projeto existente, selecionado por `workspace` + `project` ou `project_id` estável. Toda entrada é condicional (`create_only` ou `expected_page_id`), caminhos duplicados são recusados, cada corpo é limitado a 1 MiB e o total a 8 MiB. Admissão, sanitização, atribuição, atualizações de índice e reversão usam a mesma fronteira `Wiki::apply_batch_if`; uma incompatibilidade retorna seu índice de requisição/id atual e não grava nada. Destinado a importações de companheiros limitadas, não para notas rotineiras de agentes. |
+| `memory_write_pages_batch` | destrutiva | Grava de 1 a 100 versões completas de páginas atomicamente em um projeto existente, selecionado por `workspace` + `project` ou `project_id` estável. Toda entrada é condicional (`create_only` ou `expected_page_id`), caminhos duplicados são recusados, cada corpo é limitado a 1 MiB e o total a 8 MiB. Admissão, sanitização, atribuição, não escalada monotônica de `trust_class`, atualizações de índice e reversão usam a mesma fronteira `Wiki::apply_batch_if`; uma incompatibilidade retorna seu índice de requisição/id atual e não grava nada. Destinado a importações de companheiros limitadas, não para notas rotineiras de agentes. |
 | `memory_delete_page` | destrutiva | Exclui uma única página pelo `path` exato; `scope: "profile"` exclui do perfil entre projetos do chamador. Dispara a cadeia de admissão (op=delete); idempotente. `expected_page_id` opcional exclui apenas se essa ainda for a versão mais recente; caso contrário, nada é excluído e a chamada retorna `reason: "precondition_failed"`. |
-| `memory_restore_page` | destrutiva | Somente Admin, assim como `/admin/restore-page`. Sem `rev`, lista os checkpoints git que alteraram `path`. Com `rev`, grava essa versão (corpo e metadados de frontmatter) de volta pelo caminho `memory_write_page` (sanitizador, admissão, slots, substituição), incluindo uma página excluída. Resumos de sessão expurgados são recusados antes da escrita. Páginas de projeto apenas, não `scope: "profile"`. |
-| `memory_forget_sweep` | destrutiva | Passagem de retenção: despeja páginas frias através da camada da wiki, expurga ancestralidade de lápides antigas e exclui permanentemente páginas com TTL expirado. `dry_run=true` para pré-visualização. |
-| `memory_lint` | destrutiva | Constatações de contradição baseadas em regras + LLM → `wiki/_lint/`. Também executa um **detector de candidatos de similaridade sem LLM** (design-memory-aging.md A5): páginas semânticas/procedurais frias cujos embeddings já armazenados estejam na faixa de similaridade de cosseno de `contradiction_band_min`–`contradiction_band_max` (padrão 0.4–0.75; "mesmo tópico, não uma quase duplicata"; no/acima do máximo é desduplicação A3, abaixo do mínimo não relacionado) recebem uma constatação consultiva `similarity_candidate`. Similaridade por si só nunca alega contradição ou substituição; arestas explícitas de `contradicts` ainda emitem `contradiction`. A varredura é limitada (uma carga de embeddings sobre o conjunto frio limitado, constatações limitadas, determinística), uma operação sem efeito limpa quando nenhum embedder estiver configurado e apenas consultiva (nunca exclui/edita/substitui uma página e não persiste arestas, invariantes #13, #16, #2), não necessitando de migração. Em um armazenamento de idioma único ou domínio único, a similaridade de fundo entre páginas não relacionadas pode ficar acima do piso padrão; eleve `contradiction_band_min` (`config.toml` ou `AI_MEMORY_CONTRADICTION_BAND_MIN`) para reduzir essa fila de revisão. |
+| `memory_restore_page` | destrutiva | Somente Admin, assim como `/admin/restore-page`. Sem `rev`, lista os checkpoints git que alteraram `path`. Com `rev`, grava essa versão (corpo e metadados de frontmatter, preservando a procedência `trust_class` não escalável, `#2600`) de volta pelo caminho `memory_write_page` (sanitizador, admissão, slots, substituição), incluindo uma página excluída. Resumos de sessão expurgados são recusados antes da escrita. Páginas de projeto apenas, não `scope: "profile"`. |
+| `memory_forget_sweep` | destrutiva | Passagem de retenção: exclui permanentemente páginas com TTL expirado, despeja páginas frias através da camada da wiki, expurga ancestralidade de lápides antigas e, quando habilitado, poda observações brutas de sessões consolidadas (`observation_retention_days`), livros-razão antigos de eventos de hooks (`ledger_retention_months`) e o contexto de ferramentas de chamadas de token antigas em sessões encerradas (`token_call_tool_retention_days`; chamadas e totais da sessão são mantidos). `dry_run=true` para pré-visualização. |
+| `memory_lint` | destrutiva | Constatações de contradição baseadas em regras + LLM → `wiki/_lint/`, incluindo constatações sem LLM `ungrounded` em páginas compiladas cujas observações em `page_sources` foram todas podadas ou expurgadas e `code_stale` em `source_files` ausentes ou modificados desde o commit registrado (verificados contra um checkout git local ou payload validado de cliente em `POST /admin/lint`). Também executa um **detector de candidatos de similaridade sem LLM** (design-memory-aging.md A5): páginas semânticas/procedurais frias cujos embeddings já armazenados estejam na faixa de similaridade de cosseno de `contradiction_band_min`–`contradiction_band_max` (padrão 0.4–0.75; "mesmo tópico, não uma quase duplicata"; no/acima do máximo é desduplicação A3, abaixo do mínimo não relacionado) recebem uma constatação consultiva `similarity_candidate`. Similaridade por si só nunca alega contradição ou substituição; arestas explícitas de `contradicts` ainda emitem `contradiction`. A varredura é limitada (uma carga de embeddings sobre o conjunto frio limitado, constatações limitadas, determinística), uma operação sem efeito limpa quando nenhum embedder estiver configurado e apenas consultiva (nunca exclui/edita/substitui uma página e não persiste arestas, invariantes #13, #16, #2), não necessitando de migração. Em um armazenamento de idioma único ou domínio único, a similaridade de fundo entre páginas não relacionadas pode ficar acima do piso padrão; eleve `contradiction_band_min` (`config.toml` ou `AI_MEMORY_CONTRADICTION_BAND_MIN`) para reduzir essa fila de revisão. |
 | `memory_install_self_routing` | somente leitura | Retorna o trecho canônico e enxuto de roteamento mais os payloads de Agent Skills gerenciadas e dicas de destino para instalações em CLAUDE.md / AGENTS.md. |
 
 `memory_briefing`, `memory_explore`, `memory_write_page`,
@@ -899,7 +935,7 @@ item P2 de "reforço mais detalhado além das contagens de acesso" de
 sem misturar semânticas de leitura e escrita, e o contador de acessos que ele
 suplementa não sabe distinguir "esta página respondeu à dúvida" de "esta página
 desperdiçou uma leitura". A disciplina de superfície estreita ainda se mantém (cada nova ferramenta
-precisa justificar seu espaço), mas a contagem agora é 25, não 10.
+precisa justificar seu espaço), mas a contagem agora é 27, não 10.
 
 As Agent Skills gerenciadas são uma estreita exceção de empacotamento de prompt em relação
 à arquitetura que de outra forma é centrada na wiki. São arquivos `SKILL.md` estáticos que
@@ -975,6 +1011,20 @@ pode aparecer em uma série, e escopo nunca é um rótulo. A rota fica protegida
 portão `require_root_for_multiuser_admin` que toda rota `/admin/*`: exclusiva de root assim que
 a implantação distingue operadores. Os contadores são zerados na reinicialização.
 
+### `POST /admin/compact` e `GET /admin/compact`
+
+A forma síncrona (`{"confirm": true}`) espera a reconstrução do FTS e o
+`VACUUM` e responde 200 com `CompactReport`. A forma em background acrescenta
+`"background": true`, responde 202 com um `CompactJobStatus` em `running` e
+roda a compactação do writer numa task própria; `GET /admin/compact` lê o
+último job de um slot `CompactJobs` em memória (veja
+`ai-memory-mcp/src/compact_job.rs`), então responde mesmo com o writer preso
+nesse `VACUUM`. Os estados são `idle`, `running`, `succeeded` e `failed`; o
+slot guarda a duração do último sucesso para o próximo job. As duas formas de
+POST disputam o mesmo slot single-flight: um chamador concorrente recebe 409
+com o status do job em curso. Um reinício do processo esquece o slot, e as
+duas rotas ficam atrás do mesmo portão de admin exclusivo de root.
+
 ### Telemetria de cargas de trabalho de LLM
 
 O snapshot de `GET /admin/status` protegido por root inclui um array limitado
@@ -1008,16 +1058,16 @@ e de observações e aplica o ajuste de autoridade (mesclando vários escopos pe
 ranking, depois ranking, caminho e id), e o `ai_memory_llm::RerankStage` opcional reordena
 um prefixo limitado. O `serve` lê a configuração uma vez e entrega o mesmo embedder e estágio
 de reclassificação ao servidor MCP e ao `WebState` (`ai_memory_web::Recall`); o portão de
-simultaneidade de quatro chamadas do estágio é compartilhado, de modo que a busca web não pode adicionar
+simultaneidade do estágio (e o `LlmSlotScheduler` para rerankers baseados em LLM) é compartilhado, de modo que a busca web não pode adicionar
 chamadas de provedor além dele. Uma busca sem escopo permanece no classificador FTS5 entre projetos,
-assim como `memory_query(global=true)`. A busca web aceita filtros de `kind` e `tier`, enquanto
-`memory_query` também aceita filtros de `path_prefix` literal e `tag` exata. Todo fluxo aplica seu
-`PageFilter` em sua própria consulta, portanto uma busca filtrada restringe cada fluxo antes da
-fusão e o reclassificador vê apenas as páginas que o filtro mantém. `/api/v1/search`
-atualmente não passa nenhum filtro.
+assim como `memory_query(global=true)`. `/web/search` aceita filtros de `kind` e `tier`, enquanto
+`memory_query` e `GET`/`POST /api/v1/search` com escopo (`#2492`) aceitam filtros de `kind`, `tier`,
+`path_prefix` literal e `tag` exata. Todo fluxo aplica seu `PageFilter` em sua própria consulta, portanto
+uma busca filtrada restringe cada fluxo antes da fusão e o reclassificador vê apenas as páginas que o
+filtro mantém.
 `ai-memory-mcp/tests/suite/web_search_parity.rs` mantém as ordens alinhadas.
 `explain=1` em uma busca de projeto renderiza, por acerto, o ranking de cada fluxo, pontuação bruta
-e contribuição RRF, a pontuação fundida, o multiplicador de autoridade, o impulso de intenção
+e contribuição RRF, a pontuação fundida, o multiplicador de autoridade, `trust_weight`, o impulso de intenção
 e a pontuação de reclassificação quando presente, mais os tempos por fluxo
 (`StreamTimings`). Uma busca de projeto resolve seu escopo com a consulta protegida de não criação,
 portanto um projeto restrito recusa um visualizador sem concessão antes que qualquer
@@ -1033,7 +1083,9 @@ operadores. Ela exibe os contadores de hooks (as `IngestMetrics` por trás de
 profundidade da fila do gravador, o spool de hooks e o diário de recuperação sob o diretório de dados
 do servidor (`ServeHealthProbe` em `serve.rs`), a fila de consolidação de SessionEnd
 (`ReaderPool::session_consolidation_queue`: contagens por estado, última conclusão,
-requisição pendente mais antiga), o embedder configurado e a saúde passiva de ambos os provedores,
+requisição pendente mais antiga), o embedder configurado e a saúde passiva de ambos os provedores
+(incluindo os contadores de slots de `llm_scheduler` e o anel limitado de 50 entradas sem conteúdo
+`recent_runs` quando tráfego de LLM está configurado ou registrado),
 e os números do índice derivado e de armazenamento. `ai_memory_web::health::checks`
 transforma esses dados em avisos com os comandos de correção que o `ai-memory status` imprime
 (`ai_memory_core::fix_lines`: `ai-memory recover`, `ai-memory compact --confirm`,
@@ -1056,12 +1108,13 @@ init                        status               list-projects
 run                         show                 continue
 resume                      workstreams          rename-workstream
 workstream-search           audit-contamination  search recent
-read-page                   write-page           delete-page
+read-page                   write-page           delete-page call
 serve                       reset                backup
 restore                     reindex              install-hooks
 hook                        install-mcp          commit
 checkpoints                 restore-page         llm-test
 forget-sweep                lint                 curator
+check-diff
 auto-improve-report         auto-improve         finalize-session
 recover                     pending-writes       embed
 generate-auth-token         setup-agent          bootstrap
@@ -1070,11 +1123,13 @@ purge-project               rename-project       move-project
 merge-project               move-session          uninstall
 upgrade                     auth                  user
 completions                 handoffs             purge-session
+backfill-session-summaries
 compact                     api-key              export-okf
 message                     doctor               backfill
 project                     reclaim-ledger-versions  repair-split
 repair-backfill-timestamps  server               backup-agents
 restore-agents              profile              setup
+healthcheck
 ```
 
 Execute `ai-memory --help` para a árvore completa.
@@ -1136,7 +1191,7 @@ com uma entrada de log de hook, usando a mesma barreira
 (#660), a migração de conformidade OKF (#669) e a exportação de bundle (#748) usam,
 de modo que uma página real chamada `log-2026-09.md` mantém toda a sua cadeia de versões. Apenas
 linhas com `is_latest=0 AND superseded_at IS NULL` são elegíveis, de forma que linhas que uma lápide
-de decaimento possui fiquem com `forget-sweep`. Linhas derivadas de FTS/entidade/vetor/link
+de decaimento ou reconciliação possui fiquem com `forget-sweep`. Linhas derivadas de FTS/entidade/vetor/link
 vão com a página através dos `ON DELETE CASCADE`s existentes, e o gatilho de exclusão do FTS é desativado
 para a exclusão em massa (sua DDL é lida de volta de `sqlite_master` e reexecutada)
 para que a limpeza não tokenize novamente dezenas de gigabytes de corpo de registro linha por linha;
@@ -1232,7 +1287,7 @@ language = "en"                    # human-facing terminal language: "en" or "pt
                                    # content keep their format (docs/localization.md)
 bind = "127.0.0.1:49374"
 log_level = "info"                 # default filter also pins `rmcp=warn` (the MCP SDK's
-                                   # per-request info logs) and drops the 30s reconcile
+                                   # per-request info logs) and drops the 300s reconcile
                                    # summary to debug (#894). Restore either via log_level
                                    # (e.g. "info,rmcp=info", "debug") or RUST_LOG;
                                    # `tracing_appender=warn` stays forced (feedback-loop guard)
@@ -1256,7 +1311,7 @@ contradiction_band_max = 0.75      # (lower/upper cosine-similarity edge). The b
 # override (AI_MEMORY_CAPTURE_ASSISTANT / AI_MEMORY_BACKFILL_ON_START /
 # AI_MEMORY_RUN_AUTOWIRE).
 capture_assistant = false          # server-side opt-in: honor a Claude Code, Codex,
-                                   # OpenCode 2, or Pi client's sanitized
+                                   # OpenCode 2, Antigravity CLI, or Pi client's sanitized
                                    # assistant-final-message marker on Stop (#196).
                                    # Client half is baked separately by
                                    # `install-hooks --capture-assistant`.
@@ -1272,6 +1327,10 @@ run_autowire = true                # `ai-memory run <harness>` auto-installs tha
 pi_tool_exposure = "direct"        # how the generated Pi extension registers the MCP
                                    # tools: "direct" (declared to the model) or
                                    # "codemode" (reached through Pi's codemode tool).
+# pi_direct_tools = ["memory_query", "memory_briefing"]  # keep listed tools direct and
+                                   # defer the rest behind Pi's `tool_search`.
+# pi_tool_overrides = "pi-tool-overrides.json"  # optional JSON overrides for Pi tool
+                                   # descriptions and optional parameters (#2493).
 release_base_url = ""              # override the GitHub releases base URL that `ai-memory
                                    # upgrade` checks and downloads from (#801). Empty =
                                    # https://github.com/akitaonrails/ai-memory/releases.
@@ -1305,7 +1364,7 @@ lint_llm_interval_secs = 0         # lint with the LLM contradiction pass; 0 = o
                                    # one). While on, the rule run keeps its findings.
 embedding_backfill_interval_secs = 0  # embedding backfill; 0 = off (may call a paid provider)
 reconcile_tombstones_deleted_pages = false
-                                   # opt-in (#929/#964): the 30s reconcile pass soft-tombstones
+                                   # opt-in (#929/#964): the 300s reconcile pass soft-tombstones
                                    # (is_latest=0 + superseded_at — never a filesystem write) an
                                    # OKF-imported content page whose file has been missing on
                                    # two consecutive passes, behind a circuit breaker and with
@@ -1339,6 +1398,7 @@ cold_threshold = 0.20              # below this → remove file + retain tombsto
 hard_delete_after_days = 180
 breadth_weight = 0.0               # opt-in reward for distinct operators
 observation_retention_days = 0     # 0 = never prune raw observations
+token_call_tool_retention_days = 0      # 0 = never prune tools of closed-session calls
 observation_prune_batch = 5000     # rows per prune transaction
 ledger_retention_months = 0        # 0 = never delete hook event ledgers; N > 0 =
                                    # delete a log-YYYY-MM.md N whole months after
@@ -1385,6 +1445,8 @@ enabled = "auto"                  # auto: on for single-user, off for multi-user
 share = "auto"                    # auto | global | workspace | user | off
                                   # auto: global (all workspaces) single-user, user (private) multi-user
 min_projects = 2                  # distinct projects a choice must appear in to join the profile
+min_sessions = 2                  # distinct sessions/curated sources required for a project habit
+do_not_record = []                # topics/phrases excluded before LLM harvest and at convergence
 inject_on_session_start = true    # fenced digest after the project brief
 digest_max_bytes = 3000           # UTF-8 bytes, clamped 1500..12000
 baseline_max_bytes = 6000         # digest budget for a project with no pages yet, clamped 2000..20000
@@ -1417,9 +1479,12 @@ max_output_tokens = 32000          # provider generation limit; min 1000
                                    # leave headroom for tokenizer variance
 input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
+# chunk_input_tokens = 0           # > 0 enables checkpointed map-reduce stages for
+                                   # oversized sessions instead of single-call clipping (#2550)
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review
+require_approval_prefixes = []     # hold proposals under matching page prefixes for review (#2548)
 min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
@@ -1459,7 +1524,7 @@ enabled = false                  # true: skip low-information session pages from
 # max_repetition_ratio = 0.7     # 1 - distinct/total tokens above this ⇒ skip
 # repetition_min_tokens = 6      # repetition check applies only above this
 
-[retrieval]                       # ranking signals; only observation_stream is on by default
+[retrieval]                       # ranking signals; observation_stream and tool_result_weight are on by default
 query_intent = false              # lexical session-recall routing: queries phrased as
                                   # "上次 / …的会话 / last time / yesterday / última sessão"
                                   # hand session pages back their default kind/tier authority penalty
@@ -1494,6 +1559,11 @@ observation_stream = true         # R1 observation-evidence stream: FTS over obs
 #                                  # session-aware callers; not_helpful withdraws one and a
 #                                  # session purge deletes its rows. 0.0 disables both
 #                                  # capture and ranking.
+tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.0 disables)
+                                   # applied to pages whose stored trust_class is `tool_result`
+                                   # (#2164), keeping operator_authored and model_generated
+                                   # pages ahead of equally-matching tool-output pages while
+                                   # preserving sole-matching tool_result recall.
 
 [search.fts]                      # FTS5 query-preparation tuning (contrast with [retrieval]:
                                   # this is not a ranking signal). Omit the whole section for
@@ -1633,7 +1703,7 @@ ou adicionar um sinal de ranking.
 **Variáveis de ambiente do provedor de LLM** (opcional):
 ```
 AI_MEMORY_LLM_PROVIDER     anthropic | anthropic-oauth | openai | openai-oauth | codex | copilot |
-                           cursor | gemini | openai-compat | opencode
+                           cursor | gemini | openai-compat | opencode | vertex
 AI_MEMORY_LLM_MODEL        optional when the provider has a default; e.g. claude-haiku-4-5, gpt-5.4-mini
 ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / LLM_API_KEY
 AI_MEMORY_LLM_API_KEY_FILE openai-compat only: read the key from this file instead of
@@ -1673,6 +1743,11 @@ AI_MEMORY_LLM_REQUEST_METADATA_HEADERS  openai-compat only, false by default; tr
                            never guessed; values are names, never page content
 AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT  bootstrap runs in flight at once
                            (`bootstrap_max_concurrent`); 1 by default
+AI_MEMORY_LLM_MAX_CONCURRENT  server-wide cap on concurrent LLM calls across all
+                           workloads (`llm_max_concurrent`, default 4; 0 = unlimited;
+                           reserves 1 foreground slot when >= 2)
+AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT  per-project cap on concurrent background
+                           LLM calls (`llm_max_background_per_project`, default 2)
 AI_MEMORY_LLM_REASONING_EFFORT  optional reasoning/thinking effort
                            (none|minimal|low|medium|high|xhigh|max|ultra|persistent)
                            mapped per provider: OpenAI `reasoning_effort`,
@@ -1696,7 +1771,8 @@ AI_MEMORY_LLM_HEADERS      optional extra HTTP headers on every chat request, as
                            Values are never logged. A header value cannot
                            contain a comma through the env var — use
                            `llm_headers = [...]` in config.toml for that.
-AI_MEMORY_RERANKER         optional `llm`; reranks project/scopes query candidates
+AI_MEMORY_RERANKER         optional `local` (alias `hs-rerank-1`), `llm`, or
+                           `decisions-choice`; reranks project/scopes query candidates
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
 AI_MEMORY_CODEX_EXECUTABLE optional Codex executable; defaults to codex on PATH
@@ -1724,6 +1800,8 @@ model = "poolside/laguna-s-2.1-free"
 base_url = "http://127.0.0.1:49375/v1"   # required for openai-compat, as above
 api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"  # env var *name*; the key itself
                                                # never lives in config.toml
+headers = ["x-gateway-tenant: team-b"]   # optional per-candidate HTTP headers (#2553);
+                                         # overrides same-named global llm_headers
 
 [[llm_fallbacks]]
 provider = "gemini"
@@ -1737,20 +1815,22 @@ que pode rodar sem chave). Ele nunca é herdado da variável de ambiente fixa pr
 do primário, de modo que uma contingência não pode parecer configurada enquanto
 na verdade não resolve nenhuma credencial. É opcional apenas para um provedor com fonte
 nativa de credenciais (`openai-oauth`, `codex`, `copilot`, `anthropic-oauth`,
-`cursor`), que então compartilha o material de token em nível de processo do primário. Quando
+`cursor`, `vertex`), que então compartilha o material de token ou ADC em nível de processo do primário. Quando
 definido, `copilot` e `anthropic-oauth` usam a chave nomeada em seu lugar, e
-`openai-oauth`, `codex` e `cursor` a rejeitam no carregamento. `Config::load` valida
+`openai-oauth`, `codex`, `cursor` e `vertex` a rejeitam no carregamento. `Config::load` valida
 cada perfil e resolve sua credencial uma vez, na inicialização: um provedor
 ou modelo ausente/vazio, um provedor desconhecido ou uma credencial ausente
 falham a inicialização em vez de deixar uma contingência latente que só falha
 quando o primário já estiver inativo. Cada candidato carrega seu próprio circuito de 30s
 em memória (`ai_memory_llm::fallback::CIRCUIT_COOLDOWN`): uma falha transitória o abre,
-um sucesso o fecha e uma reinicialização limpa todo o estado do circuito.
+um sucesso o fecha e uma reinicialização limpa todo o estado do circuito
+(`llm_quota_cooldown_secs` pula separadamente candidatos sem crédito/cota, padrão 900s).
 Não há circuito durável ou tempo limite forçado para toda a cadeia.
 
 **Cadeias de provedores por carga de trabalho** (opcional, `[llm.<task>]`, #1969): uma tabela
 de tarefa (`consolidation`, `bootstrap`, `auto_improve`, `experience`, `dream`,
-`lint`, `profile`, `rerank`, `query_answer`) constrói sua própria cadeia primária e de
+`lint`, `profile`, `rerank`, `query_answer`) constrói sua própria cadeia primária (incluindo
+`headers` opcionais por tarefa, `#2553`) e de
 `fallbacks` na inicialização com as mesmas regras de validação e credenciais.
 `ai_memory_llm::LlmProviders::get(workload)` retorna essa cadeia ou, para uma tarefa
 sem tabela, a cadeia padrão compartilhada. Uma cadeia de tarefa nunca anexa as contingências
@@ -1796,8 +1876,8 @@ endpoint de chat do Copilot.
 
 **Env do incorporador** (opcional):
 ```
-AI_MEMORY_EMBEDDING_PROVIDER   openai | voyage | google | gemini | openai-compat | copilot
-AI_MEMORY_EMBEDDING_MODEL      e.g. text-embedding-3-small, gemini-embedding-001
+AI_MEMORY_EMBEDDING_PROVIDER   local (default) | none | openai | voyage | google | gemini | openai-compat | copilot
+AI_MEMORY_EMBEDDING_MODEL      e.g. all-MiniLM-L6-v2, multilingual-e5-small, bge-small-en-v1.5, text-embedding-3-small, gemini-embedding-001
 AI_MEMORY_EMBEDDING_BASE_URL   optional override; required for openai-compat
 AI_MEMORY_EMBEDDING_DIM        1536 (OpenAI, Copilot), 1024 (Voyage), 768 (Google);
                                required explicitly for openai-compat

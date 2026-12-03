@@ -19,7 +19,8 @@
 //! (`[sanitize]`). A restore therefore keeps an existing live config and saves
 //! the archived one beside it as `config.toml.from-backup` for review;
 //! `--with-config` restores it in place, and a data dir with no config gets
-//! the archived one as before.
+//! the archived one as before. An explicit config outside that location is
+//! kept and still supplies the API-key pepper.
 //!
 //! The wiki's own `.git` is code-bearing too: git runs hooks, and a config can
 //! name a command for `git status` (`core.fsmonitor`) or point at other hooks.
@@ -43,6 +44,7 @@ use flate2::read::GzDecoder;
 use std::path::{Component, Path, PathBuf};
 use tracing::{info, warn};
 
+use super::path_util::display_path;
 use crate::cli::RestoreArgs;
 use crate::config::Config;
 use crate::process_guard::{busy_message, sibling_processes};
@@ -65,7 +67,7 @@ const CONFIG_FROM_BACKUP_FILE: &str = "config.toml.from-backup";
 enum ConfigOutcome {
     /// The archive carried no config; the live one, if any, is untouched.
     NotInArchive,
-    /// The archived config is now the live one.
+    /// The archived config is now at `<data_dir>/config.toml`.
     Restored,
     /// The live config was kept and the archived one saved at this path.
     SavedBeside(PathBuf),
@@ -78,6 +80,34 @@ enum ConfigPlacement {
     Absent,
     Install,
     Divert,
+}
+
+/// Which archive layout `restore` expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveMode {
+    /// Standard `ai-memory backup` tarball: strict data-only layout allowlist.
+    StandardBackup,
+    /// Boot-time pre-migration package (`create_pre_migration_backup`): full
+    /// data-dir snapshot where only `config.toml`, `db/memory.sqlite`,
+    /// `db/memory.sqlite-wal`, and `wiki/*` are extracted and other safe
+    /// entries are skipped.
+    PreMigrationPackage,
+}
+
+/// Disposition of a validated tar entry during extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntryDisposition {
+    /// Extract this entry into staging.
+    Extract,
+    /// Skip this safe non-data entry (only in [`ArchiveMode::PreMigrationPackage`]).
+    SkipNonData,
+}
+
+/// Summary of entries skipped or filtered while unpacking an archive.
+#[derive(Debug, Default)]
+struct UnpackSummary {
+    left_out_git: Vec<PathBuf>,
+    skipped_non_data: usize,
 }
 
 /// Lock a directory a restore creates down to owner-only (`0700`).
@@ -126,10 +156,12 @@ fn restrict_staged_tree(staging: &Path) -> Result<()> {
                 .with_context(|| format!("restricting permissions on {}", staged.display()))?;
         }
     }
-    let staged_db = staging.join("db").join("memory.sqlite");
-    if staged_db.is_file() {
-        restrict_file_to_owner(&staged_db)
-            .with_context(|| format!("restricting permissions on {}", staged_db.display()))?;
+    for db_file in ["memory.sqlite", "memory.sqlite-wal"] {
+        let staged_db = staging.join("db").join(db_file);
+        if staged_db.is_file() {
+            restrict_file_to_owner(&staged_db)
+                .with_context(|| format!("restricting permissions on {}", staged_db.display()))?;
+        }
     }
     let staged_config = staging.join(CONFIG_FILE);
     if staged_config.is_file() {
@@ -146,7 +178,7 @@ fn restrict_staged_tree(staging: &Path) -> Result<()> {
 /// data dir is non-empty without `--force`, the tarball cannot be
 /// extracted, or the restored store fails to open. In every one of those
 /// cases the live data dir is left as it was.
-pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
+pub async fn run(config: &Config, args: RestoreArgs, config_path: Option<&Path>) -> Result<()> {
     let i18n = &config.i18n;
     let siblings = sibling_processes();
     if !siblings.is_empty() {
@@ -163,14 +195,23 @@ pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
         );
     }
 
-    let outcome = restore_data_dir_with_legacy_pepper(
+    let archive_mode = if args.pre_migration_package {
+        ArchiveMode::PreMigrationPackage
+    } else {
+        ArchiveMode::StandardBackup
+    };
+    let kept_explicit_config =
+        config_path.filter(|path| !explicit_config_is_replaced(path, &config.data_dir));
+    let outcome = restore_data_dir_with_options(
         &config.i18n,
         &config.data_dir,
         &args.from,
         args.force,
         args.with_config,
+        kept_explicit_config,
         config.auth.token_pepper.as_deref(),
         args.accept_legacy_api_key_pepper,
+        archive_mode,
     )
     .await?;
     info!("restore complete");
@@ -184,13 +225,58 @@ pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
             ]
         )
     );
-    match outcome {
-        ConfigOutcome::NotInArchive => {}
-        ConfigOutcome::Restored => println!("{}", i18n.text("cli-restore-restored-the-backup-s-config-toml")),
-        ConfigOutcome::SavedBeside(path) => println!(
+    match (outcome, kept_explicit_config) {
+        (ConfigOutcome::NotInArchive, _) => {}
+        (ConfigOutcome::Restored, None) => println!("{}", i18n.text("cli-restore-restored-the-backup-s-config-toml")),
+        (ConfigOutcome::SavedBeside(path), None) => println!(
             "{}", i18n.format("cli-restore-kept-the-live-config-toml-the-backup-s-copy-is-at-a-config-can-run-commands", &[("value0", format!("{}", path.display()))])),
+        (outcome, Some(path)) => {
+            let backup_copy = if let ConfigOutcome::SavedBeside(path) = outcome {
+                path
+            } else {
+                config.data_dir.join(CONFIG_FILE)
+            };
+            println!(
+                "{}",
+                i18n.format(
+                    "cli-restore-kept-explicit-config",
+                    &[
+                        ("value0", display_path(path)),
+                        ("value1", display_path(&backup_copy)),
+                    ],
+                )
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether the explicit path would load an archived config installed by a
+/// rename to `<data_dir>/config.toml`.
+fn explicit_config_is_replaced(path: &Path, data_dir: &Path) -> bool {
+    let live = data_dir.join(CONFIG_FILE);
+    if path == live {
+        return true;
+    }
+    // Match aliases of the parent without following the final entry, which
+    // the rename replaces even if it is a symlink.
+    if path.file_name() == live.file_name()
+        && let Some(parent) = path.parent()
+    {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if matches!((parent.canonicalize(), data_dir.canonicalize()), (Ok(parent), Ok(data_dir)) if parent == data_dir)
+        {
+            return true;
+        }
+    }
+    // A path linking to a regular live config will follow the new entry,
+    // but an explicit path to the target of a live symlink will keep it.
+    !live.is_symlink()
+        && matches!((path.canonicalize(), live.canonicalize()), (Ok(path), Ok(live)) if path == live)
 }
 
 /// Stage, validate, then swap. Nothing under `data_dir` changes until the
@@ -209,6 +295,7 @@ async fn restore_data_dir(
     restore_data_dir_with_legacy_pepper(i18n, data_dir, from, force, with_config, None, false).await
 }
 
+#[cfg(test)]
 async fn restore_data_dir_with_legacy_pepper(
     i18n: &ai_memory_core::i18n::Localizer,
     data_dir: &Path,
@@ -217,6 +304,32 @@ async fn restore_data_dir_with_legacy_pepper(
     with_config: bool,
     token_pepper: Option<&str>,
     accept_legacy_api_key_pepper: bool,
+) -> Result<ConfigOutcome> {
+    restore_data_dir_with_options(
+        i18n,
+        data_dir,
+        from,
+        force,
+        with_config,
+        None,
+        token_pepper,
+        accept_legacy_api_key_pepper,
+        ArchiveMode::StandardBackup,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_data_dir_with_options(
+    i18n: &ai_memory_core::i18n::Localizer,
+    data_dir: &Path,
+    from: &Path,
+    force: bool,
+    with_config: bool,
+    kept_explicit_config: Option<&Path>,
+    token_pepper: Option<&str>,
+    accept_legacy_api_key_pepper: bool,
+    archive_mode: ArchiveMode,
 ) -> Result<ConfigOutcome> {
     let wiki = data_dir.join("wiki");
     let db = data_dir.join("db").join("memory.sqlite");
@@ -253,8 +366,10 @@ async fn restore_data_dir_with_legacy_pepper(
         &staging,
         &previous,
         with_config,
+        kept_explicit_config,
         token_pepper,
         accept_legacy_api_key_pepper,
+        archive_mode,
     )
     .await;
     // The staging dir is scratch in every outcome: on success its contents
@@ -285,8 +400,10 @@ async fn stage_then_swap(
     staging: &Path,
     previous: &Path,
     with_config: bool,
+    kept_explicit_config: Option<&Path>,
     token_pepper: Option<&str>,
     accept_legacy_api_key_pepper: bool,
+    archive_mode: ArchiveMode,
 ) -> Result<ConfigOutcome> {
     std::fs::create_dir(staging)
         .with_context(|| format!("creating staging dir {}", staging.display()))?;
@@ -301,8 +418,25 @@ async fn stage_then_swap(
     let file = std::fs::File::open(from).with_context(|| format!("opening {}", from.display()))?;
     let decoder = GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
-    let left_out = unpack_checked_archive(&mut archive, staging)
+    let unpacked = unpack_checked_archive_with_mode(&mut archive, staging, archive_mode)
         .with_context(|| format!("extracting {} into {}", from.display(), staging.display()))?;
+    if unpacked.skipped_non_data > 0 {
+        info!(
+            count = unpacked.skipped_non_data,
+            "restore skipped non-data entries from pre-migration package"
+        );
+        eprintln!(
+            "{}",
+            crate::localization::diagnostic(
+                i18n,
+                format!(
+                    "ai-memory: skipped {} non-data entry/entries from the pre-migration package",
+                    unpacked.skipped_non_data
+                )
+            )
+        );
+    }
+    let left_out = unpacked.left_out_git;
     if !left_out.is_empty() {
         let names: Vec<String> = left_out
             .iter()
@@ -390,9 +524,9 @@ async fn stage_then_swap(
         }
     }
     // The restore must not leave a server that refuses to start: the pepper
-    // the next `serve` loads must match the restored API keys. That is the
-    // live one, unless the backup's config.toml is being installed, in which
-    // case it is whatever that config (plus the environment) supplies (#2172).
+    // the next `serve` loads must match the restored API keys (#2172).
+    // Installing the archive's config affects that pepper only if serve
+    // would load it instead of a kept explicit config.
     if has_api_credentials {
         let installed_pepper = if placement == ConfigPlacement::Install {
             Config::load_with_runtime_env(
@@ -406,11 +540,12 @@ async fn stage_then_swap(
         } else {
             None
         };
-        let effective_pepper = if placement == ConfigPlacement::Install {
-            installed_pepper.as_deref()
-        } else {
-            token_pepper
-        };
+        let effective_pepper =
+            if placement == ConfigPlacement::Install && kept_explicit_config.is_none() {
+                installed_pepper.as_deref()
+            } else {
+                token_pepper
+            };
         let matches = match (
             effective_pepper.filter(|value| !value.trim().is_empty()),
             store.reader.api_credential_pepper_verifier().await?,
@@ -423,6 +558,15 @@ async fn stage_then_swap(
             _ => false,
         };
         if !matches {
+            if let Some(path) = kept_explicit_config {
+                bail!(
+                    "{}",
+                    i18n.format(
+                        "cli-restore-explicit-config-pepper-mismatch",
+                        &[("value0", display_path(path))],
+                    )
+                );
+            }
             if placement == ConfigPlacement::Install {
                 bail!(
                     "the backup's config.toml does not supply the [auth].token_pepper its API \
@@ -593,19 +737,40 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 /// Extract every allowed entry into `data_dir` and return the wiki git files
 /// left out ([`wiki_git_entry_kept`]). When the archive carried the wiki's
 /// `.git`, its config is replaced by a freshly generated one.
+#[cfg(test)]
 fn unpack_checked_archive<R: std::io::Read>(
     archive: &mut tar::Archive<R>,
     data_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
+    Ok(
+        unpack_checked_archive_with_mode(archive, data_dir, ArchiveMode::StandardBackup)?
+            .left_out_git,
+    )
+}
+
+/// Extract every allowed entry into `data_dir` under `mode`, returning both
+/// the wiki git files left out ([`wiki_git_entry_kept`]) and the count of
+/// non-data entries skipped under [`ArchiveMode::PreMigrationPackage`].
+fn unpack_checked_archive_with_mode<R: std::io::Read>(
+    archive: &mut tar::Archive<R>,
+    data_dir: &Path,
+    mode: ArchiveMode,
+) -> Result<UnpackSummary> {
     archive.set_preserve_permissions(false);
-    let mut left_out = Vec::new();
+    let mut summary = UnpackSummary::default();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let entry_type = entry.header().entry_type();
-        validate_restore_entry(&path, entry_type)?;
+        match classify_restore_entry(&path, entry_type, mode)? {
+            EntryDisposition::Extract => {}
+            EntryDisposition::SkipNonData => {
+                summary.skipped_non_data += 1;
+                continue;
+            }
+        }
         if !wiki_git_entry_kept(&path, entry_type) {
-            left_out.push(path);
+            summary.left_out_git.push(path);
             continue;
         }
         entry
@@ -619,7 +784,7 @@ fn unpack_checked_archive<R: std::io::Read>(
         std::fs::write(git_dir.join("config"), config)
             .with_context(|| format!("writing {}", git_dir.join("config").display()))?;
     }
-    Ok(left_out)
+    Ok(summary)
 }
 
 /// Whether `component` names a git directory as git itself would resolve it:
@@ -694,8 +859,21 @@ fn is_regular_file(entry_type: tar::EntryType) -> bool {
     entry_type.is_file() || entry_type == tar::EntryType::GNUSparse
 }
 
+#[cfg(test)]
 fn validate_restore_entry(path: &Path, entry_type: tar::EntryType) -> Result<()> {
-    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+    classify_restore_entry(path, entry_type, ArchiveMode::StandardBackup).map(|_| ())
+}
+
+fn classify_restore_entry(
+    path: &Path,
+    entry_type: tar::EntryType,
+    mode: ArchiveMode,
+) -> Result<EntryDisposition> {
+    // Run unsafe-path, link, and entry-type checks unconditionally BEFORE
+    // deciding whether to skip a non-data entry so hostile entries hidden
+    // under skipped paths are always rejected.
+    if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_)))
+    {
         bail!("backup contains unsafe path: {}", path.display());
     }
     if entry_type.is_symlink() || entry_type.is_hard_link() {
@@ -705,15 +883,34 @@ fn validate_restore_entry(path: &Path, entry_type: tar::EntryType) -> Result<()>
         bail!("backup contains unsupported entry type: {}", path.display());
     }
     let path_str = path.to_string_lossy();
-    let allowed = if entry_type.is_dir() {
-        path_str == "wiki" || path_str.starts_with("wiki/") || path_str == "db"
-    } else {
-        path_str == "config.toml" || path_str == "db/memory.sqlite" || path_str.starts_with("wiki/")
+    let allowed = match mode {
+        ArchiveMode::StandardBackup => {
+            if entry_type.is_dir() {
+                path_str == "wiki" || path_str.starts_with("wiki/") || path_str == "db"
+            } else {
+                path_str == "config.toml"
+                    || path_str == "db/memory.sqlite"
+                    || path_str.starts_with("wiki/")
+            }
+        }
+        ArchiveMode::PreMigrationPackage => {
+            if entry_type.is_dir() {
+                path_str == "wiki" || path_str.starts_with("wiki/") || path_str == "db"
+            } else {
+                path_str == "config.toml"
+                    || path_str == "db/memory.sqlite"
+                    || path_str == "db/memory.sqlite-wal"
+                    || path_str.starts_with("wiki/")
+            }
+        }
     };
-    if !allowed {
+    if allowed {
+        Ok(EntryDisposition::Extract)
+    } else if mode == ArchiveMode::PreMigrationPackage {
+        Ok(EntryDisposition::SkipNonData)
+    } else {
         bail!("backup contains unexpected path: {}", path.display());
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2158,22 +2355,28 @@ mod tests {
 
         let data = tempfile::TempDir::new().unwrap();
         seed_live_data(data.path());
-        let outcome = restore_data_dir_with_legacy_pepper(
-            &ai_memory_core::i18n::Localizer::default(),
-            data.path(),
-            &from,
-            true,
-            true,
-            Some("live-pepper"),
-            false,
+        let config_path = data.path().join(CONFIG_FILE);
+        std::fs::write(&config_path, b"[auth]\ntoken_pepper = \"live-pepper\"\n").unwrap();
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            crate::config::RuntimeEnv::default(),
+        )
+        .unwrap();
+        run(
+            &config,
+            RestoreArgs {
+                from: from.clone(),
+                force: true,
+                with_config: true,
+                accept_legacy_api_key_pepper: false,
+                pre_migration_package: false,
+            },
+            Some(&config_path),
         )
         .await
         .unwrap();
-        assert_eq!(outcome, ConfigOutcome::Restored);
-        assert_eq!(
-            std::fs::read(data.path().join("config.toml")).unwrap(),
-            archived
-        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), archived);
 
         let data = tempfile::TempDir::new().unwrap();
         seed_live_data(data.path());
@@ -2195,6 +2398,338 @@ mod tests {
         assert_eq!(
             std::fs::read(data.path().join("config.toml")).unwrap(),
             b"# old config\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_checks_the_pepper_from_the_explicit_config_it_keeps() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let db = api_key_sqlite_bytes(Some("archive-pepper")).await;
+        let archived = b"[auth]\ntoken_pepper = \"archive-pepper\"\n";
+        let from = write_tarball(
+            scratch.path(),
+            "keys.tar.gz",
+            &gz_tarball(&[
+                ("wiki/default/project/notes/new.md", b"new page"),
+                ("db/memory.sqlite", db.as_slice()),
+                ("config.toml", archived),
+            ]),
+        );
+        let data = tempfile::TempDir::new().unwrap();
+        seed_live_data(data.path());
+        let config_path = scratch.path().join("external.toml");
+        let run_restore = |config_bytes: &[u8]| {
+            std::fs::write(&config_path, config_bytes).unwrap();
+            let config = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(data.path().to_path_buf()),
+                crate::config::RuntimeEnv::default(),
+            )
+            .unwrap();
+            let args = RestoreArgs {
+                from: from.clone(),
+                force: true,
+                with_config: true,
+                accept_legacy_api_key_pepper: false,
+                pre_migration_package: false,
+            };
+            let path = &config_path;
+            async move { run(&config, args, Some(path)).await }
+        };
+
+        let mismatching_config = b"[auth]\ntoken_pepper = \"other-pepper\"\n";
+        let error = run_restore(mismatching_config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[auth].token_pepper"), "{error}");
+        assert!(error.contains(&display_path(&config_path)), "{error}");
+        assert_live_data_untouched(data.path());
+        assert_eq!(std::fs::read(&config_path).unwrap(), mismatching_config);
+
+        let matching_config = b"# kept config\n[auth]\ntoken_pepper = \"archive-pepper\"\n";
+        run_restore(matching_config).await.unwrap();
+        assert_eq!(std::fs::read(&config_path).unwrap(), matching_config);
+        assert_eq!(
+            std::fs::read(data.path().join(CONFIG_FILE)).unwrap(),
+            archived
+        );
+        assert_eq!(
+            std::fs::read(data.path().join("wiki/default/project/notes/new.md")).unwrap(),
+            b"new page"
+        );
+        let restored = Store::open(data.path()).unwrap();
+        assert!(restored.reader.api_credentials_exist().await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_config_path_tracks_the_entry_replaced_by_rename() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let data_dir = scratch.path().join("data");
+        let data_alias = scratch.path().join("alias");
+        let external = scratch.path().join("external.toml");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::write(&external, b"# external config\n").unwrap();
+        std::os::unix::fs::symlink(&external, data_dir.join(CONFIG_FILE)).unwrap();
+        std::os::unix::fs::symlink(&data_dir, &data_alias).unwrap();
+
+        assert!(explicit_config_is_replaced(
+            &data_alias.join(CONFIG_FILE),
+            &data_dir
+        ));
+        assert!(!explicit_config_is_replaced(&external, &data_dir));
+    }
+
+    #[tokio::test]
+    async fn restore_pre_migration_package_recovers_uncheckpointed_wal_and_skips_non_data_entries()
+    {
+        // Build a realistic source data dir with wiki, config, non-data files,
+        // and a SQLite DB with committed WAL-only rows (autocheckpoint=0 while
+        // the writer connection stays open during backup).
+        let src = tempfile::TempDir::new().unwrap();
+        let store = Store::open(src.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let _proj = store
+            .writer
+            .get_or_create_project(ws, "okf-proj", None)
+            .await
+            .unwrap();
+        drop(store);
+
+        let wiki_page = src.path().join("wiki/default/okf-proj/notes/pre.md");
+        std::fs::create_dir_all(wiki_page.parent().unwrap()).unwrap();
+        std::fs::write(&wiki_page, "# Pre-migration note\n").unwrap();
+        std::fs::write(src.path().join("config.toml"), "# archived config\n").unwrap();
+
+        // Populate non-data files that a real data dir carries and that
+        // `create_pre_migration_backup` archives.
+        std::fs::write(src.path().join("auth.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(src.path().join("auth-tokens")).unwrap();
+        std::fs::write(src.path().join("auth-tokens/bearer"), "secret-token\n").unwrap();
+        std::fs::create_dir_all(src.path().join("hooks")).unwrap();
+        std::fs::write(src.path().join("hooks/capture.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::create_dir_all(src.path().join("hook-spool")).unwrap();
+        std::fs::write(src.path().join("hook-spool/pending.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(src.path().join("keys")).unwrap();
+        std::fs::write(src.path().join("keys/local.key"), "key\n").unwrap();
+
+        // Keep an open WAL writer with autocheckpoint disabled so the new
+        // workspace row lives exclusively in `-wal` while `create_pre_migration_backup`
+        // archives the data dir (alongside `-shm`).
+        let src_db = src.path().join("db/memory.sqlite");
+        let writer = rusqlite::Connection::open(&src_db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'wal-only-workspace', '2026-01-01T00:00:00Z')",
+                rusqlite::params![ai_memory_core::WorkspaceId::new().as_bytes()],
+            )
+            .unwrap();
+        assert!(
+            std::fs::metadata(src.path().join("db/memory.sqlite-wal"))
+                .unwrap()
+                .len()
+                > 0,
+            "WAL file must hold the uncheckpointed row"
+        );
+
+        let backup_dest = tempfile::TempDir::new().unwrap();
+        let receipt = ai_memory_wiki::backup::create_pre_migration_backup(
+            src.path(),
+            "okf-v0.2-migration",
+            Some(backup_dest.path()),
+        )
+        .unwrap();
+        drop(writer);
+
+        // Standard restore (without `--pre-migration-package`) must still reject
+        // the full data-dir package.
+        let standard_target = tempfile::TempDir::new().unwrap();
+        let err = restore_data_dir_with_options(
+            &ai_memory_core::i18n::Localizer::default(),
+            standard_target.path(),
+            &receipt.archive_path,
+            true,
+            false,
+            None,
+            None,
+            false,
+            ArchiveMode::StandardBackup,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected path"),
+            "standard restore must reject pre-migration package: {err:#}"
+        );
+
+        // Verify skipped count directly via `unpack_checked_archive_with_mode`.
+        {
+            let probe_dir = tempfile::TempDir::new().unwrap();
+            let file = std::fs::File::open(&receipt.archive_path).unwrap();
+            let mut archive = tar::Archive::new(GzDecoder::new(file));
+            let summary = unpack_checked_archive_with_mode(
+                &mut archive,
+                probe_dir.path(),
+                ArchiveMode::PreMigrationPackage,
+            )
+            .unwrap();
+            // At least auth.json, auth-tokens/bearer, hooks/capture.sh,
+            // hook-spool/pending.json, keys/local.key, and db/memory.sqlite-shm.
+            assert!(
+                summary.skipped_non_data >= 5,
+                "expected non-data entries to be skipped and counted, got {}",
+                summary.skipped_non_data
+            );
+            assert!(probe_dir.path().join("db/memory.sqlite-wal").is_file());
+            assert!(!probe_dir.path().join("db/memory.sqlite-shm").exists());
+        }
+
+        // Full restore with `--pre-migration-package` must succeed, recover the
+        // WAL-only row, restore wiki & config, and skip all non-data files.
+        let restored_dir = tempfile::TempDir::new().unwrap();
+        let outcome = restore_data_dir_with_options(
+            &ai_memory_core::i18n::Localizer::default(),
+            restored_dir.path(),
+            &receipt.archive_path,
+            true,
+            false,
+            None,
+            None,
+            false,
+            ArchiveMode::PreMigrationPackage,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ConfigOutcome::Restored);
+        assert_eq!(
+            std::fs::read_to_string(
+                restored_dir
+                    .path()
+                    .join("wiki/default/okf-proj/notes/pre.md")
+            )
+            .unwrap(),
+            "# Pre-migration note\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(restored_dir.path().join("config.toml")).unwrap(),
+            "# archived config\n"
+        );
+        for skipped in [
+            "auth.json",
+            "auth-tokens",
+            "hooks",
+            "hook-spool",
+            "keys",
+            "pre-migration-backup.json",
+        ] {
+            assert!(
+                !restored_dir.path().join(skipped).exists(),
+                "non-data path `{skipped}` must not be restored"
+            );
+        }
+
+        let restored_store = Store::open(restored_dir.path()).unwrap();
+        drop(restored_store);
+        let verify_conn =
+            rusqlite::Connection::open(restored_dir.path().join("db/memory.sqlite")).unwrap();
+        let wal_only_exists: bool = verify_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name = 'wal-only-workspace')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            wal_only_exists,
+            "WAL-only row must survive pre-migration package restore"
+        );
+    }
+
+    #[test]
+    fn restore_pre_migration_package_rejects_hostile_entries_under_skipped_paths() {
+        // Path traversal under a skipped prefix must still be rejected.
+        for bad_path in ["../auth.json", "hooks/../../escape.sh", "/etc/passwd"] {
+            let err = classify_restore_entry(
+                Path::new(bad_path),
+                tar::EntryType::Regular,
+                ArchiveMode::PreMigrationPackage,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unsafe path"),
+                "expected unsafe path error for `{bad_path}`, got: {err:#}"
+            );
+        }
+
+        // Symlink and hardlink entries under skipped paths must still be rejected.
+        for (skipped_path, entry_type) in [
+            ("hooks/evil-link", tar::EntryType::symlink()),
+            ("auth-tokens/link", tar::EntryType::hard_link()),
+            ("pre-migration-backup.json", tar::EntryType::symlink()),
+            ("db/memory.sqlite-shm", tar::EntryType::symlink()),
+        ] {
+            let bytes = archive_with_entry(skipped_path, entry_type);
+            let restore_dir = tempfile::TempDir::new().unwrap();
+            let mut archive = tar::Archive::new(bytes.as_slice());
+            let err = unpack_checked_archive_with_mode(
+                &mut archive,
+                restore_dir.path(),
+                ArchiveMode::PreMigrationPackage,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported link entry"),
+                "expected link rejection for `{skipped_path}`, got: {err:#}"
+            );
+        }
+
+        // Unsupported entry types (e.g. FIFO) under skipped paths must be rejected.
+        let fifo_bytes = archive_with_entry("keys/evil-fifo", tar::EntryType::Fifo);
+        let restore_dir = tempfile::TempDir::new().unwrap();
+        let mut archive = tar::Archive::new(fifo_bytes.as_slice());
+        let err = unpack_checked_archive_with_mode(
+            &mut archive,
+            restore_dir.path(),
+            ArchiveMode::PreMigrationPackage,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported entry type"),
+            "expected entry type rejection for FIFO under skipped path, got: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_staged_tree_restricts_sqlite_wal_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let staging = tempfile::TempDir::new().unwrap();
+        let db_dir = staging.path().join("db");
+        std::fs::create_dir(&db_dir).unwrap();
+        let db = db_dir.join("memory.sqlite");
+        let wal = db_dir.join("memory.sqlite-wal");
+        std::fs::write(&db, b"db").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        restrict_staged_tree(staging.path()).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&db).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

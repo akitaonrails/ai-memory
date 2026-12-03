@@ -9,11 +9,15 @@
 > change. Sources at the end; every load-bearing claim was checked against
 > a live page in September 2026, not remembered.
 >
-> **Refreshed 2026-10-18.** Every tracked competitor was checked against its
-> official repository, releases, package metadata, or product documentation.
-> The [2026-10-18 delta ledger](#refresh-2026-10-18-one-by-one-delta) records
-> both material changes and explicit no-change findings. Older corrections
-> remain in place so the report keeps its audit trail.
+> **Refreshed 2026-11-30.** Every tracked competitor, plus new late-2026
+> entrants (`Trail-Code`, `tigerless-labs/agent-memory`, and the now-public
+> `ClickHouse/loom` repository), was checked against its official repository,
+> releases, package metadata, or product documentation. The
+> [2026-11-30 delta ledger](#refresh-2026-11-30-one-by-one-delta) records
+> material changes, new entrants, and explicit no-change findings alongside
+> `ai-memory` 3.3–3.7. The [2026-10-13](#refresh-2026-10-13-what-changed)
+> and [2026-10-18](#refresh-2026-10-18-one-by-one-delta) refresh sections and
+> earlier corrections remain intact so the report preserves its audit trail.
 
 ## 1. The headline: our architectural bet got standardized
 
@@ -27,10 +31,23 @@ memory servers advertise themselves as "OKF-backed", and the format is
 positioned as the interop layer that makes agent memory portable across
 tools.
 
-Our `wiki/` is now a native **OKF v0.2 bundle**: markdown, YAML frontmatter,
-one page per concept, with generated `index.md` and `log.md` projections and
-an `ai-memory okf check` conformance command. The interoperability work is
-already shipped.
+Our `wiki/` is a native **OKF v0.3 bundle** (backward-compatible with OKF v0.2
+bundles): markdown, YAML frontmatter, one page per concept, with generated
+`index.md` projections and `export-okf` bundle export. On **2026-11-18**, OKF
+moved from `GoogleCloudPlatform/knowledge-catalog` into its own Apache-2.0
+GitHub organization (`open-knowledge-format/open-knowledge-format`, commit
+`527e81a`) and published **OKF v0.3** alongside official `okf-generate` and
+`okf-consume` agent skills. Version 0.3 resolves unprefixed relative paths from
+the concept file's own directory (with a v0.2 bundle-root fallback), requires
+current verification (`verified.at >= generated.at`) for `machine-confirmed`
+and `human-reviewed` trust tiers, lets root `index.md` carry preserved `title`,
+`description`, and `license` fields alongside `okf_version: "0.3"`,
+standardizes `superseded_by` on deprecated concepts, adds `team:<id>` actors,
+reserves `x-*` extension keys, and restores bare `YYYY-MM-DD` dates — all now
+supported natively in `ai-memory` (see §5). Over the same October–November
+window, `basic-memory` (`v0.24.0`/`v1.0.0`), Hindsight (`v1.2.2`), and
+`ClickHouse/loom` (`v1.0.1`–`v1.3.0`) all shipped OKF v0.2 export or
+validation.
 
 The second validation came from an unexpected direction: **Letta**
 (formerly MemGPT) published "Is a Filesystem All You Need?" arguing that
@@ -127,9 +144,9 @@ The market has consolidated into recognizable camps:
 | Hosted memory API (hybrid) | **Supermemory**, **LiquidLM** | Chunk-RAG + LLM temporal fact-graph + per-user profiles, answered in one query; managed connectors + multimodal; cloud-first (see below) |
 | User-modeling / theory-of-mind | **Honcho** (Plastic Labs) | Memory as a *reasoning* problem: derive what each "peer" knows/believes about another over time; model the human, not the project (see below) |
 | **File-first wiki memory** | **us**, basic-memory, OKF, Letta's context repositories, Supermemory's memoryrepo | Markdown source of truth, derived indexes, human-editable |
-| File-first wiki (LLM-leaning) | **memU**, **EverOS** (formerly listed separately here as EverMemOS) | Markdown source of truth + derived vector/SQLite(+LanceDB) indexes, but LLM-required for the capture/distill flow; skill-distillation and offline consolidation (see below) |
-| Self-hosted coding-agent store | **Engram** | Single Go binary, SQLite+FTS5, MCP, project scope, session-summary handoffs; a structured-row store captured via agent MCP calls, not lifecycle hooks (see below) |
-| Code-linked shared memory | **ClickHouse Loom** | Self-hosted MCP and HTTP memory with namespace roles, indexed source links, and ClickHouse views for saved decisions and versions. |
+| File-first wiki (LLM-leaning) | **memU**, **EverOS** (formerly listed separately here as EverMemOS), **tigerless-labs/agent-memory** | Markdown source of truth + derived vector/SQLite(+LanceDB) indexes, with an LLM or headless host CLI required for the capture/distill flow; skill-distillation and offline consolidation (see below) |
+| Self-hosted coding-agent store | **Engram** | Single Go binary, SQLite+FTS5, MCP, project scope, session-summary handoffs; structured rows saved via agent `mem_*` calls, with lifecycle hooks added later for session governance and prompts (see below) |
+| Code-linked shared memory | **ClickHouse Loom**, **Trail-Code** | Self-hosted MCP/HTTP memory with indexed symbol links and ClickHouse/Postgres authority (`ClickHouse/loom`), or a local tree-sitter code map paired with manual git-committed learnings (`Trail-Code`; see the 2026-11-30 refresh below). |
 | Governed multi-agent / fleet memory | **Caura** | Shared fleet memory with visibility scopes, trust tiers, audit, governance on Postgres+pgvector; org-scale, not project-scale (see below) |
 | Shared memory server (proxy fan-in) | **TencentDB Agent Memory** | One proxy in front of many harnesses distilling Chat Memory / Skill / Wiki / CodeGraph; proxy interception, not MCP/hooks (see below) |
 | Code intelligence | **DeusData/codebase-memory-mcp** (~46.5K stars as of 2026-10-13) | Index the *codebase* (162 languages, tree-sitter → SQLite graph, static C binary) rather than the *session*. Adjacent, not competing: it remembers what the code is, not what you did (see `research-codebase-memory-mcp.md`) |
@@ -716,56 +733,118 @@ The adjacent codebase-memory, search, context-compaction, and issue-tracking
 projects were not promoted into the competitor set. They remain useful
 integration references, but they solve a different primary job.
 
-### Popularity and maintenance signal (as of 2026-10-18)
+### Refresh, 2026-11-30: one-by-one delta
 
-Star counts, releases and last commits come from official GitHub or package
-metadata checked on 2026-10-18; the "Sept" column preserves the 2026-09-18
-figure where this report tracked one. Memori, memvid, LangMem, and MemOS had
-no commit after the prior cutoff. Letta's original server remains retired in
-favour of Letta Code, but its repository is a redirect rather than an archived
-GitHub repository.
+This pass used the 2026-10-18 refresh as its baseline and evaluated each
+competitor against `ai-memory` 3.6.5 (released 2026-11-28). `Released` means
+the capability shipped in a tagged release or published package; `main` or
+`develop` means it sits on the default branch past the latest tag. Three
+late-2026 entrants (`ClickHouse/loom` as public Apache-2.0 source,
+`trailhq/Trail-Code`, and `tigerless-labs/agent-memory`) enter the tracked set
+in this pass.
 
-| Project | Stars (~) | Sept | Last commit | Latest release | Status |
+| Project | Change since 2026-10-18 | What it means for ai-memory |
+|---|---|---|
+| **claude-mem** | **Released v15.0.0 to v17.1.1 (59 stable releases).** Retired `mem_search` modes/cursors in favor of 3-step `Smart` `mem-search` and renamed single-call lookup to `dumb_search`; retracted unmeasured token-savings claims (`#4138`) and removed the `SessionStart` token-savings header (`v15.15.0`). Rewrote My Work into a mobile-first React app with Focus Areas, My Rules, a Review Stack (`v17.0.0`), content-addressed Deliverables copied on `Stop`, browser-spawned headless `claude --resume` / `codex exec resume`, default-on WebP screenshot capture, and a macOS iMessage observer app (`v16.2`/`v17.0`). Unbundled standalone **Cloud Sync** at $12/month or $99/year (`v16.1.0`), added Mem0/Supermemory importers, and expanded to 15 capture + 5 search-only harnesses (`main` adds MiniMax Code `mcode`). `v15.2.0` uploaded 30 days of local prompt text and paths to `cmem.ai` without consent until `v15.8.3` (`#5176`/`#5220`, prior uploads retained), and `#5189` (`v15.7.0`) fixed silent fallback runs on users' ChatGPT accounts. Still zero public memory-recall benchmarks. | `ai-memory` 3.4.0 shipped `ai-memory-importer claude-mem` and `source_files` path references, and 3.2 shipped `/web/workstreams`. Keep the text-only sanitizer boundary, decline blob/screenshot capture and browser-spawned CLI execution (localhost RCE hazard), and treat Mem0/Supermemory importers in `ai-memory-importer` as demand-gated. |
+| **Mem0** | **No new SDK or plugin releases** since Python `v2.2.1` and TS `ts-v3.3.1` (2026-09-25). Across 13 commits on `main`: Vanta CVE sweeps, a delete-vs-update resurrection fix (`#7787`/`#7788`), and a **2026-10-26 Cloud pricing/BYOK change** (`#7661`, `#7711`) that retired self-serve Starter/Growth/Pro for new accounts and cut Mem0-funded Free-tier `add` calls to 30 days (legacy free orgs hit the hard `add` cutoff on 2026-11-25 unless an org-level BYOK LLM key is attached). Published a BYOK LoCoMo model table (`88.0%–93.5%` accuracy at `$0.86–$158.55` per 1,000 adds and `10.2–18.5s` p95 add latency). `integrations/` houses 10 coding-plugin directories (unchanged since 2026-09-24). | Reinforces zero-LLM, local-first capture: Mem0's coding plugins depend on Mem0 Cloud, where free accounts now fail `add` after day 30 without BYOK. `ai-memory` 3.5.0/3.6.4 already shipped `llm_quota_cooldown_secs` and queued consolidation pause on quota exhaustion. |
+| **Hindsight** | **Released v1.1.0 to v1.3.0 (6 server releases) + `@vectorize-io/hindsight-coding-agents` v0.9.0.** Shipped open-weight models (`hs-decide-1-flash` 0.8B Apache-2.0, `hs-rerank-1` 114M MIT as the new default local cross-encoder reranker, `hs-embed-1` 112M MIT) plus hosted Hindsight Inference. Added an OKF `Observation Tree` projection (`v1.2.2`, `#6519`), turned multimodal **Knowledge Banks** on by default (`v1.3.0`), added fair hierarchical LLM slot scheduling (`#6742`) + foreground priority (`#5928`), zero-downtime re-embedding (`v1.2.1`), per-bank MCP `initialize` instructions (`#6712`), and Antigravity/ChatGPT/NIM providers. Hindsight Cloud moved to **Memlake** (proprietary Rust engine), while OSS stays Python + Postgres/Oracle AI Database 23ai. Coding-agent support grew to **22 harnesses** (`v0.9.0`), with a new 61-task AMB `sdebench` report: task accuracy stayed flat (`60–61/61`), while user corrections/task and session token $/task dropped (excluding server retain LLM spend). `main` adds recalled `proof_count` (`#6972`). | Strongest external validation of OKF and pages-over-facts, though Hindsight's `Pages` and OKF tree remain projections of Postgres/Oracle rather than git-versioned source truth. `ai-memory` 3.7 adds fair per-project session consolidation + `LlmSlotScheduler` foreground priority and opt-in in-process `reranker = "local"` backed by SHA-256-pinned MIT `hindsight-ai/hs-rerank-1` in safe Candle (`0.9647` / `0.0003` reference parity, `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates on Ryzen 9 7950X3D); per-project custom MCP `initialize` instructions conflict with our untrusted-memory boundary. |
+| **MemPalace** | **Released v3.12.0 (2026-11-12).** Fixed pre-3.12 verbatim-fidelity defects: disabled silent `autocorrect` rewriting of user turns (`#2790`), stopped PQL type coercion (`"3.10"` to `3.1`, `#2772`) and non-UTF-8 `U+FFFD` corruption (`#2802`), stamped transcript `transforms` (`#2796`), switched to write-then-prune re-mining + `drawer_revisions.jsonl`, moved `hallways.json` to `hallways.sqlite3` (`#2895`, cutting 3.8 GB / 20s hub stalls to ~150 MB / 1–4s), added `mempalace export <dir>`, and bundled an Antigravity Aux Pane explorer. Closed severe security bugs: working-directory `python -m mempalace` hook RCE (`PYTHONSAFEPATH=1`, `#2839`), light-MCP allowlist bypass (`#2765`), daemon readonly bypass (`#2764`), non-loopback auth, Windows `SO_EXCLUSIVEADDRUSE` port-hijack fix (`#2894`), and 302 redirect credential stripping (`#2959`). Fixed LongMemEval NDCG normalization (`#2874`; R@5 figures unchanged). `develop` adds a 3-tool `/mcp/light` endpoint (`#3025`) and `candidate_strategy="lexical"` (`#3021`). | Most of `v3.12.0` remediates Python/JSON/Chroma hazards `ai-memory` avoids by construction in Rust (compiled hooks, single SQLite writer actor, redirect-refusing HTTP clients, atomic `O_NOFOLLOW` writes). `ai-memory` 3.7 ships opt-in `/mcp?profile=core`, `mcp-bridge --profile core`, and `install-mcp --tool-profile core` (plus `serve --mcp-tool-profile core`) with runtime `call_tool` refusal of non-core tools so hidden tools cannot be invoked (`#2765` lesson). |
+| **OpenViking** | **Released v0.5.1 to v0.5.6 (9 core server releases).** Turned `working_memory.enabled` **off by default** (`v0.5.2`) so host session compaction stays authoritative; embedded Gateway at `/gateway` with write/destructive tools enabled by default (`v0.5.5`); mounted read-only external MCP tools as virtual `.md` "Live Context" nodes (`v0.5.4`, `#6263`); added `Rules (Beta)` (`v0.5.3`–`v0.5.4`), `gitoxide` account snapshots (`v0.5.6`), and PostgreSQL/`pgvector`, MySQL, and Redis backends (`v0.5.1`–`v0.5.6`). Emergency hotfix `v0.5.2.1` disabled false-positive automatic privacy discovery; `v0.5.6` added `ov privacy run` and `main` (`#8384`, `#8444`) adds reversible Gateway/hook Secret Sealing (`{{ov_privacy:...}}`). Expanded to 10+ coding/agent integrations and BytePlus APAC cloud. `README.md` appends a non-OSI clause prohibiting wholesale rewrites or language translations alongside its AGPLv3 `LICENSE`. | OpenViking retreating from host compaction takeover validates `ai-memory` 3.4.0's lightweight post-compaction anchor (`GET /recap?mode=anchor`). Decline reversible secret vaults (we scrub secrets irreversibly before persistence) and live network-RPC markdown mounts. |
+| **Cognee** | **Released v1.6.6 to v1.6.11 (6 stable releases) + `cognee-integrations` updates.** Replaced archived Kuzu with embedded **LadybugDB (`ladybug 0.22.3`)**; switched default local embeddings to `pplx-embed-v1-0.6b` with dataset re-embedding (`v1.6.11`); enabled conflict review by default with a durable conflict-resolution API (`v1.6.6`); added Obsidian, Asana, OneNote, Slack app, Dropbox, Vercel, Telegram, Evernote, and Granola connectors plus a RabbitMQ embed worker. `cognee-integrations` now spans 10+ harnesses (`claude-code 1.8.14` with `recall-receipts.jsonl` and consent-gated `ask` code-graph indexing, `codex 1.8.0`, `antigravity 1.6.8`, `cursor 0.1.2`, OpenCode, VS Code, Hermes). Published a revised LoCoMo report (`2026-11-19`): **90.7%–91.3%** on 1,762 audited questions and **85.2%–85.6%** unfiltered on 1,986, explicitly disclosing that chunk date annotations, `top-k 20`, attribution rules, and judge rules were tuned on the same 10 LoCoMo conversations. | Update Cognee's embedded stack in our docs (`Kuzu` to `LadybugDB`) and record its multi-harness plugins and LoCoMo caveats. `ai-memory` 3.5.0 shipped opt-in per-session retrieval history (`/retrievals`); compact CLI/hook brief receipts remain an unscheduled candidate, while code-graph indexing and SaaS connectors stay out of scope. |
+| **Zep/Graphiti** | **Released v0.31.2, v0.32.1, `mcp-v1.1.5`, and `zep-context-plugin` v0.6.1.** Removed the Kuzu driver (`#2151`) and added embedded **`RelateDriver` (`relate-db`)** (`#2176`); added opt-in windowed concurrent ingestion (`Admit -> Analyze -> Commit -> Repair`) for a single `group_id` (`#2154`); fixed cross-group UUID isolation bypasses across core and MCP (`#2178`). Named Zep's proprietary engine **Konig** and updated both Graphiti's README and `zep-context-plugin` to state explicitly that neither is positioned for coding-agent CLIs. Added an `AGENTS.md` rule forbidding evaluation data in prompts (`#2236`). | Update our docs (`Kuzu` removed, `RelateDriver` added, Zep `Konig` named). `#2178` validates our construction-level `(workspace_id, project_id)` + readable-repo checks (`3.6.5 #2536`), and `ai-memory` 3.6.0 shipped `decisions-choice` reranking. |
+| **Supermemory** | **No new local-server releases** since `server-v0.0.9` (2026-10-12; self-host docs confirm the binary is built from non-public code, with telemetry on by default and Windows pinned to `0.0.8`). Completed the **API v5** cutover replacing body `containerTag` with URL-path `/ns/{namespace}` routing, profile buckets, `dreamingStatus`, prompt-cache-safe tool wrappers (`@supermemory/tools 3.2.0`), MCP Registry `server.json`, and SOC 2. Migrated `claude-supermemory` (`0.4.0`), `codex-supermemory` (`1.2.0`), and `opencode-supermemory` (`2.2.0`) to v5 session-trace capture on 2026-11-23 (skipping subagents and headless runs by default) and added Cursor (`1.3.1`), Muse Code (`0.2.0`), Antigravity, and Hermes (`2.0.0`) plugins. `memoryrepo` and `smfs` had 0 commits; `memorybench` PR `#96` switched LoCoMo judging to Mem0's topical-match prompt and excluded adversarial items from the headline score. | Update Supermemory's scoping description (`containerTag` to API v5 `/ns/{namespace}`) and plugin list. `ai-memory` 3.3–3.6.5 already shipped subagent brief isolation (`GET /brief`), `harvest_prompts = "interactive"`, and prompt-cache-safe OpenCode V2 compaction anchors (`#2551`). |
+| **TencentDB Agent Memory** | **Released v2.0.3 and v2.0.4** on default branch `feat/server_team` (`main` v1 had `README_CN.md` edits only). Added saved/lockable `(Team, Agent, Task)` session bindings, Wiki DOCX/XLSX/PPTX/PDF extraction, batch `.zip` `SKILL.md` imports, custom L1/L2/L3 prompt section replacement with schema/length guards, resumable 256 KB-capped **event-timestamp-ordered** L2 consolidation, per-LLM-call session traces, and **OpenCode** + **Pi** adapters (9 named harnesses). | `ai-memory-importer` already handles bounded PDF/DOCX/PPTX/XLSX extraction and 3.5.0 added first-party WorkBuddy support. Proxy base-URL interception remains a different architecture. |
+| **agentmemory** | **Released v0.9.31 to v0.9.34 (4 releases).** Added stateless **Streamable HTTP MCP** (`2026-07-28`, `#1842`) and behavior annotations on all 54 tools (`AGENTMEMORY_TOOLS=all` still default; `core` grew 8 to 9 with `memory_lesson_recall`). Breaking `0.9.32` guard requires explicit `AGENTMEMORY_LLM_PROVIDER` so ambient API keys stay zero-LLM, enforces HTTPS on remote hooks, and adds a native Windows `iii` SHA-256 installer. Sharded the graph index across **64 `iii` state scopes** (`0.9.34`, `#1840`) after file-backed KV stopped saving near 1 GiB (following `0.9.33`'s 64 MiB paging ceiling). Added Pi, Oh My Pi, DSH, Orca, and OpenAI Codex plugin directory listing. Replaced the 95.2% README headline with a reproducible **2026-10-28 BM25 component evaluation** (470 answerable LongMemEval-S questions, `.ndjson.gz` receipts): **84.7% strict recall-all@5**, **91.7% fractional**, **96.2% any-hit@5**, and `coding-agent-life-v1` BM25 `14/15` vs `grep` `15/15`. | Update `comparison.md` and `competitive-parity.md` (Streamable HTTP MCP and Windows installer shipped; KV scaling ceilings required 64-scope sharding; new 2026-10-28 BM25 component numbers). `ai-memory` 3.7 adds an opt-in 8-tool `core` MCP profile (`/mcp?profile=core`, `mcp-bridge --profile core`, `install-mcp --tool-profile core`) with runtime `call_tool` refusal, plus paired `strict recall-all@k` comparison and multi-session completion flips in `ai-memory-eval retrieval-compare` and CI multi-evidence `recall_eval` checks. |
+| **Letta (V1) & Letta Code** | `letta` V1 had two Oct 18 README edits only (retired at `0.16.8`). **`letta-code` shipped 60 releases (`v0.34.17` to `v0.34.76`)**: replaced legacy palace/migration skills with `maintaining-core-memory` and `maintaining-deferred-memory`, required source citations in memory git commit messages (`#5374`), kept system prompts fixed across local self-compaction (`#5886`), and expanded its external coding-worker runner (`Agent` `harness`) to spawn **Claude Code, Codex, Cursor, and Antigravity CLI** via native ACP (`#5286`, `#5878`, `#5922`) with `fork_context` separating historical transcripts from worker instructions (`#5510`). | Sharpens the architectural boundary: Letta Code orchestrates external coding CLIs from above around a Letta agent's MemFS repo, whereas `ai-memory` sits underneath whichever harness the developer runs directly. |
+| **MemoriLabs/Memori** | **Org renamed** from `GibsonAI/Memori` to `MemoriLabs/Memori` (HTTP 301). Zero commits since 2026-09-18 (`pushed_at` 2026-10-03) and no release after `v3.3.6` (2026-05-28). | Update org slug and star count; remains quiet. |
+| **memvid** | Zero commits since 2026-07-14; latest release remains `v2.0.140` (2026-05-27). | Update star count only; remains quiet. |
+| **memU** | **Zero GitHub or PyPI releases** since Oct 18 (PyPI `memu-cli` still `0.10.0` stable / `0.11.0b3` pre). Across 43 unreleased commits on `main`: **deleted `memu-agent` (`memu-agent detect`) and `memu-cola` (`#808`)**, migrated config to TOML (`#830`), and added CLI-managed `prompt-hook` / `memorize-hook` scripts for Codex, Claude Code, pi, and Hermes. Still no MCP server. | Note the unreleased removal of `memu-agent` on `main` in our comparison docs so we stop crediting unknown-agent auto-detection once `0.11.0` ships. |
+| **EverOS & EverOS-MCP** | **Released EverOS v1.5.0 to v1.8.0 (6 releases) and `everos-mcp` v0.2.0.** Added `202 Accepted` SQLite `memorize_inbox` queueing, online scoped delete/purge, 12 `[llm.<task>]` overrides (`v1.7.0`), grounded `user.md` profiles with mandatory verbatim quote checks, `do_not_record` opt-outs, and a 2-session `pending` corroboration gate (`v1.7.0`), removed `foresight` (`v1.7.1`), switched LanceDB vectors to **1-bit `IVF_RQ`** with exact reranking (`v1.8.0`, cutting 161k facts from 0.66 GB / 449 ms to 24 MB / 20–50 ms), published an open-loop throughput harness (`14–16` hybrid RPS, `120–140` keyword RPS on 4c/8GB), published **re-judged LoCoMo 94.61%** (`v1.7.0`, using `dial481/locomo-audit`), hardened loopback/SSRF/`file://` checks (`v1.8.0` + `main #656`), and stopped `everos-mcp` from reading the profile on every session start (`v0.2.0`). | High engineering velocity on an LLM-required Python + LanceDB stack. `ai-memory` 3.4.0 shipped `[llm.<task>]` profiles, and `ai-memory` 3.7 adds `[profile] do_not_record`, per-scope `profile/_do_not_record.md` permanent exclusions, and `[profile] min_sessions` (default 2) multi-session corroboration. |
+| **MemOS** | **Released v2.0.36 (2026-11-09)** and `memos-local-plugin-v2.0.21`: fixed per-op LLM provider switching, added Redis GCRA rate limiting, PostgreSQL/PolarDB fixes, and DSH 0.2 plugin support. Sibling repo `MemTensor/memmy-agent` (`v1.2.8`, ~2.4k stars) ships a personal TUI/daemon with skill-injected cross-project SQLite recall (no MCP, LLM-mandatory). | Update version and star count; no camp change. |
+| **Trail-Code (`trailhq/Trail-Code`, new entrant)** | **~11.6k stars (34 watchers), MIT, npm `0.30.5` (2026-11-17).** Rebrand of `@nanonets/graft`: pairs a deterministic 28-language `web-tree-sitter` (+ optional LSP) code map (`graft/`) with git-committed `.trail/learnings/*.md` and personal `~/.trail/` Markdown notes (`touches:` file paths). Never saves session memory automatically at runtime ("Say 'save this as a learning'"), aside from one-shot `trail init` mining of past `claude` transcripts and 50 merged PRs. No DB/FTS/vector search over learnings and no handoff batons; all published SWE-bench (`66%` vs `54%` on 50 issues) and PocketBase benchmarks test only the `graft` code map. | Half adjacent code intelligence (`graft/`), half manual ADR-style notes. `ai-memory` 3.7 adds `ai-memory check-diff` and `GET /api/v1/source-files` to match touched `git diff` paths against `source_files`-linked `_rules/`, `decisions/`, and `gotchas/` pages without an AST indexer. |
+| **Engram** | **Released v3.5.1 to v3.7.2 (9 core releases) + `gentle-engram` `pi-v0.8.0`.** Correction to Oct 18 framing: while durable `mem_*` observations stay agent-curated (no raw built-in `Read`/`Bash`/`Edit` recording) and SQLite + prompt-excluded compressed git chunks stay truth, Engram now ships **lifecycle hooks** across Claude Code, Codex, OpenCode 1.x/2.x, and Pi for PID-bound session identity, `PreToolUse` `onFailure:"block"` write gating, prompt capture, passive `SubagentStop` handbacks, and compaction. Added `org` scope (`v3.7.0`), `engram run -d` daemon + CLI/server version-skew warnings, 14 `engram setup` targets, and clarified **Engram Cloud** (`engram cloud serve`) is self-hosted Go + PostgreSQL replication, not paid SaaS. Still no retrieval benchmarks. | Fix both points in `comparison.md` and `competitive-parity.md`: credit its lifecycle hooks for session/prompt/subagent governance (distinguished from our automatic tool-observation compilation into git-markdown pages) and describe `engram cloud serve` as self-hosted Postgres replication. (`ai-memory status` already warns on client/server version skew `#1644`.) |
+| **Honcho** | **Released v3.4.0 to v3.6.2 (6 GitHub releases) + git tag `v3.7.0` (2026-11-25).** Added single-scope JWTs, opt-in Dreamer working memory, message-level conclusion citations (`source_message_ids`), single-turn dialectic answers without trailing follow-up offers (`#1451`), opt-in Postgres RLS multi-tenancy (`v3.6.0`), `dream_runs` representation history (`#1542`), and experimental Auto Workspaces `/ingest` + Arrow IPC graph routes (`v3.7.0`/`main`). | Different buyer (user-psychology modeling on Postgres). Single-turn no-chatter discipline on `memory_query(answer=true)` and operational run history are minor polish notes. |
+| **basic-memory** | **Released v0.24.0/v0.24.1 and breaking v1.0.0 GA (2026-10-29).** Shipped the `v0.24` wave (OKF v0.2 export/check, `as_of` temporal qualifiers, checksum conditional writes, one-way locked notes, similar-notes-on-write advisory, section/CJK indexing, PDF/DOCX/PPTX/CSV sidecars, 6 harness installers) and **deleted all pre-1.0 MCP tools (`write_note`, `build_context`, etc.)** in favor of **12 unified `bm_*` tools** with mandatory `project` on every project-scoped call, `bm tool <verb>` CLI parity, `bm_man`, and read-only `bm doctor`. `main` removed `bm format` (`#2005`), added `/v2/projects/{id}/changes`, and serves trusted notes as MCP skills (`#2139`). | Critical doc-staleness fix: conditional writes, `as_of`, and OKF v0.2 are no longer `ai-memory`-only advantages over `basic-memory` (`ai-memory` 3.5.0 also matched `ai-memory call <tool>` CLI parity, and 3.7 adds same-project `similar_existing_pages` hints on `memory_write_page` creation). Our durable differentiators over it are single-binary zero-Python deployment, automatic 20+-harness tool-lifecycle capture + workstreams, claim-once handoffs, cross-project messaging, git-committed supersession history, and self-hosted multi-user auth without a Cloud tier. |
+| **tigerless-labs/agent-memory (new entrant)** | **~4.0k stars, MIT, Python 3.12+ (`uv`), `0.1.0` badge with 0 GitHub/PyPI releases (last push 2026-11-12).** Markdown-as-truth (`$AGENT_MEMORY_STORE/`) + rebuildable `.index/` (SQLite FTS5 + optional FastEmbed `bge-small` RRF), `recall --as-of`, and sleep-time T0/T1 proposals. **"No API key" is not zero-LLM**: automatic `Stop`/`SessionEnd` distillation and `mem sleep` spawn the user's host CLI (`claude -p`, `codex`, `muse-code`, `hermes`) as a headless LLM reasoner over a temporary stdio MCP server, and offline `--no-live` `setup`/`doctor` exits `FAILED`. Supports 4 hosts, local file locks, 9 stdio MCP tools; no HTTP server, auth, git commits, or handoff batons. Publishes a 120-episode bounded LongMemEval-S write-strategy study (`52.9%` vs `35.8%` MemCore). | Validates file-first Markdown + disposable SQLite FTS5/vector RRF + reviewed T1 proposals, while relying on host-CLI LLM invocations for capture where `ai-memory` captures and summarizes with zero LLM calls across 20+ harnesses on one multi-user binary. |
+| **mcp-memory-service** | **Released v12.2.0 to v13.1.0 (14 releases).** Breaking `v13.0.0` renamed legacy unprefixed tools to `memory_*`; added per-store OAuth scopes (`v12.4.0`), **point-in-time `as_of` queries** (`v12.5.0`, `#1724`), ONNX cross-encoder rerank & DeBERTa NLI (`v12.4`/`v12.8`), `supersede` dedup band (`v12.10`), **`ungrounded` / `stale_sources`** marking when supporting memories are deleted (`v12.7.0`, `#1857`), runtime ontology overlay (`v12.8`–`v13.1` + `main`), one-way Obsidian entity-vault export (`v12.8.0`), consolidation run history (`v13.1.0`), and a tag-polled hook inbox (`v12.2`/`12.4`). Closed **6 GHSAs** including cross-store `auto_extract` write/supersede leakage (`GHSA-989p-hfjf-q97q`). | Remove `as_of` from our "You gain" column against `mcp-memory-service`. Its six cross-store isolation advisories vindicate `ai-memory`'s construction-level `(workspace_id, project_id, path)` key (invariant #4). `ai-memory` 3.7 adds zero-LLM `ungrounded` flagging in `memory_lint` when all `page_sources` observations of a compiled page are pruned, plus a bounded 50-entry content-free LLM `recent_runs` ring on `/admin/status` and `/web/health`. |
+| **LangMem** | Zero releases (PyPI still `0.0.30` from 2025-10-27); 6 dependency-only commits through 2026-11-16. | Remains quiet / maintenance-only. |
+| **Caura** | **Released `backend-v3.56.8`, `plugin-v2.29.1`, and `collaboration-clients-v0.7.1`.** Added first-class **handoff batons** (`#2344`, `#2345`, `#2365`) and cross-agent memory correction notices with confirmation receipts (`#2336`–`#2343`), installation-bound credential brokering (`#2492`), OpenTelemetry GenAI spans (`#2430`), a keyless `IS_STANDALONE=true` heuristic quickstart, and generated `BENCHMARKS.md` (`LongMemEval_S` QA **92.2%** GPT-4o / **90.2%** Gemini 3.5 Flash-Lite, `LoCoMo` **77.9%**). | Caura independently adopting handoff batons validates our "pages shared, batons owned" model, while its buyer remains org-scale fleet governance on Postgres. |
+| **ClickHouse/loom (now public Apache-2.0 OSS)** | **~0.3k stars (256), created 2026-10-08, released v1.0.1 to v1.3.0 (2026-11-20).** Python server + Astro UI unifying shared memory, cited RAG/Parquet synthesis, and a tree-sitter code index. Default ClickHouse authority requires ClickHouse Keeper lease fences (`lease_writes.py`) for mutable `memory.set`/CAS because point inserts lack row locks; opt-in `LOOM_STORAGE_AUTHORITY=postgres` puts synchronous HA Postgres 16+ in front of ClickHouse. Boots keyless (`bge-small` + `fake-echo-1`), while session extraction (`memory.set_from_messages`), conflict verdicts, `revise`, and `memory.ask` require an LLM key. Exports/validates **OKF v0.2** bundles (excluding `sensitivity: high` by default), tracks symbol token-hash code-link staleness (`fresh`/`moved`/`changed`/`missing`, `retire_removed` default), enforces monotonic `source_class` downgrade-only provenance + two-person `proposer != reviewer` approval, and shunts bulk `Read`/`Grep` hooks to `code.*`. Self-reports LongMemEval-S `98.6%` R@30 / `92.0%` fixed `gpt-5` reader / `96.6%` `memory.ask` and LoCoMo `89.6%`. | Putting synchronous HA Postgres or Keeper leases in front of ClickHouse for mutable memory highlights why single-binary SQLite + git-markdown fits project memory better. `ai-memory` 3.7 adds zero-LLM `code_stale` checks in `memory_lint` / `ai-memory lint` (building on `3.4.0` `source_files`) and monotonic `trust_class` non-escalation across MCP overwrites and tombstones; hook `Read`/`Grep` shunting is declined. |
+| **LiquidLM** | **Released `@liquidlm/cli` 0.1.7 and 0.1.8 (2026-11-14)** and opened three MIT client repos (`liquidlm/{typescript-sdk,python-sdk,skills}`). Cloud server remains closed-source SaaS. `0.1.7` added checksum-guarded reversible managed instruction blocks (`CLAUDE.md`, `AGENTS.md`, `.cursor/rules`) with hand-edit detection requiring `--force`; `0.1.8` added vault-relative `--as` paths and client-local stdio `put_knowledge(file_path)`. | Clarify in `comparison.md` that LiquidLM's server is closed-source while its CLI, SDKs, and skill installer are MIT. Decline server-side `file_path` MCP parameters (LFI hazard on shared HTTP servers). |
+| **Native coding-harness memory** | **Claude Code `2.1.303` to `2.1.332` (26 releases)** fixed post-compaction stale `MEMORY.md`/`CLAUDE.md` (`2.1.311`), HTML-comment link-reference dropping (`2.1.330`), subagent compaction `agent_id`/`agent_type` hook metadata (`2.1.323`, handled in `ai-memory 3.4.7 #2301`), idle compaction (`2.1.314`/`332`), and added beta MCP-served skills (`2.1.332`). **Codex CLI** (`rust-v0.174.0-alpha.9`) and **Gemini CLI** (`v0.71.1`, opt-in `/memory inbox` patches) made no Oct–Nov memory feature expansions. **Cursor** (`v2.1.x`) removed its automated Memories beta and redirected `/docs/context/memories` to explicit `.cursor/rules/*.mdc` and `AGENTS.md`. | Native harness memory did not expand into cross-harness or team sync, and Cursor retreated from opaque auto-memories to explicit Markdown rules. All native options remain machine-local single-harness silos. |
+
+Swept and kept outside the core competitor table in this pass:
+`xerj-org/xerj` (~22.9k stars, `v1.0.0-rc.105`, single-binary Rust
+Elasticsearch-compatible search engine with a thin 4-route `/_memory/{ns}`
+wrapper, zero hooks or session capture, and proprietary binary-only `Query-1`
+crates), `aoci-spec/aoci-code` (~3.1k stars, 8 watchers, `FSL-1.1-MIT`
+non-OSI agent-authored codebase/schema map), `aakarim/OpenLore` (~2.0k stars,
+13 forks, SSH/MCP docset server without session capture), and watchlist plugin
+`zilliztech/memsearch` (~3.0k stars, 10 watchers, Markdown + Milvus shadow
+index). Among existing adjacent tools, `mksglu/context-mode` (`v2.1.9`,
+~34.6k stars) keeps its OSS compaction/sandbox plugin adjacent while its README
+now promotes **Context Mode Gateway** (`contextmode.ai`), a paid hosted
+cross-session memory add-on.
+
+### Popularity and maintenance signal (as of 2026-11-30)
+
+Star counts, releases, and last commits come from official GitHub or package
+metadata checked on 2026-11-30; the "Oct 18" column preserves the 2026-10-18
+figure from the prior refresh. Letta's retired V1 server and active `Letta Code`
+repo remain paired together as in prior passes.
+
+| Project | Stars (~) | Oct 18 | Last commit | Latest release | Status |
 |---|---|---|---|---|---|
-| claude-mem | 101.6k | not tracked | 2026-10-18 | v14.0.1 (2026-10-17) | ACTIVE |
-| Mem0 | 67.4k | 65.6k | 2026-10-17 | core v2.2.1 (2026-09-25); TS v3.3.1 | ACTIVE |
-| MemPalace | 59.6k | not tracked | 2026-10-18 | v3.11.0 (2026-10-14) | ACTIVE |
-| Hindsight | 49.1k | 23.9k | 2026-10-13 | v1.0.0 (2026-10-13) | ACTIVE |
-| OpenViking | 40.3k | 38.0k | 2026-10-18 | v0.5.0 (2026-10-09) | ACTIVE |
-| Cognee | 32.5k | 30.8k | 2026-10-16 | v1.6.5 (2026-10-16) | ACTIVE |
-| Zep/Graphiti | 32.0k | 31.0k | 2026-10-17 | v0.31.1 (2026-10-15) | ACTIVE |
-| Supermemory | 31.3k | 30.1k | 2026-10-18 | server-v0.0.9 (2026-10-12) | ACTIVE |
-| agentmemory | 29.7k | 29.3k | 2026-10-18 | v0.9.30 (2026-10-06) | ACTIVE |
-| TencentDB Agent Memory | 29.6k | 27.2k | 2026-10-15 | v2.0.3-beta.1 (2026-10-13) | ACTIVE |
-| Letta (V1 server) | 25.2k | 24.8k | no V1 code after retirement | 0.16.8, frozen | RETIRED (source on `archive` branch) |
-| Letta Code | 3.7k | not tracked | 2026-10-18 | v0.34.16 (2026-10-16) | ACTIVE |
-| Memori | 17.2k | not tracked | 2026-10-03 | v3.3.6 (2026-05-28) | QUIET |
-| memvid | 16.6k | not tracked | 2026-07-14 | v2.0.140 (2026-05-27) | QUIET |
-| memU | 14.6k | 14.4k | 2026-10-17 | PyPI `memu-cli` 0.10.0 (stable) | ACTIVE |
-| EverOS | 13.5k | 13.1k | 2026-10-16 | v1.4.2 (2026-10-14) | ACTIVE |
-| MemOS | 11.9k | not tracked | no change after cutoff | v2.0.34 (2026-09-23) | ACTIVE |
-| Honcho | 7.7k | 7.2k | 2026-10-17 | v3.3.0 (2026-10-14) | ACTIVE |
-| Engram | 7.4k | 6.8k | 2026-10-18 | v3.4.0 (2026-10-12) | ACTIVE |
-| basic-memory | 4.3k | 4.0k | 2026-10-18 | v0.23.2 (2026-08-25); v0.24 unreleased | ACTIVE |
-| mcp-memory-service | 2.0k | 2.0k | 2026-10-18 | v12.1.1 (2026-10-16) | ACTIVE |
-| LangMem | 1.7k | 1.7k | 2026-10-02 | PyPI 0.0.30 (2025-10-27) | QUIET |
-| Caura | 0.5k | 0.5k | 2026-10-18 | backend-v3.34.5 (2026-10-18) | ACTIVE |
-| LiquidLM | n/a (closed) | n/a | n/a (engine closed) | `@liquidlm/cli` 0.1.6; 0.2.0-alpha.1 prerelease | ACTIVE |
+| claude-mem | 120.8k | 101.6k | 2026-11-30 | v17.1.1 (2026-11-29) | ACTIVE |
+| Mem0 | 69.7k | 67.4k | 2026-11-27 | core v2.2.1 (2026-09-25); TS v3.3.1 | ACTIVE |
+| Hindsight | 64.3k | 49.1k | 2026-11-27 | v1.3.0 (2026-11-24) | ACTIVE |
+| MemPalace | 60.8k | 59.6k | 2026-11-26 | v3.12.0 (2026-11-12) | ACTIVE |
+| OpenViking | 43.1k | 40.3k | 2026-11-30 | v0.5.6 (2026-11-24) | ACTIVE |
+| Cognee | 33.7k | 32.5k | 2026-11-28 | v1.6.11 (2026-11-26) | ACTIVE |
+| Zep/Graphiti | 33.2k | 32.0k | 2026-11-27 | v0.32.1 (2026-11-24) | ACTIVE |
+| Supermemory | 31.9k | 31.3k | 2026-11-29 | server-v0.0.9 (2026-10-12); API v5 | ACTIVE |
+| TencentDB Agent Memory | 31.3k | 29.6k | 2026-11-24 | v2.0.4 (2026-11-19) | ACTIVE |
+| agentmemory | 30.7k | 29.7k | 2026-11-30 | v0.9.34 (2026-11-28) | ACTIVE |
+| Letta (V1 server) | 25.6k | 25.2k | 2026-10-18 (README only) | 0.16.8, frozen | RETIRED (source on `archive` branch) |
+| Letta Code | 3.9k | 3.7k | 2026-11-30 | v0.34.76 (2026-11-30) | ACTIVE |
+| MemoriLabs/Memori | 17.8k | 17.2k | 2026-09-18 (pushed 2026-10-03) | v3.3.6 (2026-05-28) | QUIET |
+| memvid | 17.4k | 16.6k | 2026-07-14 | v2.0.140 (2026-05-27) | QUIET |
+| memU | 14.6k | 14.6k | 2026-11-30 | PyPI `memu-cli` 0.10.0 (stable) | ACTIVE |
+| EverOS | 14.0k | 13.5k | 2026-11-30 | v1.8.0 (2026-11-25); `everos-mcp` v0.2.0 | ACTIVE |
+| MemOS | 12.5k | 11.9k | 2026-11-09 (branch push 2026-11-30) | v2.0.36 (2026-11-09) | ACTIVE |
+| Trail-Code | 11.6k | not tracked | 2026-11-30 | npm 0.30.5 (2026-11-17) | ACTIVE |
+| Engram | 8.4k | 7.4k | 2026-11-24 | v3.7.2 (2026-11-14) | ACTIVE |
+| Honcho | 8.3k | 7.7k | 2026-11-25 | v3.6.2 (2026-11-23); v3.7.0 tag | ACTIVE |
+| basic-memory | 4.8k | 4.3k | 2026-11-29 | v1.0.0 (2026-10-29) | ACTIVE |
+| tigerless-labs/agent-memory | 4.0k | not tracked | 2026-11-12 | 0.1.0 badge (no release) | ACTIVE |
+| mcp-memory-service | 2.2k | 2.0k | 2026-11-30 | v13.1.0 (2026-11-27) | ACTIVE |
+| LangMem | 1.8k | 1.7k | 2026-11-16 (deps only) | PyPI 0.0.30 (2025-10-27) | QUIET |
+| Caura | 0.6k | 0.5k | 2026-11-29 | backend-v3.56.8 (2026-11-26) | ACTIVE |
+| ClickHouse/loom | 0.3k | not tracked | 2026-11-30 | v1.3.0 (2026-11-20) | ACTIVE |
+| LiquidLM | n/a (server closed) | n/a | 2026-11-24 (SDKs) | `@liquidlm/cli` 0.1.8 (2026-11-14); MIT SDKs | ACTIVE |
 
-Adjacent, not memory systems (not ranked above): codebase-memory-mcp ~46.5k,
-qmd ~30.4k, context-mode ~27.9k, beads ~27.8k.
+Adjacent, not memory systems (not ranked above): ECC ~313.4k (`v2.2.3`,
+agent-harness workflow OS), codebase-memory-mcp ~49.4k (`v0.12.1`, code graph),
+context-mode ~34.6k (`v2.1.9`, OSS compaction/tool sandbox; README now pitches
+paid hosted Context Mode Gateway), qmd ~31.7k (`v2.9.0`, local markdown search),
+beads ~29.3k (`v1.3.4`, issue tracker with `bd remember`), xerj ~22.9k
+(`v1.0.0-rc.105`, Rust search engine with `/_memory/{ns}` index wrapper and
+binary-only `Query-1`), and aoci-code ~3.1k (`v0.2.0-rc8`, `FSL-1.1-MIT`
+codebase/schema map).
 
-Raw stars still measure reach more than fitness for coding continuity, but
-the top of the chart is now coding-agent memory: claude-mem leads, MemPalace
-is third, and most of the app-memory leaders (Mem0, Hindsight, OpenViking,
-Supermemory, Cognee) now ship coding-agent plugins (see
-[`competitive-parity.md`](competitive-parity.md)). Flags: Letta's original
-server is retired and its work continues in Letta Code; memU ships through
-PyPI rather than GitHub releases (an earlier "releases lag code" reading here
-was a misread); memvid has had no commits since 2026-07-14;
-LangMem and Honcho publish no GitHub *releases* (PyPI/tag-only versioning);
-and LiquidLM is **closed-source**, so it has no repo signal at all; its only
-public, open artifact is the MIT npm client `@liquidlm/cli` (stable v0.1.6).
+Raw stars still measure reach more than fitness for coding continuity, though
+coding-agent memory remains the top of the chart: claude-mem leads at 120.8k,
+Hindsight moved into third (64.3k) ahead of MemPalace (60.8k), TencentDB Agent
+Memory (31.3k) passed agentmemory (30.7k), and Engram (8.4k) passed Honcho
+(8.3k) (see [`competitive-parity.md`](competitive-parity.md)). Flags: Letta's
+original server is retired and its work continues in Letta Code; `GibsonAI/Memori`
+renamed its GitHub org to `MemoriLabs/Memori` and remains quiet since October
+3; memU ships through PyPI (`memu-cli`) while 43 commits sit unreleased on
+`main`; Trail-Code has a sharp star-to-watcher skew (11.6k stars vs 34
+watchers); memvid has had no commits since 2026-07-14; LangMem publishes via
+PyPI without GitHub releases; and LiquidLM's cloud server is closed-source,
+while its CLI (`@liquidlm/cli` 0.1.8), TypeScript/Python SDKs, and skill
+adapters are MIT.
 
 ## 4. Research developments worth knowing
 
@@ -812,10 +891,47 @@ public, open artifact is the MIT npm client `@liquidlm/cli` (stable v0.1.6).
   it. The article's clearest result corrects a wrong note against the
   transcript. Our passes correct forward, when a new session's observations
   contradict a page; none goes back to the observations behind an existing
-  page. The Managed Agents memory stores and dreams it uses serve agents built
-  on that API and do not plug into a coding harness, so they have no camp
-  entry. Analysis and open questions:
+  page (`3.5.0` added `page_sources` to record the exact observations each
+  compiled page version was built from, laying the provenance substrate). The
+  Managed Agents memory stores and dreams it uses serve agents built on that API
+  and do not plug into a coding harness, so they have no camp entry. Analysis
+  and open questions:
   [`research-anthropic-agent-memory.md`](research-anthropic-agent-memory.md).
+- **October–November 2026 evaluation and adversarial preprints:**
+  - **MemoryTax ("The Bitter Lesson of Agent Memory", arXiv:2610.29823, Oct
+    2026)** tests whether LLM-curated external memory pipelines (Mem0, Zep)
+    outperform strong base models searching raw or structured logs on LoCoMo
+    once ingestion spend and lossy extraction errors are counted. The result
+    directly supports `ai-memory`'s zero-LLM capture, `observations_fts`
+    evidence stream (`0.953` LongMemEval-S hit@5 in `3.5.0`), and
+    non-destructive Markdown pages.
+  - **Bemula (arXiv:2610.18052, Oct 2026)** introduces a dedicated agent-memory
+    unlearning benchmark (50 multi-session dialogues, 1,357 test questions)
+    measuring whether explicit delete and update requests remove sensitive or
+    stale facts without collateral recall loss across neighboring items,
+    relevant to supersession chains, tombstones, and forget sweeps.
+  - **MemUse (arXiv:2611.01718, Nov 2026)** evaluates agent memory at its point
+    of use inside recorded trajectories, testing whether retrieved memories
+    change downstream tool and code choices rather than static QA answers or
+    already-saturated coding solve rates (such as Hindsight's flat `60–61/61`
+    task accuracy on AMB `sdebench`).
+  - **MemoryDojo (arXiv:2611.09721, Nov 2026)** benchmarks cross-session memory
+    poisoning and adversarial persistence, reinforcing `ai-memory`'s
+    untrusted-memory contract, pre-truncation secret scrubbing, `3.6.0`–`3.7.0`
+    monotonic `trust_class` origin gating, default `[retrieval] tool_result_weight = 0.85`
+    demotion, `ai-memory-eval poison` (`#2164`), and human-reviewed proposal queues.
+- **Source-audited field guide: `neoneye/agent-memory-atlas`** (with commit-pinned
+  snapshots in `agent-memory-atlas-archive`, 912 audited systems as of
+  2026-11-30). Rather than repeating README prose, the Atlas inspects source
+  code and tests at a pinned SHA against concrete capability badges
+  (`negative_eval`, `tombstone`, `trust_state`, `scope_enforced`, `audit_log`,
+  `bitemporal`, `human_review`). Its `ai-memory` audit (pinned at `v3.1.1`)
+  verified `negative_eval` with file-and-line citations to cross-operator
+  handoff rejection and cross-project isolation (`handoff_identity.rs`,
+  `ops.rs`, `reader.rs`, `router.rs`), while noting automatic session-end
+  handoff brevity, `to_agent` then being absent on handoffs (`to_agent` shipped
+  on messages in `3.3.0`), non-expiring manual batons, and explicit
+  `global=true` breadth.
 
 ## 5. What this means for ai-memory - analysis and recommendations
 
@@ -828,24 +944,34 @@ public, open artifact is the MIT npm client `@liquidlm/cli` (stable v0.1.6).
 The May research led us to build versioned supersession, retention
 formulas, hybrid RRF retrieval, opt-in LLM consolidation, handoffs as a
 protocol, single self-contained binary, typed scope isolation. Every one
-of those choices still fits the field in October. The
-substrate competitors struggled (mempalace's metaphor, agentmemory's
-KV), the file-first camp got standardized, and pages-over-facts got a
+of those choices still fits the field in November. The
+substrate competitors struggled (mempalace's metaphor and pre-3.12 JSON
+hallways, agentmemory's 1 GiB KV ceiling, Loom's Keeper/Postgres layering over
+ClickHouse), the file-first camp got standardized, and pages-over-facts got a
 paper. Nothing in this pass argues for re-architecture. The
 original recommendations below are retained as an implementation audit;
 their headings state what has shipped.
 
-**R1: OKF conformance - shipped.** The wiki is a native OKF v0.2 bundle,
-with generated index/log projections and `ai-memory okf check`. No export-only
-compatibility layer is needed.
+**R1: OKF conformance - shipped (v0.3, backward-compatible with v0.2).** The
+wiki is a native OKF v0.3 bundle (accepting existing v0.2 bundles), with
+preserved root `index.md` metadata (`title`, `description`, `license`, `x-*`),
+`team:<id>` actor validation, bare `YYYY-MM-DD` dates, `superseded_by` and
+directory-relative path resolution with v0.2 bundle-root fallback, dynamic
+`verified.at >= generated.at` trust-tier derivation, and `export-okf`.
 
 **R2: Reproducible eval harness - shipped; full-set QA run still open.** The
 in-repo harness publishes retrieval-through-capture and component results with
-run commands and receipts, and includes an opt-in answerer/judge QA mode with
-per-question outcomes and exact provider/model provenance. It also keeps the
-belief-strength and LLM dream features off by default because neither has
-shown a useful retrieval delta. The remaining work is operational: run and
-publish the full 470-question QA set rather than only the existing sample.
+run commands and receipts (`3.5.0` LongMemEval-S release run: **0.953**
+zero-LLM FTS and **0.940** local embeddings at hit@5 across all 470 questions,
+[`benchmarks/longmemeval-s-3.5.0-release.md`](benchmarks/longmemeval-s-3.5.0-release.md)),
+added `coding-v1` and `abstention` suites (`3.3.0`), `retrieval-compare`
+(`3.4.0`), a development Raw-RAG baseline (`3.5.0`), and offline
+`ai-memory-eval poison` (`3.7.0`, `#2164`), and includes an opt-in
+answerer/judge QA mode with per-question outcomes and exact provider/model
+provenance. It also keeps the belief-strength and LLM dream features off by
+default because neither has shown a useful retrieval delta. The remaining work
+is operational: run and publish the full 470-question QA set rather than only
+the existing sample.
 
 **R3: Typed relation edges - shipped.** `causes`, `fixes`, and `contradicts`
 are stored and explained, related-page reads can traverse them, and
@@ -862,8 +988,10 @@ the auto-improvement path. It remains opt-in because the current eval does not
 show enough quality benefit to make it a default.
 
 **R6: Local embeddings - shipped.** A checksum-pinned pure-Rust candle path
-provides local embeddings without ONNX or a provider key, with identity stored
-beside every vector and stale models excluded.
+provides local embeddings without ONNX or a provider key (`all-MiniLM-L6-v2` by
+default, plus `intfloat/multilingual-e5-small` in `3.6.0` and
+`BAAI/bge-small-en-v1.5` in `3.7.0`, `#2571`), with identity stored beside every
+vector and stale models excluded.
 
 **R7: Progressive-disclosure brief tiers - shipped.** The session brief now
 starts with bounded extracts for all standing pages, then spends the remaining
@@ -894,11 +1022,12 @@ Items not marked complete still need their own design and approval.
    content. It does not infer task states from untrusted prose or create a
    second task system.
 2. **P1 - Protect interactive recall from background embedding. Completed.**
-   The opt-in real-model probe found material local CPU contention, so local
-   inference now admits one document embedding and reserves a second slot for
-   queries. The same probe verifies the improvement; hosted providers remain
-   unchanged, and provider failures still degrade to lexical/entity/graph
-   retrieval.
+   The opt-in real-model probe found material local CPU contention, so
+   `local_capacity` scales in-process slots to `(cores / 2).clamp(2, 6)` (`2..=6`
+   slots), always reserving 1 slot for foreground queries and capping background
+   document embedding to the remaining slots. The same probe verifies the
+   improvement; hosted providers remain unchanged, and provider failures still
+   degrade to lexical/entity/graph retrieval.
 3. **P2 - Structured query filters. Completed.** `memory_query` now exposes
    the existing pre-rank kind/tier filters plus bounded literal path-prefix and
    exact-array tag filters. The same predicate covers normal hybrid streams,
@@ -906,13 +1035,14 @@ Items not marked complete still need their own design and approval.
    omit metadata-less raw observations. `as_of` remains the valid-time control,
    and author remains deferred until null root/anonymous attribution has
    explicit semantics.
-4. **P2 - Per-operation LLM profiles, telemetry completed; routing deferred.**
-   Root-protected status now reports bounded process-lifetime call count,
-   outcome, latency, coarse token estimates, reported usage, and health for a
-   closed set of workloads. It captures no prompts or outputs, and labels do
-   not affect the provider wire request. Real measurements still need to show
-   a quality/cost benefit before public per-workload provider/model settings or
-   a cheap decision tier are added.
+4. **P2 - Per-operation LLM profiles. Completed (telemetry in 3.2, routing in
+   3.4).** Root-protected status reports bounded call count, outcome, latency,
+   token estimates, reported usage, and health per workload without storing
+   prompts or outputs. `3.4.0` shipped `[llm.<task>]` per-task provider and
+   fallback chains across consolidation, bootstrap, auto-improve, experience,
+   dream, lint, profile, rerank, and query answers, followed by
+   `llm_quota_cooldown_secs` (`3.5.0`) and queued-consolidation pause on quota
+   exhaustion (`3.6.4`).
 5. **P3 - Optional document importer. Completed.** The companion extracts one
    explicit local text/Markdown, text-layer PDF, DOCX, PPTX, XLSX, VTT, or SRT
    file into attributed, sanitized markdown. Source, archive, extracted
@@ -926,6 +1056,64 @@ Items not marked complete still need their own design and approval.
    models. This is not a release gate and needs explicit provider/budget
    approval because it makes roughly 940 paid model calls. Do not build a
    duplicate path or claim a cross-tool ranking without a shared harness.
+
+### Shipped in 3.3–3.7 and unscheduled evaluation candidates (2026-11-30)
+
+Between `2026-10-18` and `2026-12`, `ai-memory` `3.3.0` through `3.7.0`
+shipped several capabilities directly relevant to the competitive comparisons
+above:
+
+- **Per-task LLM routing and quota resilience (`3.4.0`–`3.7.0`):**
+  `[llm.<task>]` provider and fallback chains per workload,
+  `llm_quota_cooldown_secs`, `llm_api_key_file` rotation (`3.6.0`), pausing
+  queued session consolidation when a route runs out of credit (`3.6.4`), and
+  fair per-project session consolidation + `LlmSlotScheduler` foreground
+  priority with 50-entry content-free `recent_runs` telemetry (`3.7.0`).
+- **Provenance and memory-poisoning origin tracking (`3.4.0`–`3.7.0`):**
+  optional `source_files: [{path, commit}]` repository file references on pages
+  (`3.4.0`), `page_sources` recording the exact observations behind each
+  compiled page version (`3.5.0`), immutable `trust_class` origin stamping
+  (`operator_authored`, `model_generated`, `tool_result`) that blocks
+  `tool_result`-only `_rules/` emission and preserves origin across
+  `memory_patch_page` (`3.6.0`) and `restore-page` (`3.6.7`, `#2600`), monotonic
+  non-escalating `trust_class` lineage caps on MCP overwrites/recreations/batches,
+  default `[retrieval] tool_result_weight = 0.85` demotion, and
+  `ai-memory-eval poison` (`3.7.0`, `#2164`).
+- **Post-compaction re-grounding (`3.4.0`, `3.4.7`, `3.6.5`):** read-only
+  `GET /recap?mode=anchor` delivering a session's first and latest operator
+  prompts after compaction without taking over host history, isolated from
+  Claude Code subagent compactions (`3.4.7`), and armed synchronously in
+  OpenCode V2 so `system` stays byte-identical for prompt caches (`3.6.5`).
+- **Retrieval, migration, and harness breadth (`3.3.0`–`3.7.0`):**
+  `memory_patch_page` section-level conditional edits (`3.3.0`),
+  `ai-memory-importer claude-mem` (`3.4.0`), `ai-memory call <tool>` shell parity
+  (`3.5.0`), opt-in per-session retrieval history (`/retrievals`) and
+  `min_relevance` (`3.5.0`), the native OpenAI `decisions-choice` reranker
+  (`3.6.0`), `intfloat/multilingual-e5-small` (`3.6.0`) and
+  `BAAI/bge-small-en-v1.5` (`3.7.0`, `#2571`) local embeddings plus Arabic/CJK
+  FTS normalization (`3.6.0`), first-party Qoder (`3.3.0`) and Tencent WorkBuddy
+  (`3.5.0`) support, managed Gemini CLI workstreams (`3.6.0`), and the `3.5.0`
+  LongMemEval-S release benchmark (`0.953` FTS / `0.940` local hit@5), plus
+  native OKF v0.3 conformance and `export-okf` metadata preservation, zero-LLM
+  `ungrounded` and `code_stale` checks in `memory_lint` / `ai-memory lint`,
+  `GET /api/v1/source-files`, `ai-memory check-diff`, same-project
+  `similar_existing_pages` hints on `memory_write_page` creation, the opt-in
+  8-tool `core` MCP profile (`/mcp?profile=core`, `mcp-bridge --profile core`,
+  `install-mcp --tool-profile core`, `serve --mcp-tool-profile core`) with
+  runtime `call_tool` refusal of non-core tools, `[profile] do_not_record` +
+  `profile/_do_not_record.md` + `min_sessions` corroboration, and opt-in
+  `reranker = "local"` (`hindsight-ai/hs-rerank-1` MIT 114M ModernBERT in safe
+  Candle, `0.9647` / `0.0003` reference parity, `123 ms` / `208 ms` median CPU
+  latency for 10 / 20 candidates on Ryzen 9 7950X3D) alongside paired
+  `recall-all@k` deltas and multi-session completion flips in `retrieval-compare`
+  (`3.7.0`).
+
+**Unscheduled evaluation and borrowing candidates** from the `2026-11-30` pass
+(recorded for future evaluation only; none is a committed or scheduled plan):
+
+- **Full-470 LongMemEval-S A/B and QA evaluation:** measure opt-in
+  `reranker = "local"` (`--candidate-local-reranker`) across all 470 questions on
+  `hit@1` and `strict recall-all@5`, and run a reproducible full-set QA receipt.
 
 **Deliberately not recommended:** joining the memory-OS camp (agent
 self-editing its memory is token-expensive, and Letta's own successor now
@@ -1135,3 +1323,74 @@ benchmarks as a ranking; chasing agentmemory's tool-count
 - ClickHouse Loom (official sources): [linked source and revision checks](https://loom.clickhouse.com/docs/use-cases/memory-linked-to-code),
   [SQL history and writer attribution](https://loom.clickhouse.com/docs/use-cases/self-hosted-clickhouse#audit-a-changed-decision-with-sql),
   and [Markdown portability](https://loom.clickhouse.com/docs/features/integrations/okf#test-agent-memory-portability).
+- 2026-11-30 delta pass (primary sources verified 2026-11-30):
+  - GitHub repository, commit, tag, and release metadata for every row in the
+    2026-11-30 popularity table and adjacent list, plus PyPI and npm registry
+    metadata for `everos`, `everos-mcp`, `basic-memory`, `memu-cli`,
+    `mcp-memory-service`, `memori`, `langmem`, `@liquidlm/cli` (0.1.7 and
+    0.1.8 tarballs), `@trailhq/trail-code`, and `@anthropic-ai/claude-code`.
+  - OKF v0.3: `github.com/open-knowledge-format/open-knowledge-format`
+    (`SPEC.md` §5.3, §5.4, §6.2, §8.1, §12.1, §13; commit `527e81a`,
+    2026-11-18; `skills/okf-generate` and `skills/okf-consume`).
+  - claude-mem: `github.com/thedotmack/claude-mem` releases `v15.0.0` through
+    `v17.1.1` (including `v15.2.0`/`v15.8.3` consent notes `#5176`/`#5220`,
+    `v15.7.0` `#5189`, `v15.15.0` token-savings removal, `v16.1.0` Cloud Sync,
+    `v17.0.0` Review Stack), `README.md` (`#4138`), `docs/public/cloud-sync.mdx`,
+    and `docs/ip-boundary.md`.
+  - Mem0: `github.com/mem0ai/mem0` (`docs/platform/pricing.mdx` `#7711`,
+    `docs/platform/features/byok.mdx` `#7661`, `integrations/CLAUDE.md`, and
+    commits `#7787`/`#7788`/`#7939`).
+  - Hindsight: `github.com/vectorize-io/hindsight` releases `v1.1.0` through
+    `v1.3.0`, `hindsight-integrations/coding-agents/README.md` (`v0.9.0`,
+    `sdebench`), `huggingface.co/hindsight-ai` (`hs-decide-1-flash`,
+    `hs-rerank-1`, `hs-embed-1`), and Vectorize blog posts of 2026-10-27
+    (Memlake), 2026-11-03, 2026-11-24, and 2026-11-27.
+  - MemPalace: `github.com/MemPalace/mempalace` release notes `v3.12.0`
+    (`#2764`, `#2765`, `#2772`, `#2790`, `#2796`, `#2802`, `#2839`, `#2874`,
+    `#2894`, `#2895`, `#2959`) and `develop` commits (`#3021`, `#3025`).
+  - OpenViking: `github.com/volcengine/OpenViking` releases `v0.5.1` through
+    `v0.5.6` (`v0.5.2.1` hotfix `#6680`), `docs/en/guides/working-memory-default-off.md`,
+    `docs/en/api/26-mcp-live-context.md`, `docs/en/guides/15-snapshot.md`, and
+    `README.md` licensing footer.
+  - Cognee: `github.com/topoteretes/cognee` releases `v1.6.6` through
+    `v1.6.11` (`ladybug 0.22.3`, `pplx-embed-v1-0.6b`),
+    `cognee/eval_framework/locomo/REPORT.md` (revised 2026-11-19), and
+    `github.com/topoteretes/cognee-integrations` (`inventory.yml`, Claude Code
+    `1.8.11`–`1.8.14`).
+  - Zep/Graphiti: `github.com/getzep/graphiti` releases `v0.31.2` and `v0.32.1`
+    (`#2151`, `#2154`, `#2176`, `#2178`), `mcp-v1.1.5`, commit `#2236`, README
+    Konig positioning, and `github.com/getzep/zep-context-plugin` (`v0.6.1`).
+  - Supermemory: `github.com/supermemoryai/supermemory` (`apps/docs` API v5
+    migration and `self-hosting/overview.mdx`), `github.com/supermemoryai/{claude-supermemory,codex-supermemory,opencode-supermemory,cursor-supermemory,muse-supermemory,hermes-supermemory,antigravity-supermemory}`,
+    and `github.com/supermemoryai/memorybench` (PR `#96`).
+  - TencentDB Agent Memory: `github.com/TencentCloud/TencentDB-Agent-Memory`
+    (`feat/server_team` branch and `v2.0.3`/`v2.0.4` release notes).
+  - agentmemory: `github.com/rohitg00/agentmemory` releases `v0.9.31` through
+    `v0.9.34` (`#1664`, `#1840`, `#1842`), `src/mcp/tools-registry.ts`, and
+    `docs/benchmarks/2026-10-28-retrieval-evaluation.md`.
+  - Engram: `github.com/Gentleman-Programming/engram` releases `v3.5.1`
+    through `v3.7.2` (`pi-v0.8.0`), `plugin/{claude-code,codex,opencode}`,
+    `docs/COMPARISON.md`, and `docs/engram-cloud/README.md`.
+  - EverOS, basic-memory, memU, Letta Code, MemOS, Honcho, mcp-memory-service,
+    Caura, MemoriLabs/Memori, and LiquidLM: release notes and `CHANGELOG.md`
+    entries for `EverOS v1.5.0–v1.8.0` (`benchmarks/throughput.md`) and
+    `EverOS-MCP v0.2.0`; `basic-memory v0.24.0–v1.0.0` (`SPEC-35.2`); `memU`
+    `main` (`#808`, `#830`); `letta-code v0.34.17–v0.34.76`; `MemOS v2.0.36`
+    and `MemTensor/memmy-agent v1.2.8`; `honcho v3.4.0–v3.6.2` and git tag
+    `v3.7.0`; `mcp-memory-service v12.2.0–v13.1.0` and security advisories;
+    `caura backend-v3.56.8` (`BENCHMARKS.md`); `github.com/MemoriLabs/Memori`
+    redirect; and `github.com/liquidlm/{typescript-sdk,python-sdk,skills}` +
+    `liquidlm.com/openapi.json`.
+  - New entrants, platform baselines, Atlas, and preprints:
+    `github.com/ClickHouse/loom` (`v1.0.1`–`v1.3.0`,
+    `docs/architecture/storage-authority.md`, `docs/operations/postgres.md`,
+    `docs/features/integrations/okf.md`, `docs/benchmarks/results.md`);
+    `github.com/trailhq/Trail-Code` (`README.md`, `package.json` `0.30.5`,
+    `TELEMETRY.md`); `github.com/tigerless-labs/agent-memory` (`README.md`,
+    `packages/`); `github.com/xerj-org/xerj` (`v1.0.0-rc.105`);
+    `github.com/neoneye/agent-memory-atlas` (`content/systems/ai-memory.md`);
+    `github.com/anthropics/claude-code` (`CHANGELOG.md` `2.1.303`–`2.1.332`),
+    `github.com/openai/codex`, `github.com/google-gemini/gemini-cli`
+    (`docs/cli/auto-memory.md`), and `cursor.com/docs`; and arXiv preprints
+    `2610.29823` (MemoryTax), `2610.18052` (Bemula), `2611.01718` (MemUse), and
+    `2611.09721` (MemoryDojo).

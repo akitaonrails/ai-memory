@@ -92,9 +92,24 @@ sh install.sh
 |---|---|---|
 | `AI_MEMORY_VERSION` | latest | Instala este release, por ex., `3.0.0` |
 | `AI_MEMORY_BIN_DIR` | `~/.local/bin` | Onde o link do `ai-memory` é criado |
-| `AI_MEMORY_LIB_DIR` | `~/.local/lib/ai-memory` | Onde o release é descompactado |
+| `AI_MEMORY_LIB_DIR` | `~/.local/lib/ai-memory` | Onde o release é descompactado; um diretório próprio, já que uma nova execução o substitui por completo |
 | `AI_MEMORY_RELEASE_BASE_URL` | GitHub Releases | Um espelho servindo `latest/download/<asset>` e `download/v<version>/<asset>`; a mesma variável que o `ai-memory upgrade` lê. O checksum vem da mesma origem que o arquivo compactado, portanto, use apenas um espelho sob seu controle. |
 | `AI_MEMORY_INSTALL_TARGET` | detectado | Força `linux-x86_64`, `linux-aarch64`, `macos-x86_64` ou `macos-aarch64` |
+
+Caminhos relativos em `AI_MEMORY_BIN_DIR` e `AI_MEMORY_LIB_DIR` são resolvidos a partir
+do diretório onde você inicia o `install.sh`. Uma barra final em
+`AI_MEMORY_LIB_DIR` é opcional.
+
+Executar o `install.sh` novamente substitui seu próprio release no local e exclui o
+diretório lib antigo para isso. Antes de baixar, ele recusa um diretório lib que
+seja o próprio diretório bin ou um diretório acima dele, e um que não contenha
+release (o próprio binário `ai-memory`, não um link, ao lado do pacote `hooks/`).
+Depois que o novo release é descompactado, ele também recusa um diretório lib que
+contenha qualquer item que esse release não distribua, exceto `ai-memory.new`,
+`.hooks.new` e `.hooks.old` que um `ai-memory upgrade` interrompido pode deixar lá.
+O link só é substituído quando aponta para o binário desta instalação. Cada recusa
+indica o que encontrou; mova o item para outro local ou escolha outro diretório com
+`AI_MEMORY_LIB_DIR` ou `AI_MEMORY_BIN_DIR`.
 
 O Windows nativo tem seu próprio script, `install.ps1`, publicado ao lado de
 `install.sh` com seu próprio `install.ps1.sha256`. No PowerShell (nenhum
@@ -110,8 +125,15 @@ descompactar quando o arquivo de checksum estiver ausente, nomear outro ativo ou
 coincidir, e recusa uma entrada do arquivo compactado que seja absoluta ou contenha `..`. O
 release vai para `%LOCALAPPDATA%\Programs\ai-memory` (`AI_MEMORY_INSTALL_DIR`
 o substitui), que é adicionado ao seu `PATH` de usuário a menos que
-`AI_MEMORY_NO_MODIFY_PATH=1`. Uma instalação existente lá é deixada intocada; atualize-a
-com `ai-memory upgrade`. `AI_MEMORY_VERSION` e `AI_MEMORY_RELEASE_BASE_URL`
+`AI_MEMORY_NO_MODIFY_PATH=1`. O destino não deve existir: mesmo um diretório vazio,
+um arquivo não relacionado ou um link de diretório é recusado antes do download.
+Remova-o se estiver vazio ou for resíduo de uma instalação com falha, escolha um
+novo diretório dedicado ou atualize uma instalação existente com
+`ai-memory upgrade`. Um release validado é copiado para um novo diretório irmão de
+preparação (staging) e publicado apenas se o destino continuar ausente. Em caso de
+falha na cópia ou publicação, o destino nunca é excluído; o erro identifica o
+diretório de preparação restante para inspeção e limpeza posterior, sem contar como
+instalação concluída. `AI_MEMORY_VERSION` e `AI_MEMORY_RELEASE_BASE_URL`
 funcionam como no `install.sh`. No Windows on Arm, ele instala a compilação x86_64, que o
 Windows 11 executa sob emulação. Os erros são disparados em vez de encerrar o shell, portanto, uma
 falha sob `iex` mantém sua janela do PowerShell aberta. Os detalhes estão em
@@ -180,7 +202,7 @@ executa, em ordem, os comandos que uma instalação nativa de outra forma precis
    `CODEX_HOME` e realocações semelhantes). O plano numera cada agente e
    informa pelo que ele foi encontrado (seu armazenamento de sessões, sua configuração MCP ou, no caso do Muse,
    seu diretório), listando em seguida os outros agentes aceitos por `--agent`. Cursor,
-   Gemini CLI, Droid e os outros agentes sem armazenamento a ser procurado são
+   Droid e os outros agentes sem armazenamento a ser procurado são
    configurados nomeando-os. O OpenCode 1 e 2 compartilham um armazenamento de sessões, portanto, um
    `opencode` detectado ou nomeado executa `opencode --version` uma vez e configura o
    plugin e a entrada MCP para a versão principal que ele relatar, como `install-mcp --client
@@ -324,16 +346,21 @@ configure ai-memory@ai-memory`:
   `install-mcp`, `install-skills`) para adicioná-los de qualquer maneira.
 - Sessões sem pasta (um espaço de trabalho temporário no desktop sem pasta de projeto)
   não são capturadas através do plugin.
-- Dez eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-  `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `SessionEnd`,
-  `SubagentStart` e `SubagentStop`. O Claude Code dispara `PostToolUseFailure`
-  *em vez de* `PostToolUse` quando uma ferramenta falha (saída diferente de zero, erro
-  disparado, resultado de erro MCP). A observação registra `outcome: error` e
-  o texto do erro, delimitado como qualquer trecho de ferramenta e nunca os
-  argumentos da ferramenta; a página da sessão conta chamadas com falha e cita a mais recente;
-  o handoff automático adiciona uma linha `Last failed tool call`. Uma instalação feita
-  antes desta correção tem nove eventos; reexecute `ai-memory install-hooks --agent
-  claude-code --apply` (ou `ai-memory setup`) para adicionar o décimo.
+- Onze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
+  `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
+  `PostToolUseFailure` *em vez de* `PostToolUse` quando uma ferramenta falha (saída
+  diferente de zero, erro disparado, resultado de erro MCP). A observação registra
+  `outcome: error` e o texto do erro, delimitado como qualquer trecho de ferramenta e
+  nunca os argumentos da ferramenta; a página da sessão conta chamadas com falha e cita a
+  mais recente; o handoff automático adiciona uma linha `Last failed tool call`. Ele
+  dispara `StopFailure` *em vez de* `Stop` quando um erro de API encerra o turno (limite
+  de taxa, saldo esgotado, servidor sobrecarregado); esse fim de turno é armazenado como
+  `stop failure: <error>` com o erro e seus detalhes, e o texto de erro que o Claude Code
+  coloca em `last_assistant_message` nunca é capturado como resposta. Uma instalação feita
+  antes dessas correções tem nove ou dez eventos; reexecute
+  `ai-memory install-hooks --agent claude-code --apply` (ou `ai-memory setup`) para
+  adicionar os demais. O `ai-memory upgrade` atualiza os hooks da mesma forma.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou
@@ -387,6 +414,11 @@ hook de configuração), e sem o binário o Codex relata um hook com falha em ve
 da operação silenciosa do inicializador. Alterar isso também alteraria o comando
 em que o Codex baseia a confiança do hook.
 
+No Windows, workers nativos de upload e backfill em segundo plano herdam apenas
+seus próprios fluxos padrão. Eles não mantêm abertos os pipes de saída do executor
+de hooks enquanto aguardam o servidor. A recuperação de backlog no início da sessão
+e a entrega de handoff continuam síncronas antes da injeção de contexto.
+
 O Codex executa hooks de plugin e hooks de `~/.codex/hooks.json` lado a lado, e um
 hook de configuração não confiável é ignorado silenciosamente, portanto, o plugin não pode descartar
 com segurança sua cópia da mesma forma que o plugin do Claude Code faz. Mantenha um: o `ai-memory setup`
@@ -415,6 +447,17 @@ docker run -d --name ai-memory \
     akitaonrails/ai-memory:latest
 ```
 
+> Substitua `<server-ip>` pelo endereço que os clientes colocam em
+> `AI_MEMORY_SERVER_URL`; não cole o marcador literal. O servidor o compara com o
+> cabeçalho HTTP `Host` de cada requisição, não com o IP de origem do chamador. Se o
+> marcador permanecer, ou se o valor diferir do endereço usado pelos clientes, toda
+> requisição fora de loopback falhará com `403 Forbidden: forbidden host`, mesmo com
+> um token válido, porque a verificação de host ocorre primeiro. Quando os clientes
+> puderem usar tanto um IP de LAN quanto um hostname, liste ambos:
+> `-e AI_MEMORY_ALLOWED_HOSTS="192.168.1.50,homelab.local,localhost,127.0.0.1"`.
+> A porta é opcional em cada entrada: `192.168.1.50` e `192.168.1.50:49374`
+> coincidem.
+
 Consulte [Segurança](../../README.md#security) no README para saber por que
 `AI_MEMORY_AUTH_TOKEN` e `AI_MEMORY_ALLOWED_HOSTS` são ambos obrigatórios para
 ligações normais que não sejam de loopback. A autenticação bearer não criptografa o tráfego: use os modelos
@@ -427,6 +470,18 @@ redirecione o acesso HTTP direto para esse hostname. Não o defina para HTTP dir
 os navegadores reterão corretamente o cookie da sessão nesse caso.
 
 ### Lado do cliente (o laptop)
+
+> Os comandos `ai-memory` abaixo precisam de um binário nativo ou wrapper instalado
+> nesta máquina; apenas a imagem Docker não basta. Eles alteram arquivos no laptop
+> (`~/.claude.json` e a configuração de hooks do agente), os quais um contêiner
+> iniciado com `docker run --rm` não consegue gravar. Se você só tem o Docker até
+> agora, instale primeiro o cliente. No Windows, siga [docs/windows.md](windows.md) e
+> escolha o Cenário B, C ou D conforme use Docker Desktop, binário pré-compilado ou
+> compilação a partir do código-fonte. Nos demais sistemas, consulte
+> [Executando o ai-memory sem docker](#executando-o-ai-memory-sem-docker);
+> `mise use -g github:akitaonrails/ai-memory` cobre a maioria dos ambientes. Confirme
+> com `ai-memory --version` antes de continuar; se exibir "command not found", abra um
+> novo terminal para que a atualização do `PATH` entre em vigor.
 
 ```bash
 export AI_MEMORY_SERVER_URL="http://<server-ip>:49374"
@@ -472,6 +527,14 @@ alterações nos comandos de hook. `setup-agent` e `backup-agents` conhecem apen
 arquivo de nível de usuário. Apenas Claude Code; outros agentes mantêm seus arquivos
 de hook de nível de usuário.
 
+Erros comuns no lado do cliente:
+
+| Sintoma | Causa | Correção |
+|---|---|---|
+| `ai-memory: command not found` (ou no PowerShell `The term 'ai-memory' is not recognized`) | Nenhum cliente nativo está instalado nesta máquina. Apenas a imagem Docker existe, e ela não consegue gravar seus arquivos locais de configuração. | Instale o cliente nativo (veja a nota acima), abra um novo terminal e tente novamente. |
+| `Error: GET /admin/status: server returned 403 Forbidden: forbidden host` | O `AI_MEMORY_ALLOWED_HOSTS` do servidor não inclui o endereço pelo qual você se conecta, geralmente porque `<server-ip>` permaneceu literal no `docker run` do servidor. | No servidor, defina `AI_MEMORY_ALLOWED_HOSTS` com o endereço real (veja [Lado do servidor](#lado-do-servidor-o-host-do-homelab)), reinicie o contêiner e execute `ai-memory status` novamente no cliente. |
+| `401 Unauthorized` | `AI_MEMORY_AUTH_TOKEN` no cliente difere do token com que o servidor iniciou. | Use o mesmo valor de token nos dois lados. `generate-auth-token` gera um novo token aleatório a cada execução; ele não lê o existente. |
+
 `--session-aware` é um modo MCP opcional do Claude Code:
 
 ```bash
@@ -500,6 +563,19 @@ arquivos de projeto a partir do checkout, não do diretório de configuração. 
 wrapper Docker encaminha a variável para raízes de configuração sob sua montagem
 bind `$HOME` existente; use o binário nativo quando a raiz realocada estiver fora
 de `$HOME`.
+
+No macOS e no Linux, os comandos de hook nativos referenciam o binário e o diretório
+de dados de forma relativa à sua home quando ficam sob ela, como
+`"$HOME/.local/share/ai-memory/native-runner/ai-memory" --data-dir "$HOME/..."`,
+para que um arquivo de configurações mantido em um repositório de dotfiles funcione
+para outro usuário ou máquina com o mesmo layout e reaplicá-lo não o altere. Um
+caminho fora de `$HOME`, ou contendo `"`, `$`, `` ` `` ou `\`, permanece absoluto.
+Passe `--absolute-paths` em `install-hooks` ou `setup`, ou defina
+`AI_MEMORY_HOOK_ABSOLUTE_PATHS=1` (também respeitado por `upgrade`), para manter
+caminhos absolutos em toda parte. O agente deve executar o hook com `HOME` definido,
+pois `"$HOME/..."` expande no shell; se o agente não fornecer `HOME`, use
+`--absolute-paths`. Hermes e Pool sempre recebem caminhos absolutos porque não
+executam o comando via shell.
 
 Os comandos da CLI (`bootstrap`, `status`, `search`, `lint`, `auto-improve`,
 `curator`, `pending-writes`, etc.) herdam as duas variáveis de ambiente automaticamente. O mesmo vale para
@@ -971,7 +1047,8 @@ HTTP de 10 MiB. Prompts do usuário e resumos pós-compactação retêm até 16 
 notificações e trechos de ferramentas retêm até 2 KB. Comandos nativos `ai-memory hook`
 truncam esses campos com segurança para UTF-8 antes de entrarem no spool local
 ou na rede. O servidor repete os limites específicos por evento para todas as integrações,
-incluindo clientes em script e gerados, aplicando em seguida um teto final de 16 KiB após
+incluindo clientes em script e gerados, mantendo o início e o fim de um prompt de usuário
+acima do limite como os hooks nativos fazem, aplicando em seguida um teto final de 16 KiB após
 a higienização antes que qualquer observação alcance o SQLite ou FTS. Comandos de hook nativos
 invocam o binário instalado diretamente, portanto atualizar esse binário é suficiente para
 receber o limite do lado do cliente.
@@ -1053,8 +1130,7 @@ cada servidor uma vez com `ai-memory server add <name> --url <url> --root <dir>
 --auth-token-stdin`, definindo em seguida `server = "<name>"` no
 `.ai-memory.toml` de cada repositório. Repositórios sem a chave continuam usando o servidor
 que o `install-hooks` configurou. Um perfil que não resolve descarta o evento
-em vez de recorrer a um fallback. Comandos de hook nativos roteiam perfis; as integrações
-geradas em TypeScript e os hooks em script descartam repositórios roteados. Consulte
+em vez de recorrer a um fallback. Comandos de hook nativos roteiam perfis, e os plugins gerados do OpenCode (`opencode`, `opencode2`) roteiam um repositório com perfil por meio desse hook nativo (passando `--expected-profile`, de modo que uma busca divergente ou binário ausente descarte o evento em vez de recorrer ao fallback); as demais integrações geradas e os hooks em script descartam repositórios roteados. Consulte
 [`marker-file.md`](marker-file.md#roteamento-de-captura-para-outro-servidor-server).
 
 Alguns harnesses de agentes anexam o turno final do assistente ao seu evento `Stop`;
@@ -1075,6 +1151,7 @@ dupla**: ative primeiro no servidor e depois no cliente:
    ai-memory install-hooks --agent claude-code --capture-assistant --apply
    ai-memory install-hooks --agent codex --capture-assistant --apply
    ai-memory install-hooks --agent opencode --capture-assistant --apply
+   ai-memory install-hooks --agent antigravity --capture-assistant --apply
    ai-memory install-hooks --agent pi --capture-assistant --apply
    ```
 
@@ -1085,12 +1162,14 @@ permanece vazio. Executar novamente `install-hooks` sem `--capture-assistant` pr
 uma opção já ativada. Para removê-la, execute `ai-memory uninstall --only hooks
 --apply --yes` e reinstale sem a flag. `--capture-assistant` é aceito em plataformas de hooks
 nativas para Claude Code, Codex, OpenCode 2 (`--agent opencode`, ou `--agent opencode2`
-sem sondagem) e Pi (`--agent pi`).
-O instalador recusa a opção para outros agentes ou quando usa scripts de compatibilidade.
-O Pi obtém a resposta de forma diferente dos demais — ele não tem um campo bruto do
-assistente, então sua extensão lê a mensagem final `role: "assistant"` da sessão salva e
-a envia via pipe pelo binário nativo `ai-memory hook` (nunca pelo HTTP próprio da
-extensão), que é o único caminho que executa o sanitizador.
+sem sondagem), Antigravity CLI (`--agent antigravity-cli`, apelido `antigravity`) e Pi
+(`--agent pi`). O instalador recusa a opção para outros agentes ou quando usa scripts de
+compatibilidade. O Pi e o Antigravity CLI obtêm a resposta de forma diferente dos demais —
+o Pi não tem um campo bruto do assistente, então sua extensão lê a mensagem final
+`role: "assistant"` da sessão salva e a envia via pipe pelo binário nativo `ai-memory hook`
+(nunca pelo HTTP próprio da extensão), que é o único caminho que executa o sanitizador, enquanto
+o Antigravity CLI lê o `content` final `DONE` `PLANNER_RESPONSE` do turno (`thinking` nunca é lido)
+no `transcriptPath` validado da conversa em um `Stop` de fim de turno.
 O texto do assistente é sensível em termos de privacidade. Leia as notas em
 `SECURITY.md` sobre o que ele pode conter e onde é usado (prompts de consolidação e
 revisão, além do envio ao provedor LLM em nuvem quando configurado) antes de ativá-lo.
@@ -1477,10 +1556,21 @@ antigravity-cli` configura cinco de seus
   `Stop`, para que o checkpoint os inclua. Um loop cancelado, com falha ou
   com limite de orçamento atingido não é um checkpoint.
 
+Instalações globais da CLI também configuram o observador de tokens `statusLine` em
+`~/.gemini/antigravity-cli/settings.json`. O Antigravity inicia o observador por
+meio de `cmd.exe` no Windows e `sh` no macOS e Linux. O observador usa o mesmo
+shell para encadear um comando de status line já existente.
+
 A transcrição é lida apenas quando `transcriptPath` aponta para o próprio
 `~/.gemini/<app>/brain/<conversationId>/.system_generated/logs/transcript.jsonl` da conversa
 (ou o `transcript_full.jsonl` ao lado dele, relatado pela CLI), sendo
-`<app>` um entre `antigravity`, `antigravity-cli` ou `antigravity-ide`. Outro
+`<app>` um entre `antigravity`, `antigravity-cli` ou `antigravity-ide`. Para
+agentes Antigravity ACP cujo diretório `brain` fica fora de
+`~/.gemini/<app>/brain`, operadores podem habilitar raízes locais adicionais via
+`[capture] antigravity_transcript_roots` em `<data_dir>/config.toml` ou
+`AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (separadas pelo delimitador de lista de
+caminhos do SO, limitadas a 16 raízes absolutas sem componentes `.`/`..`; nunca
+lidas de `.ai-memory.toml` nem de payloads de hook). Outro
 arquivo, a transcrição de outra conversa e um diretório em symlink que aponte para
 fora da conversa são recusados. Um hook lê no máximo 8 MiB sob um
 limite de tempo de sistema de arquivos de 100 ms; um timeout mantém o cursor intocado para que o próximo
@@ -2231,8 +2321,11 @@ WorkBuddy após instalar para que ela carregue os hooks.
 
 ### Hermes Agent (Nous Research)
 
-O Hermes declara hooks de ciclo de vida no bloco `hooks:` de
-`~/.hermes/config.yaml` (`$HERMES_HOME/config.yaml`). `install-hooks --agent
+O Hermes declara hooks de ciclo de vida no bloco `hooks:` do `config.yaml` de sua
+home: `$HERMES_HOME/config.yaml` quando definido, senão
+`%LOCALAPPDATA%\hermes\config.yaml` no Windows e `~/.hermes/config.yaml` nos demais
+sistemas (a instalação no Windows não exporta `HERMES_HOME`), com
+`$HERMES_DATA_DIR_SUFFIX` anexado ao nome padrão. `install-hooks --agent
 hermes` (alias `hermes-agent`) imprime o bloco para colar lá:
 
 ```bash
@@ -2250,13 +2343,13 @@ Cole o bloco, deixe o Hermes aceitá-lo e reinicie o Hermes e seu gateway.
 O Hermes executa um hook apenas quando seu par exato `(event, command)` estiver no
 `shell-hooks-allowlist.json` daquele home, ou quando `hooks_auto_accept`,
 `--accept-hooks` ou `HERMES_ACCEPT_HOOKS` o aprovar. Cada perfil
-(`~/.hermes/profiles/<name>`) é um home próprio com sua própria allowlist, portanto
+(`<Hermes home>/profiles/<name>`) é um home próprio com sua própria allowlist, portanto
 colar o bloco no `config.yaml` de um perfil não é suficiente: aprove-o
 lá uma vez com `hermes -p <name> --accept-hooks chat`, ou execute `hermes -p
 <name>` e aceite a confirmação. Um gateway não tem terminal para exibir prompts, portanto ele
 ignora um hook não aprovado e registra `not allowlisted — skipped` em cada evento.
 `ai-memory doctor` verifica a raiz do home e cada perfil e nomeia cada
-perfil cujos hooks do ai-memory não estão aprovados. Ele lê ambos os arquivos e nunca
+perfil cujos hooks do ai-memory não estão aprovados. Ele resolve a home do Hermes da mesma forma que o próprio Hermes (`$HERMES_HOME`, senão o padrão da plataforma), lê ambos os arquivos e nunca
 os altera, e não consegue visualizar um `HERMES_ACCEPT_HOOKS` definido apenas no
 ambiente do gateway.
 
@@ -2547,6 +2640,17 @@ uniões para `"type": "integer"` mais `nullable: true` para todos os clientes, o
 de qualquer forma. O Gemini CLI e o Antigravity CLI normalizam esquemas no lado do cliente e
 não necessitam de nenhum dos dois.
 
+**Em limites rígidos de contexto, selecione o perfil compacto `core` de 8 ferramentas MCP.**
+O `/mcp` padrão expõe todas as 27 ferramentas. Passe `--tool-profile core` em
+`ai-memory install-mcp` (que anexa `?profile=core` às URLs HTTP, combina com
+`?flavor=` e passa `--profile core` nas entradas `mcp-bridge`), execute
+`ai-memory mcp-bridge --profile core` ou fixe o piso global do servidor com
+`ai-memory serve --mcp-tool-profile core`. O perfil `core` lista e permite
+somente `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept` e
+`memory_feedback`; chamar qualquer outra ferramenta ou passar um valor
+desconhecido em `?profile=` falha de forma fechada com JSON-RPC `-32602`.
+
 ### Oh My Pi / OMP
 
 ```bash
@@ -2588,6 +2692,8 @@ todo o diretório home `~/.pi/agent` do Pi), a extensão é gravada em
 As extensões do Pi e do OMP usam nomes de arquivo distintos (`ai-memory-pi.ts` e
 `ai-memory-omp.ts`) para que instalar uma nunca sobrescreva a outra. Elas
 não são intercambiáveis: apenas a do Pi faz a ponte das ferramentas MCP.
+
+Se as ferramentas do ai-memory estiverem ausentes, verifique o aviso de inicialização da extensão. A descoberta é executada quando a extensão carrega; uma falha em `initialize` ou `tools/list` não interrompe a captura do ciclo de vida, mas deixa as ferramentas indisponíveis. Inicie ou restaure o servidor, confira sua URL e credenciais e execute `/reload` no Pi para recarregar a extensão e redescobrir as ferramentas. Apenas iniciar uma nova sessão não repete a descoberta.
 
 #### OMP profiles
 
@@ -2679,6 +2785,47 @@ usar `tool_search` para ferramentas de memória adiadas, e `session_start` ativa
 ativação de `tool_search`. `pi_direct_tools` é mutuamente exclusivo com
 `pi_tool_exposure = "codemode"`. Remova a chave para voltar à saída padrão da
 extensão.
+
+#### Sobrescritas de descrição e parâmetros das ferramentas do Pi (`pi_tool_overrides`)
+
+Para encurtar as descrições declaradas ou reduzir parâmetros opcionais de
+ferramentas escolhidas do ai-memory na extensão gerada do Pi sem alterar o
+servidor MCP, aponte `pi_tool_overrides` no `config.toml` (ou
+`AI_MEMORY_PI_TOOL_OVERRIDES`) para um arquivo JSON dentro do diretório de
+configuração e regenere a extensão:
+
+```toml
+pi_tool_overrides = "pi-tool-overrides.json"
+```
+
+```json
+{
+  "memory_recent": {
+    "description": "List this project's most recently updated wiki pages, newest first.",
+    "params": {
+      "limit": "Max pages (default 10, max 100).",
+      "project": "Omit with workspace for the current project; otherwise pass both.",
+      "workspace": "Omit with project for the current project; otherwise pass both."
+    }
+  }
+}
+```
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+Para cada ferramenta listada, a ponte declara a `description` informada (quando
+presente) e, quando `params` está presente, mantém apenas esses parâmetros em
+`inputSchema.properties` com suas descrições substitutas, preservando tipos,
+enums, `required` e `additionalProperties`. Ferramentas não listadas permanecem
+inalteradas, e o servidor continua aceitando todos os parâmetros. O
+`install-hooks` valida o arquivo offline contra o catálogo compilado de
+ferramentas (rejeitando escapes de caminho, arquivos acima de 64 KiB,
+ferramentas ou parâmetros desconhecidos, parâmetros obrigatórios ausentes e
+descrições vazias ou longas demais). Funciona em conjunto com
+`pi_tool_exposure` e `pi_direct_tools`. Remova a chave para voltar à saída
+padrão da extensão.
 
 ### Montagens bind vs docker cp
 
@@ -3160,6 +3307,18 @@ Claude exec com um `ai-memory.exe` real por padrão; o wrapper do Docker para Wi
 outros agentes de script-hook nativos do Windows por meio de comandos de fallback
 codificados em PowerShell `.ps1`.
 
+> **Suítes de segurança no Windows que reescrevem o tráfego de ferramentas de IA.**
+> Algumas suítes domésticas de segurança (como o recurso **Safe AI** do Norton 360,
+> além de produtos do mesmo fabricante como Avast e AVG) interceptam o tráfego de rede
+> de programas reconhecidos como ferramentas de IA — inclusive em `http://` puro — e
+> reescrevem respostas `Content-Length` de `POST /mcp` como `Transfer-Encoding: chunked`
+> sem enquadramento de chunks. Com isso, `ai-memory mcp-bridge`, `ai-memory call`,
+> `ai-memory setup` ou `ai-memory hook` falham com `Invalid chunk size line: missing size digit`,
+> mesmo quando `GET /healthz` e respostas vazias `202` de `POST /hook` continuam funcionando.
+> Uma exclusão de arquivo no antivírus para `ai-memory.exe` **não** desativa o **Safe AI**:
+> desligue o **Safe AI** para o aplicativo de IA na aba de ferramentas protegidas e reinicie
+> o agente. Consulte [`docs/windows.md`](windows.md#security-suites-that-rewrite-ai-tool-traffic).
+
 Quando executado a partir do fonte, `install-hooks` encontra os scripts empacotados no
 `hooks/` do repositório automaticamente. Arquivos compactados de release extraídos também
 descobrem automaticamente o pacote irmão `hooks/` ao lado do binário `ai-memory`:
@@ -3626,7 +3785,11 @@ uma vez; eles são enviados em toda requisição de chat, qualquer que seja o pr
 
 Entradas são `Name=Value` ou `Name: Value`, separadas por vírgula. Um *valor* de cabeçalho
 não pode conter vírgula pela variável de ambiente; use `llm_headers = [...]` no
-`config.toml` quando necessário. Cabeçalhos que o próprio ai-memory define (`authorization`,
+`config.toml` quando necessário (e mapas opcionais `headers` por perfil sob
+`[[llm_fallbacks]]`, `[llm.<task>]` ou `[[llm.<task>.fallbacks]]` sobrepõem-se sem
+distinção de maiúsculas/minúsculas a `llm_headers`; no NixOS, forneça cabeçalhos com
+segredos via `environmentFile` em vez de `services.ai-memory.settings`).
+Cabeçalhos que o próprio ai-memory define (`authorization`,
 `content-type`, `x-api-key`, `x-goog-api-key`, `anthropic-version`,
 `anthropic-beta`, `openai-beta`, `host`, `content-length`) são recusados na
 inicialização em vez de duplicados na requisição. Uma entrada para `user-agent`
@@ -3699,7 +3862,7 @@ Duas maneiras de invocar um subcomando contra o deploy do docker:
 
 ```bash
 # A) Against the running container (stateful: status, search, backup,
-#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, embed).
+#    checkpoints, restore-page, audit-contamination, forget-sweep, lint, check-diff, embed).
 docker exec ai-memory ai-memory status --json
 docker exec ai-memory ai-memory search "karpathy"
 docker exec ai-memory ai-memory backup --to /data/snapshot.tar.gz
@@ -3729,13 +3892,16 @@ docker run --rm akitaonrails/ai-memory:latest --help     # full subcommand tree
 | `workstreams [--workspace NAME] [--project NAME] [--limit N] [--json]` | wrapper do host ou binário nativo | Lista workstreams recentes selecionáveis a partir do checkout atual, incluindo a seleção atual e harnesses vinculados, sem expor caminhos ou ids de sessão nativos |
 | `rename-workstream (--from NAME \| --workstream-id ID) --to NAME [--workspace NAME] [--project NAME] [--json]` | wrapper do host ou binário nativo | Renomeia um workstream selecionável a partir do checkout atual; apenas metadados, portanto o id estável, o ledger, a ordem de listagem e a seleção atual não são afetados |
 | `workstream-search [query]` | filho gerenciado ou cliente HTTP leve | Pesquisa o ledger completo de workstreams gerenciados visíveis; o filho gerenciado recebe seu id de workstream automaticamente |
+| `call [tool] [json-arguments]` | cliente HTTP leve ou binário nativo | Chama qualquer ferramenta MCP do servidor configurado a partir de um shell (`call memory_query '{"query":"wal mode"}'`), ou lista as ferramentas e seus esquemas de entrada quando nenhuma ferramenta é informada |
 | `status` | `docker exec` | Contagens, caminhos, diagnósticos de índices derivados e integridade passiva dos provedores de LLM/embedding |
 | `search "<query>"` | `docker exec` | Busca FTS5 no wiki + autoridade de fonte delimitada; use a ferramenta MCP `memory_query` para RRF de entidade/grafo/vetor |
 | `write-page` | `docker exec` | Gravação manual de página (atômica + indexada) |
 | `backup --to` / `restore --from` | `docker exec` | Cria snapshot ou restaura o diretório de dados |
 | `checkpoints` / `restore-page` | `docker exec` | Lista checkpoints git do wiki ou restaura uma página markdown e a reindexa |
 | `audit-contamination` | `docker exec` | Auditoria estrutural somente leitura para provável contaminação entre projetos |
+| `check-diff [--base REF]` | wrapper do host ou binário nativo | Verificação rápida via git diff local contra `GET /api/v1/source-files` para listar páginas cujos arquivos de repositório citados mudaram (sem chamada a LLM) |
 | `forget-sweep` / `lint` / `embed` | `docker exec` | Manutenção manual; sweep + lint também rodam no agendamento do servidor por padrão |
+| `healthcheck` | `docker exec` (`HEALTHCHECK` do contêiner) | Sondagem HTTP integrada para `/healthz` sem `curl` externo |
 | `commit -m "…"` | `docker exec` | Prepara + commita a árvore do wiki |
 | `reset --confirm` | `docker exec` | Limpa dados (recusa enquanto processos irmãos estiverem ativos) |
 | `generate-auth-token` | `docker run --rm` | Imprime um token bearer hexadecimal aleatório |
@@ -4123,7 +4289,7 @@ normais de diretório de usuário podem impedir o contêiner auxiliar de alcanç
 do agente mesmo quando seu UID e GID coincidirem com o usuário do host. O wrapper verifica tanto
 o modo de imposição do host quanto as opções de segurança anunciadas pelo motor. Para os
 comandos auxiliares de curta duração que tocam arquivos do host (`install-*`, `setup-agent`,
-`uninstall`, `backup`, `restore` e `bootstrap`), ele adiciona `--security-opt
+`uninstall`, `backup`, `restore`, `backup-agents`, `restore-agents`, `bootstrap` e `doctor`), ele adiciona `--security-opt
 label=disable`; comandos de cliente leve permanecem confinados quando usam o volume
 de dados nomeado e a configuração implícita. Um caminho explícito `--config` ou um
 `AI_MEMORY_DATA_DIR` válido no host também ativa o tratamento de arquivos do host. Isso
@@ -4136,6 +4302,11 @@ UID não mapeado e um rótulo confinado bloqueiam leituras da mesma forma, e a f
 enganosa: ela degrada silenciosamente para `no .git found at /work; bootstrapping
 from README/docs/rules only` antes de encerrar com `Permission denied (os error
 13)`.
+
+`doctor` também lê arquivos do host: o marcador na home e os armazenamentos locais
+de sessões dos harnesses. Sem o tratamento de arquivos do host, uma leitura negada do
+marcador na home é relatada como `invalid home route map`, mesmo quando o marcador
+não existe.
 
 Os dois motores relatam esses fatos sob chaves diferentes. O Docker responde
 `docker info --format '{{.SecurityOptions}}'`; o podman não possui esse campo e
@@ -4170,7 +4341,7 @@ docker compose -f docker/docker-compose.yml up -d
 ```
 
 O arquivo compose empacotado já possui `restart: unless-stopped`, uma
-verificação de integridade (healthcheck) e o volume nomeado configurados. A configuração do agente é a mesma
+verificação de integridade (`ai-memory healthcheck`) e o volume nomeado configurados. A configuração do agente é a mesma
 do caminho padrão do Docker.
 
 ---
@@ -4191,6 +4362,9 @@ recente, recusa uma atualização não verificada, baixa a imagem Docker mais
 recente, atualiza o cliente nativo do host verificado por checksum, reescreve registros
 de hooks preparados anteriormente para esse comando nativo quando compatível e
 imprime como reiniciar o contêiner do servidor para que o novo binário seja usado.
+Se a instalação do cliente nativo do host falhar, a atualização relata um erro antes
+de atualizar os hooks; o próximo comando no host que verificar atualizações poderá
+tentar novamente instalar o cliente.
 Executar novamente `install-hooks --apply` permanece idempotente: o ai-memory
 substitui apenas as entradas de hook que possui e não interfere em hooks não relacionados.
 Quando um arquivo Compose é encontrado, o wrapper primeiro verifica se o projeto possui
@@ -4245,6 +4419,8 @@ o binário seja genuíno. Aponte apenas para origens que você controla. Prefira
 base `https://`; uma base puramente `http://` não possui proteção de trânsito, de modo que um
 invasor on-path pode substituir tanto o arquivo compactado quanto seu checksum correspondente.
 Cada corpo de resposta é limitado a 128 MiB.
+
+Quando nenhum `server_url` ou `AI_MEMORY_SERVER_URL` estiver definido, a atualização reutiliza o endpoint compartilhado pelos hooks nativos instalados de um agente e mantém intocados os arquivos de credenciais dos hooks. Isso cobre Claude Code, Codex, Copilot CLI, Cursor, Gemini CLI, Kimi Code e os demais agentes cujos arquivos de hooks o `install-hooks --apply` grava; as integrações geradas (OpenCode, OMP, Pi, OpenClaw) mantêm o endpoint declarado em seu próprio arquivo. Se os comandos de hook do Claude Code usarem URLs diferentes, contiverem credenciais inline ou não puderem ser renderizados novamente com segurança como hooks nativos, o upgrade atualiza os scripts preparados e preserva as configurações existentes. Para atualizar esses hooks, reexecute `ai-memory install-hooks --apply --agent claude-code` com as opções originais de conexão. Os hooks de outro agente nesse estado são atualizados com a conexão configurada; reexecute `ai-memory install-hooks --apply --agent <agent>` com `--server-url` e `--auth-token` originais caso apontassem para um servidor remoto.
 
 ### Arquivos de hook após uma atualização
 

@@ -42,22 +42,44 @@ concept file, and a project's wiki directory is a conformant bundle.
 forks the truth (an `export --okf` / `import --okf` pair still exists
 for moving bundles across tools).
 
-## Target: OKF v0.2
+## Target: OKF v0.3
 
-Spec: `GoogleCloudPlatform/knowledge-catalog`, `okf/SPEC.md` (verified
-2026-09-01). v0.2 supersedes v0.1 with two breaking changes
-(`timestamp` → `generated: {by, at}`; the `# Citations` body section →
-`sources` frontmatter) and additive trust/lifecycle/provenance
-families. Summary of what conformance requires:
+Spec: `open-knowledge-format/open-knowledge-format`, `SPEC.md` (OKF v0.3,
+2026-11-18; graduated from `GoogleCloudPlatform/knowledge-catalog`
+`okf/SPEC.md`). Native bundle projections and `export-okf` emit OKF v0.3 while
+remaining backward-compatible with OKF v0.2 bundles on disk (§12.1). Summary of
+what conformance and validation cover:
 
-- every non-reserved `.md` file: parseable YAML frontmatter with a
-  non-empty **`type`**;
-- bundle root `index.md` declares **`okf_version: "0.2"`** (the only
-  index.md frontmatter allowed) and lists the directory;
-- reserved names `index.md` / `log.md` follow spec structure when
-  present;
-- consumers MUST tolerate unknown keys, so all ai-memory extension
-  fields are spec-safe as-is.
+- every concept `.md` file: parseable YAML 1.2 mapping frontmatter with a
+  non-empty **`type`** (§3.2, §4.1);
+- non-concept `.md` files without `type` (`README.md`, `AGENTS.md`,
+  `CONTRIBUTING.md`, `SKILL.md`, and frontmatter-less `log.md` / `log-YYYY-MM.md`
+  ledgers) do not cause false conformance failures (§3.2, §9, §11.1);
+- bundle-root `index.md` declares **`okf_version: "0.3"`** (validation accepts
+  both `"0.2"` and `"0.3"`) and **preserves** any existing `title`,
+  `description`, `license`, and `x-*` extension fields whenever `index.md` is
+  regenerated or exported (§8.1, §13.3);
+- reserved names `index.md` / `log.md` follow §8 and §9 when present
+  (subdirectory `index.md` and `log.md` carry no frontmatter);
+- actor fields (`generated.by`, `verified[].by`, `sources[].author`) support
+  `human:<id>`, `team:<id>`, `process:<id>`, `<scheme>:<id>`, and
+  `<producer>/<version>` (§7, §13.2);
+- dynamic trust tiers (`unverified`, `machine-confirmed`, `human-reviewed`)
+  evaluate **only current** verification events (`verified.at >= generated.at`),
+  and only individual `human:<id>` verifiers grant `human-reviewed` (`team:`,
+  `process:`, and `<producer>/<version>` grant at most `machine-confirmed`,
+  §5.3, §7, §13.1);
+- timestamps accept both RFC 3339 `date-time` with an explicit UTC offset and
+  bare `YYYY-MM-DD` dates (`00:00:00Z` UTC start of day, §5, §13.2), while
+  rejecting offset-less date-times;
+- links and §6.2 path fields (`superseded_by`, `resource`,
+  `sources[].resource`, `computation`, `executor.resource`,
+  `attester.resource`) resolve `/`-prefixed paths from the bundle root and
+  unprefixed paths from the concept's own directory, with §12.1 bundle-root
+  fallback for `"0.2"` bundles and strict rejection of `..` escapes above the
+  bundle root;
+- consumers MUST tolerate unknown keys (including `x-*` extensions), so all
+  ai-memory extension fields remain spec-safe (§4.1, §13.3).
 
 ## Field mapping
 
@@ -75,11 +97,13 @@ interprets character references.
 | `title` | not written by `conform_frontmatter` on the general write path; only an explicit `title:` frontmatter value survives there. `export-okf` backfills a missing/empty `title` at export time from `derive_title` (H1 heading, else path stem); the on-disk wiki file is never touched |
 | `description` | `conform_frontmatter` fills it from `summary` at write time, when present. `export-okf` additionally falls back to `abstract` when `summary` is absent, but only in the exported copy, so a page with neither at write time still has no `description` until it is exported |
 | `tags` | already written |
-| `generated.by` | actor convention: `process:ai-memory/<version>` for the zero-LLM consolidator and system writers; `<provider-model>` (e.g. `openai-compat/qwen3:32b`) for LLM-written pages; `human:<user>` for wiki edits attributed via the watcher |
-| `generated.at` | the page version's `updated_at` |
-| `sources` | session provenance: pages already stamped with `session_id`/`agent` get `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, the `process:<id>` actor form (§5.1), since a per-harness semantic version can't be reliably derived |
-| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, a bare `YYYY-MM-DD` as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`), since OKF timestamps carry an explicit offset |
-| `status` | `deprecated` when TTL-expired but retained; otherwise omitted (spec default `stable`) |
+| `generated.by` | actor convention (§7): `process:ai-memory/<version>` for the zero-LLM consolidator and system writers; `<provider>/<model>` (e.g. `openai-compat/qwen3:32b`) for LLM-written pages; `human:<user>` for wiki edits attributed via the watcher; `team:<id>` and other `<scheme>:<id>` actors preserved on imported/hand-edited concepts |
+| `generated.at` | the page version's `updated_at` (or preserved valid RFC 3339 / bare `YYYY-MM-DD` timestamp on imported concepts) |
+| `verified` | optional `{ by, at }` or `[{ by, at }, ...]` verification events (§5.2); `okf::derive_trust_tier` counts only current events (`verified.at >= generated.at`) and grants `human-reviewed` solely to `human:<id>` (`team:`, `process:`, and `<producer>/<version>` cap at `machine-confirmed`, §5.3) |
+| `sources` | session provenance: pages already stamped with `session_id`/`agent` get `[{resource: "ai-memory://session/<uuid>", author: "process:<agent>"}]`, the `process:<id>` actor form (§7), since a per-harness semantic version can't be reliably derived |
+| `stale_after` | existing `expires_at` (TTL), when present: an RFC 3339 value verbatim, or a bare `YYYY-MM-DD` `expires_at` rendered as the end of that day in UTC (`2026-10-01T23:59:59.999999Z`) so TTL sweeps and OKF consumers agree (since OKF v0.3 §5 reads a bare `YYYY-MM-DD` timestamp as `00:00:00Z` start of day); standalone/imported bare-date `stale_after` values are valid and preserved verbatim |
+| `status` | `deprecated` when TTL-expired or retired; otherwise omitted (spec default `stable`) |
+| `superseded_by` | optional §5.4 / §6.2 relative path (`/`-prefixed from bundle root or concept-directory-relative) naming the replacement concept for a `deprecated` page; validated against `..` bundle-root escapes |
 
 Extension fields kept verbatim (unknown keys are conformant): `tier`,
 `kind`, `slot_kind`, `entities`, `pinned`, `consolidated`,
@@ -92,17 +116,21 @@ provenance, and the two never share entries.
 
 One **project scope directory = one bundle**: the portable unit of
 knowledge is a project. Each project dir gets a generated `index.md`
-(frontmatter `okf_version: "0.2"`, body = directory listing). The
+(frontmatter `okf_version: "0.3"` plus any preserved `title`, `description`,
+`license`, and `x-*` keys from an existing root `index.md` per §8.1; body =
+directory listing). The
 existing `_meta.md` scope manifest is unchanged: it is ai-memory's
-identity record, and `index.md` is the OKF-facing description. Nothing in
-the current tree writes `index.md`, so that reserved name is free.
+identity record, and `index.md` is the OKF-facing description.
 `log.md` is not adopted: git is the log.
 
-OKF v0.2 §3.1 reserves `index.md` and `log.md` at every level. If a concept
-page (one with real frontmatter) occupies one of those names at any depth,
+OKF v0.3 §3.1 reserves `index.md` and `log.md` at every level. If a concept
+page (one with `type` frontmatter) occupies one of those names at any depth,
 the export refuses with that page's path rather than silently dropping it;
 rename the page and export again. A frontmatter-less file at a reserved name
-is raw capture, not a concept, and is skipped.
+is raw capture, not a concept, and is skipped; non-concept repository docs
+without `type` (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SKILL.md`, §3.2)
+ship untouched without false conformance errors, and dot-prefixed entries are
+ignored (§3.2).
 
 Export excludes the project's root `_pending/` proposal staging directory.
 An identically named directory below a concept family, such as
@@ -153,7 +181,10 @@ Order is fixed; each step gates the next:
    plus "everything looks right → delete the archive" and "something
    is missing → restore steps" (linking `MIGRATION-2.0.md`).
 
-Rollback: restore the archive (blunt, no git knowledge needed), or the
+Rollback: stop the server and run `ai-memory restore --from <archive>
+--pre-migration-package --force` (blunt, no git knowledge needed; extracts
+`wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while
+skipping non-data entries from the full data-dir snapshot), or restore the
 pre-migration git checkpoint + `reindex` (surgical).
 
 ### Repairs to already-migrated stores
@@ -238,9 +269,15 @@ automatic mutation to a background loop:
 - Backup gate: archive step broken → migration refuses to run.
 - Homepage notice renders the recorded archive path and clears when
   the file is gone.
-- Foreign OKF v0.2 bundle imports into a project; `export-okf`
-  emits a bundle a strict reader accepts (a non-conformant page fails
-  the export). Import has no dedicated command by design: the format is
+- Foreign OKF v0.2 and v0.3 bundles import into a project; `export-okf`
+  emits an OKF v0.3 bundle (`okf_version: "0.3"`, preserving root `index.md`
+  `title`, `description`, `license`, and `x-*` metadata) that a strict reader
+  accepts (a non-conformant page or escaping path field fails the export).
+  Unit and integration tests also cover `team:<id>` actor validation, dynamic
+  `derive_trust_tier` currency (`verified.at >= generated.at` vs stale
+  verifications), bare `YYYY-MM-DD` dates, and `superseded_by` / §6.2
+  directory-relative path resolution with §12.1 v0.2 bundle-root fallback.
+  Import has no dedicated command by design: the format is
   native, so unpacking a bundle's concept files into a project's wiki
   directory and letting the watcher (or `reindex`) ingest them IS the
   import path. Overwriting an already-imported concept file gets its new
@@ -248,5 +285,5 @@ automatic mutation to a background loop:
   `ai-memory embed` needed. Deleting one does not remove it from the index by
   default: the watcher only reconciles create/modify events, so a deleted
   concept file needs an explicit `ai-memory delete-page` unless the opt-in
-  safety net below is enabled (#929).
+  safety net above is enabled (#929).
 - Retrieval regression: LongMemEval baseline re-run; no material drop.

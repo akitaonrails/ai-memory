@@ -410,6 +410,14 @@ fn recorded_call(event: &NewWorkstreamEvent) -> (&str, Option<Value>) {
         .filter(|name| !name.is_empty())
         .or_else(|| event.content.split_once(": ").map(|(name, _)| name))
         .unwrap_or("");
+    if event
+        .metadata
+        .get("arguments_unavailable")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return (name, None);
+    }
     let args = event
         .content
         .strip_prefix(name)
@@ -537,6 +545,89 @@ mod tests {
             kinds(&capture.decide(&events)),
             ["keep", "drop", "keep", "keep", "drop", "keep"]
         );
+    }
+
+    #[test]
+    fn antigravity_execution_without_arguments_respects_capture_exclusions() {
+        let plain = checkout(None);
+        let plain_capture = TranscriptCapture::for_checkout(plain.path(), plain.path());
+        let restricted = checkout(Some("private/**"));
+        let restricted_capture =
+            TranscriptCapture::for_checkout(restricted.path(), restricted.path());
+        for tool in ["view_file", "write_to_file"] {
+            let mut call = event(
+                WorkstreamEventKind::ToolCall,
+                "",
+                &format!("{tool}: [arguments unavailable]"),
+                json!({"tool": tool, "tool_call_id": "ag-step-1", "arguments_unavailable": true}),
+            );
+            call.agent = AgentKind::AntigravityCli;
+            let mut output = result("EXCLUDED_CONTENT_CANARY", None);
+            output.agent = AgentKind::AntigravityCli;
+            output.metadata = json!({"tool_call_id": "ag-step-1"});
+            let events = [call, output];
+            assert_eq!(
+                kinds(&plain_capture.decide(&events)),
+                ["metadata", "metadata"],
+                "{tool} without TargetFile stays metadata-only"
+            );
+            assert_eq!(
+                kinds(&restricted_capture.decide(&events)),
+                ["metadata", "metadata"],
+                "{tool}"
+            );
+            let mut recovered = events[0].clone();
+            recovered.metadata["tool"] = json!(tool);
+            recovered.metadata["arguments_unavailable"] = json!(false);
+            recovered.content = format!(
+                "{tool}: {}",
+                json!({"TargetFile": plain.path().join("public.txt")})
+            );
+            assert_eq!(
+                kinds(&plain_capture.decide(&[recovered.clone(), events[1].clone()])),
+                ["keep", "keep"]
+            );
+            recovered.content = format!(
+                "{tool}: {}",
+                json!({"TargetFile": restricted.path().join("private/secret.txt")})
+            );
+            assert_eq!(
+                kinds(&restricted_capture.decide(&[recovered, events[1].clone()])),
+                ["drop", "drop"]
+            );
+        }
+        for tool in [
+            "run_command",
+            "grep_search",
+            "list_dir",
+            "find_by_name",
+            "search_web",
+            "read_url_content",
+            "ask_user_question",
+            "invoke_subagent",
+        ] {
+            let mut call = event(
+                WorkstreamEventKind::ToolCall,
+                "",
+                &format!("{tool}: [arguments unavailable]"),
+                json!({"tool": tool, "tool_call_id": "ag-step-1", "arguments_unavailable": true}),
+            );
+            call.agent = AgentKind::AntigravityCli;
+            let mut output = result("EXCLUDED_CONTENT_CANARY", None);
+            output.agent = AgentKind::AntigravityCli;
+            output.metadata = json!({"tool_call_id": "ag-step-1"});
+            let events = [call, output];
+            assert_eq!(
+                kinds(&plain_capture.decide(&events)),
+                ["keep", "keep"],
+                "{tool} must be recognized and kept without ignore_paths"
+            );
+            assert_eq!(
+                kinds(&restricted_capture.decide(&events)),
+                ["drop", "drop"],
+                "{tool} without arguments must drop under active ignore_paths"
+            );
+        }
     }
 
     /// Without ids, a result takes the strictest decision of its turn, so a

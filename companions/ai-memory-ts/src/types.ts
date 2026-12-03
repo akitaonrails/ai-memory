@@ -127,6 +127,20 @@ export interface WritePageArgs extends PageMetadata, ScopedArgs {
   createOnly?: boolean;
 }
 
+/** An existing page in the same project that overlaps a newly created page. */
+export interface SimilarExistingPage {
+  /** Current latest version id of the existing page. */
+  readonly pageId: string;
+  /** Canonical wiki path of the existing page. */
+  readonly path: string;
+  /** Stored title of the existing page (untrusted memory text). */
+  readonly title: UntrustedText;
+  /** Lexical similarity rank reported by the server. */
+  readonly rank: number;
+  /** The server's decoded item JSON. */
+  readonly raw: Raw;
+}
+
 /** Result of {@link PagesNamespace.write}. */
 export interface WritePageResult {
   /** The new version id; pass it as `expectedPageId` to the next conditional write. */
@@ -135,6 +149,8 @@ export interface WritePageResult {
   readonly path: string;
   /** Git checkpoint of the write, when the server reported one. */
   readonly checkpoint: string | null;
+  /** Up to three overlapping pages in the same project, present only when creating a new page that matches existing ones. */
+  readonly similarExistingPages?: readonly SimilarExistingPage[];
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -545,6 +561,8 @@ export interface QueryResult {
 export interface RecentArgs extends ScopedArgs {
   /** Maximum pages (server default 10, clamped to 100). */
   limit?: number;
+  /** Keep only pages whose project-relative path starts with this literal prefix, before the limit. */
+  pathPrefix?: string;
 }
 
 /** Result of {@link AiMemoryClient.recent}. */

@@ -773,12 +773,12 @@ pub async fn run(config: &Config, args: crate::cli::DoctorArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let json = serde_json::to_string_pretty(&report)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        presentation::render(
-            &report,
-            &crate::terminal::Terminal::stdout(&config.runtime_env, &config.i18n),
-        );
+        let mut terminal = crate::terminal::Terminal::stdout(&config.runtime_env);
+        presentation::render(&config.i18n, &report, &mut terminal);
+        terminal.finish()?;
     }
     Ok(())
 }

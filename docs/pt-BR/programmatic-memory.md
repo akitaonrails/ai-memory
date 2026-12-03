@@ -74,7 +74,10 @@ JSON
 
 Verifique `error` e `result.isError` do JSON-RPC mesmo no HTTP 200. Os payloads das ferramentas são
 codificados em JSON dentro de `result.content[].text`. Uma escrita de página retorna `page_id` e
-`path`; uma consulta retorna `hits`.
+`path` (além de um array opcional `similar_existing_pages` com até três correspondências
+`{page_id, path, title, rank}` no mesmo projeto ao criar uma nova página durável que se sobrepõe
+a páginas existentes, para que os chamadores possam mesclar ou usar `memory_patch_page` em vez de
+proliferar quase-duplicatas); uma consulta retorna `hits`.
 
 As ferramentas do próprio ai-memory relatam falhas como um `error` JSON-RPC com código e
 mensagem, por exemplo `-32602` para parâmetros inválidos ou `-32603` quando um
@@ -162,6 +165,26 @@ Ele não tem feed de exclusões ou snapshot entre chamadas. Reconcilie remoçõe
 e considere atualizações concorrentes em um cache local. Detalhes de endpoints e
 erros estão em [frontend-api.md](frontend-api.md).
 
+### Leia vínculos de arquivos de origem
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Retorna um array JSON de `{path, title, tier, kind, source_files: [{path, commit}]}`
+para cada página mais recente e não expirada em `workspace/project` cujo
+frontmatter declara `source_files`. Ambos `workspace` e `project` são
+obrigatórios (sem criação automática, falha fechada em escopo ausente ou parcial,
+filtrado pela permissão de leitura do chamador). Ferramentas clientes como
+`ai-memory lint` e `ai-memory check-diff` comparam os caminhos e commits
+retornados contra um checkout git local sem conceder ao servidor acesso aos
+arquivos do repositório.
+
+Use `ai-memory check-diff --base main...HEAD` para encontrar páginas de memória
+vinculadas às alterações desde que o branch divergiu de `main`. Um intervalo de
+dois pontos como `main..HEAD` compara diretamente as árvores das duas
+extremidades.
+
 ## Ciclo de vida a partir do código
 
 Excluir, restaurar e expurgar memória ocorre por meio de duas superfícies. A exclusão de uma
@@ -176,8 +199,17 @@ qualquer chamador que a autenticação do servidor permita.
 | Restaurar uma página excluída ou sobrescrita | `POST /admin/restore-page` com `{workspace, project, path, rev}` ou `{workspace, project, path, page_id}` | `rev` é qualquer revisão git que ainda contenha a página: o `pre_checkpoint` da exclusão, ou `<checkpoint>~1` quando `pre_checkpoint` for `null` porque a árvore já estava limpa. `page_id` seleciona uma versão retida no SQLite que já pertença àquele projeto/caminho exato, incluindo histórico de origem preservado por `merge-project`. Exatamente uma origem é exigida. Grava essa versão de volta como a página mais recente e a reindexa. |
 | Encontrar uma revisão | `GET /admin/checkpoints?limit=N` | Pontos de verificação recentes (até 100) com `oid` e `summary`. O resumo de uma exclusão é `memory_delete_page: <path>`. |
 | Expurgar uma sessão | `POST /admin/purge-session` com `{workspace, project, session_id, confirm}` | Irreversível. `dry_run` e `compact` opcionais. |
+| Preencher resumos ausentes de sessões | `POST /admin/sessions/backfill-summaries` com `{ended_before_days, limit?, after?, workspace?, project?, confirm?}` | Lote limitado, do mais antigo para o mais recente; prévia por padrão, `confirm: true` grava. `next_cursor` continua após um lote completo; `workspace` e `project` devem vir juntos. |
 | Expurgar um projeto inteiro | `POST /admin/purge-project` com `{workspace, project, confirm}` | Irreversível. `dry_run`, `compact` e `force` opcionais (expurga apesar de um lease ativo de workstream gerenciado). |
 | Ler versões substituídas | MCP `memory_query` com `include_superseded=true` | Versões mais antigas são rotuladas como `superseded: true`. Uma exclusão as remove juntamente com a versão atual. |
+
+`POST /admin/compact` com `{"confirm": true}` reconstrói os índices FTS e executa o
+`VACUUM`, respondendo 200 com as contagens de bytes. Com `"background": true` responde
+202 com um job `running` em vez de esperar o `VACUUM`; `GET /admin/compact` informa o
+job atual ou o último (`idle`, `running`, `succeeded`, `failed`) a partir da memória do
+processo. As duas formas de POST compartilham um slot e respondem 409 com o job em
+curso enquanto uma compactação está em andamento. Veja
+[deploy.md](deploy.md#recuperando-espaço-em-disco) para o caso de timeout do proxy.
 
 Ambas as rotas de expurgo recusam com 400 a menos que `confirm` seja `true`, e `dry_run`
 prevalece sobre `confirm`: um corpo com ambos definidos apenas pré-visualiza as contagens. `confirm`
@@ -197,3 +229,34 @@ uma página. Para recuperar uma página, obtenha a revisão a partir da resposta
 `/admin/checkpoints`, depois chame `/admin/restore-page` como root.
 [lifecycle-ops.md](lifecycle-ops.md) aborda o que cada expurgo exclui, os
 comandos de CLI correspondentes e os efeitos colaterais entre projetos.
+
+## Harnesses desktop sem hooks (`external-conversation`)
+
+Harnesses desktop de chat sem hooks de ciclo de vida (como o OpenBot) ainda
+podem capturar sessões e preparar handoffs entre harnesses sem adicionar
+leitores SQLite específicos de produto ao core (`docs/companion-crates.md`).
+Combine a recuperação MCP dentro do harness com um timer periódico simples
+(`systemd --user` ou `launchd`) que extraia o envelope JSON da sessão ativa e o
+envie por pipe para o
+[`ai-memory-importer`](../../companions/ai-memory-importer/README.md#generic-external-conversations):
+
+```bash
+openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
+  ai-memory-importer external-conversation --file - \
+  --workspace default --apply \
+  --manifest-out ~/.local/state/openbot-sync/manifest.json
+```
+
+- `--file -` lê até 2 MiB (e até 1.000 mensagens, entregues em blocos ordenados
+  de `/hook/batch` de até 256 eventos com `session-end` por último) a partir da
+  entrada padrão, mantendo `--manifest-out <path>` obrigatório com `--apply`.
+- Os campos opcionais RFC 3339 `started_at`, `ended_at` e `occurred_at` por
+  mensagem são validados antes de qualquer escrita de rede e encaminhados como
+  `occurred_at` nos payloads de hook.
+- Os `ingest_key`s de eventos calculam o hash sobre
+  `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
+  `ended_at`, de modo que reexecuções periódicas por timer são idempotentes nos
+  turnos de prefixo inalterados e disparam `ReEnd` (atualizando o resumo da
+  sessão e substituindo o auto-handoff anterior ainda não reivindicado) apenas
+  quando novas mensagens chegam. Passe `--no-handoff` (`auto_handoff=0`) ao
+  importar arquivos históricos que não devam deixar um bastão aberto.

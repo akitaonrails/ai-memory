@@ -6839,3 +6839,427 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
         .unwrap();
     assert!(!again.handoff_accepted, "claimed exactly once");
 }
+
+/// #2113: a directly-launched (hook-attached) session renews its own run's lease
+/// by native session id, and the renewal is strictly bounded to its own scope
+/// and operator. Dropping the owner or `(workspace, project)` predicate in
+/// `renew_attached_lease` would let any session hold another operator's or
+/// project's workstream lease — so each foreign probe below must return `None`
+/// while the legitimate control renews. A finished/released run is terminal and
+/// is never revived by a late event.
+#[tokio::test]
+async fn an_attached_lease_renews_only_within_its_own_scope_and_operator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other-app", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let bob = operator("bob");
+    let prepare = |project_id, lease_owner: &str| PrepareWorkstreamRun {
+        scope_by_id: false,
+        workspace_id: ws,
+        project_id,
+        repo_fingerprint: format!("repo-{project_id}"),
+        worktree_fingerprint: format!("worktree-{project_id}"),
+        cwd: format!("/repo/{project_id}"),
+        agent: AgentKind::ClaudeCode,
+        automatic_harness: false,
+        available_agents: Vec::new(),
+        selection: WorkstreamSelection::New("attached".into()),
+        lease_owner: lease_owner.into(),
+    };
+    const IDLE: i64 = 900 * 1_000_000;
+
+    // Alice's directly-launched Claude session attaches and links its native
+    // session, exactly as a hook-driven SessionStart would.
+    let run = store
+        .writer
+        .prepare_workstream_run_owned(prepare(proj, "hook:host:sess-a"), Some(alice.clone()))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(run.run_id, AgentKind::ClaudeCode, "sess-a")
+            .await
+            .unwrap()
+    );
+
+    // Control: the same scope + operator + native session renews and resolves
+    // to the exact run and workstream.
+    let renewed = store
+        .writer
+        .renew_attached_lease(
+            ws,
+            proj,
+            AgentKind::ClaudeCode,
+            "sess-a",
+            Some(alice.clone()),
+            IDLE,
+        )
+        .await
+        .unwrap()
+        .expect("alice renews her own attached lease");
+    assert_eq!(renewed.run_id, run.run_id);
+    assert_eq!(renewed.workstream_id, run.workstream_id);
+
+    // A foreign operator cannot locate or extend it.
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(ws, proj, AgentKind::ClaudeCode, "sess-a", Some(bob), IDLE)
+            .await
+            .unwrap()
+            .is_none(),
+        "a foreign operator must not renew another's attach lease"
+    );
+    // A foreign (workspace, project) cannot either.
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(
+                ws,
+                other_proj,
+                AgentKind::ClaudeCode,
+                "sess-a",
+                Some(alice.clone()),
+                IDLE,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "a foreign project must not renew the lease"
+    );
+    // A different native session id does not match.
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(
+                ws,
+                proj,
+                AgentKind::ClaudeCode,
+                "sess-b",
+                Some(alice.clone()),
+                IDLE,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // A different agent kind does not match.
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(
+                ws,
+                proj,
+                AgentKind::Codex,
+                "sess-a",
+                Some(alice.clone()),
+                IDLE
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // An anonymous caller does not match an owned run.
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(ws, proj, AgentKind::ClaudeCode, "sess-a", None, IDLE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A released run is terminal: a late event cannot renew it.
+    assert!(store.writer.cancel_managed_run(run.run_id).await.unwrap());
+    assert!(
+        store
+            .writer
+            .renew_attached_lease(ws, proj, AgentKind::ClaudeCode, "sess-a", Some(alice), IDLE)
+            .await
+            .unwrap()
+            .is_none(),
+        "a released attach run is never revived by a late event"
+    );
+}
+
+#[tokio::test]
+async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession() {
+    use ai_memory_core::{AttachedSessionState, ManagedRunId};
+    use ai_memory_store::{FinishWorkstreamRun, PollAttachedSession};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other-app", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let bob = operator("bob");
+    let repo_fp = "a".repeat(64);
+    let tree_fp = "b".repeat(64);
+    let other_tree_fp = "c".repeat(64);
+    const IDLE: i64 = 60 * 1_000_000;
+
+    let run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: repo_fp.clone(),
+                worktree_fingerprint: tree_fp.clone(),
+                cwd: "/repo/main".into(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::New("attached".into()),
+                lease_owner: "hook-attach:sessa".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(run.run_id, AgentKind::ClaudeCode, "sess-a")
+            .await
+            .unwrap()
+    );
+    let read_expiry = |run_id: ManagedRunId| {
+        let reader = store.reader.clone();
+        async move {
+            reader
+                .with_conn(move |conn| {
+                    Ok(conn.query_row(
+                        "SELECT lease_expires_at FROM managed_runs WHERE id = ?1",
+                        [run_id.as_bytes()],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Incremental `Stop` (`complete: false`) persists `source_cursor` without
+    // changing the lease already renewed by the hook.
+    store
+        .writer
+        .renew_attached_lease(
+            ws,
+            proj,
+            AgentKind::ClaudeCode,
+            "sess-a",
+            Some(alice.clone()),
+            IDLE,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let expiry = read_expiry(run.run_id).await;
+    let authority = finish_authority(ai_memory_core::AuthLevel::Root, None, Some("alice"));
+    store
+        .writer
+        .finish_workstream_run(
+            authority,
+            FinishWorkstreamRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
+                run_id: run.run_id,
+                native_session_id: Some("sess-a".into()),
+                source_cursor: Some("cursor-turn-1".into()),
+                events: Vec::new(),
+                complete: false,
+                segment_path: None,
+                exit_code: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_expiry(run.run_id).await, expiry);
+
+    let make_poll = |project_id, tree: &str, agent, owner: Option<String>| PollAttachedSession {
+        workspace_id: ws,
+        project_id,
+        repo_fingerprint: repo_fp.clone(),
+        worktree_fingerprint: tree.to_string(),
+        agent,
+        native_session_id: "sess-a".into(),
+        owner_user: owner,
+        lease_micros: IDLE,
+    };
+
+    // Control: Alice's own checkout/session returns Active with her persisted cursor.
+    let before_poll = jiff::Timestamp::now().as_microsecond();
+    let active = store
+        .writer
+        .poll_attached_session(make_poll(
+            proj,
+            &tree_fp,
+            AgentKind::ClaudeCode,
+            Some(alice.clone()),
+        ))
+        .await
+        .unwrap();
+    let after_poll = jiff::Timestamp::now().as_microsecond();
+    assert_eq!(active.state, AttachedSessionState::Active);
+    assert_eq!(active.run_id, Some(run.run_id));
+    assert_eq!(active.workstream_id, Some(run.workstream_id));
+    assert_eq!(active.workstream_name.as_deref(), Some("attached"));
+    assert_eq!(active.source_cursor.as_deref(), Some("cursor-turn-1"));
+    assert!(
+        (before_poll + IDLE..=after_poll + IDLE).contains(&read_expiry(run.run_id).await),
+        "polling must honor the configured 60-second idle lease"
+    );
+
+    // Adversarial probes: foreign operator, foreign project, linked worktree
+    // fingerprint mismatch, and wrong harness must all return Unattached.
+    for probe in [
+        make_poll(proj, &tree_fp, AgentKind::ClaudeCode, Some(bob)),
+        make_poll(
+            other_proj,
+            &tree_fp,
+            AgentKind::ClaudeCode,
+            Some(alice.clone()),
+        ),
+        make_poll(
+            proj,
+            &other_tree_fp,
+            AgentKind::ClaudeCode,
+            Some(alice.clone()),
+        ),
+        make_poll(proj, &tree_fp, AgentKind::Codex, Some(alice.clone())),
+        make_poll(proj, &tree_fp, AgentKind::ClaudeCode, None),
+    ] {
+        let res = store.writer.poll_attached_session(probe).await.unwrap();
+        assert_eq!(res.state, AttachedSessionState::Unattached);
+        assert!(res.run_id.is_none());
+    }
+
+    // Idle lapse with NO superseding claim: opens a successor run on the same
+    // workstream and preserves `source_cursor`.
+    assert!(store.writer.cancel_managed_run(run.run_id).await.unwrap());
+    let before_resume = jiff::Timestamp::now().as_microsecond();
+    let resumed = store
+        .writer
+        .poll_attached_session(make_poll(
+            proj,
+            &tree_fp,
+            AgentKind::ClaudeCode,
+            Some(alice.clone()),
+        ))
+        .await
+        .unwrap();
+    let after_resume = jiff::Timestamp::now().as_microsecond();
+    assert_eq!(resumed.state, AttachedSessionState::Active);
+    let successor_id = resumed.run_id.expect("successor run opened");
+    assert_ne!(successor_id, run.run_id);
+    assert_eq!(resumed.workstream_id, Some(run.workstream_id));
+    assert_eq!(resumed.source_cursor.as_deref(), Some("cursor-turn-1"));
+    assert!(
+        (before_resume + IDLE..=after_resume + IDLE).contains(&read_expiry(successor_id).await),
+        "resumed successor run must honor the configured 60-second idle lease"
+    );
+
+    // Store-level clamp check: both `renew_attached_lease` and `poll_attached_session`
+    // clamp `lease_micros` into `60_000_000..=86_400_000_000` with `saturating_add`.
+    let before_min = jiff::Timestamp::now().as_microsecond();
+    store
+        .writer
+        .renew_attached_lease(
+            ws,
+            proj,
+            AgentKind::ClaudeCode,
+            "sess-a",
+            Some(alice.clone()),
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let after_min = jiff::Timestamp::now().as_microsecond();
+    assert!(
+        (before_min + 60_000_000..=after_min + 60_000_000)
+            .contains(&read_expiry(successor_id).await),
+        "sub-minimum lease_micros must clamp up to 60 seconds"
+    );
+    let before_max = jiff::Timestamp::now().as_microsecond();
+    let mut huge_poll = make_poll(proj, &tree_fp, AgentKind::ClaudeCode, Some(alice.clone()));
+    huge_poll.lease_micros = i64::MAX;
+    let huge_res = store.writer.poll_attached_session(huge_poll).await.unwrap();
+    let after_max = jiff::Timestamp::now().as_microsecond();
+    assert_eq!(huge_res.state, AttachedSessionState::Active);
+    assert!(
+        (before_max + 86_400_000_000..=after_max + 86_400_000_000)
+            .contains(&read_expiry(successor_id).await),
+        "oversized lease_micros must clamp down to 86400 seconds without overflow"
+    );
+
+    // Idle lapse WITH a superseding run (`ai-memory run codex` claimed `attached`):
+    // `sess-a` reports `Superseded`, never revives or steals Codex's active lease,
+    // and `release_attached_lease` returns `false` so legacy session-end applies.
+    assert!(store.writer.cancel_managed_run(successor_id).await.unwrap());
+    let codex_run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: repo_fp.clone(),
+                worktree_fingerprint: tree_fp.clone(),
+                cwd: "/repo/main".into(),
+                agent: AgentKind::Codex,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Named("attached".into()),
+                lease_owner: "launcher:codex".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    let superseded = store
+        .writer
+        .poll_attached_session(make_poll(
+            proj,
+            &tree_fp,
+            AgentKind::ClaudeCode,
+            Some(alice.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(superseded.state, AttachedSessionState::Superseded);
+    assert!(superseded.run_id.is_none());
+    assert_eq!(superseded.workstream_id, Some(run.workstream_id));
+    assert_eq!(superseded.workstream_name.as_deref(), Some("attached"));
+
+    let codex_status = store
+        .reader
+        .managed_run_status(codex_run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        codex_status.state, "active",
+        "polling a superseded desktop session must leave the newer Codex lease untouched"
+    );
+    assert!(
+        !store
+            .writer
+            .release_attached_lease(ws, proj, AgentKind::ClaudeCode, "sess-a", Some(alice))
+            .await
+            .unwrap(),
+        "a superseded session ends unattached"
+    );
+}

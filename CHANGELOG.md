@@ -14,7 +14,502 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Made `setup-agent` reject a bundle with no hook scripts before staging files
-  or printing a config that refers to missing scripts.
+  or printing a config that refers to missing scripts. (#2612)
+
+- Stopped the macOS menu-bar app from following an HTTP redirect on its
+  `/admin/status` poll, which could carry the bearer token to another origin.
+  The client now refuses redirects, matching the TypeScript SDK. (#1930)
+
+- Scrubbed credential material from provider error bodies before they are
+  kept in the `/admin/status` and `/web/health` provider snapshot. The
+  actionable status and message still show; a rejected key or auth header
+  quoted in the upstream body no longer does. (#2649)
+
+- Gave every installed Claude Code hook event a bounded timeout so a starved
+  host cannot hold a tool call for the harness's 600-second default.
+  `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
+  30, and the tool, turn-end, and subagent events get 10. (#2621)
+
+- `status` and `doctor` now exit quietly when a pipe reader closes stdout
+  before the report is fully written. (#2653)
+
+- Kept a Codex tool call that ran in a scratch directory with its session.
+  Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
+  while running the hook in the session's directory, so a command run in
+  `/tmp/x` created an `x` project and split the session across projects, and
+  escaped the session checkout's capture policy and server profile. A reported
+  `cwd` in no repository and under no marker now routes by the hook's own
+  directory, in the native hook and in the POSIX and PowerShell bundles; a
+  `workdir` inside a checkout keeps its `cwd`. (#2646)
+
+- Deleted a purged session's opt-in retrieval history in every project it
+  searched. A record is filed under the queried project, so `purge-session`,
+  which deleted only the rows in the session's own project, and
+  `purge-project` and `delete-workspace`, which relied on the cascade, left
+  the query text a session had sent to a sibling project, while its query
+  signals were already removed there. The three now remove those records too;
+  a `purge-project` whose workspace and project ids do not belong together
+  still deletes nothing. (#2642)
+
+- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
+  on the server, as the native hook already does before it spools (#2342).
+  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
+  and direct posts send the prompt whole, and the server cut it to its first
+  16 KiB, so a correction at the end of a long prompt was lost for all of
+  them. A prompt over two scrub windows is scrubbed as its first and last
+  window only, so the #2452 bound on scrub work still holds, and the marker
+  counts every omitted byte. (#2644)
+
+- Restored building the CLI from source with warnings treated as errors when
+  Cargo resolves rustls 0.23.48, which deprecated the `ring` crypto provider
+  the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
+  the build. (#2665)
+
+- Scheduled hollow-project cleanup preserves projects with recorded retrieval
+  history, including queries that returned no hits or have no session in the
+  queried project (#2660).
+
+- Hook spool draining now keeps batching for other servers when one endpoint
+  requires per-event delivery (#2661).
+
+- Made the scheduled backup example use the configured data directory and
+  the native macOS default so it can find the data to mirror and snapshot (#2662).
+
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit
+  (#2664).
+
+## [3.7.1] - 2026-12-03
+
+### Fixed
+
+- Made the SessionStart profile digest tell agents to read each reference with
+  its exact path and `scope: "profile"`. (#2623)
+
+- Let the first Pi prompt wait up to three seconds for MCP tool discovery so
+  tools can appear on the first provider request when the bridge is ready. (#2622)
+
+- Stopped the local reranker from starting new candidate scores after its
+  request is canceled or times out (#2637).
+
+- Restore now checks the API-key pepper from the explicit `--config` file
+  that the server will keep using before replacing local data, even when
+  the backup's config is installed inside the data directory (#2636).
+
+- Recorded acknowledged wikisync imports before reading them back so retries
+  can reconcile the file with the server after a transient readback failure
+  (#2635).
+
+- Fixed `memory_read_page` and `memory_patch_page` treating lines inside
+  standalone HTML comments as Markdown headings. (#2630)
+
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
+
+- Corrected the air-gapped install guide's Cargo dependency preparation and
+  linked the pinned local reranker files (#2633).
+
+- Mapped absolute archive paths under the user's home to the existing
+  `/host-home` mount in the PowerShell Docker wrapper (#2628).
+
+- Reduced repeated session scans when resuming `backfill-session-summaries`
+  with a cursor, including runs across all projects. (#2544)
+
+## [3.7.0] - 2026-12-02
+
+### Added
+
+- Extended `ai-memory-importer external-conversation` to support hookless
+  desktop harnesses such as OpenBot via bounded `--file -` stdin ingestion,
+  optional validated RFC 3339 `started_at` / `occurred_at` / `ended_at`
+  timestamps forwarded as `occurred_at` without changing deterministic message
+  `ingest_key`s across periodic timer reruns, `--no-handoff` (`auto_handoff=0`)
+  for historical imports, and multi-chunk `/hook/batch` delivery up to 1,000
+  messages with `session-end` last (#2606).
+
+- Added opt-in final assistant-reply capture on Antigravity `Stop` turn
+  checkpoints (`ai-memory install-hooks --agent antigravity --capture-assistant
+  --apply` paired with server `capture_assistant = true`, double opt-in and off
+  by default). On a normal `fullyIdle` `Stop` checkpoint (`NO_TOOL_CALL` /
+  `model_stop`), the native hook reads the turn's final `DONE`
+  `PLANNER_RESPONSE` `content` (`thinking` is never captured) from the
+  conversation's validated `transcriptPath` (resolving middle-truncated
+  `transcript.jsonl` replies from sibling `transcript_full.jsonl` when present),
+  sanitizes secrets before head+tail truncation, deduplicates across turns via
+  `last_reply_step`, and rejects non-checkpoint `Stop` events on both client and
+  server. (#2581)
+
+- Added `ai-memory delete-page --dry-run`, which validates the wiki page path,
+  resolves the target scope, and prints the workspace, project, and exact path
+  it would delete without sending a request. The default stays a delete, so
+  existing scripts keep working. (#2538)
+
+- Extended Antigravity native history imports to include visible JSONL
+  responses and typed execution records, and discovered App/IDE SQLite stores
+  with verified workspace metadata. Kept existing prompt IDs and boundary
+  replay identities, including inherited prompt timestamps; unavailable
+  arguments still obey capture exclusions
+  (#2570).
+
+- Added opt-in hook-driven managed-workstream attachment (`[workstream]
+  attach_direct_launches = true`, `select = "newest" | "new" | "<name>"`,
+  `lease_idle_secs = 900` in `.ai-memory.toml`) for direct Claude Code launches
+  such as the Claude desktop app, IDE extensions, and Remote Control (#2113).
+  When enabled and no `AI_MEMORY_RUN_ID` wrapper lease is active, `SessionStart`
+  prepares or joins an authorized checkout-local workstream without stealing an
+  active lease (opening a fresh `attach-<id>` workstream with a startup notice
+  when busy), subsequent hook events renew the idle lease, `Stop` incrementally
+  exports unseen local Claude transcript tails through `[capture] ignore_paths`
+  and the privacy scrubber into the portable workstream ledger without depending
+  on `SessionEnd`, `SessionEnd` imports any final delta and releases the lease
+  immediately, and an idle session whose workstream was claimed by another
+  session receives a one-time `UserPromptSubmit` notice and continues cleanly
+  unattached, giving bidirectional continuity with `ai-memory run` harnesses.
+
+- Added an opt-in in-process local cross-encoder reranker (`reranker = "local"` /
+  `AI_MEMORY_RERANKER=local`, alias `"hs-rerank-1"`, plus `--local-reranker` and
+  `--candidate-local-reranker` in `ai-memory-eval`) and paired `recall-all@k`
+  comparison in `ai-memory-eval retrieval-compare`. `LocalReranker` runs the
+  MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT
+  cross-encoder (`en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, `zh`, pinned to
+  revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) on CPU via safe Candle
+  with no API key or data egress, fetching its ~250 MB bundle once into
+  `<data_dir>/models/hs-rerank-1/` and verifying all three SHA-256 digests in
+  memory before loading (`0.9647` / `0.0003` four-decimal parity with Python
+  `CrossEncoder`; `123 ms` / `208 ms` median CPU latency for 10 / 20 candidates
+  on Ryzen 9 7950X3D; off by default). `retrieval-compare` now validates and
+  renders paired `recall-all@k` columns (`base recall-all`, `cand recall-all`,
+  `Δ recall-all`, `all +/−`) and multi-session completion flips (`0.0 <-> 1.0`,
+  even when `first_hit` stayed unchanged) while keeping legacy table output for
+  older reports without `recall_all_at`, paired with multi-evidence
+  `fractional_recall@5` and `strict_recall_all@5` CI checks in `recall_eval`.
+
+- Added fair per-project round-robin session consolidation claiming (V117
+  `idx_session_consolidation_jobs_project_started`), a server-wide priority-aware
+  LLM slot scheduler (`llm_max_concurrent`, default `4`, `0` = unlimited;
+  `llm_max_background_per_project`, default `2`), and a bounded 50-entry
+  content-free LLM run-history ring (`providers.llm_scheduler` and
+  `providers.recent_runs`) on root-only `GET /admin/status` and `/web/health`.
+  `session_consolidation::claim_next` alternates across `(workspace_id,
+  project_id)` scopes so a large backfill in one repository cannot starve newly
+  ended sessions elsewhere. `LlmSlotScheduler` reserves one slot for interactive
+  foreground workloads (`query_answer`, `rerank`) when `llm_max_concurrent >= 2`,
+  dispatches queued foreground calls ahead of background maintenance, caps
+  per-project background concurrency, and wakes queued background projects in
+  round-robin order.
+
+- Added `[profile] do_not_record`, per-scope `profile/_do_not_record.md`
+  permanent topic exclusions, and `[profile] min_sessions` (default `2`)
+  multi-session corroboration for automatic cross-project profile harvesting.
+  Topics or phrases in `[profile] do_not_record` (`AI_MEMORY_PROFILE__DO_NOT_RECORD`)
+  are dropped before LLM classification, skipped when storing `profile_candidates`,
+  and blocked at convergence; rules in `profile/_do_not_record.md` stay confined
+  to their profile scope (`share = "user"` isolates each operator's exclusions),
+  block matching candidates permanently even when repeated later or stated as
+  general, and never appear in the SessionStart digest, `ai-memory profile list`,
+  or `ai-memory profile apply`. Project-scoped habits now require at least
+  `min_sessions` (`AI_MEMORY_PROFILE__MIN_SESSIONS`) distinct corroborating
+  sessions or curated sources before promotion, with `/admin/profile/status` and
+  `ai-memory profile review` reporting `min_sessions`, `sessions_needed`, and
+  `blocked` items.
+
+- Added an opt-in compact `core` MCP tool profile (`/mcp?profile=core`,
+  `ai-memory mcp-bridge --profile core`, `ai-memory install-mcp --tool-profile core`,
+  and `ai-memory serve --mcp-tool-profile core`) while keeping default `/mcp`
+  at all 27 tools. `McpToolProfile::Core` advertises only the 8 daily coding
+  tools (`memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
+  `memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
+  `memory_feedback`), composes with `?flavor=` schema dialects, refuses
+  `tools/call` requests for non-core tools at both `AiMemoryServer` and
+  `SessionAwareBridge` with JSON-RPC `-32602`, fails closed on unknown or blank
+  `?profile=` values, prevents `?profile=full` from widening a server-configured
+  `core` floor, and cleans up every `?profile=` and `?flavor=` URL permutation
+  in `ai-memory uninstall`.
+
+- Added optional `similar_existing_pages` overlap hints on `memory_write_page`
+  creation (and `WritePageResult.similarExistingPages` in `ai-memory-ts`). When
+  a call creates a brand-new durable project page and live, unexpired pages in
+  the same `(workspace_id, project_id)` lexically overlap its title, entities,
+  file stem, or opening prose, the response includes up to three
+  `{page_id, path, title, rank}` hints weighted by title and path BM25 so agents
+  can merge or call `memory_patch_page` instead of proliferating duplicates.
+  Overwrites, `expected_page_id` updates, `sessions/*`, `profile/*`, internal
+  namespaces (`_lint/*`, `_pending/*`, `_slots/*`, `_prompts/*`), and
+  `memory_restore_page` omit the field.
+
+- Added zero-LLM `ungrounded` and `code_stale` findings to `memory_lint` /
+  `ai-memory lint`, `GET /api/v1/source-files`, and `ai-memory check-diff`.
+  `memory_lint` flags compiled knowledge pages whose `page_sources` observations
+  have all been pruned or purged (`ungrounded`, skipping pre-V112 and manual
+  pages without `page_sources`) and reports repository file drift (`code_stale`:
+  missing or modified since the recorded commit) from a local git checkout or
+  client-submitted `POST /admin/lint` payload cross-checked against the
+  project's stored `source_files`. `ai-memory check-diff` intersects changed git
+  files against `GET /api/v1/source-files`, sorting `_rules/`, `decisions/`, and
+  `gotchas/` matches first.
+
+- Upgraded native Open Knowledge Format (OKF) bundle conformance, validation,
+  and `export-okf` projections to OKF v0.3
+  (`open-knowledge-format/open-knowledge-format`) while keeping existing OKF
+  v0.2 bundles valid without a forced rewrite. Root `index.md` generation and
+  export now stamp `okf_version: "0.3"` and preserve existing `title`,
+  `description`, `license`, and `x-*` metadata (§8.1); concept validation and
+  helpers add `team:<id>` actor support (§7), dynamic `OkfTrustTier` currency
+  requiring `verified.at >= generated.at` with `human:<id>` as the sole
+  `human-reviewed` actor (§5.3), bare `YYYY-MM-DD` date validity (`00:00:00Z`
+  UTC start of day, §5), `superseded_by` lifecycle validation (§5.4), and §6.2
+  directory-relative path resolution with §12.1 v0.2 bundle-root fallback.
+
+- Added `ai-memory backfill-session-summaries` and its admin endpoint to
+  preview and repair ended sessions missing a summary, so observation
+  retention can prune their old capture after the rule-based page is saved.
+  Pass the returned `next_cursor` to `--after` to continue past a full batch,
+  including batches of lifecycle-only sessions (#2544).
+
+- Added a boot warning when pending SQLite schema migrations are about to run
+  without a pre-migration package created by this boot. The automatic snapshot
+  only exists on the 1.x to 2.0 OKF path, so the boot now reads the schema
+  position read-only and warns with the current and target versions when any
+  other migration would run without a backup. Fresh installs, up-to-date
+  stores and an unreadable schema never warn or block startup (#2545).
+
+- Added `[auto_improve] require_approval_prefixes`, which holds auto-improve
+  proposals for matching page paths for review while the rest are still approved
+  automatically. `require_approval = true` still holds everything (#2548).
+
+- Added opt-in `[consolidation] chunk_input_tokens` (env
+  `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`, default `0` = off). Sessions
+  whose projection would omit or truncate evidence are consolidated through
+  checkpointed, grounded map-reduce stages instead of a lossy single prompt;
+  sessions that fit kept the same request. Completed stages are scoped by
+  `(workspace, project, session, fingerprint)` and pruned after publication (#2550).
+
+- Added an optional `headers` list to each `[[llm_fallbacks]]` entry and to
+  `[llm.<task>]` primaries and fallbacks. It uses the `llm_headers` format and
+  validation, is sent by that candidate only, and replaces a global
+  `llm_headers` entry of the same name (case-insensitive). This lets a chain
+  mix keys that each need their own header value, such as Anthropic's
+  `anthropic-workspace-id` for workspace-scoped keys. Configs without it
+  behave as before. The NixOS module refuses these lists in `settings`, as it
+  refuses `llm_headers`. (#2553)
+
+- Added `--pre-migration-package` to `ai-memory restore` so boot-time
+  pre-migration archives (full data-dir snapshots produced before OKF/format
+  migrations) can be restored directly. Under `--pre-migration-package`,
+  unsafe-path, link, and entry-type validation still runs unconditionally on
+  every archive member, only `config.toml`, `db/memory.sqlite`,
+  `db/memory.sqlite-wal`, and `wiki/*` are extracted (with owner-only
+  permissions on `db/memory.sqlite-wal` as well as `db/memory.sqlite`),
+  non-data entries are skipped and counted, and `Store::open_snapshot` opens
+  read-write without `SQLITE_OPEN_CREATE` so an uncheckpointed `-wal` without
+  `-shm` recovers cleanly without losing WAL-only rows. (#2543)
+
+- Included provider-reported input and output tokens from successful structured
+  completions in workload health. An explicit zero counts as a usage report.
+  Providers that return only JSON continue to contribute estimates.
+  ([#2498](https://github.com/akitaonrails/ai-memory/pull/2498))
+
+- Added `[decay] token_call_tool_retention_days` (env
+  `AI_MEMORY_DECAY__TOKEN_CALL_TOOL_RETENTION_DAYS`, default `0` = off), a
+  forget-sweep pass that deletes the `token_call_tools` rows of closed-session
+  token calls older than the cutoff, in bounded batches per scope. Token calls
+  and `session_usage` totals are kept. (#2514)
+
+- Auto-improve review prompt compaction: before sampling observations for a
+  per-session review, positively identified machine-generated `## Raw
+  observations` index blocks on the session page are compacted to a count/range
+  note (preserving human-authored Markdown under the same heading), known empty
+  hook envelopes (`PreToolUse`, empty `SessionStart`, empty `Stop`, and
+  non-error empty/`(no output captured)` `PostToolUse`) are collapsed before
+  sampling, and recovered prompt budget is reallocated to render substantive
+  observation bodies unclipped up to 8,000 chars before falling back to
+  1,500-char clipping. Stored session pages, SQLite observations,
+  consolidation, streaming memory bounds, and tool-result-only provenance
+  gating are unchanged. (#2532)
+
+- Pi tool description and parameter overrides (`pi_tool_overrides` /
+  `AI_MEMORY_PI_TOOL_OVERRIDES`): operators can point to a JSON file relative
+  to the config directory (confined to that directory, max 64 KiB) to shorten
+  declared tool descriptions and/or filter declared optional parameters in the
+  generated `ai-memory-pi.ts` extension without changing the MCP server.
+  `install-hooks` validates overrides offline against the compiled MCP tool
+  catalog (`AiMemoryServer::tool_definitions()`), rejecting unknown tools or
+  parameters, missing required parameters, path escapes, and empty or overlong
+  descriptions; works orthogonally with `pi_tool_exposure` and
+  `pi_direct_tools`, and leaves output byte-identical when unset. (#2493)
+
+- Added an optional literal `path_prefix` to `memory_recent`. It lists one
+  page family, such as `decisions/`, newest first, and applies before the
+  `limit` cut, so newer pages elsewhere no longer crowd the family out; it
+  narrows the cross-project `default_global` listing too. The TypeScript SDK
+  sends it from `recent` as `pathPrefix`. (#2501)
+
+- Added `workstream-search --before-sequence` and the `before_sequence` query
+  parameter on `GET /workstream/{id}/events`, so a ledger can be read backwards
+  without a text query. (#2491)
+
+- Added optional `kind`, `tier`, `path_prefix` and `tag` filters to
+  `GET`/`POST /api/v1/search`, applied before ranking and only with an explicit
+  project or scope. (#2492)
+
+- Reported measured session token usage for OpenCode 2 and Antigravity CLI:
+  OpenCode 2's generated plugin records measured assistant message/step token
+  counters keyed by native message ID (`_ai_memory_usage_calls`) on `stop` and
+  `session-end` without double-counting streaming updates or reloads;
+  Antigravity CLI installs a `statusLine` observer in
+  `~/.gemini/antigravity-cli/settings.json` (chaining and restoring any
+  pre-existing user `statusLine` command untouched) that caches cumulative
+  measured token totals per session and attaches `_ai_memory_usage` on `stop`
+  and `session-end`; and the hook router persists `_ai_memory_usage` on
+  `Stop` for OpenCode and Antigravity CLI idempotently alongside Pi. Missing,
+  zero, or percentage-only counters remain unknown. (#2486)
+
+- Opt-in extra Antigravity transcript roots for Antigravity ACP agents whose
+  brain directory lives outside `~/.gemini/<app>/brain`: operators can set
+  `[capture] antigravity_transcript_roots` in `<data_dir>/config.toml` and/or
+  `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list separated, empty by
+  default so default containment is unchanged). Extra roots are capped at 16
+  absolute directories with no `.` or `..` components, enforce exact canonical
+  `<root>/<conversationId>/.system_generated/logs` containment plus regular-file
+  `O_NOFOLLOW | O_NONBLOCK` opens, and are never read from repository
+  `.ai-memory.toml` files or hook payloads. (#2453)
+
+- Added a background mode to `POST /admin/compact` (`"background": true`,
+  answered `202`) and a `GET /admin/compact` status route, so a compaction that
+  outlasts a proxy timeout is followed instead of cut off with `524`. Both forms
+  share one single-flight slot and answer `409` while a compaction runs (#2547).
+
+- Added `AI_MEMORY_WORKER_THREADS` and `AI_MEMORY_MAX_BLOCKING_THREADS` as
+  process-level controls for the multi-thread Tokio runtime. Unset, malformed,
+  or over-limit values independently preserve Tokio's native worker resolution
+  and default blocking cap. (#2555)
+
+- Added `ai-memory healthcheck` with `--timeout-ms` (`>= 1`) and
+  `AI_MEMORY_HEALTHCHECK_TIMEOUT_MS`, plus explicit remote probing via `--url`.
+  The default local probe is bounded, ignores client URL and proxy settings, and
+  probes `/healthz` without resolving or sending bearer/OIDC credentials (as
+  does `--url`, which validates an `http(s)` base URL without credentials while
+  honoring client proxy settings); the Dockerfile uses it while Compose
+  templates inherit the selected image's healthcheck. It runs on the
+  current-thread runtime and avoids database-backed status diagnostics. (#2554)
+
+- Added `BAAI/bge-small-en-v1.5` (alias `bge-small-en-v1.5`) as an opt-in,
+  checksum-pinned local embedding model, selected with `embedding_model`. On
+  the full LongMemEval-S set it raised hit@5 from 0.945 to 0.957 and
+  recall-all@3 from 0.662 to 0.717 against the default `all-MiniLM-L6-v2`,
+  for about 20 ms more query latency. The default model is unchanged;
+  switching re-embeds through the existing model-mismatch guard
+  (`ai-memory embed --force`) (#2571).
+
+- Added the offline `ai-memory-eval poison` benchmark subcommand and deterministic
+  adversarial corpus (`evals/fixtures/poison/corpus.json`) to measure `_rules/`
+  containment, `trust_class` provenance preservation across rule-based,
+  consolidation, auto-improve, and non-escalating rewrite paths, and RRF/FTS
+  rank-hijack rate (`poison_hijack_rate`) alongside sole-match `tool_result`
+  recall (#2164).
+
+### Fixed
+
+- Fixed `check-diff --base A...B` to match memory pages against changes from
+  the branches' merge base to `B`, excluding changes made only on `A`. (#2614)
+- Reduced SQLite work when claiming session consolidation jobs from a large
+  backlog by calculating the fairness order once per eligible project. (#2587)
+- Normalized working-tree line endings through Git's clean filters when
+  checking `source_files` in `code_stale` lint, preventing false-positive
+  `modified` warnings on clean CRLF checkouts (`.gitattributes` `eol=crlf` and
+  `core.autocrlf=true`) while still flagging real text and binary edits. (#2586)
+- Reported staged Git deletions as missing `source_files` in `code_stale`
+  lint while honoring paths omitted by sparse checkout. (#2588)
+- Completed the English and Brazilian Portuguese help and installer
+  diagnostics for Antigravity CLI status line setup. (#2486)
+- Fixed Windows command rendering for the Antigravity CLI status line token
+  observer by using the same path rendering as its lifecycle hooks. (#2486)
+- Fixed OpenCode 2 token capture for native step completion events that
+  identify the response with `assistantMessageID`. (#2486)
+- Honored the configured `lease_idle_secs` for hook-attached Claude sessions
+  during startup context delivery, polling, and transcript uploads. (#2113, #2615)
+- Recovered map-reduce session consolidation from incomplete observation-id
+  coverage, output-budget truncation, fresh stage grounding breaks, and
+  plan-time oversize sessions without relaxing reused-checkpoint validation:
+  fresh map blocks and reduce groups split recursively in halves up to depth 3
+  within a 64-call per-session split budget, checkpointing finished sub-blocks
+  and sub-groups under distinct fingerprints and probing completed child
+  checkpoints on resume before calling a parent. At the split limit, coverage
+  holes normalize unaccounted ids into `no_durable_fact_ids`, truncated map
+  blocks fail closed while reduce groups pass grounded inputs through unchanged,
+  and ungrounded map leaves drop without a checkpoint only within a `<= 5%` /
+  `<= 3`-part ceiling checked immediately inside the map loop. Sessions that
+  exceed 64 planned map blocks or contain a single part above the input ceiling
+  fall back before any LLM call to the single-call projection. (#2558, #2565)
+
+- Stopped `memory_read_page` and `memory_patch_page` from reading a line that
+  opens with inline code, such as ```` ```npm ci``` installs deps. ````, as a
+  code fence. The fence never closed, so every later heading vanished from the
+  page's `sections`, an edit naming one failed with `anchor not found`, and a
+  `replace_section` on the heading above it also deleted every section after
+  it. A backtick fence's info string cannot contain a backtick, the rule the
+  other fence scanners already follow. (#2607)
+
+- Made the document importer fail closed when PDF, DOCX, PPTX, or XLSX files
+  contain only synthesized headings, separator-only footnote XML, whitespace, or
+  stripped control characters rather than extractable text, and report the OCR
+  hint for image-only PDFs while preserving page, slide, and sheet ordering on
+  mixed documents. (#2611)
+
+- Reduced OKF export memory use by validating and archiving one wiki page at a
+  time in the temporary bundle. (#2613)
+
+- Fixed the Bash and PowerShell Docker wrappers reporting a missing archive
+  when `backup-agents` found no assets to back up. Genuine archive delivery
+  failures still report an error. (#2610, #2616)
+
+- Added an actionable diagnostic across `ai-memory mcp-bridge`, `ai-memory call`,
+  and `ai-memory setup` when a local HTTP filter rewrites `/mcp` responses as
+  malformed `Transfer-Encoding: chunked` (`Invalid chunk size line`), naming
+  Norton 360 **Safe AI** / Avast / AVG on Windows and clarifying that an
+  antivirus file exclusion on `ai-memory.exe` does not disable **Safe AI**. (#2605)
+
+- Forced UTF-8 without BOM on PowerShell hook stdout (`Write-AiMemoryStdout` +
+  `[Console]::OutputEncoding`), aligned `Invoke-AiMemoryDrainSpool` to
+  `application/json; charset=utf-8`, and replaced raw BOM bytes in marker
+  regexes with `\uFEFF` so non-ASCII handoffs and briefings never emit CP850
+  substitution bytes (`0x1A`) or invalid UTF-8 JSON on Windows. (#2617)
+
+- Kept automated hook bursts from symlinked worktrees on one slow or
+  privacy-blocked external disk from exhausting all four `CwdProbes` slots and
+  stalling unrelated repositories: `CwdProbes` now serializes external mounts
+  and macOS TCC folders behind a single per-root gate resolved via off-worker
+  non-following local prefix symlinks without stat'ing inside the external root
+  first, applies a bounded 10-second timeout cooldown that clears as soon as a
+  slow probe finishes, reports in-flight paths distinctly when a probe cannot
+  start, folds cold linked-worktree discovery and boundary-checked canonical
+  dual-key `project_cache` population into one probe, and continues draining
+  `/hook/batch` spool chunks past a `failed_index` item within the pass budget.
+  (#2618)
+
+### Security
+
+- Prevented `trust_class` provenance escalation on MCP page overwrites and
+  recreations. `memory_write_page` calls without `session_id` and
+  `memory_write_pages_batch` now cap the written
+  version's `trust_class` against any superseded live version, decay or
+  reconcile tombstone, or previously deleted page at that path, so overwriting
+  or deleting and recreating a `tool_result` or `model_generated` page through
+  MCP cannot promote it to `operator_authored`. Fresh paths still receive
+  `operator_authored`, and `/admin/write-page` and on-disk hand edits still lift
+  a page's trust class.
+
+- Demoted `TrustClass::ToolResult` pages during hybrid RRF and full-text ranking
+  by default (`[retrieval] tool_result_weight = 0.85`, configurable in `0.0..=1.0`
+  via `AI_MEMORY_RETRIEVAL__TOOL_RESULT_WEIGHT`, `1.0` disables demotion),
+  reporting `score_details.trust_weight` on explained queries so
+  `operator_authored` and `model_generated` pages deterministically outrank
+  equally-matching tool-output pages (`poison_hijack_rate == 0.0` on
+  `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
+  retrievable (#2164).
 
 ## [3.6.7] - 2026-12-01
 
@@ -6773,7 +7268,9 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...HEAD
+[3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
+[3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
 [3.6.5]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.5
