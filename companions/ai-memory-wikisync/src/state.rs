@@ -3,8 +3,10 @@
 //! The state file is the only thing wikisync writes besides page bodies. It
 //! records, per exported page, the hash of the exact bytes last written and
 //! the server ETag observed at that write, so later runs can revalidate with
-//! `If-None-Match` and detect local edits with a three-way comparison. No
-//! token, server credential, or page frontmatter ever lands in it.
+//! `If-None-Match` and detect local edits with a three-way comparison. If an
+//! import's readback fails, the state records the submitted hash and the
+//! acknowledged server version until a later sync reconciles them. No token,
+//! server credential, or page frontmatter ever lands in it.
 //!
 //! The state is per clone: a `.gitignore` of `*` beside it keeps the whole
 //! state directory out of the repository the export lands in, so the
@@ -47,7 +49,8 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// revision (ETag) it came from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PageState {
-    /// SHA-256 of the exact bytes last written to the destination file.
+    /// SHA-256 of the file bytes last synced, or submitted on import when
+    /// `pending_readback` is set.
     pub hash: String,
     /// Server ETag captured at that write, for `If-None-Match` revalidation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +59,10 @@ pub struct PageState {
     /// written before conditional writes existed, which still loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
+    /// The server accepted an import, but the canonical file and ETag have
+    /// yet to be recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_readback: bool,
 }
 
 /// Which server scope a baseline was recorded from (#1708).
@@ -322,6 +329,7 @@ mod tests {
             hash: hash.to_string(),
             etag: etag.map(str::to_owned),
             page_id: None,
+            pending_readback: false,
         }
     }
 
@@ -361,6 +369,7 @@ mod tests {
         .unwrap();
         let state = load(&root).unwrap();
         assert_eq!(state.pages["notes/a.md"].page_id, None);
+        assert!(!state.pages["notes/a.md"].pending_readback);
 
         let mut with_id = state.clone();
         with_id.pages.get_mut("notes/a.md").unwrap().page_id = Some("v1".to_string());

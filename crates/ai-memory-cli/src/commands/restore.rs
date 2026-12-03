@@ -19,7 +19,8 @@
 //! (`[sanitize]`). A restore therefore keeps an existing live config and saves
 //! the archived one beside it as `config.toml.from-backup` for review;
 //! `--with-config` restores it in place, and a data dir with no config gets
-//! the archived one as before.
+//! the archived one as before. An explicit config outside that location is
+//! kept and still supplies the API-key pepper.
 //!
 //! The wiki's own `.git` is code-bearing too: git runs hooks, and a config can
 //! name a command for `git status` (`core.fsmonitor`) or point at other hooks.
@@ -43,6 +44,7 @@ use flate2::read::GzDecoder;
 use std::path::{Component, Path, PathBuf};
 use tracing::{info, warn};
 
+use super::path_util::display_path;
 use crate::cli::RestoreArgs;
 use crate::config::Config;
 use crate::process_guard::{busy_message, sibling_processes};
@@ -65,7 +67,7 @@ const CONFIG_FROM_BACKUP_FILE: &str = "config.toml.from-backup";
 enum ConfigOutcome {
     /// The archive carried no config; the live one, if any, is untouched.
     NotInArchive,
-    /// The archived config is now the live one.
+    /// The archived config is now at `<data_dir>/config.toml`.
     Restored,
     /// The live config was kept and the archived one saved at this path.
     SavedBeside(PathBuf),
@@ -176,7 +178,7 @@ fn restrict_staged_tree(staging: &Path) -> Result<()> {
 /// data dir is non-empty without `--force`, the tarball cannot be
 /// extracted, or the restored store fails to open. In every one of those
 /// cases the live data dir is left as it was.
-pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
+pub async fn run(config: &Config, args: RestoreArgs, config_path: Option<&Path>) -> Result<()> {
     let i18n = &config.i18n;
     let siblings = sibling_processes();
     if !siblings.is_empty() {
@@ -198,12 +200,15 @@ pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
     } else {
         ArchiveMode::StandardBackup
     };
+    let kept_explicit_config =
+        config_path.filter(|path| !explicit_config_is_replaced(path, &config.data_dir));
     let outcome = restore_data_dir_with_options(
         &config.i18n,
         &config.data_dir,
         &args.from,
         args.force,
         args.with_config,
+        kept_explicit_config,
         config.auth.token_pepper.as_deref(),
         args.accept_legacy_api_key_pepper,
         archive_mode,
@@ -220,13 +225,58 @@ pub async fn run(config: &Config, args: RestoreArgs) -> Result<()> {
             ]
         )
     );
-    match outcome {
-        ConfigOutcome::NotInArchive => {}
-        ConfigOutcome::Restored => println!("{}", i18n.text("cli-restore-restored-the-backup-s-config-toml")),
-        ConfigOutcome::SavedBeside(path) => println!(
+    match (outcome, kept_explicit_config) {
+        (ConfigOutcome::NotInArchive, _) => {}
+        (ConfigOutcome::Restored, None) => println!("{}", i18n.text("cli-restore-restored-the-backup-s-config-toml")),
+        (ConfigOutcome::SavedBeside(path), None) => println!(
             "{}", i18n.format("cli-restore-kept-the-live-config-toml-the-backup-s-copy-is-at-a-config-can-run-commands", &[("value0", format!("{}", path.display()))])),
+        (outcome, Some(path)) => {
+            let backup_copy = if let ConfigOutcome::SavedBeside(path) = outcome {
+                path
+            } else {
+                config.data_dir.join(CONFIG_FILE)
+            };
+            println!(
+                "{}",
+                i18n.format(
+                    "cli-restore-kept-explicit-config",
+                    &[
+                        ("value0", display_path(path)),
+                        ("value1", display_path(&backup_copy)),
+                    ],
+                )
+            );
+        }
     }
     Ok(())
+}
+
+/// Whether the explicit path would load an archived config installed by a
+/// rename to `<data_dir>/config.toml`.
+fn explicit_config_is_replaced(path: &Path, data_dir: &Path) -> bool {
+    let live = data_dir.join(CONFIG_FILE);
+    if path == live {
+        return true;
+    }
+    // Match aliases of the parent without following the final entry, which
+    // the rename replaces even if it is a symlink.
+    if path.file_name() == live.file_name()
+        && let Some(parent) = path.parent()
+    {
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if matches!((parent.canonicalize(), data_dir.canonicalize()), (Ok(parent), Ok(data_dir)) if parent == data_dir)
+        {
+            return true;
+        }
+    }
+    // A path linking to a regular live config will follow the new entry,
+    // but an explicit path to the target of a live symlink will keep it.
+    !live.is_symlink()
+        && matches!((path.canonicalize(), live.canonicalize()), (Ok(path), Ok(live)) if path == live)
 }
 
 /// Stage, validate, then swap. Nothing under `data_dir` changes until the
@@ -261,6 +311,7 @@ async fn restore_data_dir_with_legacy_pepper(
         from,
         force,
         with_config,
+        None,
         token_pepper,
         accept_legacy_api_key_pepper,
         ArchiveMode::StandardBackup,
@@ -275,6 +326,7 @@ async fn restore_data_dir_with_options(
     from: &Path,
     force: bool,
     with_config: bool,
+    kept_explicit_config: Option<&Path>,
     token_pepper: Option<&str>,
     accept_legacy_api_key_pepper: bool,
     archive_mode: ArchiveMode,
@@ -314,6 +366,7 @@ async fn restore_data_dir_with_options(
         &staging,
         &previous,
         with_config,
+        kept_explicit_config,
         token_pepper,
         accept_legacy_api_key_pepper,
         archive_mode,
@@ -347,6 +400,7 @@ async fn stage_then_swap(
     staging: &Path,
     previous: &Path,
     with_config: bool,
+    kept_explicit_config: Option<&Path>,
     token_pepper: Option<&str>,
     accept_legacy_api_key_pepper: bool,
     archive_mode: ArchiveMode,
@@ -470,9 +524,9 @@ async fn stage_then_swap(
         }
     }
     // The restore must not leave a server that refuses to start: the pepper
-    // the next `serve` loads must match the restored API keys. That is the
-    // live one, unless the backup's config.toml is being installed, in which
-    // case it is whatever that config (plus the environment) supplies (#2172).
+    // the next `serve` loads must match the restored API keys (#2172).
+    // Installing the archive's config affects that pepper only if serve
+    // would load it instead of a kept explicit config.
     if has_api_credentials {
         let installed_pepper = if placement == ConfigPlacement::Install {
             Config::load_with_runtime_env(
@@ -486,11 +540,12 @@ async fn stage_then_swap(
         } else {
             None
         };
-        let effective_pepper = if placement == ConfigPlacement::Install {
-            installed_pepper.as_deref()
-        } else {
-            token_pepper
-        };
+        let effective_pepper =
+            if placement == ConfigPlacement::Install && kept_explicit_config.is_none() {
+                installed_pepper.as_deref()
+            } else {
+                token_pepper
+            };
         let matches = match (
             effective_pepper.filter(|value| !value.trim().is_empty()),
             store.reader.api_credential_pepper_verifier().await?,
@@ -503,6 +558,15 @@ async fn stage_then_swap(
             _ => false,
         };
         if !matches {
+            if let Some(path) = kept_explicit_config {
+                bail!(
+                    "{}",
+                    i18n.format(
+                        "cli-restore-explicit-config-pepper-mismatch",
+                        &[("value0", display_path(path))],
+                    )
+                );
+            }
             if placement == ConfigPlacement::Install {
                 bail!(
                     "the backup's config.toml does not supply the [auth].token_pepper its API \
@@ -2291,22 +2355,28 @@ mod tests {
 
         let data = tempfile::TempDir::new().unwrap();
         seed_live_data(data.path());
-        let outcome = restore_data_dir_with_legacy_pepper(
-            &ai_memory_core::i18n::Localizer::default(),
-            data.path(),
-            &from,
-            true,
-            true,
-            Some("live-pepper"),
-            false,
+        let config_path = data.path().join(CONFIG_FILE);
+        std::fs::write(&config_path, b"[auth]\ntoken_pepper = \"live-pepper\"\n").unwrap();
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            crate::config::RuntimeEnv::default(),
+        )
+        .unwrap();
+        run(
+            &config,
+            RestoreArgs {
+                from: from.clone(),
+                force: true,
+                with_config: true,
+                accept_legacy_api_key_pepper: false,
+                pre_migration_package: false,
+            },
+            Some(&config_path),
         )
         .await
         .unwrap();
-        assert_eq!(outcome, ConfigOutcome::Restored);
-        assert_eq!(
-            std::fs::read(data.path().join("config.toml")).unwrap(),
-            archived
-        );
+        assert_eq!(std::fs::read(&config_path).unwrap(), archived);
 
         let data = tempfile::TempDir::new().unwrap();
         seed_live_data(data.path());
@@ -2329,6 +2399,86 @@ mod tests {
             std::fs::read(data.path().join("config.toml")).unwrap(),
             b"# old config\n"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_checks_the_pepper_from_the_explicit_config_it_keeps() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let db = api_key_sqlite_bytes(Some("archive-pepper")).await;
+        let archived = b"[auth]\ntoken_pepper = \"archive-pepper\"\n";
+        let from = write_tarball(
+            scratch.path(),
+            "keys.tar.gz",
+            &gz_tarball(&[
+                ("wiki/default/project/notes/new.md", b"new page"),
+                ("db/memory.sqlite", db.as_slice()),
+                ("config.toml", archived),
+            ]),
+        );
+        let data = tempfile::TempDir::new().unwrap();
+        seed_live_data(data.path());
+        let config_path = scratch.path().join("external.toml");
+        let run_restore = |config_bytes: &[u8]| {
+            std::fs::write(&config_path, config_bytes).unwrap();
+            let config = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(data.path().to_path_buf()),
+                crate::config::RuntimeEnv::default(),
+            )
+            .unwrap();
+            let args = RestoreArgs {
+                from: from.clone(),
+                force: true,
+                with_config: true,
+                accept_legacy_api_key_pepper: false,
+                pre_migration_package: false,
+            };
+            let path = &config_path;
+            async move { run(&config, args, Some(path)).await }
+        };
+
+        let mismatching_config = b"[auth]\ntoken_pepper = \"other-pepper\"\n";
+        let error = run_restore(mismatching_config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[auth].token_pepper"), "{error}");
+        assert!(error.contains(&display_path(&config_path)), "{error}");
+        assert_live_data_untouched(data.path());
+        assert_eq!(std::fs::read(&config_path).unwrap(), mismatching_config);
+
+        let matching_config = b"# kept config\n[auth]\ntoken_pepper = \"archive-pepper\"\n";
+        run_restore(matching_config).await.unwrap();
+        assert_eq!(std::fs::read(&config_path).unwrap(), matching_config);
+        assert_eq!(
+            std::fs::read(data.path().join(CONFIG_FILE)).unwrap(),
+            archived
+        );
+        assert_eq!(
+            std::fs::read(data.path().join("wiki/default/project/notes/new.md")).unwrap(),
+            b"new page"
+        );
+        let restored = Store::open(data.path()).unwrap();
+        assert!(restored.reader.api_credentials_exist().await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_config_path_tracks_the_entry_replaced_by_rename() {
+        let scratch = tempfile::TempDir::new().unwrap();
+        let data_dir = scratch.path().join("data");
+        let data_alias = scratch.path().join("alias");
+        let external = scratch.path().join("external.toml");
+        std::fs::create_dir(&data_dir).unwrap();
+        std::fs::write(&external, b"# external config\n").unwrap();
+        std::os::unix::fs::symlink(&external, data_dir.join(CONFIG_FILE)).unwrap();
+        std::os::unix::fs::symlink(&data_dir, &data_alias).unwrap();
+
+        assert!(explicit_config_is_replaced(
+            &data_alias.join(CONFIG_FILE),
+            &data_dir
+        ));
+        assert!(!explicit_config_is_replaced(&external, &data_dir));
     }
 
     #[tokio::test]
@@ -2408,6 +2558,7 @@ mod tests {
             true,
             false,
             None,
+            None,
             false,
             ArchiveMode::StandardBackup,
         )
@@ -2449,6 +2600,7 @@ mod tests {
             &receipt.archive_path,
             true,
             false,
+            None,
             None,
             false,
             ArchiveMode::PreMigrationPackage,

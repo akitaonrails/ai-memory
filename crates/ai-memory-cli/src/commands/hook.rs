@@ -979,6 +979,22 @@ fn session_id_query_suffix(
     format!("&session_id={}", url_encode(&session_id))
 }
 
+/// Join the server base with a hook request path and query.
+///
+/// Every hook URL embeds values taken from the parsed CLI args (the agent
+/// name, routing hints, a session id, repository fingerprints). CodeQL's
+/// `rust/cleartext-transmission` name heuristic taints the whole `Command`
+/// enum through its sensitively-named `Command::ApiKey` sibling variant, so
+/// those args reach each `.post(url)` / `.get(url)` and the query keeps
+/// reopening the same false positive on whichever hook sink is newest (GHSA
+/// #155 on `/handoff`, alert #254 on `/hook/attach/poll`). None of the joined
+/// values is a secret. Routing every hook URL through this one builder and
+/// barriering its return (transmission-barriers.model.yml) stops the class
+/// recurring at a single choke point, instead of dismissing each new sink.
+fn hook_url(base: &str, path_and_query: &str) -> String {
+    format!("{base}{path_and_query}")
+}
+
 fn resolve_hook_cwd_with(
     agent: &str,
     raw: &serde_json::Value,
@@ -3015,9 +3031,12 @@ where
             } else {
                 String::new()
             };
-            let handoff_url = format!(
-                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}{attach_fp_qs}",
-                args.agent
+            let handoff_url = hook_url(
+                base,
+                &format!(
+                    "/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}{attach_fp_qs}",
+                    args.agent
+                ),
             );
             if let Some(handoff) =
                 get_handoff(&client, &handoff_url, bearer.as_deref(), handoff_timeout()).await
@@ -3238,10 +3257,13 @@ where
         if !fp_qs.is_empty() {
             let client = build_client();
             let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
-            let poll_url = format!(
-                "{base}/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
-                args.agent,
-                url_encode(session_id),
+            let poll_url = hook_url(
+                base,
+                &format!(
+                    "/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
+                    args.agent,
+                    url_encode(session_id),
+                ),
             );
             if let Some(poll) =
                 post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
