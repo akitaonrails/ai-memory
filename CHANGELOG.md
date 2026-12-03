@@ -66,7 +66,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Scheduled hollow-project cleanup preserves projects with recorded retrieval
   history, including queries that returned no hits or have no session in the
-  queried project.
+  queried project (#2660).
 
 ## [3.7.1] - 2026-12-03
 
