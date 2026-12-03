@@ -637,13 +637,76 @@ async fn diagnostic_reports_accept_a_closed_stdout(#[case] args: &[&str]) {
                 "sessions": 0, "observations": 0}}),
     )
     .await;
+    let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+#[rstest::rstest]
+#[case::read_page(
+    "/admin/read-page",
+    json!({"path": "notes/a.md", "title": "A", "body": "line\n", "frontmatter": {}}),
+    &["read-page", "--workspace", "w", "--project", "p", "--path", "notes/a.md"],
+)]
+#[case::read_page_json(
+    "/admin/read-page",
+    json!({"path": "notes/a.md", "title": "A", "body": "line\n", "frontmatter": {}}),
+    &["read-page", "--workspace", "w", "--project", "p", "--path", "notes/a.md", "--json"],
+)]
+#[case::search(
+    "/admin/search",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line", "rank": 1.0}]),
+    &["search", "--global", "line"],
+)]
+#[case::search_json(
+    "/admin/search",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line", "rank": 1.0}]),
+    &["search", "--global", "--json", "line"],
+)]
+#[case::recent(
+    "/admin/recent",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line",
+        "updated_at": "2026-10-17T15:10:00Z"}]),
+    &["recent", "--global"],
+)]
+#[case::recent_json(
+    "/admin/recent",
+    json!([{"path": "notes/a.md", "title": "A", "snippet": "line",
+        "updated_at": "2026-10-17T15:10:00Z"}]),
+    &["recent", "--global", "--json"],
+)]
+#[case::list_projects(
+    "/api/v1/projects",
+    json!([{"workspace_name": "w", "project_name": "p", "page_count": 1,
+        "last_updated": null}]),
+    &["list-projects"],
+)]
+#[case::list_projects_json(
+    "/api/v1/projects",
+    json!([{"workspace_name": "w", "project_name": "p", "page_count": 1,
+        "last_updated": null}]),
+    &["list-projects", "--json"],
+)]
+#[tokio::test]
+async fn page_readers_accept_a_closed_stdout(
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] args: &[&str],
+) {
+    let fixture = Fixture::json(path, body).await;
+    let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     // Close the reader before spawning the CLI so the first write fails every time.
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let output = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(30),
-        command(root.path(), &fixture.url, args)
+        command(root.path(), url, args)
             .env("RUST_LOG", "off")
             .stdout(std::process::Stdio::from(writer))
             .stderr(std::process::Stdio::piped())
@@ -653,9 +716,7 @@ async fn diagnostic_reports_accept_a_closed_stdout(#[case] args: &[&str]) {
     )
     .await
     .expect("CLI exceeded the fixture deadline")
-    .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
+    .unwrap()
 }
 
 #[tokio::test]

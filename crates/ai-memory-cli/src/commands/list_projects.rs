@@ -33,11 +33,13 @@ pub async fn run(config: &Config, args: ListProjectsArgs) -> Result<()> {
     let rows = fetch_sorted(&endpoint, args.workspace.as_deref()).await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        let json = serde_json::to_string_pretty(&rows)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
 
-    print!("{}", render_human(&config.i18n, &rows));
+    let text = render_human(&config.i18n, &rows);
+    crate::terminal::write_stdout(format_args!("{text}"))?;
     Ok(())
 }
 
