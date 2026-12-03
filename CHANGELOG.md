@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
