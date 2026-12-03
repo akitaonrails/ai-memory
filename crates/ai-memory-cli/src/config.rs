@@ -938,6 +938,7 @@ pub struct RuntimeEnv {
     codex_executable: Option<PathBuf>,
     cursor_executable: Option<PathBuf>,
     temp_dir: Option<PathBuf>,
+    process_cwd: Option<PathBuf>,
     server_url: Option<String>,
     auth_token: Option<String>,
     host_cwd: Option<String>,
@@ -987,6 +988,7 @@ impl RuntimeEnv {
             codex_executable: env_path("AI_MEMORY_CODEX_EXECUTABLE"),
             cursor_executable: env_path("AI_MEMORY_CURSOR_AGENT"),
             temp_dir: Some(std::env::temp_dir()),
+            process_cwd: std::env::current_dir().ok(),
             server_url: env_string("AI_MEMORY_SERVER_URL"),
             auth_token: env_string("AI_MEMORY_AUTH_TOKEN"),
             host_cwd: env_string("AI_MEMORY_HOST_CWD"),
@@ -1060,6 +1062,14 @@ impl RuntimeEnv {
     #[must_use]
     pub fn scope_cwd(&self) -> Option<&str> {
         self.scope_cwd.as_deref()
+    }
+
+    /// The process's own working directory, captured at startup. A harness
+    /// that runs its hooks in the session's directory while reporting another
+    /// cwd (Codex tool events) is routed by it.
+    #[must_use]
+    pub fn process_cwd(&self) -> Option<&Path> {
+        self.process_cwd.as_deref()
     }
 
     /// Operator home captured by the single config-read path.
