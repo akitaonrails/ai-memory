@@ -7829,20 +7829,30 @@ impl ReaderPool {
     ) -> StoreResult<Vec<SessionSummaryBackfillCandidate>> {
         self.with_conn(move |conn| {
             let (after_ended_at, after_session_id) = after.unzip();
-            let after_session_id = after_session_id.as_ref().map(|id| &id.as_bytes()[..]);
-            let scope_filter = if scope.is_some() {
-                "AND s.workspace_id = ?5 AND s.project_id = ?6"
+            // An empty BLOB sorts before every stored session ID, so even the
+            // first batch can use the same indexable lower bound.
+            let after_ended_at = after_ended_at.unwrap_or(i64::MIN);
+            let after_session_id = after_session_id
+                .as_ref()
+                .map_or(&[][..], |id| &id.as_bytes()[..]);
+            let (scope_index, scope_filter) = if scope.is_some() {
+                // Full ANALYZE statistics can favor the global index even
+                // when that would scan rows from many other projects.
+                (
+                    "INDEXED BY idx_sessions_scope_ended",
+                    "AND s.workspace_id = ?5 AND s.project_id = ?6",
+                )
             } else {
-                ""
+                ("", "")
             };
             let sql = format!(
                 "WITH selected AS MATERIALIZED (
-                    SELECT s.*, lower(hex(s.id)) AS hex_id FROM sessions s
+                    SELECT s.*, lower(hex(s.id)) AS hex_id FROM sessions s {scope_index}
                     WHERE s.ended_at < ?1 AND s.summary_page_id IS NULL
                       AND EXISTS (SELECT 1 FROM observations WHERE session_id = s.id)
                       AND NOT EXISTS (SELECT 1 FROM purged_sessions WHERE session_id = s.id)
                       AND {BACKFILL_SCOPE_AND_JOB_AVAILABLE}
-                      AND (?3 IS NULL OR (s.ended_at, s.id) > (?3, ?4))
+                      AND (s.ended_at, s.id) > (?3, ?4)
                       {scope_filter}
                     ORDER BY s.ended_at, s.id LIMIT ?2
                 )

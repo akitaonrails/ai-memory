@@ -53,6 +53,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Mapped absolute archive paths under the user's home to the existing
   `/host-home` mount in the PowerShell Docker wrapper.
 
+### Fixed
+
+- Reduced repeated session scans when resuming `backfill-session-summaries`
+  with a cursor, including runs across all projects. (#2544)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
