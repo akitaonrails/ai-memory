@@ -43,6 +43,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `memory_read_page` and `memory_patch_page` treating lines inside
   standalone HTML comments as Markdown headings. (#2630)
 
+### Fixed
+
+- Corrected the air-gapped install guide's Cargo dependency preparation and
+  linked the pinned local reranker files.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
