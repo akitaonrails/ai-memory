@@ -92,6 +92,8 @@ pub mod google_auth;
 pub mod health;
 #[cfg(feature = "local-embeddings")]
 pub mod local;
+#[cfg(feature = "local-embeddings")]
+pub mod local_rerank;
 pub mod oidc;
 pub mod openai;
 pub mod openai_compat;
@@ -100,6 +102,7 @@ pub mod opencode;
 pub mod provider;
 pub mod reranker;
 pub mod routes;
+pub mod scheduler;
 pub mod types;
 
 mod api_key_file;
@@ -141,15 +144,24 @@ pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, Fallback
 pub use gemini::{GeminiProvider, vertex_base_url};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
-    CandidateHealth, LlmTaskChainHealthSnapshot, LlmWorkloadHealthSnapshot, ProviderHealth,
-    ProviderHealthSnapshot, ProviderHealthStatus, ProviderRoleHealthSnapshot,
-    error_status_and_message,
+    CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
+    LlmWorkloadHealthSnapshot, MAX_RECENT_LLM_RUNS, ProviderHealth, ProviderHealthSnapshot,
+    ProviderHealthStatus, ProviderRoleHealthSnapshot, error_status_and_message,
 };
 #[cfg(feature = "local-embeddings")]
 pub use local::{
-    DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS, LocalEmbedder, LocalModelSpec,
-    MULTILINGUAL_E5_SMALL_MODEL, fetch_model, fetch_model_for, model_dir, model_dir_for,
-    model_present, model_present_for, resolve_local_model,
+    BGE_SMALL_EN_V15_MODEL, DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS,
+    LocalEmbedder, LocalModelSpec, MULTILINGUAL_E5_SMALL_MODEL, Pooling, fetch_model,
+    fetch_model_for, model_dir, model_dir_for, model_present, model_present_for,
+    resolve_local_model,
+};
+#[cfg(feature = "local-embeddings")]
+pub use local_rerank::{
+    DEFAULT_LOCAL_RERANK_MODEL, HS_RERANK_1_FILES, LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+    LOCAL_RERANK_BASE_URL, LOCAL_RERANK_DIR, LOCAL_RERANK_MODEL, LOCAL_RERANK_REVISION,
+    LocalRerankSpec, LocalReranker, fetch_local_rerank_model, fetch_local_rerank_model_for,
+    local_rerank_model_dir, local_rerank_model_dir_for, local_rerank_model_present,
+    local_rerank_model_present_for,
 };
 pub use oidc::{
     DeviceAuthorizationResponse, OIDC_DEFAULT_SCOPE, OidcDiscovery, OidcExtras, OidcToken,
@@ -170,10 +182,14 @@ pub use provider::{LlmProvider, complete_structured, complete_structured_with_op
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
+pub use scheduler::{
+    DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT, DEFAULT_LLM_MAX_CONCURRENT, LlmSchedulerConfig,
+    LlmSchedulerSnapshot, LlmSlotPermit, LlmSlotScheduler, ScheduledLlmProvider,
+};
 pub use stored_token::StoredOAuthToken;
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, LlmSubject, LlmWorkload,
-    ReasoningEffort, Role, Usage,
+    ReasoningEffort, Role, StructuredResponse, Usage,
 };
 
 // Integration tests compile into this crate's test harness instead of a

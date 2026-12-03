@@ -45,8 +45,23 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Tunables for the ranking signals. `Default` enables only the observation
-/// stream.
+/// Default score multiplier applied to [`ai_memory_core::TrustClass::ToolResult`]
+/// pages during RRF and FTS authority ranking (#2164).
+///
+/// Scales a `tool_result` page's authority multiplier by `0.85x` so an
+/// `operator_authored` or `model_generated` page of comparable relevance
+/// deterministically outranks it (clearing single-step RRF rank ties such as
+/// `61/62 ≈ 0.984`), while keeping a `tool_result` page reachable whenever it
+/// is the genuine match. `1.0` disables demotion completely.
+pub const DEFAULT_TOOL_RESULT_WEIGHT: f64 = 0.85;
+
+/// Positive floor applied when `tool_result_weight` is configured to `0.0`, so
+/// a uniquely-matching `tool_result` page stays retrievable with finite rank
+/// scaling and relative relevance order among `tool_result` hits is preserved.
+const MIN_EFFECTIVE_TOOL_RESULT_WEIGHT: f64 = 1e-6;
+
+/// Tunables for the ranking signals. `Default` enables the observation stream
+/// and bounded `tool_result` trust demotion (`0.85`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RetrievalTuning {
@@ -106,6 +121,29 @@ pub struct RetrievalTuning {
     /// byte-identical, and the server-side capture writes nothing. Ships OFF
     /// for the same measured-delta reason as `feedback_demotion`.
     pub query_signal_weight: f64,
+    /// Bounded authority multiplier (`0.0..=1.0`, default [`DEFAULT_TOOL_RESULT_WEIGHT`]
+    /// = `0.85`; `1.0` disables demotion) applied to pages whose stored
+    /// `trust_class` is `tool_result` (#2164). Keeps `operator_authored` and
+    /// `model_generated` pages ahead of equally-matching `tool_result` pages
+    /// while leaving a `tool_result` page retrievable whenever it is the only
+    /// or clearly stronger match.
+    pub tool_result_weight: f64,
+}
+
+impl RetrievalTuning {
+    /// Positive multiplier (`(0.0, 1.0]`) applied to `tool_result` pages.
+    /// Values `>= 1.0` or non-finite return `1.0` (no demotion); `<= 0.0`
+    /// floors at `1e-6` so division/multiplication on ranks stays finite and
+    /// uniquely-matching `tool_result` pages remain retrievable.
+    #[must_use]
+    pub fn effective_tool_result_weight(&self) -> f64 {
+        if !self.tool_result_weight.is_finite() || self.tool_result_weight >= 1.0 {
+            1.0
+        } else {
+            self.tool_result_weight
+                .max(MIN_EFFECTIVE_TOOL_RESULT_WEIGHT)
+        }
+    }
 }
 
 impl Default for RetrievalTuning {
@@ -129,6 +167,7 @@ impl Default for RetrievalTuning {
             // on.
             feedback_demotion: 0.0,
             query_signal_weight: 0.0,
+            tool_result_weight: DEFAULT_TOOL_RESULT_WEIGHT,
         }
     }
 }
@@ -229,7 +268,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_tuning_enables_only_the_observation_stream() {
+    fn default_tuning_enables_observation_stream_and_tool_result_demotion() {
         let t = RetrievalTuning::default();
         assert!(!t.session_recall_routing);
         assert!(!t.abstract_vectors);
@@ -237,6 +276,27 @@ mod tests {
         assert!(t.observation_stream);
         assert_eq!(t.feedback_demotion, 0.0);
         assert_eq!(t.query_signal_weight, 0.0);
+        assert_eq!(t.tool_result_weight, DEFAULT_TOOL_RESULT_WEIGHT);
+        assert_eq!(t.effective_tool_result_weight(), DEFAULT_TOOL_RESULT_WEIGHT);
+
+        let disabled = RetrievalTuning {
+            tool_result_weight: 1.0,
+            ..t
+        };
+        assert_eq!(disabled.effective_tool_result_weight(), 1.0);
+
+        let zeroed = RetrievalTuning {
+            tool_result_weight: 0.0,
+            ..t
+        };
+        assert!(zeroed.effective_tool_result_weight() > 0.0);
+        assert!(zeroed.effective_tool_result_weight() <= 1e-6);
+
+        let nan = RetrievalTuning {
+            tool_result_weight: f64::NAN,
+            ..t
+        };
+        assert_eq!(nan.effective_tool_result_weight(), 1.0);
     }
 
     #[test]

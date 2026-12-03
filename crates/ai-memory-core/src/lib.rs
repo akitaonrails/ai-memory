@@ -8,6 +8,7 @@
 pub mod active_project;
 pub mod actor;
 pub mod agent_backup;
+pub mod auto_improve_approval;
 pub mod compaction_recap;
 pub mod error;
 pub mod excerpt;
@@ -70,6 +71,9 @@ pub use agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetKind, AgentAssetScope, AgentBackupEntry,
     AgentBackupManifest, HostInfo,
 };
+pub use auto_improve_approval::{
+    auto_improve_approval_policy, auto_improve_prefixes_active, auto_improve_requires_approval,
+};
 pub use error::{MemoryError, MemoryResult};
 pub use handoff::{
     Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffOrigin, HandoffScope,
@@ -92,9 +96,9 @@ pub use observation::{
     TokenToolRelation, valid_file_path_key,
 };
 pub use page::{
-    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, NewPage, Page, PageEvidence,
-    PageEvidenceKind, Relation, SourceObservations, Tier, frontmatter_entity_names,
-    normalize_entities, normalize_entity, parse_expires_at_instant,
+    FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, MAX_PAGE_SOURCE_PATH_LEN,
+    NewPage, Page, PageEvidence, PageEvidenceKind, PageSource, Relation, SourceObservations, Tier,
+    frontmatter_entity_names, normalize_entities, normalize_entity, parse_expires_at_instant,
 };
 pub use routing_snippet::{
     COMPACT_SNIPPET_BODY, MARKER_END, MARKER_START, SNIPPET_BODY, compact_block,
@@ -116,11 +120,12 @@ pub use user::{
     validate_username,
 };
 pub use workstream::{
-    FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    AttachedSessionState, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
     ListManagedWorkstreamsRequest, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedNativeSessionReference,
     ManagedProjectCandidatesRequest, ManagedProjectCandidatesResponse, ManagedProjectScope,
     ManagedRunContextResponse, ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity,
-    NewWorkstreamEvent, PrepareManagedRunRequest, PrepareManagedRunResponse,
-    RenameManagedWorkstreamRequest, RenamedManagedWorkstream, UNTRUSTED_MEMORY_NOTICE,
-    WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind, scrub_workstream_provenance,
+    NewWorkstreamEvent, PollAttachedSessionResponse, PrepareManagedRunRequest,
+    PrepareManagedRunResponse, RenameManagedWorkstreamRequest, RenamedManagedWorkstream,
+    UNTRUSTED_MEMORY_NOTICE, WorkstreamCheckpoint, WorkstreamEvent, WorkstreamEventKind,
+    scrub_workstream_provenance,
 };

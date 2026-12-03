@@ -250,18 +250,23 @@ becomes an entry when:
   equivalents). A bare "always", "never", "by default" or "from now on" still
   makes a candidate, but it can describe one file, app or task, so it has to
   earn the project threshold below, or
-- the same choice shows up in at least `min_projects` projects (default 2).
+- the same choice shows up in at least `min_projects` projects (default 2) and
+  at least `min_sessions` distinct sessions or curated page sources (default 2).
+  With `min_projects = 1` on a single-repository setup, `min_sessions = 2` holds
+  a one-off comment in `waiting` until a second session repeats it, and under
+  `min_projects = 2` a single session spanning two repositories still waits for
+  a second session.
   The same sentence arriving in several projects within an hour counts as one
   project: that is one message fanned out to several checkouts (a lead agent
   briefing its workers), not a habit. The same statement from the same page
-  path in several projects also counts as one project, whenever each was
-  read: that is one page that reached another project, not a rule each
+  path in several projects also counts as one project and one source, whenever
+  each was read: that is one page that reached another project, not a rule each
   project keeps. And one sentence backs at most one
   entry, so a statement the classifier splits into two topics does not
   produce duplicate pages.
 
-A habit seen in only one project stays that project's business; `profile
-review` lists such habits and how many more projects each needs. A language
+A habit below either threshold stays out of `profile/`; `profile review` lists
+such habits alongside how many more projects or sessions each needs. A language
 used in at least `min_projects` projects becomes a `profile/stack/<language>.md`
 entry, scoped to that language, which is how a new project learns your usual
 stack.
@@ -320,6 +325,16 @@ The profile chain does not include the global `[[llm_fallbacks]]`. Add
 - **Remove it:** `ai-memory profile forget <path>`. The harvester remembers the
   entries it wrote, so a removed one is not recreated from the same evidence;
   it comes back only if you state it again later.
+- **Exclude a topic permanently:** write `profile/_do_not_record.md` in that
+  profile scope (with `memory_write_page` at `scope: "profile", path: "_do_not_record.md"`,
+  or `ai-memory write-page`), one topic or phrase per bullet, or set
+  `[profile] do_not_record = ["salary", "pnpm"]` in `config.toml` for the whole
+  server. Matching topics stay blocked even when repeated later or stated with
+  "in all my projects", and `profile/_do_not_record.md` is never rendered into
+  the SessionStart digest, `profile list`, or `profile apply`. In `share = "user"`
+  mode, one operator's `profile/_do_not_record.md` affects only that operator's
+  private profile. Explicit manual writes to other `profile/` pages still work
+  as usual.
 - **Reword it:** edit the page (by hand, or with `memory_write_page` and
   `scope: "profile"`). An entry you edited becomes yours: the harvester never
   rewrites a page it did not write, or one whose body changed since it wrote
@@ -346,6 +361,8 @@ In `config.toml` (or `AI_MEMORY_PROFILE__<KEY>`, for example
 enabled = "auto"            # auto | true | false
 share = "auto"              # auto | global | workspace | user | off
 min_projects = 2
+min_sessions = 2
+do_not_record = []
 inject_on_session_start = true
 digest_max_bytes = 3000     # clamped 1500..12000
 baseline_max_bytes = 6000   # clamped 2000..20000
@@ -376,6 +393,13 @@ llm = true
 - **`min_projects`**: how many distinct projects a choice must appear in before
   it joins the profile on its own (a choice you state as general, such as "in all my
   projects", needs only one).
+- **`min_sessions`**: how many distinct corroborating sessions or curated page
+  sources (`>= 1`, default 2) a project-scoped statement must appear in before
+  automatic harvesting promotes it into `profile/`.
+- **`do_not_record`**: server-wide topics or phrases that automatic harvesting
+  never classifies with the LLM, stores in `profile_candidates`, or converges
+  into `profile/`. Combine with per-scope `profile/_do_not_record.md` when one
+  workspace or user needs private exclusions.
 - **`inject_on_session_start`**: `false` keeps the digest out of session start;
   the profile still reaches `memory_query`.
 - **`digest_max_bytes`** / **`baseline_max_bytes`**: the digest budgets, in
@@ -395,6 +419,8 @@ llm = true
 | Keep work and personal (or two clients) apart | `share = "workspace"` |
 | No LLM involvement in the profile, even with a provider configured | `llm = false` |
 | Only admit habits you repeat in more projects | `min_projects = 3` (or more) |
+| Promote repeated habits inside a single repository | `min_projects = 1` (`min_sessions = 2` still waits for a second session) |
+| Never auto-record specific topics | `do_not_record = ["salary"]` or `profile/_do_not_record.md` |
 | A smaller digest at every session start | `digest_max_bytes = 1500` |
 | The profile in retrieval only, no digest | `inject_on_session_start = false` |
 | No profile at all on a single-user server | `enabled = false` (or `share = "off"`) |

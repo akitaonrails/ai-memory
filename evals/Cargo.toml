@@ -12,10 +12,14 @@ path = "src/main.rs"
 
 [dependencies]
 ai-memory-core.workspace = true
+ai-memory-store.workspace = true
+ai-memory-wiki.workspace = true
+ai-memory-hooks.workspace = true
 ai-memory-llm.workspace = true
 ai-memory-consolidate.workspace = true
 
 anyhow.workspace = true
+async-trait.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 sha2.workspace = true

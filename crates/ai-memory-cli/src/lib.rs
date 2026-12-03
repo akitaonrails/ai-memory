@@ -30,6 +30,7 @@ mod logging;
 mod marker;
 mod process_guard;
 mod proxy_env;
+pub mod runtime_bounds;
 pub mod runtime_flavor;
 mod server_profiles;
 mod terminal;
@@ -115,6 +116,13 @@ async fn dispatch(
     }
     *active_language = config.language;
     let config = Arc::new(config);
+    // A local liveness probe must not create log files or resolve credentials
+    // before its request deadline starts. It needs only the loaded bind and
+    // base path, so dispatch it before the common logging and proxy setup.
+    let command = match command {
+        Command::Healthcheck(args) => return commands::healthcheck::run(&config, args).await,
+        other => other,
+    };
     // Only the long-running server warns when file logging degrades (an
     // operator wants to know persistent logs moved); one-shot client
     // commands degrade silently: their file logs are irrelevant and the
@@ -146,6 +154,8 @@ async fn dispatch(
             commands::service_host::run(&config, args, config_path.as_deref()).await
         }
         Command::Status(args) => commands::status::run(&config, args).await,
+        // `Healthcheck` is handled in the fast-path above (before logging).
+        Command::Healthcheck(args) => commands::healthcheck::run(&config, args).await,
         Command::ListProjects(args) => commands::list_projects::run(&config, args).await,
         Command::Doctor(args) => commands::doctor::run(&config, args).await,
         Command::Backfill(args) => commands::backfill::run(&config, args).await,
@@ -207,7 +217,13 @@ async fn dispatch(
             commands::reclaim_ledger_versions::run(&config, args).await
         }
         Command::Backup(args) => commands::backup::run(&config, args).await,
-        Command::BackupAgents(args) => commands::backup_agents::run(&config, args),
+        Command::BackupAgents(args) => {
+            let exit_code = commands::backup_agents::run(&config, args)?;
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+            Ok(())
+        }
         Command::ExportOkf(args) => commands::export_okf::run(&config, args).await,
         Command::Restore(args) => commands::restore::run(&config, args).await,
         Command::RestoreAgents(args) => commands::restore_agents::run(&config, args),
@@ -225,6 +241,7 @@ async fn dispatch(
         Command::LlmTest(args) => commands::llm_test::run(&config, args).await,
         Command::ForgetSweep(args) => commands::forget_sweep::run(&config, args).await,
         Command::Lint(args) => commands::lint::run(&config, args).await,
+        Command::CheckDiff(args) => commands::check_diff::run(&config, args).await,
         Command::Curator(args) => commands::curator::run(&config, args).await,
         Command::AutoImproveReport(args) => commands::auto_improve_report::run(&config, args).await,
         Command::AutoImprove(args) => commands::auto_improve::run(&config, args).await,
@@ -246,6 +263,9 @@ async fn dispatch(
         Command::Reorg(args) => commands::reorg::run(&config, args).await,
         Command::PurgeProject(args) => commands::purge_project::run(&config, args).await,
         Command::PurgeSession(args) => commands::purge_session::run(&config, args).await,
+        Command::BackfillSessionSummaries(args) => {
+            commands::backfill_session_summaries::run(&config, args).await
+        }
         Command::RenameProject(args) => commands::rename_project::run(&config, args).await,
         Command::RepairSplit(args) => commands::repair_split::run(&config, args).await,
         Command::MoveProject(args) => commands::move_project::run(&config, args).await,

@@ -1,3 +1,21 @@
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+
+function Write-AiMemoryStdout {
+    param([AllowEmptyString()][string] $Text)
+    if ([string]::IsNullOrEmpty($Text)) { return }
+    try {
+        $Bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $Stdout = [Console]::OpenStandardOutput()
+        if ($null -ne $Stdout) {
+            $Stdout.Write($Bytes, 0, $Bytes.Length)
+            $Stdout.Flush()
+            return
+        }
+    } catch {
+    }
+    [Console]::Out.Write($Text)
+}
+
 function Get-AiMemoryCwd {
     param([string] $Payload, [string] $Agent = "")
     if (-not $Payload) { return $null }
@@ -81,12 +99,12 @@ function Test-AiMemoryMarkerDeclaresSettings {
     } catch {
         return $false
     }
-    foreach ($key in @("workspace", "project", "project_strategy", "drop_subagent_captures", "identity", "identity_style")) {
+    foreach ($key in @("workspace", "project", "project_strategy", "drop_subagent_captures", "identity", "identity_style", "select")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     if ([regex]::IsMatch($text, '(?m)^\s*aliases\s*=')) { return $true }
-    if ([regex]::IsMatch($text, '(?m)^[\s﻿]*server\s*=')) { return $true }
-    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt")) {
+    if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
+    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     return $false
@@ -159,7 +177,7 @@ function Test-AiMemoryServerRouted {
             } catch {
                 return $true
             }
-            if ([regex]::IsMatch($text, '(?m)^[\s﻿]*server\s*=')) { return $true }
+            if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
         }
         if ($boundary -and $dir -eq $boundary) { return $false }
         $parent = Split-Path $dir -Parent
@@ -927,7 +945,7 @@ function Invoke-AiMemoryDrainSpool {
                 -Method Post `
                 -Uri ([string]$entry.url) `
                 -Headers $headers `
-                -ContentType "application/json" `
+                -ContentType "application/json; charset=utf-8" `
                 -Body ([Text.Encoding]::UTF8.GetBytes([string]$entry.body))
             $code = Get-AiMemoryResponseStatus $Response
         } catch {
@@ -1201,7 +1219,7 @@ function Invoke-AiMemoryHook {
     $Server = if ($env:AI_MEMORY_HOOK_URL) { $env:AI_MEMORY_HOOK_URL } else { "http://127.0.0.1:49374" }
     $Payload = Read-AiMemoryStdin
     if ($AntigravityStartOutput -and -not (Test-AiMemoryAntigravityStartBoundary -Payload $Payload -PreInvocation:$AntigravityPreInvocation)) {
-        [Console]::Out.Write("{}")
+        Write-AiMemoryStdout "{}"
         return
     }
     # invocationNum restarts at 0 on every user turn: only a conversation's
@@ -1212,7 +1230,7 @@ function Invoke-AiMemoryHook {
         if ($Conversation -and $Conversation.Trim()) {
             $StartMarker = Get-AiMemoryBriefedFile -Key ("agy-start-" + $Conversation.Trim())
             if (Test-Path -LiteralPath $StartMarker) {
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
                 return
             }
             Set-AiMemoryBriefed -Path $StartMarker
@@ -1237,12 +1255,12 @@ function Invoke-AiMemoryHook {
     }
     $Cwd = Resolve-AiMemoryCwd -Payload $Payload -Agent $Agent
     if (Test-AiMemoryServerRouted -Cwd $Cwd) {
-        if ($AntigravityStartOutput) { [Console]::Out.Write("{}") }
+        if ($AntigravityStartOutput) { Write-AiMemoryStdout "{}" }
         return
     }
     $QS = Get-AiMemoryMarkerQuery -Cwd $Cwd
     if ($Cwd -and $null -eq $QS) {
-        if ($AntigravityStartOutput -or $GrokPostTool) { [Console]::Out.Write("{}") }
+        if ($AntigravityStartOutput -or $GrokPostTool) { Write-AiMemoryStdout "{}" }
         return
     }
     if ($env:AI_MEMORY_RUN_ID) {
@@ -1356,7 +1374,7 @@ function Invoke-AiMemoryHook {
                                 additionalContext = [string]$Response.Content
                             }
                         }
-                        [Console]::Out.Write(($Wrapped | ConvertTo-Json -Depth 5 -Compress))
+                        Write-AiMemoryStdout ($Wrapped | ConvertTo-Json -Depth 5 -Compress)
                     }
                 } catch {
                 }
@@ -1385,7 +1403,7 @@ function Invoke-AiMemoryHook {
         # `ai_memory_get_start_handoff`; the anchor is native-only).
         if ($Event -eq "session-start" -and $ParsedPayload -and [string]$ParsedPayload.source -eq "compact") {
             if ($AntigravityStartOutput -or $CopilotCliSessionStartOutput -or $SessionStartEnvelope) {
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
             }
             return
         }
@@ -1395,7 +1413,7 @@ function Invoke-AiMemoryHook {
                 # A child session must not accept the parent handoff (and the
                 # GET is destructive), so bail before any fetch. Parity with
                 # the native router and the shell `post-tool-use.sh` gate.
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
                 return
             }
             $ShownKey = [string]$NativeSessionId
@@ -1411,7 +1429,7 @@ function Invoke-AiMemoryHook {
             }
             $Shown = Get-AiMemoryBriefedFile -Key "post-$ShownKey"
             if (Test-Path $Shown -PathType Leaf) {
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
                 return
             }
         }
@@ -1479,17 +1497,17 @@ function Invoke-AiMemoryHook {
                             additionalContext = (Clip-AiMemoryChars ([string]$Response.Content) 10000)
                         }
                     }
-                    [Console]::Out.Write(($Wrapped | ConvertTo-Json -Depth 5 -Compress))
+                    Write-AiMemoryStdout ($Wrapped | ConvertTo-Json -Depth 5 -Compress)
                 } elseif ($CopilotCliSessionStartOutput) {
                     $Payload = @{ additionalContext = $Response.Content }
-                    [Console]::Out.Write(($Payload | ConvertTo-Json -Depth 5 -Compress))
+                    Write-AiMemoryStdout ($Payload | ConvertTo-Json -Depth 5 -Compress)
                 } elseif ($AntigravityStartOutput) {
                     # A system message stays in the conversation for later
                     # turns; an ephemeralMessage is dropped after the first.
                     $Payload = @{
                         injectSteps = @(@{ systemMessage = @{ systemMessage = $Response.Content } })
                     }
-                    [Console]::Out.Write(($Payload | ConvertTo-Json -Depth 5 -Compress))
+                    Write-AiMemoryStdout ($Payload | ConvertTo-Json -Depth 5 -Compress)
                 } elseif ($SessionStartEnvelope) {
                     $Payload = @{
                         hookSpecificOutput = @{
@@ -1497,16 +1515,16 @@ function Invoke-AiMemoryHook {
                             additionalContext = [string]$Response.Content
                         }
                     }
-                    [Console]::Out.Write(($Payload | ConvertTo-Json -Depth 5 -Compress))
+                    Write-AiMemoryStdout ($Payload | ConvertTo-Json -Depth 5 -Compress)
                 } else {
-                    [Console]::Out.Write($Response.Content)
+                    Write-AiMemoryStdout ([string]$Response.Content)
                 }
             } elseif ($AntigravityStartOutput -or $GrokPostTool -or $CopilotCliSessionStartOutput -or $SessionStartEnvelope) {
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
             }
         } catch {
             if ($AntigravityStartOutput -or $GrokPostTool -or $CopilotCliSessionStartOutput -or $SessionStartEnvelope) {
-                [Console]::Out.Write("{}")
+                Write-AiMemoryStdout "{}"
             }
         }
         if ($Shown) {
@@ -1523,7 +1541,7 @@ function Invoke-AiMemoryHook {
             Set-AiMemoryBriefed -Path $ProfileFile
         }
     } elseif ($AntigravityStartOutput -or $GrokPostTool -or $CopilotCliSessionStartOutput) {
-        [Console]::Out.Write("{}")
+        Write-AiMemoryStdout "{}"
     }
 }
 

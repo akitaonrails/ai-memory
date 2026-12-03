@@ -151,13 +151,13 @@ ai_memory_profile_flag() {
 ai_memory_marker_declares_settings() {
     file="$1"
     [ -f "$file" ] || return 1
-    for key in workspace project project_strategy drop_subagent_captures identity identity_style; do
+    for key in workspace project project_strategy drop_subagent_captures identity identity_style select; do
         [ -n "$(ai_memory_parse_toml_key "$file" "$key")" ] && return 0
     done
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1

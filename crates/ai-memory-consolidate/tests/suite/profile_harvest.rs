@@ -1981,3 +1981,378 @@ async fn pages_outside_the_rule_directories_need_the_shape_of_a_rule() {
     assert_eq!(pages.len(), 1, "{report:?} {pages:?}");
     assert!(pages[0].1.contains("veredito"), "{pages:?}");
 }
+
+/// With `min_projects = 1` and `min_sessions = 2`, a preference stated in one
+/// session of a single repository waits (`needs == 0`, `sessions_needed == 1`)
+/// with zero `profile/` pages written; stating it again in a second session of
+/// that same repository promotes it into `profile/`.
+#[tokio::test]
+async fn single_repo_two_session_corroboration_waits_then_promotes() {
+    let fx = fixture().await;
+    let alpha = project(&fx, "alpha").await;
+    let mut cfg = single_user();
+    cfg.settings.min_projects = 1;
+    cfg.settings.min_sessions = 2;
+
+    prompt(&fx, alpha, "Always run cargo clippy before pushing.", 1).await;
+    let first = pass(&fx, &cfg).await;
+    assert_eq!(first.candidates_added, 1, "{first:?}");
+    assert_eq!(first.entries_written, 0, "{first:?}");
+    assert!(profile_pages(&fx, "_global").is_empty());
+
+    let review = ai_memory_consolidate::profile::profile_review(&fx.store.reader, &cfg, None, None)
+        .await
+        .unwrap();
+    assert_eq!(review.waiting.len(), 1, "{review:?}");
+    assert_eq!(review.waiting[0].needs, 0);
+    assert_eq!(review.waiting[0].sessions_needed, 1);
+
+    // Second distinct session in the same project corroborates and promotes.
+    prompt(&fx, alpha, "Always run cargo clippy before pushing!", 2).await;
+    let second = pass(&fx, &cfg).await;
+    assert_eq!(second.entries_written, 1, "{second:?}");
+    let pages = profile_pages(&fx, "_global");
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert!(pages[0].1.contains("cargo clippy"), "{pages:?}");
+}
+
+/// With `min_projects = 2` and `min_sessions = 2`, a single `SessionId` that
+/// records prompts in both `alpha` and `beta` (even days apart) satisfies
+/// `min_projects` (`needs == 0`) yet has only one corroborating session
+/// (`sessions_needed == 1`), so it waits until a second distinct session
+/// corroborates it.
+#[tokio::test]
+async fn crossed_session_across_two_projects_waits_for_a_second_session() {
+    let fx = fixture().await;
+    let alpha = project(&fx, "alpha").await;
+    let beta = project(&fx, "beta").await;
+    let shared_session = SessionId::new();
+    fx.store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: Some(T0 + DAY_US),
+            id: shared_session,
+            workspace_id: fx.ws,
+            project_id: alpha,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    for (proj, body, day) in [
+        (alpha, "Always squash merge feature branches.", 1),
+        (
+            beta,
+            "Always squash merge feature branches before release.",
+            3,
+        ),
+    ] {
+        fx.store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: Some(T0 + day * DAY_US),
+                    session_id: shared_session,
+                    workspace_id: fx.ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "obs".into(),
+                    body: body.into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    let first = pass(&fx, &single_user()).await;
+    assert_eq!(first.candidates_added, 2, "{first:?}");
+    assert_eq!(first.entries_written, 0, "{first:?}");
+    assert!(profile_pages(&fx, "_global").is_empty());
+
+    let review = ai_memory_consolidate::profile::profile_review(
+        &fx.store.reader,
+        &single_user(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(review.waiting.len(), 1, "{review:?}");
+    assert_eq!(review.waiting[0].projects, 2);
+    assert_eq!(review.waiting[0].needs, 0);
+    assert_eq!(review.waiting[0].sessions_needed, 1);
+
+    // A second distinct session in `beta` completes corroboration.
+    prompt(&fx, beta, "Always squash merge feature branches!", 5).await;
+    let second = pass(&fx, &single_user()).await;
+    assert_eq!(second.entries_written, 1, "{second:?}");
+    assert_eq!(profile_pages(&fx, "_global").len(), 1);
+}
+
+/// `[profile] do_not_record` drops matching sentences BEFORE the LLM classifier
+/// sees them, never stores them in `profile_candidates` (across prompts,
+/// curated pages, and stack signals), and never promotes them even when stated
+/// with `"In all my projects, ..."` across multiple sessions and projects.
+#[tokio::test]
+async fn server_do_not_record_blocks_llm_classification_candidates_and_promotion() {
+    let fx = fixture().await;
+    let alpha = project(&fx, "alpha").await;
+    let beta = project(&fx, "beta").await;
+    for (proj, day) in [(alpha, 1), (beta, 3)] {
+        prompt(
+            &fx,
+            proj,
+            "In all my projects, never include salary numbers in notes. \
+             In all my projects, always use pnpm for installs. \
+             In all my projects, always run pytest before commits.",
+            day,
+        )
+        .await;
+        curated_page(
+            &fx,
+            proj,
+            "_rules/comp.md",
+            "# Comp\n\nNever record salary figures in rules.\n",
+        )
+        .await;
+        say(
+            &fx,
+            proj,
+            None,
+            ObservationKind::PostToolUse,
+            "Edit crates/core/Cargo.toml",
+            day,
+        )
+        .await;
+    }
+
+    let mut cfg = single_user();
+    cfg.settings.do_not_record = vec!["salary".into(), "pnpm".into(), "rust".into()];
+    let llm = FakeProfileLlm {
+        classify_statement: "Run pytest before every commit.".into(),
+        merge_statement: "Run pytest before every commit.".into(),
+        ..FakeProfileLlm::default()
+    };
+    let seen = llm.seen.clone();
+    let report = pass_with(&fx, &cfg, Arc::new(llm)).await;
+    assert_eq!(report.entries_written, 1, "{report:?}");
+
+    // Excluded topics never reached the LLM classifier prompt.
+    let seen_msgs = seen.lock().unwrap().clone();
+    assert!(!seen_msgs.is_empty());
+    for msg in &seen_msgs {
+        assert!(!msg.contains("salary"), "salary leaked to LLM: {msg}");
+        assert!(!msg.contains("pnpm"), "pnpm leaked to LLM: {msg}");
+    }
+
+    // Excluded topics were never persisted to `profile_candidates`.
+    let statements = candidate_statements(&fx);
+    assert!(
+        statements
+            .iter()
+            .all(|s| !s.contains("salary") && !s.contains("pnpm") && s != "rust"),
+        "blocked candidate stored: {statements:?}"
+    );
+    assert!(
+        statements.iter().any(|s| s.contains("pytest")),
+        "{statements:?}"
+    );
+
+    let pages = profile_pages(&fx, "_global");
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    assert_eq!(pages[0].1, "Run pytest before every commit.");
+}
+
+/// Adversarial multi-user isolation + digest non-leakage for
+/// `profile/_do_not_record.md`:
+/// - Writing `profile/_do_not_record.md` in Alice's private profile (`share = "user"`)
+///   permanently blocks matching preferences in Alice's profile (even if Alice
+///   states `"In all my projects, ..."` repeatedly across sessions/projects).
+/// - `profile/_do_not_record.md` NEVER appears in Alice's `profile_entries`,
+///   `render_digest`, or `profile_review(...).entries` / `hand_edited`.
+/// - Alice's `profile/_do_not_record.md` NEVER blocks Bob's private profile when
+///   Bob states the exact same preference across Bob's sessions/projects!
+/// - Explicit manual `Wiki::write_page` (`memory_write_page` path) to
+///   `profile/tools/manual.md` by Alice still writes and renders in Alice's digest.
+#[tokio::test]
+async fn private_do_not_record_page_is_isolated_per_operator_and_never_renders_in_digest() {
+    let fx = fixture().await;
+    let alice = user(&fx, "alice").await;
+    let bob = user(&fx, "bob").await;
+    let alpha = project(&fx, "alpha").await;
+    let beta = project(&fx, "beta").await;
+
+    // Create Alice's private profile scope and write `profile/_do_not_record.md`
+    // plus an explicit manual page `profile/tools/manual.md`.
+    let alice_scope = ai_memory_store::create_profile_scope(
+        &fx.store.reader,
+        &fx.store.writer,
+        ai_memory_core::profile::EffectiveProfileShare::User,
+        fx.ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    for (path, body) in [
+        (
+            ai_memory_core::profile::PROFILE_DO_NOT_RECORD_PATH,
+            "# Do not record\n\n- pnpm\n- ProjectSecretPhrase\n",
+        ),
+        (
+            "profile/tools/manual.md",
+            "# Manual choice\n\nUse cargo nextest for fast local runs.\n",
+        ),
+    ] {
+        fx.wiki
+            .write_page(WritePageRequest {
+                workspace_id: alice_scope.workspace_id,
+                project_id: alice_scope.project_id,
+                path: PagePath::new(path).unwrap(),
+                frontmatter: serde_json::json!({}),
+                body: body.into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: Some(alice),
+                actor: ActorContext {
+                    user: Some("alice".into()),
+                    ..ActorContext::default()
+                },
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Both Alice and Bob state the exact same `pnpm` preference across two
+    // projects/sessions, and Alice also states an unblocked preference.
+    for (proj, day) in [(alpha, 1), (beta, 3)] {
+        say(
+            &fx,
+            proj,
+            Some("alice"),
+            ObservationKind::UserPrompt,
+            "In all my projects, always use pnpm for installs. \
+             Always keep commits focused.",
+            day,
+        )
+        .await;
+        say(
+            &fx,
+            proj,
+            Some("bob"),
+            ObservationKind::UserPrompt,
+            "Always use pnpm for installs.",
+            day + 1,
+        )
+        .await;
+    }
+
+    let cfg = multi_user(ProfileShare::User);
+    let report = pass(&fx, &cfg).await;
+    assert!(report.errors.is_empty(), "{report:?}");
+
+    // Even when Alice repeats `pnpm` again later, it stays permanently blocked.
+    say(
+        &fx,
+        alpha,
+        Some("alice"),
+        ObservationKind::UserPrompt,
+        "In all my projects, always use pnpm for installs!",
+        10,
+    )
+    .await;
+    pass(&fx, &cfg).await;
+
+    let alice_pages = profile_pages(&fx, &user_profile_project(alice));
+    assert!(
+        alice_pages
+            .iter()
+            .filter(|(path, _, _)| *path != ai_memory_core::profile::PROFILE_DO_NOT_RECORD_PATH)
+            .all(|(_, s, b)| !s.contains("pnpm") && !b.contains("pnpm")),
+        "Alice's blocked topic leaked into a profile entry: {alice_pages:?}"
+    );
+    assert!(
+        alice_pages
+            .iter()
+            .any(|(_, s, _)| s.contains("commits focused")),
+        "Alice's unblocked habit should promote: {alice_pages:?}"
+    );
+
+    // Digest, `profile_entries`, and `profile_review.entries` for Alice never
+    // emit `_do_not_record.md` or its contents, while her manual page renders.
+    let alice_entries = fx
+        .store
+        .reader
+        .profile_entries(alice_scope.workspace_id, alice_scope.project_id)
+        .await
+        .unwrap();
+    assert!(
+        alice_entries.iter().all(
+            |e| e.path != ai_memory_core::profile::PROFILE_DO_NOT_RECORD_PATH
+                && !e.statement.contains("ProjectSecretPhrase")
+                && !e.statement.contains("pnpm")
+        ),
+        "{alice_entries:?}"
+    );
+    assert!(
+        alice_entries
+            .iter()
+            .any(|e| e.path == "profile/tools/manual.md"),
+        "{alice_entries:?}"
+    );
+    let alice_digest = render_digest(&alice_entries, &Default::default(), 3_000, false, false)
+        .expect("Alice has manual and unblocked entries");
+    assert!(!alice_digest.contains("_do_not_record"), "{alice_digest}");
+    assert!(
+        !alice_digest.contains("ProjectSecretPhrase"),
+        "{alice_digest}"
+    );
+    assert!(!alice_digest.contains("pnpm"), "{alice_digest}");
+    assert!(
+        alice_digest.contains("Use cargo nextest for fast local runs."),
+        "{alice_digest}"
+    );
+
+    let alice_review = ai_memory_consolidate::profile::profile_review(
+        &fx.store.reader,
+        &cfg,
+        Some(fx.ws),
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    assert!(
+        alice_review
+            .entries
+            .iter()
+            .all(|e| e.path != ai_memory_core::profile::PROFILE_DO_NOT_RECORD_PATH),
+        "{alice_review:?}"
+    );
+    assert!(
+        alice_review.hand_edited.is_empty(),
+        "control page must not appear in hand_edited: {alice_review:?}"
+    );
+    assert!(
+        alice_review.blocked.iter().any(|b| b.contains("pnpm")),
+        "blocked topic should be reported in review: {alice_review:?}"
+    );
+
+    // Bob's private profile is completely unaffected by Alice's `_do_not_record.md`.
+    let bob_pages = profile_pages(&fx, &user_profile_project(bob));
+    assert_eq!(bob_pages.len(), 1, "{bob_pages:?}");
+    assert!(
+        bob_pages[0].1.contains("pnpm"),
+        "Bob's `pnpm` preference must not be blocked by Alice: {bob_pages:?}"
+    );
+}

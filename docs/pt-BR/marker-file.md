@@ -50,7 +50,8 @@ Um marcador cujo único conteúdo seja uma seção `[capture]` (veja
 [Exclusões de captura](#exclusões-de-captura) abaixo) é **transparente** para essa
 busca: `workspace`, `project`, `project_strategy` e as outras configurações
 encaminhadas (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
-chaves de `[profile]`, `[handoff]` e `[recovery]`) são resolvidas a partir do marcador ancestral
+`[profile]`, `[retrieval] default_result_limit`, `[retrieval] min_relevance`,
+chaves de `[handoff]`, `[recovery]`, `[messaging]` e `[workstream]`) são resolvidas a partir do marcador ancestral
 mais próximo que declare ao menos uma delas, ignorando qualquer marcador
 mais próximo que declare apenas `[capture]`. Um marcador de subdiretório adicionado apenas
 para excluir alguns caminhos da captura, portanto, não redefine mais o escopo para
@@ -62,8 +63,9 @@ O caminho do marcador é compartilhado pelos scripts de hook POSIX/PowerShell e 
 integrações geradas em TypeScript do OpenCode / OMP / Pi / OpenClaw. Em todos os casos,
 a captura de hook e a busca de handoff enviam os mesmos parâmetros de consulta `cwd`, `workspace`, `project`,
 `project_strategy`, `drop_subagent`, `default_global`, `briefing`,
-`briefing_budget`, `profile_contribute`, `profile_consume`, `handoff` e
-`recovery` para o servidor conforme aplicável;
+`briefing_budget`, `profile_contribute`, `profile_consume`,
+`default_result_limit`, `min_relevance`, `handoff`,
+`recovery`, `ws_attach`, `ws_select` e `ws_idle` para o servidor conforme aplicável;
 a busca de handoff também envia `cwd` quando nenhum marcador existe, de modo que a rota padrão
 `project = basename(cwd)` funcione de forma consistente. Todo cliente também envia
 `identity` / `identity_src` quando o checkout possui uma identidade de repositório (veja
@@ -245,6 +247,34 @@ inbox_notice_on_prompt = "true"
 [profile]
 contribute = false
 consume = false
+
+# Opcional. Contagem padrão de resultados deste projeto em `memory_query` quando
+# a chamada não informa `limit` explícito (1..=100). Encaminhado por todo cliente
+# de hook no início da sessão e gravado no projeto; remover a chave restaura o
+# `[retrieval] default_result_limit` global e depois o padrão embutido 10. Um
+# `limit` explícito por chamada sempre prevalece; valor fora da faixa é ignorado.
+#
+# Opcional. Piso padrão de relevância deste projeto em `memory_query` quando a
+# chamada não informa `min_relevance` explícito (0.0..=1.0): resultados abaixo
+# dele são excluídos antes do limite de contagem. Encaminhado e gravado da mesma
+# forma; remover a chave restaura `[retrieval] min_relevance` global e depois
+# sem piso. Exige um reranker configurado — uma consulta que resolva um piso sem
+# reranker disponível é rejeitada.
+[retrieval]
+default_result_limit = 25
+min_relevance = 0.2
+
+# Opcional. Anexa inicializações diretas do Claude Code (Claude Desktop,
+# extensões de IDE, Remote Control) a workstreams gerenciados via hooks sem
+# `ai-memory run` (docs/pt-BR/managed-workstreams.md). Desativado por padrão;
+# ignorado quando `AI_MEMORY_RUN_ID` do wrapper estiver presente. `select`
+# escolhe `"newest"` (padrão; abre um novo workstream `attach-<id>` se ocupado em
+# vez de roubar a concessão), `"new"` ou um workstream nomeado; `lease_idle_secs`
+# é limitado a 60..=86400.
+[workstream]
+attach_direct_launches = true
+select = "newest"
+lease_idle_secs = 900
 ```
 
 A **nomenclatura** para `workspace` e `project`: o servidor armazena ambos os nomes
@@ -485,10 +515,11 @@ de modo que alcançam o servidor para o qual seus hooks fazem a captura: `run`, 
 `show`, `workstreams`, `workstream-search`, `rename-workstream`, `doctor`,
 `search`, `recent`, `read-page`, `write-page`, `delete-page`,
 `restore-page`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
-`forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
+`check-diff`, `forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
 `bootstrap`, `backfill`, `repair-backfill-timestamps`, `repair-split`,
-`finalize-session`, `rename-project`, `move-project`, `move-session`,
-`purge-project` e `purge-session`. Eles usam a URL
+`finalize-session`, `rename-project`, `move-project`, `merge-project`,
+`move-session`, `purge-project` e `purge-session` (incluindo sua pré-visualização
+sem `--confirm`). Eles usam a URL
 e o token armazenado do perfil, nunca o bearer da sua configuração, e falham
 de forma fechada com o mesmo motivo que o hook relata quando o perfil não
 resolve. Eles comparam as raízes do perfil com o diretório como o seu
@@ -572,12 +603,12 @@ marcador compartilhado.
   evento rejeitado com o token de instalação ou reenviar para o servidor em `config.toml` um evento
   endereçado a uma porta de loopback inativa. Atualize todas as instalações que
   compartilham um diretório de dados.
-- **MCP e `ai-memory run`.** Perfis roteiam apenas a captura de hook. A entrada
-  do servidor MCP e o `ai-memory run` (seu livro-razão de execução gerenciada e heartbeats)
-  continuam se comunicando com o servidor com o qual foram configurados, portanto em um repositório
-  roteado eles alcançam o padrão da instalação. Aponte o cliente MCP daquele repositório
-  para seu próprio servidor com um `.mcp.json` por repositório e evite
-  `ai-memory run` lá até que ele suporte perfis.
+- **MCP.** Perfis roteiam a captura de hook e os comandos de checkout listados acima,
+  incluindo `ai-memory run` e seu livro-razão de execução gerenciada. A entrada do
+  servidor MCP, inclusive `ai-memory mcp-bridge`, continua se comunicando com o servidor
+  com o qual foi configurada, portanto em um repositório roteado ela alcança o padrão da
+  instalação. Aponte o cliente MCP daquele repositório para seu próprio servidor com um
+  `.mcp.json` por repositório.
 - **Handoff roteado do OpenCode.** O hook nativo reivindica um handoff exatamente
   uma vez, então uma falha após ele reivindicar o handoff do repositório com perfil, mas
   antes de o plugin do OpenCode injetá-lo, perde aquele handoff (a mesma janela que o
@@ -806,6 +837,19 @@ integrações geradas comparam caminhos de ferramentas de arquivo e shell sem di
 acento decomposto como a letra composta, como faz seu sistema de arquivos; outros hosts
 POSIX comparam diferenciando maiúsculas de minúsculas, e caminhos no Windows sempre ignoram maiúsculas/minúsculas ASCII.
 
+O Claude Code 2.1.269 e posteriores também podem relatar os arquivos alterados por um
+comando `Bash`, em `tool_response.bashEditDiff` (seus `changedFiles` e o `filePath` de
+cada diff; veja a ferramenta Bash na
+[referência de hooks do Claude Code](https://code.claude.com/docs/en/hooks)). Esses
+caminhos são comparados como caminhos de ferramentas de arquivo, portanto um comando que
+não indique caminho ignorado mas reescreva um (`make gen`, `npm run codegen`) é
+**descartado**, junto com sua saída e o diff do arquivo ignorado. Uma lista fora desse
+formato, ou nomeando mais do que os 200 arquivos enviados pelo Claude Code, torna a
+chamada **somente metadados** sob uma política ativa. O Claude Code grava a lista apenas
+em alguns modos de permissão ou com sua configuração `bashEditDiffEnabled`, omite
+arquivos ignorados pelo Git e trata a lista como melhor esforço, de modo que uma
+alteração não listada não é comparada.
+
 Em uma sessão Windows (o `cwd` do evento é uma unidade ou caminho UNC), o caminho de uma ferramenta
 de arquivo, argumento de shell ou `workdir` é lido como o arquivo que o Windows abre, de modo que outras
 grafias de um arquivo ignorado correspondem ao seu padrão também: Git Bash, MSYS2 e Cygwin
@@ -845,8 +889,9 @@ após espaços em branco iniciais conforme o Codex os lê), todo diretório, arq
 argumento glob semelhante a caminho de uma ferramenta de busca/listagem (Grep, Glob, LS, `grep_search`,
 `glob`, `list_directory`, `search_file_content`, `search_files` do Hermes com seu
 filtro `file_glob`, e os equivalentes de outros agentes; um `pattern` de grep é uma
-expressão regular e não é lido), e todo argumento de shell que represente um
-caminho (um com um separador, após a expansão de `~/`) mais o `workdir` da ferramenta, o hook nativo e as
+expressão regular e não é lido), todo argumento de shell que represente um
+caminho (um com um separador, após a expansão de `~/`) mais o `workdir` da ferramenta,
+e todo arquivo que uma chamada de shell do Claude Code liste como alterado, o hook nativo e as
 integrações geradas encontram o marcador que rege aquele local, pela
 mesma busca lexical que a do próprio evento, e quando for de outro checkout (ou o
 diretório do evento não tiver nenhum), aplicam a política daquele marcador também: `cat
@@ -1402,9 +1447,9 @@ Ambos os pontos de entrada, a partir da v1.20:
   evento, de modo que as capturas de sessão fiquem no escopo declarado.
 - **Comandos de CLI do cliente** resolvem `(workspace, project)` localmente antes
   de chamar o servidor: `run`, `bootstrap`, `search`, `read-page`,
-  `write-page`, `lint`, `curator`, `embed`, `pending-writes`,
+  `write-page`, `lint`, `check-diff`, `curator`, `embed`, `pending-writes`,
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
-  `move-project` e `move-session --from-project` (lado de origem), e similares.
+  `move-project`, `merge-project` e `move-session --from-project` (lado de origem), e similares.
 
 Antes da v1.20, apenas os hooks o liam. Um checkout que declarasse
 `workspace = "acme"`, portanto, tinha suas capturas alocadas em `acme`, enquanto todo

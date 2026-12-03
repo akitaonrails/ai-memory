@@ -72,8 +72,11 @@ Code session's responses include its subagents', which Claude Code keeps in
 their own transcripts beside the session's; they arrive with the main
 conversation's next response.
 Pi also reports cumulative session totals through its updated generated
-extension, but not individual response records. See
-[Pi capture and accounting limits](usage.md#investigate-token-usage-in-the-dashboard)
+extension, but not individual response records. OpenCode 2 reports measured
+response usage keyed by native message ID through its updated generated plugin,
+and Antigravity CLI reports cumulative session totals through its `statusLine`
+observer while preserving any existing user `statusLine` command. See
+[capture and accounting details](usage.md#investigate-token-usage-in-the-dashboard)
 for setup, included history and fork behavior.
 
 The Token usage form filters the complete authorized response ledger on the
@@ -200,8 +203,9 @@ is not evidence of a running process. See [handoffs and recovery](usage.md).
 ## Managed sessions and workstreams
 
 Launch a supported harness with `ai-memory run <harness>` to enable managed
-sessions for that launch. Direct launches remain unmanaged; this setting does
-not change the global mode.
+sessions for that launch. Direct launches remain unmanaged unless a repository
+marker opts direct Claude Code launches in with `[workstream]
+attach_direct_launches = true` in `.ai-memory.toml`.
 Use the documented resume and launch-profile options for account-specific
 configuration. Root can inspect recorded lifecycle metadata in "Workstreams".
 
@@ -227,7 +231,7 @@ rename the project.
 
 Search result links carry the query, filters, result limit and the project or
 global mode. "Recompute explanation" runs the same authorized ranker on demand
-and shows stream ranks, RRF contributions, authority and optional reranking
+and shows stream ranks, RRF contributions, authority, `trust_weight` and optional reranking
 beside the page. It may contact configured embedding or reranking providers. The
 result is a new computation, not a snapshot of the original search.
 Cross-project search reports its FTS-only stream, and a direct page URL has no
@@ -258,6 +262,10 @@ For semantic retrieval and optional candidate reranking, configure the
 embedding provider, model and credentials described in
 [LLM providers](llm-providers.md) and the [configuration reference](ARCHITECTURE.md#configuration-configtoml).
 Availability and defaults depend on the provider configuration and build.
+For zero-API local cross-encoder reranking with no outbound data egress, set
+`reranker = "local"` (`AI_MEMORY_RERANKER=local`, alias `hs-rerank-1`), which
+runs SHA-256-pinned `hindsight-ai/hs-rerank-1` on CPU and produces calibrated
+`[0, 1]` relevance scores compatible with `min_relevance`.
 LLM reranking is separately opt-in through `AI_MEMORY_RERANKER=llm` and requires
 an appropriate configured LLM provider.
 `AI_MEMORY_RERANKER=decisions-choice` uses OpenAI Decisions directly with `OPENAI_API_KEY` and an explicit `llm_model`, without a generative provider.
@@ -292,6 +300,8 @@ and preflight filters can postpone work. To require human review:
 ```toml
 [auto_improve]
 require_approval = true
+# Or hold only matching prefixes while auto-approving the rest:
+# require_approval_prefixes = ["_rules/"]
 ```
 
 To stop scheduled review while retaining manual operations:

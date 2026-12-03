@@ -3,7 +3,7 @@
 //! These wrappers never probe providers on their own. They only record
 //! the result of calls the server was already going to make.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,9 +16,87 @@ use crate::embedding::Embedder;
 use crate::error::{LlmError, LlmResult};
 use crate::provider::LlmProvider;
 use crate::routes::LlmProviders;
-use crate::types::{ChatRequest, ChatResponse, LlmOperationId, LlmWorkload, Usage};
+use crate::scheduler::{LlmSchedulerSnapshot, LlmSlotScheduler, ScheduledLlmProvider};
+use crate::types::{
+    ChatRequest, ChatResponse, LlmOperationId, LlmSubject, LlmWorkload, StructuredResponse, Usage,
+};
 
 const MAX_ERROR_MESSAGE_CHARS: usize = 1024;
+
+/// Maximum number of recent LLM runs retained in memory for `/admin/status` and `/web/health`.
+pub const MAX_RECENT_LLM_RUNS: usize = 50;
+
+/// Redacted, content-free outcome of one LLM invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LlmRunOutcome {
+    /// Provider answered successfully.
+    Succeeded,
+    /// Provider answered HTTP 429 (transient rate limit, not quota exhaustion).
+    RateLimited,
+    /// Provider reported credit, quota, or billing exhaustion.
+    QuotaExhausted,
+    /// Any other provider, transport, auth, or schema error.
+    Failed,
+}
+
+impl LlmRunOutcome {
+    /// Canonical kebab-case wire string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::RateLimited => "rate-limited",
+            Self::QuotaExhausted => "quota-exhausted",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Content-free metadata for one completed LLM invocation.
+///
+/// Records closed workload and priority labels, optional scope identifiers
+/// (`workspace`, `project`), timing, outcome class, and optional HTTP status,
+/// never prompt text, page content, response bodies, secrets, or usernames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmRunRecord {
+    /// Closed workload label (`LlmWorkload::as_str`).
+    pub workload: String,
+    /// Scheduling priority class (`"foreground"` or `"background"`).
+    pub priority: String,
+    /// Workspace identifier when the call site attached one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Project identifier when the call site attached one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Unix epoch milliseconds when the invocation started.
+    pub started_at_ms: i64,
+    /// Wall-clock duration in milliseconds.
+    pub duration_ms: u64,
+    /// Redacted outcome classification.
+    pub outcome: LlmRunOutcome,
+    /// HTTP status code when a failed call carried one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
+fn classify_run_result<T>(result: &LlmResult<T>) -> (LlmRunOutcome, Option<u16>) {
+    match result {
+        Ok(_) => (LlmRunOutcome::Succeeded, None),
+        Err(err) if err.is_quota_exhausted() => (LlmRunOutcome::QuotaExhausted, err.http_status()),
+        Err(err) if err.http_status() == Some(429) => (LlmRunOutcome::RateLimited, Some(429)),
+        Err(err) => (LlmRunOutcome::Failed, err.http_status()),
+    }
+}
+
+fn push_recent_run(ring: &Mutex<VecDeque<LlmRunRecord>>, record: LlmRunRecord) {
+    let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push_front(record);
+    while guard.len() > MAX_RECENT_LLM_RUNS {
+        guard.pop_back();
+    }
+}
 
 /// Process-scoped health recorder for the configured provider roles.
 #[derive(Clone, Default)]
@@ -34,6 +112,8 @@ pub struct ProviderHealth {
     /// read, so this adds no behavior beyond passive reporting.
     llm_provider: Arc<Mutex<Option<Arc<dyn LlmProvider>>>>,
     llm_overrides: Arc<Mutex<HashMap<LlmWorkload, LlmOverrideHealth>>>,
+    scheduler: Arc<Mutex<Option<LlmSlotScheduler>>>,
+    recent_runs: Arc<Mutex<VecDeque<LlmRunRecord>>>,
 }
 
 struct LlmOverrideHealth {
@@ -77,14 +157,34 @@ impl ProviderHealth {
             let (rows, started_ms) = self.llm_workloads.snapshot();
             (rows, Some(started_ms))
         };
+        let llm_scheduler = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(LlmSlotScheduler::snapshot);
+        let recent_runs = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect();
         ProviderHealthSnapshot {
             llm,
             llm_candidates,
             llm_task_chains,
             llm_workloads,
             llm_workloads_started_ms,
+            llm_scheduler,
+            recent_runs,
             embedding: self.embedding.snapshot(),
         }
+    }
+
+    /// Attach a shared [`LlmSlotScheduler`] so snapshots expose live slot state.
+    pub fn set_scheduler(&self, scheduler: LlmSlotScheduler) {
+        *self.scheduler.lock().unwrap_or_else(|e| e.into_inner()) = Some(scheduler);
     }
 
     /// Record direct rerank consumption even when the answer is invalid or refused.
@@ -97,6 +197,24 @@ impl ProviderHealth {
         reported_usage: Option<Usage>,
     ) {
         self.direct_rerank_recording.store(true, Ordering::Relaxed);
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let started_at_ms = Timestamp::now()
+            .as_millisecond()
+            .saturating_sub(i64::try_from(duration_ms).unwrap_or(i64::MAX));
+        let (outcome, status) = classify_run_result(result);
+        push_recent_run(
+            &self.recent_runs,
+            LlmRunRecord {
+                workload: LlmWorkload::Rerank.as_str().to_owned(),
+                priority: "foreground".to_owned(),
+                workspace: None,
+                project: None,
+                started_at_ms,
+                duration_ms,
+                outcome,
+                status,
+            },
+        );
         self.llm_workloads.record_with_usage(
             LlmWorkload::Rerank,
             elapsed,
@@ -119,11 +237,16 @@ impl ProviderHealth {
         let health = self.llm.clone();
         health.configure(provider.into(), model.into(), None, retry_hint);
         self.llm_workloads.reset();
+        self.recent_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *self.llm_provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(inner.clone());
         Arc::new(HealthRecordingLlmProvider {
             inner,
             health,
             workloads: self.llm_workloads.clone(),
+            recent_runs: self.recent_runs.clone(),
         })
     }
 
@@ -141,6 +264,10 @@ impl ProviderHealth {
         });
         if default.is_none() {
             self.llm_workloads.reset();
+            self.recent_runs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             *self.llm_provider.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.llm.state.lock().unwrap_or_else(|e| e.into_inner()) =
                 ProviderRoleState::disabled();
@@ -169,8 +296,39 @@ impl ProviderHealth {
                     inner,
                     health,
                     workloads: self.llm_workloads.clone(),
+                    recent_runs: self.recent_runs.clone(),
                 });
                 (task, wrapped)
+            })
+            .collect();
+        LlmProviders { default, overrides }
+    }
+
+    /// Wrap every configured route with passive health recording and one shared
+    /// [`LlmSlotScheduler`] enforcing global and per-project concurrency limits.
+    #[must_use]
+    pub fn wrap_llm_providers_scheduled(
+        &self,
+        providers: LlmProviders,
+        retry_hint: Option<String>,
+        scheduler: LlmSlotScheduler,
+    ) -> LlmProviders {
+        let wrapped = self.wrap_llm_providers(providers, retry_hint);
+        if !wrapped.is_configured() {
+            *self.scheduler.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return wrapped;
+        }
+        self.set_scheduler(scheduler.clone());
+        let default = wrapped.default.map(|inner| {
+            Arc::new(ScheduledLlmProvider::new(inner, scheduler.clone())) as Arc<dyn LlmProvider>
+        });
+        let overrides = wrapped
+            .overrides
+            .into_iter()
+            .map(|(task, inner)| {
+                let scheduled: Arc<dyn LlmProvider> =
+                    Arc::new(ScheduledLlmProvider::new(inner, scheduler.clone()));
+                (task, scheduled)
             })
             .collect();
         LlmProviders { default, overrides }
@@ -244,6 +402,12 @@ pub struct ProviderHealthSnapshot {
     /// Health of independently configured task chains, in stable task order.
     #[serde(default)]
     pub llm_task_chains: Vec<LlmTaskChainHealthSnapshot>,
+    /// Instantaneous LLM slot scheduler telemetry when a scheduler is attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_scheduler: Option<LlmSchedulerSnapshot>,
+    /// Bounded newest-first content-free ring of recent LLM runs (max 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_runs: Vec<LlmRunRecord>,
     /// Embedding provider role.
     pub embedding: ProviderRoleHealthSnapshot,
 }
@@ -294,9 +458,7 @@ pub struct LlmWorkloadHealthSnapshot {
     pub reported_input_tokens: u64,
     /// Provider-reported output tokens when the provider returned usage.
     pub reported_output_tokens: u64,
-    /// Calls for which the provider returned token usage. Structured-output
-    /// providers currently return JSON without usage, so estimates remain the
-    /// comparable measurement for those workloads.
+    /// Calls for which the provider returned token usage.
     pub usage_reported_calls: u64,
     /// Outcome of the most recent call, or `unknown` before the first call.
     pub status: ProviderHealthStatus,
@@ -752,22 +914,51 @@ struct HealthRecordingLlmProvider {
     inner: Arc<dyn LlmProvider>,
     health: ProviderRoleHealth,
     workloads: LlmWorkloadHealth,
+    recent_runs: Arc<Mutex<VecDeque<LlmRunRecord>>>,
 }
 
 impl HealthRecordingLlmProvider {
+    #[allow(clippy::too_many_arguments)]
     fn record<T>(
         &self,
         workload: LlmWorkload,
+        subject: Option<LlmSubject>,
+        started_at_ms: i64,
         started: Instant,
         estimated_input: u64,
         result: &LlmResult<T>,
         output_tokens: impl FnOnce(&T) -> u64,
         usage: impl FnOnce(&T) -> Option<Usage>,
     ) {
+        let elapsed = started.elapsed();
+        let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        let (outcome, status) = classify_run_result(result);
+        let (workspace, project) = match subject {
+            Some(s) => (s.workspace, s.project),
+            None => (None, None),
+        };
+        push_recent_run(
+            &self.recent_runs,
+            LlmRunRecord {
+                workload: workload.as_str().to_owned(),
+                priority: if workload.is_foreground() {
+                    "foreground"
+                } else {
+                    "background"
+                }
+                .to_owned(),
+                workspace,
+                project,
+                started_at_ms,
+                duration_ms,
+                outcome,
+                status,
+            },
+        );
         self.health.record_result(result);
         self.workloads.record(
             workload,
-            started.elapsed(),
+            elapsed,
             estimated_input,
             result,
             output_tokens,
@@ -788,10 +979,13 @@ impl LlmProvider for HealthRecordingLlmProvider {
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
         let estimated_input = estimate_request_tokens(&request);
+        let started_at_ms = Timestamp::now().as_millisecond();
         let started = Instant::now();
         let result = self.inner.complete(request).await;
         self.record(
             LlmWorkload::Unspecified,
+            None,
+            started_at_ms,
             started,
             estimated_input,
             &result,
@@ -811,14 +1005,18 @@ impl LlmProvider for HealthRecordingLlmProvider {
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
         let estimated_input = estimate_request_tokens(&request);
+        let started_at_ms = Timestamp::now().as_millisecond();
         let started = Instant::now();
         let workload = operation_id.workload();
+        let subject = operation_id.subject().cloned();
         let result = self
             .inner
             .complete_with_operation_id(request, operation_id)
             .await;
         self.record(
             workload,
+            subject,
+            started_at_ms,
             started,
             estimated_input,
             &result,
@@ -833,18 +1031,10 @@ impl LlmProvider for HealthRecordingLlmProvider {
         request: ChatRequest,
         schema: serde_json::Value,
     ) -> LlmResult<serde_json::Value> {
-        let estimated_input = estimate_structured_input_tokens(&request, &schema);
-        let started = Instant::now();
-        let result = self.inner.complete_structured_raw(request, schema).await;
-        self.record(
-            LlmWorkload::Unspecified,
-            started,
-            estimated_input,
-            &result,
-            estimate_json_tokens,
-            |_| None,
-        );
-        result
+        Ok(self
+            .complete_structured_with_usage(request, schema, None)
+            .await?
+            .value)
     }
 
     async fn complete_structured_raw_with_operation_id(
@@ -853,20 +1043,41 @@ impl LlmProvider for HealthRecordingLlmProvider {
         schema: serde_json::Value,
         operation_id: LlmOperationId,
     ) -> LlmResult<serde_json::Value> {
+        Ok(self
+            .complete_structured_with_usage(request, schema, Some(operation_id))
+            .await?
+            .value)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
         let estimated_input = estimate_structured_input_tokens(&request, &schema);
+        let started_at_ms = Timestamp::now().as_millisecond();
         let started = Instant::now();
-        let workload = operation_id.workload();
+        let workload = operation_id
+            .as_ref()
+            .map_or(LlmWorkload::Unspecified, LlmOperationId::workload);
+        let subject = operation_id
+            .as_ref()
+            .and_then(LlmOperationId::subject)
+            .cloned();
         let result = self
             .inner
-            .complete_structured_raw_with_operation_id(request, schema, operation_id)
+            .complete_structured_with_usage(request, schema, operation_id)
             .await;
         self.record(
             workload,
+            subject,
+            started_at_ms,
             started,
             estimated_input,
             &result,
-            estimate_json_tokens,
-            |_| None,
+            |response| estimate_json_tokens(&response.value),
+            |response| response.usage,
         );
         result
     }
@@ -1557,5 +1768,169 @@ mod tests {
                 status
             );
         }
+    }
+
+    struct ScriptedOutcomes {
+        seq: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for ScriptedOutcomes {
+        fn name(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn model(&self) -> &str {
+            "scripted-model"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            let i = self.seq.fetch_add(1, Ordering::SeqCst);
+            match i % 4 {
+                0 => Ok(ChatResponse {
+                    text: "private-completion-body-999".into(),
+                    usage: None,
+                    model: "scripted-model".into(),
+                }),
+                1 => Err(LlmError::Provider {
+                    status: 429,
+                    body: "rate limited sk-secret-12345".into(),
+                    retry_after: None,
+                }),
+                2 => Err(LlmError::Provider {
+                    status: 402,
+                    body:
+                        r#"{"error":{"message":"Insufficient credits sk-secret-12345","code":402}}"#
+                            .into(),
+                    retry_after: None,
+                }),
+                _ => Err(LlmError::Provider {
+                    status: 500,
+                    body: "upstream panic with key sk-secret-12345".into(),
+                    retry_after: None,
+                }),
+            }
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            self.complete(request)
+                .await
+                .map(|_| serde_json::json!({"canary_body": "private-completion-body-999"}))
+        }
+    }
+
+    #[tokio::test]
+    async fn recent_runs_ring_is_bounded_newest_first_and_content_free() {
+        use crate::scheduler::{LlmSchedulerConfig, LlmSlotScheduler};
+
+        let health = ProviderHealth::default();
+        let scheduler = LlmSlotScheduler::new(LlmSchedulerConfig {
+            max_concurrent: 4,
+            max_background_per_project: 2,
+        });
+        let routes = health.wrap_llm_providers_scheduled(
+            LlmProviders {
+                default: Some(Arc::new(ScriptedOutcomes {
+                    seq: std::sync::atomic::AtomicUsize::new(0),
+                })),
+                overrides: HashMap::new(),
+            },
+            None,
+            scheduler,
+        );
+        let llm = routes.default.as_ref().unwrap();
+
+        // Record 64 provider calls (indices 0..=63) plus 1 direct rerank call = 65 total!
+        for idx in 0..64 {
+            let workload = if idx % 2 == 0 {
+                LlmWorkload::Consolidation
+            } else {
+                LlmWorkload::QueryAnswer
+            };
+            let op_id = LlmOperationId::for_workload(workload).with_subject(LlmSubject {
+                workspace: Some("ws".into()),
+                project: Some(format!("proj-{idx}")),
+                user: Some("alice-secret-user".into()),
+            });
+            let _ = llm
+                .complete_with_operation_id(
+                    ChatRequest::user_prompt("confidential-prompt-text-777"),
+                    op_id,
+                )
+                .await;
+        }
+        let rerank_err: LlmResult<Vec<()>> = Err(LlmError::Provider {
+            status: 500,
+            body: "rerank failure sk-secret-12345".into(),
+            retry_after: None,
+        });
+        health.record_rerank_result(Duration::from_millis(7), 12, &rerank_err, None);
+
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot.recent_runs.len(), MAX_RECENT_LLM_RUNS);
+        assert!(snapshot.llm_scheduler.is_some());
+
+        // Newest-first: entry 0 is the 65th call (direct rerank 500 -> Failed),
+        // entry 1 is idx=63 (63 % 4 == 3 -> 500 Failed),
+        // entry 2 is idx=62 (62 % 4 == 2 -> 402 QuotaExhausted),
+        // entry 3 is idx=61 (61 % 4 == 1 -> 429 RateLimited),
+        // entry 4 is idx=60 (60 % 4 == 0 -> Ok Succeeded).
+        assert_eq!(snapshot.recent_runs[0].workload, "rerank");
+        assert_eq!(snapshot.recent_runs[0].priority, "foreground");
+        assert_eq!(snapshot.recent_runs[0].outcome, LlmRunOutcome::Failed);
+        assert_eq!(snapshot.recent_runs[0].status, Some(500));
+        assert_eq!(snapshot.recent_runs[0].duration_ms, 7);
+
+        assert_eq!(snapshot.recent_runs[1].project.as_deref(), Some("proj-63"));
+        assert_eq!(snapshot.recent_runs[1].outcome, LlmRunOutcome::Failed);
+        assert_eq!(snapshot.recent_runs[1].status, Some(500));
+        assert_eq!(snapshot.recent_runs[1].priority, "foreground");
+
+        assert_eq!(snapshot.recent_runs[2].project.as_deref(), Some("proj-62"));
+        assert_eq!(
+            snapshot.recent_runs[2].outcome,
+            LlmRunOutcome::QuotaExhausted
+        );
+        assert_eq!(snapshot.recent_runs[2].status, Some(402));
+        assert_eq!(snapshot.recent_runs[2].priority, "background");
+
+        assert_eq!(snapshot.recent_runs[3].project.as_deref(), Some("proj-61"));
+        assert_eq!(snapshot.recent_runs[3].outcome, LlmRunOutcome::RateLimited);
+        assert_eq!(snapshot.recent_runs[3].status, Some(429));
+
+        assert_eq!(snapshot.recent_runs[4].project.as_deref(), Some("proj-60"));
+        assert_eq!(snapshot.recent_runs[4].outcome, LlmRunOutcome::Succeeded);
+        assert_eq!(snapshot.recent_runs[4].status, None);
+
+        // Oldest retained entry is idx=15 (64 calls idx 15..=63 = 49 + 1 rerank = 50).
+        assert_eq!(snapshot.recent_runs[49].project.as_deref(), Some("proj-15"));
+
+        let runs_json = serde_json::to_string(&snapshot.recent_runs).unwrap();
+        for forbidden in [
+            "sk-secret-12345",
+            "confidential-prompt-text-777",
+            "private-completion-body-999",
+            "alice-secret-user",
+            "upstream panic",
+            "Insufficient credits",
+        ] {
+            assert!(
+                !runs_json.contains(forbidden),
+                "recent_runs leaked {forbidden}: {runs_json}"
+            );
+        }
+
+        // Backwards compatibility: an older server payload omitting `llm_scheduler`
+        // and `recent_runs` still deserializes cleanly.
+        let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        legacy.as_object_mut().unwrap().remove("llm_scheduler");
+        legacy.as_object_mut().unwrap().remove("recent_runs");
+        let parsed: ProviderHealthSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.llm_scheduler.is_none());
+        assert!(parsed.recent_runs.is_empty());
     }
 }

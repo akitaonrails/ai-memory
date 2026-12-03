@@ -34,11 +34,13 @@ use crate::server_profiles::{self, ProfileName, Route as HookRoute};
 use sha2::{Digest as _, Sha256};
 
 use super::hook_capture::{
-    HookScope, build_client, canonical_context, canonical_context_for_agent, capture_policy,
-    extract_cwd, get_handoff, hook_scope, inbox_notice_query_suffix, marker_capture_policy,
-    marker_query_suffix, marker_query_suffix_for_subagent_brief,
-    marker_query_suffix_without_briefing, marker_requests_briefing, marker_requests_inbox_notice,
-    marker_requests_subagent_briefing, resolve_cwd_with_fallbacks, url_encode,
+    HookScope, attach_fingerprint_suffix_with_home, build_client, canonical_context,
+    canonical_context_for_agent, capture_policy, extract_cwd, get_handoff, hook_scope,
+    inbox_notice_query_suffix, marker_capture_policy, marker_query_suffix,
+    marker_query_suffix_for_subagent_brief, marker_query_suffix_without_briefing,
+    marker_requests_briefing, marker_requests_inbox_notice, marker_requests_subagent_briefing,
+    marker_requests_workstream_attach_with_home, post_attach_poll, post_workstream_finish,
+    resolve_cwd_with_fallbacks, url_encode,
 };
 use super::hook_drain_process;
 use super::hook_spool;
@@ -170,6 +172,7 @@ fn compute_session_usage(
     agent_kind: AgentKind,
     json: &serde_json::Value,
     session_id: Option<&str>,
+    data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
         AgentKind::ClaudeCode => {
@@ -185,6 +188,10 @@ fn compute_session_usage(
                 .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
             let rollout = super::session_usage::locate_codex_rollout(&codex_home, session_id)?;
             super::session_usage::extract_codex_usage(&rollout)
+        }
+        AgentKind::AntigravityCli => {
+            let session_id = session_id?;
+            super::session_usage::read_antigravity_usage(data_dir, session_id)
         }
         _ => None,
     }
@@ -310,6 +317,7 @@ fn compute_backfill_usage(
     agent_kind: AgentKind,
     old_session_id: &str,
     old_cwd: Option<&str>,
+    data_dir: &Path,
 ) -> Option<super::session_usage::SessionUsage> {
     match agent_kind {
         AgentKind::ClaudeCode => {
@@ -330,6 +338,9 @@ fn compute_backfill_usage(
                 .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
             let rollout = super::session_usage::locate_codex_rollout(&codex_home, old_session_id)?;
             super::session_usage::extract_codex_usage(&rollout)
+        }
+        AgentKind::AntigravityCli => {
+            super::session_usage::read_antigravity_usage(data_dir, old_session_id)
         }
         _ => None,
     }
@@ -355,6 +366,7 @@ fn dispatch_backfill_close(
         candidate.agent_kind,
         &candidate.session_id,
         candidate.cwd.as_deref(),
+        dd,
     );
     let mut body = serde_json::json!({});
     if let Some(usage) = &usage {
@@ -614,6 +626,261 @@ fn mark_inbox_notice_shown(path: &Path, notice: &str) {
         return;
     }
     prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
+}
+
+/// `<data_dir>/attach-superseded/<key>` — one-shot marker recording that this
+/// native session has already been told its idle hook-attached workstream moved
+/// to another session (#2113).
+fn attach_superseded_state_path(
+    data_dir: &Path,
+    agent: &str,
+    session_id: &str,
+    workstream_id: ai_memory_core::WorkstreamId,
+) -> PathBuf {
+    data_dir.join("attach-superseded").join(format!(
+        "{}-{workstream_id}",
+        briefed_session_key(agent, Some(session_id), None)
+    ))
+}
+
+fn mark_attach_superseded_shown(path: &Path) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() || fs::write(path, b"1").is_err() {
+        return;
+    }
+    prune_to_newest_files(parent, path, MAX_BRIEFED_MARKERS);
+}
+
+fn claude_attach_session_dir(
+    runtime_env: &RuntimeEnv,
+    json: &serde_json::Value,
+    session_id: &str,
+) -> Option<PathBuf> {
+    if let Some(config_dir) = runtime_env
+        .var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(PathBuf::from(config_dir).join("projects"));
+    }
+    let transcript_path = json.get("transcript_path")?.as_str()?;
+    let path = Path::new(transcript_path);
+    let expected_name = format!("{session_id}.jsonl");
+    if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
+        return None;
+    }
+    path.parent().and_then(Path::parent).map(Path::to_path_buf)
+}
+
+const ATTACH_BATCH_EVENTS: usize = 512;
+const ATTACH_BATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn attach_event_batches(
+    events: Vec<ai_memory_core::NewWorkstreamEvent>,
+) -> Vec<Vec<ai_memory_core::NewWorkstreamEvent>> {
+    let mut batches = Vec::new();
+    let mut batch = Vec::new();
+    let mut bytes = 0_usize;
+    for event in events {
+        let event_bytes = serde_json::to_vec(&event).map_or(ATTACH_BATCH_BYTES, |raw| raw.len());
+        if !batch.is_empty()
+            && (batch.len() >= ATTACH_BATCH_EVENTS
+                || bytes.saturating_add(event_bytes) > ATTACH_BATCH_BYTES)
+        {
+            batches.push(std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(event_bytes);
+        batch.push(event);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_attached_claude_transcript(
+    data_dir: &Path,
+    base: &str,
+    agent_wire: &str,
+    routing_qs: &str,
+    fp_qs: &str,
+    session_id: &str,
+    cwd: &str,
+    home: Option<&Path>,
+    runtime_env: &RuntimeEnv,
+    json: &serde_json::Value,
+    sanitize_config: &ai_memory_core::SanitizeConfig,
+    effective_token: Option<&str>,
+    complete: bool,
+) {
+    if fp_qs.is_empty() {
+        return;
+    }
+    let client = build_client();
+    let bearer = hook_spool::resolve_bearer(&client, data_dir, effective_token).await;
+    let poll_url = format!(
+        "{base}/hook/attach/poll?agent={agent_wire}{routing_qs}&session_id={}{fp_qs}",
+        url_encode(session_id),
+    );
+    let Some(poll) =
+        post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
+    else {
+        return;
+    };
+    if poll.state != ai_memory_core::AttachedSessionState::Active {
+        return;
+    }
+    let Some(run_id) = poll.run_id else {
+        return;
+    };
+    let sanitizer = ai_memory_core::Sanitizer::new(sanitize_config)
+        .unwrap_or_else(|_| ai_memory_core::Sanitizer::builtin());
+    let Ok(native_identity) = ai_memory_core::NativeSessionIdentity::parse(session_id, &sanitizer)
+    else {
+        return;
+    };
+    let cwd_path = Path::new(cwd);
+    let home_path = home
+        .map(Path::to_path_buf)
+        .or_else(home_dir)
+        .unwrap_or_else(|| cwd_path.to_path_buf());
+    let session_dir = claude_attach_session_dir(runtime_env, json, session_id);
+    let exported = match poll.source_cursor.as_deref() {
+        Some(cursor) => {
+            ai_memory_workstream::export_transcript_delta(
+                ai_memory_workstream::ManagedHarness::Claude,
+                &home_path,
+                cwd_path,
+                session_dir.as_deref(),
+                session_id,
+                cursor,
+            )
+            .await
+        }
+        None => {
+            ai_memory_workstream::export_transcript(
+                ai_memory_workstream::ManagedHarness::Claude,
+                &home_path,
+                cwd_path,
+                session_dir.as_deref(),
+                session_id,
+                None,
+            )
+            .await
+        }
+    };
+    let finish_url = format!("{base}/workstream/runs/{run_id}/finish");
+    let checkpoint = if complete {
+        ai_memory_workstream::inspect_repository(cwd_path)
+            .map(|repo| repo.checkpoint)
+            .unwrap_or_default()
+    } else {
+        ai_memory_core::WorkstreamCheckpoint::default()
+    };
+    match exported {
+        Ok(transcript) => {
+            if transcript.events.iter().any(|e| {
+                ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
+                    .is_err()
+            }) {
+                return;
+            }
+            let capture =
+                super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
+            let events = capture.filter_ledger_events(transcript.events);
+            if !complete && events.is_empty() && transcript.source_cursor == poll.source_cursor {
+                return;
+            }
+            let batches = attach_event_batches(events);
+            if batches.is_empty() {
+                let request = ai_memory_core::FinishManagedRunRequest {
+                    native_session_id: Some(native_identity.into_string()),
+                    source_cursor: transcript.source_cursor.or(poll.source_cursor),
+                    events: Vec::new(),
+                    complete,
+                    checkpoint,
+                    losses: if complete {
+                        transcript.losses
+                    } else {
+                        Vec::new()
+                    },
+                    exit_code: complete.then_some(0),
+                };
+                let _ = post_workstream_finish(
+                    &client,
+                    &finish_url,
+                    bearer.as_deref(),
+                    handoff_timeout(),
+                    &request,
+                )
+                .await;
+                return;
+            }
+            let mut iter = batches.into_iter().peekable();
+            while let Some(batch) = iter.next() {
+                let is_last = iter.peek().is_none();
+                let batch_complete = complete && is_last;
+                let request = ai_memory_core::FinishManagedRunRequest {
+                    native_session_id: Some(native_identity.as_str().to_owned()),
+                    source_cursor: is_last
+                        .then(|| {
+                            transcript
+                                .source_cursor
+                                .clone()
+                                .or_else(|| poll.source_cursor.clone())
+                        })
+                        .flatten(),
+                    events: batch,
+                    complete: batch_complete,
+                    checkpoint: if batch_complete {
+                        checkpoint.clone()
+                    } else {
+                        ai_memory_core::WorkstreamCheckpoint::default()
+                    },
+                    losses: if batch_complete {
+                        transcript.losses.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    exit_code: batch_complete.then_some(0),
+                };
+                if !post_workstream_finish(
+                    &client,
+                    &finish_url,
+                    bearer.as_deref(),
+                    handoff_timeout(),
+                    &request,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+        }
+        Err(_) if complete => {
+            let request = ai_memory_core::FinishManagedRunRequest {
+                native_session_id: Some(native_identity.into_string()),
+                source_cursor: poll.source_cursor,
+                events: Vec::new(),
+                complete: true,
+                checkpoint,
+                losses: Vec::new(),
+                exit_code: Some(0),
+            };
+            let _ = post_workstream_finish(
+                &client,
+                &finish_url,
+                bearer.as_deref(),
+                handoff_timeout(),
+                &request,
+            )
+            .await;
+        }
+        Err(_) => {}
+    }
 }
 
 /// Keep only the `keep` newest files in `dir` (plus `except`, always kept):
@@ -879,10 +1146,6 @@ fn managed_run_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<Stri
         .map_or_else(String::new, |value| {
             format!("&managed_run={}", url_encode(&value))
         })
-}
-
-fn managed_run_query_suffix() -> String {
-    managed_run_query_suffix_with(env_lookup)
 }
 
 /// `&session_origin=<token>` when the launcher declared a recognised origin via
@@ -1176,13 +1439,28 @@ fn native_tool_ingest_key(
     Some(format!("{:x}", hasher.finalize()))
 }
 
-/// Recovered Antigravity prompts ready to spool, and the cursor to store
-/// once they are.
+/// Recovered Antigravity prompts (and optional turn-final reply) ready to
+/// spool, plus the cursor to store once they are.
 struct AntigravityPromptEvents {
     /// `(ingest key, body)` of each `user-prompt` event, in transcript order.
     events: Vec<(String, String)>,
+    /// Turn-final `PLANNER_RESPONSE` reply when `include_reply` was true.
+    reply: Option<ai_memory_hooks::TranscriptReply>,
+    /// Previous `last_reply_step` before this read, so `last_reply_step` is
+    /// persisted only once the `Stop` entry itself is spooled.
+    prior_last_reply_step: Option<u64>,
+    /// Previous `reply_offset` before this read, restored if spooling `Stop` fails.
+    prior_reply_offset: Option<u64>,
     cursor_path: PathBuf,
     cursor: ai_memory_hooks::TranscriptCursor,
+}
+
+struct PendingStopCursor {
+    cursor_path: PathBuf,
+    full_cursor: ai_memory_hooks::TranscriptCursor,
+    prior_reply_step: Option<u64>,
+    prior_reply_offset: Option<u64>,
+    reply_line_offset: u64,
 }
 
 fn run_before_deadline<T: Send + 'static>(
@@ -1199,14 +1477,63 @@ fn run_before_deadline<T: Send + 'static>(
     receiver.recv_timeout(budget).ok()
 }
 
+/// Additional operator-owned Antigravity transcript roots, OS path-list
+/// separated (`:` on Unix, `;` on Windows). Never read from `.ai-memory.toml`
+/// or hook payloads.
+const ANTIGRAVITY_TRANSCRIPT_ROOTS_ENV: &str = "AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS";
+
+fn parse_antigravity_transcript_roots_from_toml(raw: &str) -> Vec<PathBuf> {
+    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
+        return Vec::new();
+    };
+    let Some(array) = doc
+        .get("capture")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("antigravity_transcript_roots"))
+        .and_then(toml_edit::Item::as_array)
+    else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .filter_map(toml_edit::Value::as_str)
+        .filter(|entry| !entry.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn antigravity_extra_transcript_roots(data_dir: &Path, runtime_env: &RuntimeEnv) -> Vec<PathBuf> {
+    antigravity_extra_transcript_roots_with(data_dir, |name| runtime_env.var_os(name))
+}
+
+fn antigravity_extra_transcript_roots_with(
+    data_dir: &Path,
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let config_path = data_dir.join("config.toml");
+    if let Ok(raw) = fs::read_to_string(&config_path) {
+        roots.extend(parse_antigravity_transcript_roots_from_toml(&raw));
+    }
+    if let Some(raw) = lookup(ANTIGRAVITY_TRANSCRIPT_ROOTS_ENV) {
+        for path in std::env::split_paths(&raw) {
+            if !path.as_os_str().is_empty() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
 /// The `user-prompt` events for the prompts Antigravity wrote to this
 /// conversation's transcript since the last read. Even when newer Antigravity
 /// hook payloads include `lastUserInput`, live capture deliberately reads
 /// prompts exclusively from `transcriptPath` (`USER_INPUT` steps keyed by
 /// `step_index`, preserving `operator_authored` `[profile]` provenance and
 /// per-step deduplication; #2164, #2523), validated inside the conversation's
-/// own `brain/<conversationId>/` directory under `home`
-/// ([`ai_memory_hooks::antigravity_transcript_path`]).
+/// own `brain/<conversationId>/` directory under `home` or an
+/// operator-configured extra root
+/// ([`ai_memory_hooks::antigravity_transcript_path_with_roots`]).
 /// Each body keeps the event's conversation and workspace fields so the
 /// server scopes it like the event itself, and is capped and scrubbed like
 /// any client-side prompt; the server sanitizes it again on ingest.
@@ -1214,6 +1541,8 @@ fn antigravity_transcript_prompt_events(
     data_dir: &Path,
     home: Option<&Path>,
     raw: &serde_json::Value,
+    extra_roots: Vec<PathBuf>,
+    include_reply: bool,
 ) -> Option<AntigravityPromptEvents> {
     let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
     let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
@@ -1223,12 +1552,18 @@ fn antigravity_transcript_prompt_events(
     });
     let home = home?.to_owned();
     let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
-    let (cursor_path, read) =
+    let (cursor_path, prior_last_reply_step, prior_reply_offset, read) =
         run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
-            let transcript = ai_memory_hooks::antigravity_transcript_path(&request, &home)?;
+            let transcript = ai_memory_hooks::antigravity_transcript_path_with_roots(
+                &request,
+                &home,
+                &extra_roots,
+            )?;
             let cursor = load_antigravity_transcript_cursor(&cursor_path);
-            let read = ai_memory_hooks::read_transcript_prompts(&transcript, &cursor)?;
-            Some((cursor_path, read))
+            let prior_last_reply_step = cursor.last_reply_step;
+            let prior_reply_offset = cursor.reply_offset;
+            let read = ai_memory_hooks::read_transcript_turn(&transcript, &cursor, include_reply)?;
+            Some((cursor_path, prior_last_reply_step, prior_reply_offset, read))
         })??;
     let mut events = Vec::with_capacity(read.prompts.len());
     for prompt in &read.prompts {
@@ -1251,6 +1586,9 @@ fn antigravity_transcript_prompt_events(
     }
     Some(AntigravityPromptEvents {
         events,
+        reply: read.reply,
+        prior_last_reply_step,
+        prior_reply_offset,
         cursor_path,
         cursor: read.cursor,
     })
@@ -1668,6 +2006,24 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
 /// `data_dir` is the resolved global `--data-dir` (if any); used to locate the
 /// spool and the stored OIDC token.
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
+    if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
+    {
+        let mut stdin_bytes = Vec::new();
+        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+        let runtime_env = RuntimeEnv::from_process();
+        let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
+        let code = run_antigravity_statusline(
+            &dd,
+            args.chain_command_b64.as_deref(),
+            &stdin_bytes,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     let mut payload = String::new();
     std::io::stdin().read_to_string(&mut payload).ok();
     let mut stdout = std::io::stdout();
@@ -1679,6 +2035,73 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         spawn_background_drainer,
     )
     .await
+}
+
+/// Observe an Antigravity CLI `statusLine` payload on stdin, update the
+/// bounded per-session usage snapshot under `<data_dir>/antigravity-usage/`,
+/// and optionally chain a pre-existing user `statusLine` command with the exact
+/// stdin bytes, forwarding its stdout, stderr and exit code untouched.
+fn run_antigravity_statusline<O, E>(
+    data_dir: &Path,
+    chain_command_b64: Option<&str>,
+    stdin_bytes: &[u8],
+    stdout: &mut O,
+    stderr: &mut E,
+) -> i32
+where
+    O: std::io::Write,
+    E: std::io::Write,
+{
+    let json_slice = stdin_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(stdin_bytes);
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(json_slice) {
+        let _ = super::session_usage::record_antigravity_statusline_usage(data_dir, &value);
+    }
+    let Some(encoded) = chain_command_b64.filter(|s| !s.trim().is_empty()) else {
+        return 0;
+    };
+    use base64::Engine as _;
+    let Ok(decoded_bytes) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return 0;
+    };
+    let Ok(command) = String::from_utf8(decoded_bytes) else {
+        return 0;
+    };
+    let command = command.trim();
+    if command.is_empty() {
+        return 0;
+    }
+    #[cfg(windows)]
+    let mut child_cmd = {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg(command);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut child_cmd = {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(command);
+        cmd
+    };
+    let Ok(mut child) = child_cmd
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    else {
+        return 127;
+    };
+    if let Some(mut child_stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = child_stdin.write_all(stdin_bytes);
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return 1;
+    };
+    let _ = stdout.write_all(&output.stdout);
+    let _ = stderr.write_all(&output.stderr);
+    output.status.code().unwrap_or(1)
 }
 
 /// [`run`] with the payload and output sink injected, so tests drive the hook
@@ -2231,16 +2654,16 @@ where
         }
     }
 
-    // Token-usage visibility (docs: token-cost tracking): only at
-    // session-end, which fires once per session — never on the frequent
-    // `stop`/`post-tool-use` path — so the bounded transcript read this
-    // performs (a full linear scan for Claude Code, a bounded tail read for
-    // Codex) never touches the hot path. Spliced the same way
-    // `_ai_memory_capture` is above, so it rides the existing session-end
+    // Token-usage visibility (docs: token-cost tracking): at session-end for
+    // transcript-based agents (Claude Code, Codex) and at both stop and
+    // session-end for Antigravity CLI (which reads the small cached statusLine
+    // snapshot, since Antigravity has no conversation-end event). Spliced the
+    // same way `_ai_memory_capture` is above, so it rides the existing
     // POST/spool/retry path with no new wire format.
-    if args.event == "session-end"
+    if (args.event == "session-end"
+        || (agent_kind == AgentKind::AntigravityCli && args.event == "stop"))
         && let Some(usage) =
-            compute_session_usage(agent_kind, &json, canonical_session_id.as_deref())
+            compute_session_usage(agent_kind, &json, canonical_session_id.as_deref(), &dd)
         && let Some(object) = json.as_object_mut()
     {
         object.insert(
@@ -2265,7 +2688,12 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix();
+    let managed_qs = managed_run_query_suffix_with(|key| {
+        runtime_env
+            .var_os(key)
+            .and_then(|value| value.into_string().ok())
+            .or_else(|| env_lookup(key))
+    });
     let session_origin_qs = session_origin_query_suffix();
     let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
@@ -2301,7 +2729,7 @@ where
     // Append the opt-in capture flag outside the marker query so the server can
     // gate on it (#196). Only present when a valid protocol was actually spliced
     // into this event's body, so the flag and the marker always travel together.
-    let capture_qs = if capture_assistant {
+    let mut capture_qs = if capture_assistant {
         "&capture_assistant=1"
     } else {
         ""
@@ -2312,17 +2740,61 @@ where
     // delivery succeeded but whose response was lost — closing the
     // conservative-retry duplication vector. Older servers ignore the param.
     if !external_capture {
-        // Antigravity's prompts exist only in its transcript. A Stop's go
-        // ahead of it, so the turn checkpoint it publishes includes them; a
-        // start's follow it. A later turn start spools only its prompts.
+        // Antigravity's prompts (and, under `--capture-assistant` on a turn
+        // checkpoint `Stop`, its final `PLANNER_RESPONSE` reply; #2581) exist
+        // only in its transcript. Reading here keeps both behind the allowlist,
+        // routing, `--check-capture`, and `--expected-profile` gates (Row 28).
+        let want_antigravity_reply = args.capture_assistant
+            && !capture_assistant
+            && agent_kind == AgentKind::AntigravityCli
+            && hook_event == HookEvent::Stop
+            && !antigravity_turn_only
+            && ai_memory_hooks::antigravity::stop_is_turn_checkpoint(&json);
         let mut antigravity_prompts = (agent_kind == AgentKind::AntigravityCli
             && (antigravity_turn_only
                 || matches!(hook_event, HookEvent::SessionStart | HookEvent::Stop)))
-        .then(|| antigravity_transcript_prompt_events(&dd, home.as_deref(), &json))
+        .then(|| {
+            let extra_roots = antigravity_extra_transcript_roots(&dd, &runtime_env);
+            antigravity_transcript_prompt_events(
+                &dd,
+                home.as_deref(),
+                &json,
+                extra_roots,
+                want_antigravity_reply,
+            )
+        })
         .flatten();
-        let spool_prompts = |prompts: AntigravityPromptEvents| {
+        let mut pending_stop_cursor: Option<PendingStopCursor> = None;
+        if want_antigravity_reply
+            && let Some(prompts) = antigravity_prompts.as_mut()
+            && let Some(reply) = prompts.reply.take()
+        {
+            let reply_line_offset = reply.line_offset;
+            if let Some(object) = json.as_object_mut() {
+                object.insert("last_assistant_message".into(), reply.text.into());
+            }
+            let transform =
+                ai_memory_hooks::transform_for_client(&mut json, agent_kind, hook_event);
+            if transform.changed {
+                payload = serde_json::to_string(&json)?;
+            }
+            if transform.captured {
+                capture_qs = "&capture_assistant=1";
+                pending_stop_cursor = Some(PendingStopCursor {
+                    cursor_path: prompts.cursor_path.clone(),
+                    full_cursor: prompts.cursor.clone(),
+                    prior_reply_step: prompts.prior_last_reply_step,
+                    prior_reply_offset: prompts.prior_reply_offset,
+                    reply_line_offset,
+                });
+            } else {
+                prompts.cursor.last_reply_step = prompts.prior_last_reply_step;
+                prompts.cursor.reply_offset = prompts.prior_reply_offset;
+            }
+        }
+        let spool_prompt_entries = |events: Vec<(String, String)>| -> bool {
             let mut spooled = true;
-            for (ingest_key, body) in prompts.events {
+            for (ingest_key, body) in events {
                 let url = format!(
                     "{base}/hook?event=user-prompt&agent={}{hook_qs}&ingest_key={ingest_key}",
                     args.agent
@@ -2332,11 +2804,7 @@ where
                 spooled &=
                     hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_ok();
             }
-            // Advance only past prompts that were all spooled; a re-read
-            // repeats the spooled ones under the same ingest keys.
-            if spooled {
-                store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
-            } else {
+            if !spooled {
                 eprintln!(
                     "{}",
                     crate::localization::process_diagnostic(
@@ -2344,11 +2812,19 @@ where
                     )
                 );
             }
+            spooled
         };
+        let mut stop_prompts_spooled = true;
         if hook_event == HookEvent::Stop
             && let Some(prompts) = antigravity_prompts.take()
         {
-            spool_prompts(prompts);
+            stop_prompts_spooled = spool_prompt_entries(prompts.events);
+            // When no reply marker is riding on the Stop entry, persist the
+            // prompt cursor right away; when a reply marker IS riding on Stop,
+            // defer persisting `last_reply_step` until the Stop entry spools.
+            if stop_prompts_spooled && pending_stop_cursor.is_none() {
+                store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
+            }
         }
         if !antigravity_turn_only {
             let ingest_key =
@@ -2367,12 +2843,30 @@ where
                         "ai-memory hook warning: failed to spool lifecycle event; capture for this event was skipped"
                     )
                 );
-            } else if let Some(batch) = live_batch.take() {
-                batch.commit();
+                if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
+                    let mut rollback_cursor = pending.full_cursor;
+                    rollback_cursor.last_reply_step = pending.prior_reply_step;
+                    rollback_cursor.reply_offset = Some(
+                        pending
+                            .prior_reply_offset
+                            .unwrap_or(0)
+                            .min(pending.reply_line_offset),
+                    );
+                    store_antigravity_transcript_cursor(&pending.cursor_path, &rollback_cursor);
+                }
+            } else {
+                if let Some(batch) = live_batch.take() {
+                    batch.commit();
+                }
+                if stop_prompts_spooled && let Some(pending) = pending_stop_cursor.take() {
+                    store_antigravity_transcript_cursor(&pending.cursor_path, &pending.full_cursor);
+                }
             }
         }
-        if let Some(prompts) = antigravity_prompts {
-            spool_prompts(prompts);
+        if let Some(prompts) = antigravity_prompts
+            && spool_prompt_entries(prompts.events)
+        {
+            store_antigravity_transcript_cursor(&prompts.cursor_path, &prompts.cursor);
         }
         // ZCode is intentionally absent here: it has no SessionEnd and fires Stop
         // per turn, so its stored id is cleared by `finalize-session` (or
@@ -2505,8 +2999,24 @@ where
                 || session_qs.clone(),
                 |session_id| format!("&session_id={}", url_encode(session_id)),
             );
+            // Hook-driven workstream attach (#2113) is Claude-only for now and
+            // needs the host-computed repository fingerprints the server cannot
+            // derive. Compute them only here, on the once-per-session SessionStart
+            // fetch, never on the per-event hot path (they shell out to git).
+            let attach_fp_qs = if !external_capture
+                && managed_qs.is_empty()
+                && agent_kind == AgentKind::ClaudeCode
+                && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+            {
+                policy_cwd
+                    .as_deref()
+                    .map(|cwd| attach_fingerprint_suffix_with_home(cwd, home.as_deref()))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let handoff_url = format!(
-                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}",
+                "{base}/handoff?agent={}{qs}{managed_qs}{native_session_qs}{claim_qs}{attach_fp_qs}",
                 args.agent
             );
             if let Some(handoff) =
@@ -2705,6 +3215,51 @@ where
         // text. Empty handoff or any fetch error means print nothing at all
         // (kimi ignores empty stdout; warnings go to stderr).
         return Ok(());
+    }
+
+    // user-prompt, Claude Code only: hook-driven workstream attach (#2113)
+    // checks whether an idle attached lease was superseded by another session
+    // and surfaces a one-time notice instead of stealing the lease or failing.
+    if !external_capture
+        && managed_qs.is_empty()
+        && !subagent_payload
+        && hook_event == HookEvent::UserPrompt
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && let Some(session_id) = canonical_session_id.as_deref()
+        && marker_requests_workstream_attach_with_home(cwd, home.as_deref())
+    {
+        let routing_qs = marker_query_suffix_without_briefing(
+            cwd,
+            args.project_strategy.and_then(|s| s.baked()),
+        );
+        let fp_qs = attach_fingerprint_suffix_with_home(cwd, home.as_deref());
+        if !fp_qs.is_empty() {
+            let client = build_client();
+            let bearer = hook_spool::resolve_bearer(&client, &dd, effective_token).await;
+            let poll_url = format!(
+                "{base}/hook/attach/poll?agent={}{routing_qs}&session_id={}{fp_qs}",
+                args.agent,
+                url_encode(session_id),
+            );
+            if let Some(poll) =
+                post_attach_poll(&client, &poll_url, bearer.as_deref(), handoff_timeout()).await
+                && poll.state == ai_memory_core::AttachedSessionState::Superseded
+                && let (Some(ws_id), Some(ws_name)) =
+                    (poll.workstream_id, poll.workstream_name.as_deref())
+            {
+                let shown = attach_superseded_state_path(&dd, &args.agent, session_id, ws_id);
+                if !shown.is_file() {
+                    mark_attach_superseded_shown(&shown);
+                    let notice = format!(
+                        "> **ai-memory: managed workstream `{ws_name}` moved to another session while this session was idle** — continuing as an unattached direct session so the newer session's lease is not disturbed."
+                    );
+                    writeln!(stdout, "{}", user_prompt_context_envelope(&notice))?;
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // user-prompt, Claude Code only: `[routing] brief_on_project_change`
@@ -2920,6 +3475,42 @@ where
                 return Ok(());
             }
         }
+    }
+
+    // Hook-driven workstream attach (#2113): incrementally import the Claude
+    // transcript tail on `Stop`, and run a final import + lease release on
+    // `SessionEnd` before the spooled `session-end` event drains.
+    if !external_capture
+        && managed_qs.is_empty()
+        && ((hook_event == HookEvent::Stop && !subagent_payload)
+            || hook_event == HookEvent::SessionEnd)
+        && agent_kind == AgentKind::ClaudeCode
+        && ai_memory_hooks::agent_from_payload(&json) != Some(AgentKind::Cursor)
+        && let Some(cwd) = policy_cwd.as_deref()
+        && let Some(session_id) = canonical_session_id.as_deref()
+        && marker_requests_workstream_attach_with_home(cwd, home.as_deref())
+    {
+        let routing_qs = marker_query_suffix_without_briefing(
+            cwd,
+            args.project_strategy.and_then(|s| s.baked()),
+        );
+        let fp_qs = attach_fingerprint_suffix_with_home(cwd, home.as_deref());
+        sync_attached_claude_transcript(
+            &dd,
+            base,
+            &args.agent,
+            &routing_qs,
+            &fp_qs,
+            session_id,
+            cwd,
+            home.as_deref(),
+            &runtime_env,
+            &json,
+            &spool_policy.sanitize,
+            effective_token,
+            hook_event == HookEvent::SessionEnd,
+        )
+        .await;
     }
 
     // Boundary drain trigger: enqueue first, then ask a detached native drainer
@@ -3737,12 +4328,20 @@ mod tests {
 
     #[test]
     fn compute_backfill_usage_unsupported_agent_is_none() {
-        assert!(compute_backfill_usage(AgentKind::Cursor, "some-session", Some("/proj")).is_none());
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            compute_backfill_usage(AgentKind::Cursor, "some-session", Some("/proj"), tmp.path())
+                .is_none()
+        );
     }
 
     #[test]
     fn compute_backfill_usage_claude_code_without_cwd_is_none() {
-        assert!(compute_backfill_usage(AgentKind::ClaudeCode, "some-session", None).is_none());
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(
+            compute_backfill_usage(AgentKind::ClaudeCode, "some-session", None, tmp.path())
+                .is_none()
+        );
     }
 
     /// #2031: Claude Code subagent responses ride only on the main
@@ -3857,6 +4456,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -5100,6 +5700,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         };
 
@@ -5144,6 +5745,7 @@ mod tests {
                 check_capture: false,
                 capture_assistant: false,
                 expected_profile: None,
+                chain_command_b64: None,
                 capture_mode: None,
             };
 
@@ -5200,6 +5802,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         };
 
@@ -5234,6 +5837,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -5317,6 +5921,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         };
 
@@ -5350,6 +5955,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         };
 
@@ -8149,6 +8755,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -8192,6 +8799,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         };
 
@@ -8225,6 +8833,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -8239,6 +8848,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -8253,6 +8863,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -8267,6 +8878,7 @@ mod tests {
             check_capture: false,
             capture_assistant: false,
             expected_profile: None,
+            chain_command_b64: None,
             capture_mode: None,
         }
     }
@@ -8911,6 +9523,128 @@ mod tests {
         );
     }
 
+    /// End-to-end native hook test for opt-in Antigravity ACP transcript roots
+    /// (#2453): unconfigured extra roots and repo-local `.ai-memory.toml`
+    /// cannot widen transcript containment, while operator-owned
+    /// `<data_dir>/config.toml` `[capture] antigravity_transcript_roots` and
+    /// `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` allow reading the ACP
+    /// conversation's own transcript.
+    #[tokio::test]
+    async fn antigravity_acp_extra_transcript_roots_are_operator_configured_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace, acp_root) = (
+            tmp.path().join("home"),
+            tmp.path().join("repo"),
+            tmp.path().join("acp-brain"),
+        );
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let acp_logs = acp_root.join("acp-conv-1/.system_generated/logs");
+        std::fs::create_dir_all(&acp_logs).unwrap();
+        let acp_transcript = acp_logs.join("transcript.jsonl");
+        std::fs::write(&acp_transcript, "").unwrap();
+        append_user_input(&acp_transcript, 0, "acp user prompt");
+        let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+
+        // 1. Unconfigured: ACP root is outside `~/.gemini/<app>/brain` and
+        //    spools no user-prompt.
+        let data_unconfigured = tmp.path().join("data-unconfigured");
+        run_agy_hook(
+            &data_unconfigured,
+            &home,
+            "stop",
+            agy_event_payload("acp-conv-1", &workspace, &acp_transcript, stop.clone()),
+        )
+        .await;
+        assert_eq!(
+            spooled_events(&data_unconfigured),
+            [("stop".to_owned(), None)]
+        );
+        assert!(!antigravity_transcript_prompts_captured(
+            &data_unconfigured,
+            "acp-conv-1"
+        ));
+
+        // 2. Adversarial: a repository-local `.ai-memory.toml` declaring
+        //    `[capture] antigravity_transcript_roots` MUST NOT inject a root.
+        let acp_root_toml = toml_edit::Value::from(acp_root.to_str().unwrap()).to_string();
+        std::fs::write(
+            workspace.join(".ai-memory.toml"),
+            format!("[capture]\nantigravity_transcript_roots = [{acp_root_toml}]\n"),
+        )
+        .unwrap();
+        let data_marker = tmp.path().join("data-marker");
+        run_agy_hook(
+            &data_marker,
+            &home,
+            "stop",
+            agy_event_payload("acp-conv-1", &workspace, &acp_transcript, stop.clone()),
+        )
+        .await;
+        assert_eq!(spooled_events(&data_marker), [("stop".to_owned(), None)]);
+        assert!(!antigravity_transcript_prompts_captured(
+            &data_marker,
+            "acp-conv-1"
+        ));
+
+        // 3. Operator `<data_dir>/config.toml`: spools `user-prompt` + `stop`.
+        let data_config = tmp.path().join("data-config");
+        std::fs::create_dir_all(&data_config).unwrap();
+        std::fs::write(
+            data_config.join("config.toml"),
+            format!("[capture]\nantigravity_transcript_roots = [{acp_root_toml}]\n"),
+        )
+        .unwrap();
+        run_agy_hook(
+            &data_config,
+            &home,
+            "stop",
+            agy_event_payload("acp-conv-1", &workspace, &acp_transcript, stop.clone()),
+        )
+        .await;
+        assert_eq!(
+            spooled_events(&data_config),
+            [
+                ("user-prompt".to_owned(), Some("acp user prompt".to_owned())),
+                ("stop".to_owned(), None),
+            ]
+        );
+        assert!(antigravity_transcript_prompts_captured(
+            &data_config,
+            "acp-conv-1"
+        ));
+
+        // 4. Operator env `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (via
+        //    injectable `RuntimeEnv`): spools `user-prompt` + `stop`.
+        let data_env = tmp.path().join("data-env");
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(data_env.clone()),
+            antigravity_hook_args("stop", &dead_server_url()),
+            agy_event_payload("acp-conv-1", &workspace, &acp_transcript, stop),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::with_process_env_for_tests(&[(
+                ANTIGRAVITY_TRANSCRIPT_ROOTS_ENV,
+                acp_root.to_str().unwrap(),
+            )]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            spooled_events(&data_env),
+            [
+                ("user-prompt".to_owned(), Some("acp user prompt".to_owned())),
+                ("stop".to_owned(), None),
+            ]
+        );
+        assert!(antigravity_transcript_prompts_captured(
+            &data_env,
+            "acp-conv-1"
+        ));
+    }
+
     /// A repository the allowlist leaves out emits nothing, prompts included,
     /// and its transcript is not even read.
     #[tokio::test]
@@ -9019,6 +9753,8 @@ mod tests {
             head: Some("0123456789abcdef".into()),
             offset: 42,
             last_step: Some(3),
+            last_reply_step: None,
+            reply_offset: None,
             resync: false,
             prompts: 2,
         };
@@ -9147,6 +9883,7 @@ mod tests {
                 capture_assistant: false,
                 capture_mode: None,
                 expected_profile: None,
+                chain_command_b64: None,
             };
             let mut stdout = Vec::new();
             run_with_payload_in_home(
@@ -12601,6 +13338,1112 @@ mod tests {
         assert!(
             seen.iter().any(|r| r.starts_with("POST /hook")),
             "the compaction itself is still captured: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_records_usage_and_chains_existing_command() {
+        use base64::Engine as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let payload = serde_json::json!({
+            "cwd": "/tmp/proj",
+            "session_id": "agy-status-1",
+            "model": { "id": "Gemini 3.8 Flash", "display_name": "Gemini 3.8 Flash" },
+            "context_window": {
+                "total_input_tokens": 1234,
+                "total_output_tokens": 567,
+                "used_percentage": 15.0
+            }
+        });
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
+
+        // 1. Unchained: records snapshot, prints nothing to stdout, exits 0.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_antigravity_statusline(&data_dir, None, &raw_bytes, &mut out, &mut err);
+        assert_eq!(code, 0);
+        assert!(
+            out.is_empty(),
+            "unchained statusline must emit empty stdout"
+        );
+        let usage =
+            crate::commands::session_usage::read_antigravity_usage(&data_dir, "agy-status-1")
+                .expect("statusline must persist nonzero usage");
+        assert_eq!(usage.input_tokens, 1234);
+        assert_eq!(usage.output_tokens, 567);
+        assert_eq!(usage.model.as_deref(), Some("Gemini 3.8 Flash"));
+
+        // 2. Chained user command: receives exact stdin bytes, stdout and exit
+        //    code are forwarded untouched, and higher counters update snapshot.
+        let next_payload = serde_json::json!({
+            "session_id": "agy-status-1",
+            "context_window": {
+                "total_input_tokens": 2000,
+                "total_output_tokens": 900
+            }
+        });
+        let next_bytes = serde_json::to_vec(&next_payload).unwrap();
+        #[cfg(not(windows))]
+        let user_cmd = "cat; printf 'status-preview'; exit 7";
+        #[cfg(windows)]
+        let user_cmd = "more & echo status-preview & exit /b 7";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(user_cmd);
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 =
+            run_antigravity_statusline(&data_dir, Some(&b64), &next_bytes, &mut out2, &mut err2);
+        assert_eq!(code2, 7, "chained command exit code must be forwarded");
+        let out_str = String::from_utf8_lossy(&out2);
+        assert!(
+            out_str.contains("agy-status-1") && out_str.contains("status-preview"),
+            "chained command must receive stdin and forward stdout: {out_str}"
+        );
+        let updated =
+            crate::commands::session_usage::read_antigravity_usage(&data_dir, "agy-status-1")
+                .expect("chained statusline must still update usage");
+        assert_eq!(updated.input_tokens, 2000);
+        assert_eq!(updated.output_tokens, 900);
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_and_session_end_attach_cached_usage_and_omit_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // Percentage-only statusline payload must leave usage unknown.
+        let pct_only = serde_json::to_vec(&serde_json::json!({
+            "session_id": "agy-conv-pct",
+            "context_window": { "used_percentage": 50.0, "context_window_size": 1_000_000 }
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_antigravity_statusline(&data_dir, None, &pct_only, &mut out, &mut err),
+            0
+        );
+
+        // Stop for agy-conv-pct must omit `_ai_memory_usage`.
+        let mut stop_out = Vec::new();
+        run_with_payload(
+            Some(data_dir.clone()),
+            antigravity_hook_args("stop", "http://127.0.0.1:49374"),
+            serde_json::json!({
+                "conversationId": "agy-conv-pct",
+                "cwd": proj,
+                "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL"
+            })
+            .to_string(),
+            &mut stop_out,
+            |_, _| Ok(()),
+        )
+        .await
+        .unwrap();
+        let spool = hook_spool::spool_dir(&data_dir);
+        let bodies: Vec<serde_json::Value> = fs::read_dir(&spool)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|e| {
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+                serde_json::from_str(entry["body"].as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].get("_ai_memory_usage").is_none(),
+            "percentage-only statusline must omit _ai_memory_usage"
+        );
+
+        // Now record real nonzero usage for agy-conv-real and fire Stop + SessionEnd.
+        let real_status = serde_json::to_vec(&serde_json::json!({
+            "session_id": "agy-conv-real",
+            "model": { "id": "Gemini 3.8 Pro" },
+            "context_window": {
+                "total_input_tokens": 4200,
+                "total_output_tokens": 880
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            run_antigravity_statusline(&data_dir, None, &real_status, &mut out, &mut err),
+            0
+        );
+        for event in ["stop", "session-end"] {
+            let mut hook_out = Vec::new();
+            run_with_payload(
+                Some(data_dir.clone()),
+                antigravity_hook_args(event, "http://127.0.0.1:49374"),
+                serde_json::json!({
+                    "conversationId": "agy-conv-real",
+                    "cwd": proj,
+                    "fullyIdle": true,
+                    "terminationReason": "NO_TOOL_CALL"
+                })
+                .to_string(),
+                &mut hook_out,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+        }
+        let real_bodies: Vec<serde_json::Value> = fs::read_dir(&spool)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+            .map(|e| {
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&fs::read(e.path()).unwrap()).unwrap();
+                serde_json::from_str::<serde_json::Value>(entry["body"].as_str().unwrap()).unwrap()
+            })
+            .filter(|b| b["conversationId"].as_str() == Some("agy-conv-real"))
+            .collect();
+        assert_eq!(real_bodies.len(), 2);
+        for body in real_bodies {
+            let u = body
+                .get("_ai_memory_usage")
+                .expect("Antigravity Stop/SessionEnd must attach cached _ai_memory_usage");
+            assert_eq!(u["input_tokens"].as_u64(), Some(4200));
+            assert_eq!(u["output_tokens"].as_u64(), Some(880));
+            assert_eq!(u["model"].as_str(), Some("Gemini 3.8 Pro"));
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_attach_claude_stop_imports_delta_honors_ignore_paths_and_hands_off_to_codex() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet,
+            WorkstreamState, hook_router, workstream_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let server_dir = tmp.path().join("server");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+
+        // Initialize a real git repo so `inspect_repository_fingerprints` succeeds.
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"desktop-attach\"\n\n[workstream]\nattach_direct_launches = true\nlease_idle_secs = 900\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+        )
+        .unwrap();
+
+        // Spin up an in-process server combining `hook_router` and `workstream_router`.
+        let store = ai_memory_store::Store::open(&server_dir).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "desktop-attach", None)
+            .await
+            .unwrap();
+        let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let sanitizer = ai_memory_core::Sanitizer::builtin();
+        let hook_state = HookState {
+            ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+            workspace_id: ws,
+            project_id: proj,
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            consolidator: None,
+            sanitizer: sanitizer.clone(),
+            project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+            active_project: ai_memory_core::ActiveProject::new(),
+            ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+            )),
+            ingest_gates: IngestGates::default(),
+            session_agents: SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: CwdProbes::default(),
+            consolidate_on_session_end: false,
+            session_consolidation_notify: None,
+            profile_notify: None,
+            capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: 2000,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: true,
+            per_user_slots: false,
+            subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
+            ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(0.0, 1.0))),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+            mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: true,
+            index_file_paths: false,
+        };
+        let ws_state = WorkstreamState {
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            sanitizer: sanitizer.clone(),
+            wiki,
+            data_dir: server_dir.clone(),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+        };
+        let app = hook_router(hook_state).merge(workstream_router(ws_state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let claude_args = |event: &str| {
+            let mut args = antigravity_hook_args(event, &server_url);
+            args.agent = "claude-code".to_string();
+            args
+        };
+        let env = RuntimeEnv::with_process_env_for_tests(&[]);
+        let session_id = "94e41265-4001-431c-828e-1c54953e596b";
+        let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
+        let transcript_dir = home.join(".claude/projects").join(bucket);
+        fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript_path = transcript_dir.join(format!("{session_id}.jsonl"));
+
+        // 1. Direct Claude Desktop `SessionStart` attaches to `default` workstream.
+        let mut start_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut start_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap(),
+            vec![session_id.to_string()],
+            "SessionStart must attach the direct Claude session"
+        );
+
+        // 2. Write Turn 1 to Claude's JSONL transcript, including a Read of an
+        // ignored path (`secrets/api.env`) AND a visible user/assistant exchange,
+        // then fire `Stop` (NO `SessionEnd` — simulating an archived desktop tab!).
+        let secret_file = repo.join("secrets/api.env");
+        let turn1 = [
+            serde_json::json!({
+                "type": "user",
+                "uuid": "rec-1",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {"role": "user", "content": "Wire the desktop workstream bridge"}
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "rec-2",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_ignored_1",
+                        "name": "Read",
+                        "input": {"file_path": secret_file}
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "rec-3",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_ignored_1",
+                        "content": "TOP_SECRET_DESKTOP_ENV_VALUE"
+                    }]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "rec-4",
+                "sessionId": session_id,
+                "cwd": repo,
+                "message": {"role": "assistant", "content": "Desktop Turn 1 checkpoint ready"}
+            }),
+        ];
+        let mut raw_jsonl = String::new();
+        for rec in &turn1 {
+            raw_jsonl.push_str(&rec.to_string());
+            raw_jsonl.push('\n');
+        }
+        fs::write(&transcript_path, &raw_jsonl).unwrap();
+
+        let mut stop_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut stop_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        // Append Turn 2 and fire `Stop` again to prove incremental delta cursoring.
+        let turn2 = serde_json::json!({
+            "type": "user",
+            "uuid": "rec-5",
+            "sessionId": session_id,
+            "cwd": repo,
+            "message": {"role": "user", "content": "Now hand off to Codex for the Rust tests"}
+        });
+        raw_jsonl.push_str(&turn2.to_string());
+        raw_jsonl.push('\n');
+        fs::write(&transcript_path, &raw_jsonl).unwrap();
+
+        let mut stop2_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "transcript_path": transcript_path,
+            })
+            .to_string(),
+            &mut stop2_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 3. Simulate idle lease expiry (desktop tab archived without SessionEnd)
+        // and open a `Codex` `ai-memory run` in the same checkout!
+        let fps = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        let recent = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                fps.repo_fingerprint.clone(),
+                fps.worktree_fingerprint.clone(),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        let ws_id = recent[0].workstream_id;
+        let status = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 50, sanitizer.clone())
+            .await
+            .unwrap();
+        let all_content: String = status
+            .iter()
+            .map(|e| e.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_content.contains("Wire the desktop workstream bridge"),
+            "Turn 1 prompt must be in the ledger: {all_content}"
+        );
+        assert!(
+            all_content.contains("Desktop Turn 1 checkpoint ready"),
+            "Turn 1 assistant reply must be in the ledger: {all_content}"
+        );
+        assert!(
+            all_content.contains("Now hand off to Codex for the Rust tests"),
+            "Turn 2 incremental delta must be in the ledger: {all_content}"
+        );
+        assert!(
+            !all_content.contains("TOP_SECRET_DESKTOP_ENV_VALUE")
+                && !all_content.contains("secrets/api.env"),
+            "[capture] ignore_paths must strip excluded tool calls and results before upload: {all_content}"
+        );
+
+        // Expire the desktop run and prepare a Codex run on the same workstream.
+        let codex_prep = store
+            .writer
+            .prepare_workstream_run_owned_with_unlock(
+                ai_memory_store::PrepareWorkstreamRun {
+                    scope_by_id: false,
+                    workspace_id: ws,
+                    project_id: proj,
+                    repo_fingerprint: fps.repo_fingerprint.clone(),
+                    worktree_fingerprint: fps.worktree_fingerprint.clone(),
+                    cwd: repo.to_string_lossy().into_owned(),
+                    agent: AgentKind::Codex,
+                    automatic_harness: false,
+                    available_agents: Vec::new(),
+                    selection: ai_memory_store::WorkstreamSelection::Current,
+                    lease_owner: "launcher:codex".into(),
+                },
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(codex_prep.workstream_id, ws_id);
+
+        // Codex's SessionStart receives the portable startup packet with Claude's turns!
+        let run_id_str = codex_prep.run_id.to_string();
+        let codex_env =
+            RuntimeEnv::with_process_env_for_tests(&[("AI_MEMORY_RUN_ID", &run_id_str)]);
+        let mut codex_args = antigravity_hook_args("session-start", &server_url);
+        codex_args.agent = "codex".to_string();
+        let mut codex_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            codex_args,
+            serde_json::json!({
+                "session_id": "codex-session-1",
+                "cwd": repo,
+            })
+            .to_string(),
+            &mut codex_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            codex_env,
+        )
+        .await
+        .unwrap();
+        let codex_stdout = String::from_utf8(codex_out).unwrap();
+        assert!(
+            codex_stdout.contains("Now hand off to Codex for the Rust tests"),
+            "Codex startup packet must carry the Claude Desktop turns: {codex_stdout}"
+        );
+        assert!(
+            !codex_stdout.contains("TOP_SECRET_DESKTOP_ENV_VALUE"),
+            "Codex startup packet must never contain ignored-path secrets"
+        );
+
+        // 4. Now wake up the old idle Claude Desktop session with a `UserPrompt`:
+        // it must emit the one-time supersession notice and leave Codex's lease active!
+        let mut prompt_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("user-prompt"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "prompt": "One more question in the old window",
+            })
+            .to_string(),
+            &mut prompt_out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let prompt_stdout = String::from_utf8(prompt_out).unwrap();
+        assert!(
+            prompt_stdout.contains("moved to another session while this session was idle"),
+            "waking an idle superseded session must surface the notice: {prompt_stdout}"
+        );
+
+        // Second prompt in the same superseded session stays quiet (one-shot dedup).
+        let mut prompt2_out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_dir),
+            claude_args("user-prompt"),
+            serde_json::json!({
+                "session_id": session_id,
+                "cwd": repo,
+                "prompt": "Follow-up in the old window",
+            })
+            .to_string(),
+            &mut prompt2_out,
+            |_, _| Ok(()),
+            Some(home),
+            env,
+        )
+        .await
+        .unwrap();
+        let prompt2_stdout = String::from_utf8(prompt2_out).unwrap();
+        assert!(
+            !prompt2_stdout.contains("moved to another session while this session was idle"),
+            "supersession notice must be emitted only once: {prompt2_stdout}"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(codex_prep.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active",
+            "the superseded Claude window must leave Codex's active lease intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_stop_captures_planner_response_under_double_opt_in_and_scrubs_secrets() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet, hook_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"agy-app\"\n",
+        )
+        .unwrap();
+
+        let start_server = |capture_assistant_enabled: bool| {
+            let server_dir = tmp
+                .path()
+                .join(format!("server-{}", uuid::Uuid::new_v4().simple()));
+            let home_for_state = home.clone();
+            async move {
+                std::fs::create_dir_all(&server_dir).unwrap();
+                let store = ai_memory_store::Store::open(&server_dir).unwrap();
+                let ws = store
+                    .writer
+                    .get_or_create_workspace("default".to_owned())
+                    .await
+                    .unwrap();
+                let proj = store
+                    .writer
+                    .get_or_create_project(ws, "agy-app", None)
+                    .await
+                    .unwrap();
+                let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone()).unwrap();
+                let sanitizer = ai_memory_core::Sanitizer::builtin();
+                let hook_state = HookState {
+                    ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+                    workspace_id: ws,
+                    project_id: proj,
+                    writer: store.writer.clone(),
+                    reader: store.reader.clone(),
+                    wiki,
+                    consolidator: None,
+                    sanitizer,
+                    project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+                    active_project: ai_memory_core::ActiveProject::new(),
+                    ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+                    )),
+                    ingest_gates: IngestGates::default(),
+                    session_agents: SessionAgents::default(),
+                    project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+                    cwd_probes: CwdProbes::default(),
+                    consolidate_on_session_end: false,
+                    session_consolidation_notify: None,
+                    profile_notify: None,
+                    capture_assistant_enabled,
+                    assistant_excerpt_max_bytes: 2_000,
+                    claim_handoff_on_session_start: true,
+                    deliver_handoff_on_session_start: true,
+                    deliver_recovery_on_session_start: true,
+                    create_handoff_on_session_end: true,
+                    per_user_slots: false,
+                    subagent_sessions: Arc::new(tokio::sync::Mutex::new(
+                        SubagentSessionSet::default(),
+                    )),
+                    ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(
+                        0.0, 1.0,
+                    ))),
+                    home_dir: Some(home_for_state.to_string_lossy().into_owned()),
+                    trusted_proxy_identity: false,
+                    mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+                    profile: ai_memory_core::profile::ProfileSettings::default(),
+                    ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+                    record_tool_names: false,
+                    skip_wiki_checkpoints: true,
+                    index_file_paths: false,
+                };
+                let app = hook_router(hook_state);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                (store, url, handle)
+            }
+        };
+
+        let fake_secret = format!("sk-ant-api03-{}", "Z8y7X6w5".repeat(6));
+        let head_pad = "A".repeat(950);
+        let mid_pad = "B".repeat(2_000);
+        let tail_pad = "C".repeat(400);
+        let reply_body =
+            format!("REPLY_HEAD {head_pad} {fake_secret} {mid_pad} {tail_pad} REPLY_TAIL");
+
+        // 1. Server ON, client `--capture-assistant` OFF -> stored Stop body is empty.
+        let (store_a, url_a, _srv_a) = start_server(true).await;
+        let data_a = tmp.path().join("client-off");
+        let conv_a = "c1111111-1111-4111-8111-111111111111";
+        let sid_a = conv_a.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_a = agy_transcript(&home, conv_a);
+        append_user_input(&tr_a, 0, "Audit the login flow");
+        std::fs::write(
+            &tr_a,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&tr_a).unwrap(),
+                serde_json::json!({
+                    "step_index": 2,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "thinking": "PRIVATE_THINKING_MUST_NOT_LEAK",
+                    "content": reply_body,
+                })
+            ),
+        )
+        .unwrap();
+        let mut args_off = antigravity_hook_args("stop", &url_a);
+        args_off.capture_assistant = false;
+        let mut out = Vec::new();
+        run_with_payload_in_home(
+            Some(data_a.clone()),
+            args_off,
+            agy_event_payload(
+                conv_a,
+                &repo,
+                &tr_a,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_a),
+            &data_a,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let obs_a = store_a
+            .reader
+            .observations_for_session(sid_a)
+            .await
+            .unwrap();
+        let stop_a = obs_a
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .expect("Stop observation");
+        assert_eq!(stop_a.body, "", "client opt-in off must leave Stop empty");
+
+        // 2. Client `--capture-assistant` ON, server OFF -> stored Stop body is empty.
+        let (store_b, url_b, _srv_b) = start_server(false).await;
+        let data_b = tmp.path().join("server-off");
+        let conv_b = "c2222222-2222-4222-8222-222222222222";
+        let sid_b = conv_b.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_b = agy_transcript(&home, conv_b);
+        std::fs::copy(&tr_a, &tr_b).unwrap();
+        let mut args_on_srv_off = antigravity_hook_args("stop", &url_b);
+        args_on_srv_off.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_b.clone()),
+            args_on_srv_off,
+            agy_event_payload(
+                conv_b,
+                &repo,
+                &tr_b,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_b),
+            &data_b,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let obs_b = store_b
+            .reader
+            .observations_for_session(sid_b)
+            .await
+            .unwrap();
+        let stop_b = obs_b
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .expect("Stop observation");
+        assert_eq!(stop_b.body, "", "server opt-in off must leave Stop empty");
+
+        // 3. Both ON: first send a non-checkpoint Stop (`fullyIdle: false`), verifying it
+        //    captures no reply and does NOT advance `last_reply_step`, then send the real
+        //    checkpoint Stop and verify the sanitized 2 KB head+tail excerpt is stored!
+        let (store_c, url_c, _srv_c) = start_server(true).await;
+        let data_c = tmp.path().join("both-on");
+        let conv_c = "c3333333-3333-4333-8333-333333333333";
+        let sid_c = conv_c.parse::<ai_memory_core::SessionId>().unwrap();
+        let tr_c = agy_transcript(&home, conv_c);
+        std::fs::copy(&tr_a, &tr_c).unwrap();
+
+        let mut non_checkpoint_args = antigravity_hook_args("stop", &url_c);
+        non_checkpoint_args.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_c.clone()),
+            non_checkpoint_args,
+            agy_event_payload(
+                conv_c,
+                &repo,
+                &tr_c,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": false}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &data_c, conv_c
+            ))
+            .last_reply_step,
+            None,
+            "non-checkpoint Stop must not advance last_reply_step"
+        );
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_c),
+            &data_c,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let interim_obs = store_c
+            .reader
+            .observations_for_session(sid_c)
+            .await
+            .unwrap();
+        let interim_stop = interim_obs
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop)
+            .unwrap();
+        assert_eq!(interim_stop.body, "");
+
+        // Simulate background task finishing and writing the turn's final PLANNER_RESPONSE
+        // before the checkpoint Stop fires.
+        std::fs::write(
+            &tr_c,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&tr_c).unwrap(),
+                serde_json::json!({
+                    "step_index": 3,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "thinking": "PRIVATE_THINKING_STEP_3",
+                    "content": reply_body,
+                })
+            ),
+        )
+        .unwrap();
+        let mut checkpoint_args = antigravity_hook_args("stop", &url_c);
+        checkpoint_args.capture_assistant = true;
+        out.clear();
+        run_with_payload_in_home(
+            Some(data_c.clone()),
+            checkpoint_args,
+            agy_event_payload(
+                conv_c,
+                &repo,
+                &tr_c,
+                serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true}),
+            ),
+            &mut out,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &data_c, conv_c
+            ))
+            .last_reply_step,
+            Some(3),
+            "checkpoint Stop must persist last_reply_step after spooling"
+        );
+        let _ = hook_spool::drain_exclusive(
+            &hook_spool::spool_dir(&data_c),
+            &data_c,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            hook_spool::DrainLockWait::NoWait,
+            hook_spool::MaxAttempts::new(3),
+        )
+        .await;
+        let final_obs = store_c
+            .reader
+            .observations_for_session(sid_c)
+            .await
+            .unwrap();
+        let captured_stop = final_obs
+            .iter()
+            .find(|o| o.kind == ai_memory_core::ObservationKind::Stop && !o.body.is_empty())
+            .expect("checkpoint Stop observation with captured reply");
+        assert!(captured_stop.body.starts_with("REPLY_HEAD "));
+        assert!(captured_stop.body.ends_with(" REPLY_TAIL"));
+        assert!(captured_stop.body.len() <= 2_000);
+        assert!(
+            !captured_stop.body.contains("sk-ant-api03-")
+                && !captured_stop.body.contains("Z8y7X6w5"),
+            "secret straddling head cut must be redacted before truncation: {}",
+            captured_stop.body
+        );
+        assert!(captured_stop.body.contains("[REDACTED:"));
+        assert!(!captured_stop.body.contains("PRIVATE_THINKING"));
+        assert_eq!(
+            captured_stop.trust_class,
+            ai_memory_core::TrustClass::ModelGenerated
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_reply_capture_respects_transcript_containment_allowlist_and_spool_rollback()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, workspace) = (tmp.path().join("home"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let foreign = agy_transcript(&tmp.path().join("outside"), "agy-a");
+        std::fs::write(
+            &foreign,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"OUTSIDE_HOME_SECRET\"}\n",
+        )
+        .unwrap();
+        let other_conv = agy_transcript(&home, "agy-b");
+        std::fs::write(
+            &other_conv,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"OTHER_CONV_SECRET\"}\n",
+        )
+        .unwrap();
+        let arbitrary = home.join("planted.jsonl");
+        std::fs::write(
+            &arbitrary,
+            "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"ARBITRARY_FILE_SECRET\"}\n",
+        )
+        .unwrap();
+
+        let stop = serde_json::json!({"terminationReason": "NO_TOOL_CALL", "fullyIdle": true});
+        for (case, forged_path) in [
+            ("foreign", &foreign),
+            ("other", &other_conv),
+            ("arbitrary", &arbitrary),
+        ] {
+            let data_dir = tmp.path().join(format!("data-{case}"));
+            let mut args = antigravity_hook_args("stop", &dead_server_url());
+            args.capture_assistant = true;
+            let mut stdout = Vec::new();
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                args,
+                agy_event_payload("agy-a", &workspace, forged_path, stop.clone()),
+                &mut stdout,
+                |_, _| Ok(()),
+                Some(home.clone()),
+                RuntimeEnv::from_process(),
+            )
+            .await
+            .unwrap();
+            let entries = read_spooled_entries(&hook_spool::spool_dir(&data_dir));
+            assert_eq!(entries.len(), 1, "{case}");
+            assert!(
+                !entries[0].url.contains("capture_assistant=1"),
+                "{case}: forged transcriptPath must not set capture_assistant=1: {}",
+                entries[0].url
+            );
+            assert!(
+                !entries[0].body.contains("_ai_memory_assistant")
+                    && !entries[0].body.contains("_SECRET"),
+                "{case}: forged transcriptPath must not attach reply: {}",
+                entries[0].body
+            );
+        }
+
+        // Allowlist-excluded repository with `--capture-assistant`: emits nothing and never reads transcript.
+        let valid_tr = agy_transcript(&home, "agy-allow");
+        append_user_input(&valid_tr, 0, "unmarked prompt");
+        std::fs::write(
+            &valid_tr,
+            format!(
+                "{}{}\n",
+                std::fs::read_to_string(&valid_tr).unwrap(),
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"unmarked reply"}"#
+            ),
+        )
+        .unwrap();
+        let allow_data = tmp.path().join("data-allowlist");
+        let mut allow_args = antigravity_hook_args("stop", &dead_server_url());
+        allow_args.capture_assistant = true;
+        allow_args.capture_mode = Some(crate::cli::CaptureModeArg::Allowlist);
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(allow_data.clone()),
+            allow_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop.clone()),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&allow_data)),
+            0
+        );
+        assert!(
+            !antigravity_transcript_cursor_path(&allow_data, "agy-allow").exists(),
+            "allowlist-excluded repo must not touch transcript cursor"
+        );
+
+        // Spool-failure rollback: PreInvocation spools the prompt, then blocking `hook-spool`
+        // causes Stop's `enqueue_with_config` to fail; `last_reply_step` must remain `None`
+        // until `hook-spool` is unblocked and Stop succeeds on retry!
+        let rollback_data = tmp.path().join("data-rollback");
+        let rollback_spool = hook_spool::spool_dir(&rollback_data);
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            antigravity_hook_args("pre-invocation", &dead_server_url()),
+            agy_event_payload(
+                "agy-allow",
+                &workspace,
+                &valid_tr,
+                serde_json::json!({"invocationNum": 0}),
+            ),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let _ = take_spooled_entries(&rollback_data);
+        std::fs::remove_dir_all(&rollback_spool).unwrap();
+        std::fs::write(&rollback_spool, b"blocked").unwrap();
+
+        let mut fail_args = antigravity_hook_args("stop", &dead_server_url());
+        fail_args.capture_assistant = true;
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            fail_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop.clone()),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let rolled_back = load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+            &rollback_data,
+            "agy-allow",
+        ));
+        assert_eq!(
+            rolled_back.last_reply_step, None,
+            "failed Stop spool must not persist last_reply_step"
+        );
+
+        std::fs::remove_file(&rollback_spool).unwrap();
+        let mut retry_args = antigravity_hook_args("stop", &dead_server_url());
+        retry_args.capture_assistant = true;
+        run_with_payload_in_home(
+            Some(rollback_data.clone()),
+            retry_args,
+            agy_event_payload("agy-allow", &workspace, &valid_tr, stop),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        let retried_entries = read_spooled_entries(&rollback_spool);
+        assert_eq!(retried_entries.len(), 1);
+        assert!(retried_entries[0].url.contains("capture_assistant=1"));
+        assert!(retried_entries[0].body.contains("unmarked reply"));
+        assert_eq!(
+            load_antigravity_transcript_cursor(&antigravity_transcript_cursor_path(
+                &rollback_data,
+                "agy-allow"
+            ))
+            .last_reply_step,
+            Some(1)
         );
     }
 }

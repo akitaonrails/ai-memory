@@ -155,6 +155,18 @@ const CWD_PROBE_MAX_IN_FLIGHT: usize = 4;
 /// How long one cwd resolution waits for its probe, permit included.
 const CWD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a cwd whose started probe timed out fails fast on repeat bursts.
+const CWD_PROBE_TIMEOUT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Maximum distinct timed-out cwd keys tracked in [`CwdProbes`] cooldown state.
+const CWD_PROBE_COOLDOWN_MAX_ENTRIES: usize = 512;
+
+/// Maximum local prefix symlink hops resolved when classifying external/TCC roots.
+const CWD_PROBE_MAX_SYMLINK_HOPS: usize = 16;
+
+/// Maximum path prefix components inspected when classifying external/TCC roots.
+const CWD_PROBE_MAX_PREFIX_STEPS: usize = 64;
+
 /// How long [`SessionAgents`] trusts what it learned about a session. A
 /// session's agent never changes, so this bounds only the rare staleness of a
 /// session row deleted by a purge and recreated under another agent.
@@ -306,6 +318,86 @@ impl ProjectBriefs {
 type CwdProbeGate = tokio::sync::Mutex<()>;
 type CwdProbeGateMap = HashMap<String, Weak<CwdProbeGate>>;
 
+#[derive(Default)]
+struct CwdProbeCooldowns {
+    entries: HashMap<String, tokio::time::Instant>,
+    order: VecDeque<String>,
+}
+
+impl CwdProbeCooldowns {
+    fn is_active(&mut self, key: &str, now: tokio::time::Instant) -> bool {
+        let Some(&until) = self.entries.get(key) else {
+            return false;
+        };
+        if now < until {
+            return true;
+        }
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+        false
+    }
+
+    fn record(&mut self, key: String, until: tokio::time::Instant, now: tokio::time::Instant) {
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), until);
+            self.order.retain(|k| k != &key);
+            self.order.push_back(key);
+            return;
+        }
+        if self.entries.len() >= CWD_PROBE_COOLDOWN_MAX_ENTRIES {
+            self.entries.retain(|_, exp| now < *exp);
+            self.order.retain(|k| self.entries.contains_key(k));
+            while self.entries.len() >= CWD_PROBE_COOLDOWN_MAX_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.entries.insert(key.clone(), until);
+        self.order.push_back(key);
+    }
+
+    fn clear(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+}
+
+#[derive(Default)]
+struct CwdProbesMetrics {
+    in_flight: Vec<(u64, String, bool)>,
+    next_id: u64,
+    #[cfg(test)]
+    started_total: usize,
+    #[cfg(test)]
+    peak_in_flight: usize,
+    #[cfg(test)]
+    inspected_prefixes: Vec<std::path::PathBuf>,
+}
+
+struct InFlightProbeGuard {
+    id: u64,
+    metrics: Arc<std::sync::Mutex<CwdProbesMetrics>>,
+}
+
+impl Drop for InFlightProbeGuard {
+    fn drop(&mut self) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metrics
+            .in_flight
+            .retain(|(entry_id, _, _)| *entry_id != self.id);
+    }
+}
+
+#[cfg(test)]
+type PrefixInspectHook = dyn Fn(&std::path::Path) + Send + Sync;
+
 /// Runs the hook resolver's filesystem probes of a caller-supplied cwd (git
 /// discovery, canonicalization) off the async workers (#1514).
 ///
@@ -318,16 +410,28 @@ type CwdProbeGateMap = HashMap<String, Weak<CwdProbeGate>>;
 /// until the syscall really returns, so probes that never return pin at most
 /// that many threads, and the caller gives up after a deadline.
 ///
-/// One cwd's probes take turns (#2434). Each event from a directory that
-/// blocks used to pin a permit of its own, so a handful of events from one
-/// such directory left no permit for any other cwd and every hook event on
-/// the server failed. Queued behind the stuck probe they hold nothing, and
-/// the directory pins one thread however many events name it.
+/// One cwd's probes take turns (#2434), and all paths on one external volume
+/// or macOS TCC folder — including local symlinks that point into it — share a
+/// single per-root gate (#2618), so one slow or blocked external disk holds at
+/// most one of the four global permits and leaves the other three free for
+/// ordinary checkouts. A cwd whose started probe times out enters a short
+/// bounded cooldown so burst events fail fast instead of queueing behind its
+/// gate for two seconds apiece.
 #[derive(Clone)]
 pub struct CwdProbes {
     permits: Arc<tokio::sync::Semaphore>,
+    prefix_permits: Arc<tokio::sync::Semaphore>,
+    max_in_flight: usize,
     gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
+    root_gates: Arc<tokio::sync::Mutex<CwdProbeGateMap>>,
+    cooldowns: Arc<std::sync::Mutex<CwdProbeCooldowns>>,
+    metrics: Arc<std::sync::Mutex<CwdProbesMetrics>>,
     timeout: std::time::Duration,
+    cooldown: std::time::Duration,
+    home_dir: Option<String>,
+    extra_roots: Arc<Vec<String>>,
+    #[cfg(test)]
+    prefix_hook: Option<Arc<PrefixInspectHook>>,
 }
 
 impl Default for CwdProbes {
@@ -338,61 +442,627 @@ impl Default for CwdProbes {
 
 impl CwdProbes {
     fn new(max_in_flight: usize, timeout: std::time::Duration) -> Self {
+        Self::new_with_cooldown(max_in_flight, timeout, CWD_PROBE_TIMEOUT_COOLDOWN)
+    }
+
+    fn new_with_cooldown(
+        max_in_flight: usize,
+        timeout: std::time::Duration,
+        cooldown: std::time::Duration,
+    ) -> Self {
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
+            prefix_permits: Arc::new(tokio::sync::Semaphore::new(max_in_flight)),
+            max_in_flight,
             gates: Arc::default(),
+            root_gates: Arc::default(),
+            cooldowns: Arc::default(),
+            metrics: Arc::default(),
             timeout,
+            cooldown,
+            home_dir: None,
+            extra_roots: Arc::default(),
+            #[cfg(test)]
+            prefix_hook: None,
         }
     }
 
-    /// Run `probe` on the blocking pool once no earlier probe of the same
-    /// cwd is still running. Fails when that turn or a permit does not come,
-    /// or the probe does not finish, before the deadline; the event then
-    /// fails rather than routing on a guess, and nothing is cached.
+    #[cfg(test)]
+    #[must_use]
+    fn with_prefix_hook(mut self, hook: impl Fn(&std::path::Path) + Send + Sync + 'static) -> Self {
+        self.prefix_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// Supply the operator home directory so `$HOME/{Documents,Desktop,Downloads,Library/Mobile Documents}`
+    /// probes share per-folder TCC root gates without reading process environment in `ai-memory-hooks`.
+    #[must_use]
+    pub fn with_home_dir(mut self, home_dir: Option<String>) -> Self {
+        self.home_dir = home_dir.filter(|s| !s.is_empty());
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_external_roots<I, P>(mut self, roots: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<std::path::Path>,
+    {
+        self.extra_roots = Arc::new(
+            roots
+                .into_iter()
+                .map(|p| fold_apple_private_prefix(&p.as_ref().to_string_lossy()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
+        self
+    }
+
+    #[cfg(test)]
     async fn run<T: Send + 'static>(
         &self,
         cwd: &str,
         probe: impl FnOnce() -> T + Send + 'static,
     ) -> anyhow::Result<T> {
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        self.run_with_home(cwd, None, probe).await
+    }
+
+    /// Run `probe` on the blocking pool once no earlier probe of the same
+    /// cwd (or the same external/TCC root) is still running. Fails fast when
+    /// `cwd` is in timeout cooldown, or when its turn, root gate, permit, or
+    /// blocking probe does not finish before the deadline; the event then
+    /// fails rather than routing on a guess, and nothing is cached.
+    async fn run_with_home<T: Send + 'static>(
+        &self,
+        cwd: &str,
+        home_dir: Option<&str>,
+        probe: impl FnOnce() -> T + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let cwd_key = normalize_project_path_key(cwd);
+        let now = tokio::time::Instant::now();
+        if self.cooldown_active(&cwd_key, now) {
+            return Err(anyhow::anyhow!(
+                "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                 did not finish; on macOS a server without Full Disk Access can block on a \
+                 privacy-protected folder or an external volume",
+                self.cooldown
+            ));
+        }
+
+        let deadline = now + self.timeout;
+        let effective_home = home_dir
+            .filter(|s| !s.is_empty())
+            .or(self.home_dir.as_deref());
+        let lexical_bucket = lexical_root_bucket(cwd, effective_home, &self.extra_roots);
+        let mut prefix_running = false;
+        let mut started = false;
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_bg = completed.clone();
+        let cooldowns_bg = self.cooldowns.clone();
+        let cwd_key_bg = cwd_key.clone();
+
         let finished = async {
-            // The cwd's turn before a permit: an event waiting behind a stuck
-            // probe of its own directory holds no permit while it waits.
-            let turn = self.gate(cwd).await.lock_owned().await;
+            // Lock order is strictly per-cwd -> (optional blocking local-prefix
+            // classification) -> per-root -> global permit: waiting events hold
+            // no global permit while serialized on their own directory or
+            // external/TCC root, non-lexical prefix symlink inspection never
+            // runs on a tokio async worker, and one stuck external disk can
+            // occupy at most one global permit across all its worktrees.
+            let mut turn = self.gate(&cwd_key).await.lock_owned().await;
+            if self.cooldown_active(&cwd_key, tokio::time::Instant::now()) {
+                return Some(Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                     did not finish; on macOS a server without Full Disk Access can block on a \
+                     privacy-protected folder or an external volume",
+                    self.cooldown
+                )));
+            }
+            let root_bucket = match lexical_bucket {
+                Some(bucket) => Some(bucket),
+                None if self.max_in_flight == 0 => None,
+                None => {
+                    let prefix_permit = self.prefix_permits.clone().acquire_owned().await.ok()?;
+                    let prefix_guard = self.enter_in_flight(cwd, false);
+                    prefix_running = true;
+                    let cwd_owned = cwd.to_owned();
+                    let home_owned = effective_home.map(str::to_owned);
+                    let extra_roots = self.extra_roots.clone();
+                    #[cfg(test)]
+                    let metrics = self.metrics.clone();
+                    #[cfg(test)]
+                    let prefix_hook = self.prefix_hook.clone();
+                    let (resolved, returned_turn) = tokio::task::spawn_blocking(move || {
+                        let _held = (prefix_guard, prefix_permit);
+                        let bucket = resolve_non_lexical_root_bucket_sync(
+                            &cwd_owned,
+                            home_owned.as_deref(),
+                            &extra_roots,
+                            #[cfg(test)]
+                            &metrics,
+                            #[cfg(test)]
+                            prefix_hook.as_deref(),
+                        );
+                        (bucket, turn)
+                    })
+                    .await
+                    .ok()?;
+                    turn = returned_turn;
+                    prefix_running = false;
+                    resolved
+                }
+            };
+            let root_turn = match &root_bucket {
+                Some(bucket) => Some(self.root_gate(bucket).await.lock_owned().await),
+                None => None,
+            };
+            // Re-check cooldown after acquiring the gates so a waiter queued
+            // behind the first timed-out probe of the same cwd fails fast once
+            // released instead of starting another blocking probe.
+            if self.cooldown_active(&cwd_key, tokio::time::Instant::now()) {
+                return Some(Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} skipped during {:?} cooldown after an earlier probe \
+                     did not finish; on macOS a server without Full Disk Access can block on a \
+                     privacy-protected folder or an external volume",
+                    self.cooldown
+                )));
+            }
             let permit = self.permits.clone().acquire_owned().await.ok()?;
+            let in_flight_guard = self.enter_in_flight(cwd, true);
+            started = true;
             tokio::task::spawn_blocking(move || {
-                let _held = (permit, turn);
-                probe()
+                let _held = (in_flight_guard, permit, root_turn, turn);
+                let value = probe();
+                {
+                    let mut cooldowns = cooldowns_bg
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    completed_bg.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cooldowns.clear(&cwd_key_bg);
+                }
+                Ok(value)
             })
             .await
             .ok()
         };
         match tokio::time::timeout_at(deadline, finished).await {
-            Ok(Some(value)) => Ok(value),
+            Ok(Some(result)) => result,
             Ok(None) => Err(anyhow::anyhow!("inspecting cwd {cwd:?} failed")),
-            Err(_) => Err(anyhow::anyhow!(
-                "inspecting cwd {cwd:?} did not finish within {:?}; on macOS a server \
-                 without Full Disk Access can block on a privacy-protected folder or \
-                 an external volume",
-                self.timeout
-            )),
+            Err(_) if started || prefix_running => {
+                if !self.cooldown.is_zero() {
+                    let now = tokio::time::Instant::now();
+                    let until = now + self.cooldown;
+                    let mut cooldowns = self
+                        .cooldowns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !completed.load(std::sync::atomic::Ordering::Relaxed) {
+                        cooldowns.record(cwd_key, until, now);
+                    }
+                }
+                Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} did not finish within {:?}; on macOS a server \
+                     without Full Disk Access can block on a privacy-protected folder or \
+                     an external volume",
+                    self.timeout
+                ))
+            }
+            Err(_) => {
+                let in_flight = self.format_in_flight();
+                Err(anyhow::anyhow!(
+                    "inspecting cwd {cwd:?} could not start within {:?} (probes in flight: {in_flight})",
+                    self.timeout
+                ))
+            }
         }
     }
 
-    /// The gate `cwd`'s probes queue on, keyed like the project cache so
+    fn cooldown_active(&self, cwd_key: &str, now: tokio::time::Instant) -> bool {
+        if self.cooldown.is_zero() {
+            return false;
+        }
+        self.cooldowns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_active(cwd_key, now)
+    }
+
+    fn enter_in_flight(&self, cwd: &str, count_as_probe: bool) -> InFlightProbeGuard {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        metrics.next_id += 1;
+        let id = metrics.next_id;
+        metrics.in_flight.push((id, cwd.to_owned(), count_as_probe));
+        #[cfg(test)]
+        if count_as_probe {
+            metrics.started_total += 1;
+            let active_probes = metrics
+                .in_flight
+                .iter()
+                .filter(|(_, _, is_probe)| *is_probe)
+                .count();
+            metrics.peak_in_flight = metrics.peak_in_flight.max(active_probes);
+        }
+        InFlightProbeGuard {
+            id,
+            metrics: self.metrics.clone(),
+        }
+    }
+
+    fn format_in_flight(&self) -> String {
+        let metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if metrics.in_flight.is_empty() {
+            return "none".to_string();
+        }
+        let mut formatted = Vec::with_capacity(metrics.in_flight.len());
+        for (_, path, _) in &metrics.in_flight {
+            let item = format!("{path:?}");
+            if !formatted.contains(&item) {
+                formatted.push(item);
+            }
+        }
+        formatted.join(", ")
+    }
+
+    /// Test helper mirroring [`Self::run_with_home`]'s off-worker root-bucket
+    /// classification without running a probe body.
+    ///
+    /// Gated to `unix` to match its only caller (a `#[cfg(unix)]` symlink test):
+    /// under a bare `#[cfg(test)]` it is dead code on Windows, which the
+    /// deny-warnings cross-build rejects.
+    #[cfg(all(test, unix))]
+    async fn resolve_root_bucket(&self, cwd: &str, home_dir: Option<&str>) -> Option<String> {
+        let effective_home = home_dir
+            .filter(|s| !s.is_empty())
+            .or(self.home_dir.as_deref());
+        if let Some(bucket) = lexical_root_bucket(cwd, effective_home, &self.extra_roots) {
+            return Some(bucket);
+        }
+        if self.max_in_flight == 0 {
+            return None;
+        }
+        let prefix_permit = self.prefix_permits.clone().acquire_owned().await.ok()?;
+        let cwd_owned = cwd.to_owned();
+        let home_owned = effective_home.map(str::to_owned);
+        let extra_roots = self.extra_roots.clone();
+        let metrics = self.metrics.clone();
+        let prefix_hook = self.prefix_hook.clone();
+        tokio::task::spawn_blocking(move || {
+            let _held = prefix_permit;
+            resolve_non_lexical_root_bucket_sync(
+                &cwd_owned,
+                home_owned.as_deref(),
+                &extra_roots,
+                &metrics,
+                prefix_hook.as_deref(),
+            )
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[cfg(test)]
+    fn started_count(&self) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .started_total
+    }
+
+    #[cfg(test)]
+    fn peak_in_flight(&self) -> usize {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peak_in_flight
+    }
+
+    #[cfg(test)]
+    fn inspected_prefixes(&self) -> Vec<std::path::PathBuf> {
+        self.metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inspected_prefixes
+            .clone()
+    }
+
+    /// The gate `cwd_key`'s probes queue on, keyed like the project cache so
     /// every spelling of one directory shares it. Entries are weak, and dead
     /// ones are dropped when a new cwd arrives, so only gates in use stay.
-    async fn gate(&self, cwd: &str) -> Arc<CwdProbeGate> {
-        let key = normalize_project_path_key(cwd);
-        let mut gates = self.gates.lock().await;
-        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+    async fn gate(&self, cwd_key: &str) -> Arc<CwdProbeGate> {
+        Self::weak_gate(&self.gates, cwd_key).await
+    }
+
+    /// Per-external/TCC-root serialization gate so one slow volume or TCC
+    /// folder holds at most one global probe permit across all its directories.
+    async fn root_gate(&self, bucket_key: &str) -> Arc<CwdProbeGate> {
+        Self::weak_gate(&self.root_gates, bucket_key).await
+    }
+
+    async fn weak_gate(map: &tokio::sync::Mutex<CwdProbeGateMap>, key: &str) -> Arc<CwdProbeGate> {
+        let mut gates = map.lock().await;
+        if let Some(gate) = gates.get(key).and_then(Weak::upgrade) {
             return gate;
         }
         gates.retain(|_, gate| gate.strong_count() > 0);
         let gate = Arc::new(CwdProbeGate::new(()));
-        gates.insert(key, Arc::downgrade(&gate));
+        gates.insert(key.to_owned(), Arc::downgrade(&gate));
         gate
     }
+}
+
+/// Blocking-pool helper: walk local prefix components with non-following
+/// `symlink_metadata` + `read_link`, stopping immediately once the rewritten
+/// path enters an external/TCC root so it never stats inside that root before
+/// holding its single serialization gate. Must only run inside
+/// `tokio::task::spawn_blocking` under a `prefix_permits` permit.
+fn resolve_non_lexical_root_bucket_sync(
+    cwd: &str,
+    effective_home: Option<&str>,
+    extra_roots: &[String],
+    #[cfg(test)] metrics: &Arc<std::sync::Mutex<CwdProbesMetrics>>,
+    #[cfg(test)] prefix_hook: Option<&PrefixInspectHook>,
+) -> Option<String> {
+    let path = std::path::Path::new(cwd);
+    let mut resolved = std::path::PathBuf::new();
+    let mut root_floor = std::path::PathBuf::new();
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                resolved.push(p.as_os_str());
+                root_floor.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                resolved.push(comp.as_os_str());
+                root_floor.push(comp.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                pending.push_back(std::ffi::OsString::from(".."));
+            }
+            std::path::Component::Normal(seg) => {
+                pending.push_back(seg.to_os_string());
+            }
+        }
+        if pending.len() > CWD_PROBE_MAX_PREFIX_STEPS {
+            return None;
+        }
+    }
+    if root_floor.as_os_str().is_empty() {
+        return None;
+    }
+    let mut hops = 0usize;
+    let mut steps = 0usize;
+    loop {
+        while pending.front().is_some_and(|c| c == "..") {
+            pending.pop_front();
+            if resolved != root_floor {
+                resolved.pop();
+            }
+        }
+        let candidate = join_resolved_and_pending(&resolved, &pending);
+        if let Some(bucket) = lexical_root_bucket(&candidate, effective_home, extra_roots) {
+            return Some(bucket);
+        }
+        let Some(comp) = pending.pop_front() else {
+            break;
+        };
+        steps += 1;
+        if steps > CWD_PROBE_MAX_PREFIX_STEPS {
+            return None;
+        }
+        let next = resolved.join(&comp);
+        #[cfg(test)]
+        {
+            metrics
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .inspected_prefixes
+                .push(next.clone());
+            if let Some(hook) = prefix_hook {
+                hook(&next);
+            }
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&next) else {
+            break;
+        };
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > CWD_PROBE_MAX_SYMLINK_HOPS {
+                return None;
+            }
+            let Ok(target) = std::fs::read_link(&next) else {
+                return None;
+            };
+            prepend_link_target(&mut resolved, &mut root_floor, &mut pending, &target);
+        } else if meta.file_type().is_dir() {
+            resolved = next;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn strip_windows_verbatim_path(path: &std::path::Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        return std::path::PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return std::path::PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn fold_apple_private_prefix(path: &str) -> String {
+    let norm = normalize_project_path_key(path);
+    if norm == "/private/var" {
+        "/var".to_string()
+    } else if let Some(rest) = norm.strip_prefix("/private/var/") {
+        format!("/var/{rest}")
+    } else if norm == "/private/tmp" {
+        "/tmp".to_string()
+    } else if let Some(rest) = norm.strip_prefix("/private/tmp/") {
+        format!("/tmp/{rest}")
+    } else {
+        norm
+    }
+}
+
+fn join_resolved_and_pending(
+    resolved: &std::path::Path,
+    pending: &VecDeque<std::ffi::OsString>,
+) -> String {
+    let mut full = resolved.to_path_buf();
+    for seg in pending {
+        full.push(seg);
+    }
+    full.to_string_lossy().into_owned()
+}
+
+fn prepend_link_target(
+    resolved: &mut std::path::PathBuf,
+    root_floor: &mut std::path::PathBuf,
+    pending: &mut VecDeque<std::ffi::OsString>,
+    raw_target: &std::path::Path,
+) {
+    let clean_target = strip_windows_verbatim_path(raw_target);
+    let mut prefix_and_root = std::path::PathBuf::new();
+    let mut target_has_root = false;
+    let mut target_parts = Vec::new();
+    for comp in clean_target.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                prefix_and_root.push(p.as_os_str());
+            }
+            std::path::Component::RootDir => {
+                prefix_and_root.push(comp.as_os_str());
+                target_has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                target_parts.push(std::ffi::OsString::from(".."));
+            }
+            std::path::Component::Normal(seg) => {
+                target_parts.push(seg.to_os_string());
+            }
+        }
+    }
+    if target_has_root {
+        if prefix_and_root
+            .components()
+            .next()
+            .is_some_and(|c| matches!(c, std::path::Component::RootDir))
+            && resolved
+                .components()
+                .next()
+                .is_some_and(|c| matches!(c, std::path::Component::Prefix(_)))
+        {
+            let mut with_drive = std::path::PathBuf::new();
+            if let Some(std::path::Component::Prefix(p)) = resolved.components().next() {
+                with_drive.push(p.as_os_str());
+            }
+            with_drive.push(prefix_and_root);
+            *resolved = with_drive.clone();
+            *root_floor = with_drive;
+        } else {
+            *resolved = prefix_and_root.clone();
+            *root_floor = prefix_and_root;
+        }
+    }
+    for part in target_parts.into_iter().rev() {
+        pending.push_front(part);
+    }
+}
+
+fn lexical_root_bucket(
+    path: &str,
+    home_dir: Option<&str>,
+    extra_roots: &[String],
+) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    if slash.starts_with("//") && !slash.starts_with("///") {
+        let rest = &slash[2..];
+        let mut segs = rest.split('/').filter(|s| !s.is_empty());
+        if let (Some(first), Some(second)) = (segs.next(), segs.next()) {
+            if first == "?" && second.eq_ignore_ascii_case("unc") {
+                if let (Some(server), Some(share)) = (segs.next(), segs.next()) {
+                    return Some(format!(
+                        "unc://{}/{}",
+                        server.to_ascii_lowercase(),
+                        share.to_ascii_lowercase()
+                    ));
+                }
+            } else if first != "?" && first != "." {
+                return Some(format!(
+                    "unc://{}/{}",
+                    first.to_ascii_lowercase(),
+                    second.to_ascii_lowercase()
+                ));
+            }
+        }
+    }
+
+    let norm = normalize_project_path_key(path);
+    for mount_prefix in ["/Volumes/", "/mnt/", "/media/", "/run/media/"] {
+        if let Some(rest) = norm.strip_prefix(mount_prefix)
+            && let Some(vol) = rest
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        {
+            return Some(format!("vol:{mount_prefix}{vol}"));
+        }
+    }
+
+    let folded = fold_apple_private_prefix(path);
+    if let Some(home) = home_dir.filter(|s| !s.is_empty()) {
+        let home_folded = fold_apple_private_prefix(home);
+        if !home_folded.is_empty() && home_folded != "/" {
+            for suffix in [
+                "Documents",
+                "Desktop",
+                "Downloads",
+                "Library/Mobile Documents",
+                "Library/CloudStorage",
+            ] {
+                let tcc_root = format!("{home_folded}/{suffix}");
+                if folded == tcc_root
+                    || folded
+                        .strip_prefix(&tcc_root)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                {
+                    return Some(format!("tcc:{tcc_root}"));
+                }
+            }
+        }
+    }
+
+    for root in extra_roots {
+        if folded == *root
+            || folded
+                .strip_prefix(root.as_str())
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Some(format!("ext:{root}"));
+        }
+    }
+
+    None
 }
 
 /// Bounded cwd-resolution cache used by the hook router.
@@ -950,6 +1620,7 @@ pub fn hook_router(state: HookState) -> Router {
             post(handle_hook_batch).route_layer(from_fn(repair_hook_json)),
         )
         .route("/handoff", get(handle_handoff))
+        .route("/hook/attach/poll", post(handle_attach_poll))
         .route("/brief", get(handle_brief))
         .route("/recap", get(crate::recap::handle_recap))
         .with_state(Arc::new(state))
@@ -2119,6 +2790,70 @@ pub struct HandoffQuery {
     /// marker, the project differs from the session's own and this session was
     /// not already briefed in it.
     pub project_change: Option<String>,
+    /// `[workstream] attach_direct_launches` opt-in (#2113): a truthy value on
+    /// a SessionStart with no `managed_run` id lets a directly launched session
+    /// join a managed workstream using only its hooks. Paired with `ws_select`,
+    /// `ws_idle`, `ws_repo_fp`, `ws_worktree_fp`. Claude Code only for now.
+    pub ws_attach: Option<String>,
+    /// Which workstream a hook attach targets (`newest` / `new` / name).
+    pub ws_select: Option<String>,
+    /// Idle lease seconds for a hook attach, clamped server-side.
+    pub ws_idle: Option<String>,
+    /// Repository fingerprint the host hook computed for this checkout, required
+    /// to key the attached workstream. The server has no checkout of its own, so
+    /// attach fails closed unless the host forwards a well-formed sha256 here.
+    pub ws_repo_fp: Option<String>,
+    /// Worktree fingerprint the host hook computed for this checkout. Same
+    /// contract as `ws_repo_fp`.
+    pub ws_worktree_fp: Option<String>,
+}
+
+impl HandoffQuery {
+    /// The hook-driven attach request on this SessionStart, with the host-side
+    /// repository fingerprints, or `None` when the project did not opt in or the
+    /// fingerprints are missing/malformed (fail closed — the server never
+    /// derives them). Never returns a request for a non-Claude agent or when
+    /// `claim=0` suppresses destructive session-start claims.
+    fn workstream_attach(&self, agent: AgentKind) -> Option<HookAttachRequest> {
+        if agent != AgentKind::ClaudeCode || crate::payload::query_flag_falsy(self.claim.as_deref())
+        {
+            return None;
+        }
+        let params = crate::payload::AttachParams::parse(
+            self.ws_attach.as_deref(),
+            self.ws_select.as_deref(),
+            self.ws_idle.as_deref(),
+        )?;
+        let repo_fingerprint = accept_fingerprint(self.ws_repo_fp.as_deref())?;
+        let worktree_fingerprint = accept_fingerprint(self.ws_worktree_fp.as_deref())?;
+        Some(HookAttachRequest {
+            params,
+            repo_fingerprint,
+            worktree_fingerprint,
+        })
+    }
+}
+
+/// A validated hook-driven attach request: the parsed marker intent plus the
+/// host-computed repository fingerprints needed to key the workstream (#2113).
+#[derive(Debug, Clone)]
+struct HookAttachRequest {
+    params: crate::payload::AttachParams,
+    repo_fingerprint: String,
+    worktree_fingerprint: String,
+}
+
+/// Accept a forwarded repository/worktree fingerprint only when it is a lowercase
+/// hex sha256 (64 hex chars) — the exact shape `inspect_repository_fingerprints`
+/// produces. Anything else is a malformed or hostile value and attach fails
+/// closed rather than keying a workstream off attacker-chosen bytes.
+pub(crate) fn accept_fingerprint(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    (value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| value.to_string())
 }
 
 impl HandoffQuery {
@@ -2274,17 +3009,26 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // authorize the request's repository before interpreting the run id: a
     // shared Codex daemon may carry a terminal id from another checkout, and
     // recovery must select only inside the current, authorized boundary.
-    let managed =
-        match fetch_managed_context(state, &query, agent, ws, proj, actor.as_ref()).await? {
-            // A managed startup we cannot bind to a single eligible run must not
-            // fall through to the legacy project-wide handoff/recovery path and
-            // consume an unrelated task's baton. Refuse the whole start before any
-            // read, claim or pointer publish; the handoff stays open for an
-            // explicit `memory_handoff_accept` (#2194).
-            ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
-            ManagedStartup::Resolved(context) => Some(context),
-            ManagedStartup::Absent => None,
-        };
+    let managed = match fetch_managed_context(
+        state,
+        &query,
+        agent,
+        ws,
+        proj,
+        actor.as_ref(),
+        caller,
+    )
+    .await?
+    {
+        // A managed startup we cannot bind to a single eligible run must not
+        // fall through to the legacy project-wide handoff/recovery path and
+        // consume an unrelated task's baton. Refuse the whole start before any
+        // read, claim or pointer publish; the handoff stays open for an
+        // explicit `memory_handoff_accept` (#2194).
+        ManagedStartup::Unresolved => return Err(ManagedStartupRefused.into()),
+        ManagedStartup::Resolved(context) => Some(context),
+        ManagedStartup::Absent => None,
+    };
     // Session-start handoff delivery is a foreground action. Publish it so
     // static MCP callers resolve to the directory that is opening now. The
     // query carries no recall preference; the main capture path publishes
@@ -3400,8 +4144,24 @@ async fn fetch_managed_context(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> anyhow::Result<ManagedStartup> {
     let Some(raw_run_id) = query.managed_run.as_deref() else {
+        // No wrapper run id. A directly launched session may still opt into a
+        // managed workstream through its hooks (#2113); the attach path derives
+        // the run from the native session id and the host-forwarded fingerprints.
+        if let Some(attach) = query.workstream_attach(agent) {
+            return fetch_attached_context(
+                state,
+                query,
+                agent,
+                (workspace_id, project_id),
+                actor,
+                caller,
+                attach,
+            )
+            .await;
+        }
         return Ok(ManagedStartup::Absent);
     };
     let Ok(run_id) = ManagedRunId::from_str(raw_run_id) else {
@@ -3514,6 +4274,398 @@ async fn fetch_managed_context(
         run_id: selected_run_id,
         markdown: rendered,
     }))
+}
+
+/// Open or resume a hook-driven managed-workstream attach for a directly
+/// launched session (#2113), and render its start packet.
+///
+/// A re-delivered SessionStart is idempotent: when this native session already
+/// owns an active attached run in its own scope, the lease is renewed and that
+/// run's (still-undelivered) context is returned, never a second run. Only a
+/// genuinely new session opens a run, keyed by the host-forwarded fingerprints,
+/// and never steals another session's live workstream lease — a busy `newest`
+/// falls back to a fresh workstream instead.
+fn query_names_reserved_scope(query: &HandoffQuery) -> bool {
+    if query
+        .project
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+    {
+        return true;
+    }
+    query.project.is_none()
+        && query
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::path::Path::new(cwd).file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(ai_memory_core::profile::is_reserved_scope_project)
+}
+
+async fn fetch_attached_context(
+    state: &HookState,
+    query: &HandoffQuery,
+    agent: AgentKind,
+    (workspace_id, project_id): (WorkspaceId, ProjectId),
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+    attach: HookAttachRequest,
+) -> anyhow::Result<ManagedStartup> {
+    if query_names_reserved_scope(query) {
+        warn!("hook attach refused on reserved scope");
+        return Ok(ManagedStartup::Absent);
+    }
+    if let Err(error) = crate::grants::authorize_resolved(
+        &state.reader,
+        Some((workspace_id, project_id)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await
+    {
+        warn!(error = %error, "hook attach refused without project write authorization");
+        return Ok(ManagedStartup::Absent);
+    }
+    let Some(native_session_id) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no native session id");
+        return Ok(ManagedStartup::Absent);
+    };
+    let native_identity =
+        match ai_memory_core::NativeSessionIdentity::parse(native_session_id, &state.sanitizer) {
+            Ok(id) => id.into_string(),
+            Err(_) => {
+                warn!("hook attach SessionStart native identity is UNKNOWN; attach refused");
+                return Ok(ManagedStartup::Absent);
+            }
+        };
+    let Some(cwd) = query
+        .cwd
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        warn!("hook attach SessionStart has no checkout cwd");
+        return Ok(ManagedStartup::Absent);
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let idle_micros = attach.params.lease_idle_secs.saturating_mul(1_000_000);
+
+    // Idempotent re-delivery: a native session already attached in this scope
+    // renews its own lease and returns that run's context. The owner+scope
+    // filter in `renew_attached_lease` fails a foreign operator closed.
+    if let Some(renewed) = state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity.clone(),
+            owner_user.clone(),
+            idle_micros,
+        )
+        .await?
+    {
+        return attached_run_packet(state, renewed.run_id, agent, false).await;
+    }
+
+    // Fresh attach. The run is created with the wrapper's 90s bootstrap lease,
+    // the native session is linked, then the lease is extended to the project's
+    // idle budget in the same way every later event will renew it.
+    let lease_owner = format!("hook-attach:{}", short_id(&native_identity));
+    let generated_name = attach_workstream_name(&native_identity);
+    let selection = match &attach.params.select {
+        crate::payload::AttachSelect::New => {
+            ai_memory_store::WorkstreamSelection::New(generated_name.clone())
+        }
+        crate::payload::AttachSelect::Named(name) => {
+            ai_memory_store::WorkstreamSelection::Named(name.clone())
+        }
+        crate::payload::AttachSelect::Newest => ai_memory_store::WorkstreamSelection::Current,
+    };
+    let make_input = |selection| ai_memory_store::PrepareWorkstreamRun {
+        workspace_id,
+        project_id,
+        scope_by_id: false,
+        repo_fingerprint: attach.repo_fingerprint.clone(),
+        worktree_fingerprint: attach.worktree_fingerprint.clone(),
+        cwd: cwd.to_owned(),
+        agent,
+        automatic_harness: false,
+        available_agents: Vec::new(),
+        selection,
+        lease_owner: lease_owner.clone(),
+    };
+    let mut busy_fallback = false;
+    let prepared = match state
+        .writer
+        .prepare_workstream_run_owned(make_input(selection), owner_user.clone())
+        .await
+    {
+        Ok(prepared) => prepared,
+        // `newest` must never steal a live workstream lease held by a parallel
+        // session: fall back to a fresh workstream (the baton stays owned, #16).
+        Err(ai_memory_store::StoreError::WorkstreamBusy(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Newest) =>
+        {
+            busy_fallback = true;
+            open_fresh_attach_workstream(state, make_input, &generated_name, owner_user.clone())
+                .await?
+        }
+        // A named workstream that does not exist yet is created, matching
+        // `run --new NAME` by-name semantics.
+        Err(ai_memory_store::StoreError::NotFound(_))
+            if matches!(attach.params.select, crate::payload::AttachSelect::Named(_)) =>
+        {
+            let name = match &attach.params.select {
+                crate::payload::AttachSelect::Named(name) => name.clone(),
+                _ => unreachable!("guarded by the matches! above"),
+            };
+            match state
+                .writer
+                .prepare_workstream_run_owned(
+                    make_input(ai_memory_store::WorkstreamSelection::New(name.clone())),
+                    owner_user.clone(),
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    warn!(error = %error, "hook attach could not create named workstream");
+                    return Ok(ManagedStartup::Absent);
+                }
+            }
+        }
+        Err(error) => {
+            warn!(error = %error, "hook attach could not open a run");
+            return Ok(ManagedStartup::Absent);
+        }
+    };
+
+    let linked = state
+        .writer
+        .link_or_adopt_managed_run_session(ai_memory_store::LinkOrAdoptManagedRunSession {
+            supplied_run_id: prepared.run_id,
+            workspace_id,
+            project_id,
+            cwd: cwd.to_owned(),
+            agent,
+            native_session_id: native_identity.clone(),
+            owner_user: owner_user.clone(),
+        })
+        .await?;
+    if !matches!(linked, ai_memory_store::ManagedRunSessionLink::Exact(_)) {
+        warn!(run = %prepared.run_id, link = ?linked, "hook attach could not link its native session");
+        return Ok(ManagedStartup::Absent);
+    }
+    // Extend the bootstrap lease to the project's idle budget.
+    state
+        .writer
+        .renew_attached_lease(
+            workspace_id,
+            project_id,
+            agent,
+            native_identity,
+            owner_user,
+            idle_micros,
+        )
+        .await?;
+    attached_run_packet(state, prepared.run_id, agent, busy_fallback).await
+}
+
+/// Create a fresh attach workstream when `newest` found the current one busy.
+/// A name collision (a prior run of this same session that never linked) is
+/// resolved by selecting that existing workstream rather than failing.
+async fn open_fresh_attach_workstream(
+    state: &HookState,
+    make_input: impl Fn(ai_memory_store::WorkstreamSelection) -> ai_memory_store::PrepareWorkstreamRun,
+    generated_name: &str,
+    owner_user: Option<String>,
+) -> anyhow::Result<ai_memory_store::PreparedWorkstreamRun> {
+    match state
+        .writer
+        .prepare_workstream_run_owned(
+            make_input(ai_memory_store::WorkstreamSelection::New(
+                generated_name.to_owned(),
+            )),
+            owner_user.clone(),
+        )
+        .await
+    {
+        Ok(prepared) => Ok(prepared),
+        Err(ai_memory_store::StoreError::Duplicate(_)) => Ok(state
+            .writer
+            .prepare_workstream_run_owned(
+                make_input(ai_memory_store::WorkstreamSelection::Named(
+                    generated_name.to_owned(),
+                )),
+                owner_user,
+            )
+            .await?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// A shape-valid, per-session workstream name for an auto-created attach
+/// (`select = "new"`, or a `newest` no-steal fallback). Derived from the native
+/// session id so two sessions never collide and a retry of one reuses its name.
+fn attach_workstream_name(native_session_id: &str) -> String {
+    let token: String = native_session_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect();
+    if token.is_empty() {
+        "attach".to_string()
+    } else {
+        format!("attach-{token}")
+    }
+}
+
+/// Render the start packet for an attached run, or [`ManagedStartup::Absent`]
+/// when its context was already delivered or the run is no longer active.
+async fn attached_run_packet(
+    state: &HookState,
+    run_id: ManagedRunId,
+    agent: AgentKind,
+    busy_fallback: bool,
+) -> anyhow::Result<ManagedStartup> {
+    let Some(context) = state.reader.managed_run_context(run_id, 256).await? else {
+        return Ok(ManagedStartup::Absent);
+    };
+    if context.agent != agent || context.context_delivered {
+        return Ok(ManagedStartup::Absent);
+    }
+    let rendered = render_managed_context(
+        &context.events,
+        &context.workstream_name,
+        context.workstream_id,
+        context.sync_after,
+        context.previous_native_session.as_ref(),
+    );
+    let notice = busy_fallback.then(|| {
+        format!(
+            "> **ai-memory: managed workstream `{}` opened** — the newest workstream for this checkout is held by another active session, so this session started in its own workstream instead of stealing that lease.\n",
+            context.workstream_name,
+        )
+    });
+    let markdown = match (notice, rendered) {
+        (Some(notice), Some(body)) => Some(format!("{notice}\n{body}")),
+        (Some(notice), None) => Some(notice),
+        (None, body) => body,
+    };
+    Ok(ManagedStartup::Resolved(PendingManagedContext {
+        run_id,
+        markdown,
+    }))
+}
+
+/// `POST /hook/attach/poll`: inspect and renew the hook-attached managed run
+/// for a directly launched Claude session (#2113).
+///
+/// Enforces the exact same `ProjectAccess::Write` and `ScopeCaller` boundary as
+/// `fetch_attached_context` on `SessionStart` (`403` on forbidden project or
+/// reserved-scope access), returning [`ai_memory_core::PollAttachedSessionResponse`].
+async fn handle_attach_poll(
+    State(state): State<Arc<HookState>>,
+    Query(query): Query<HandoffQuery>,
+    actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    level_ext: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer_ext: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> Response {
+    let level = level_ext.map_or(ai_memory_core::AuthLevel::Anonymous, |ext| ext.0);
+    if let Err(failure) = level.authorize(ai_memory_core::Capability::NormalWrite, true) {
+        let status = if failure.is_authentication_required() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        return (status, failure.message()).into_response();
+    }
+    let actor = actor_identity(actor_ext);
+    let caller = ai_memory_store::ScopeCaller::from_auth(
+        Some(level),
+        viewer_ext.map(|axum::Extension(viewer)| viewer),
+    );
+    match poll_attached_session_for_caller(&state, &query, actor.as_ref(), caller).await {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => match error.downcast_ref::<ai_memory_store::ScopeResolutionError>() {
+            Some(refusal) if refusal.is_forbidden() => {
+                (StatusCode::FORBIDDEN, refusal.to_string()).into_response()
+            }
+            _ => {
+                warn!(error = %error, "hook attach poll failed");
+                Json(ai_memory_core::PollAttachedSessionResponse::unattached()).into_response()
+            }
+        },
+    }
+}
+
+async fn poll_attached_session_for_caller(
+    state: &HookState,
+    query: &HandoffQuery,
+    actor: Option<&IdentityKey>,
+    caller: ai_memory_store::ScopeCaller,
+) -> anyhow::Result<ai_memory_core::PollAttachedSessionResponse> {
+    if query_names_reserved_scope(query) {
+        return Err(ai_memory_store::ScopeResolutionError::Forbidden(
+            ai_memory_store::GLOBAL_SCOPE_WRITE_FORBIDDEN.to_owned(),
+        )
+        .into());
+    }
+    let agent = query.agent.as_deref().map_or(AgentKind::Other, parse_agent);
+    let (ws, proj) =
+        resolve_authorized_startup_scope_for_caller(state, query, actor, caller).await?;
+    crate::grants::authorize_resolved(
+        &state.reader,
+        Some((ws, proj)),
+        caller,
+        ai_memory_store::ProjectAccess::Write,
+    )
+    .await?;
+    let Some(attach) = query.workstream_attach(agent) else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Some(raw_session) = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let Ok(native_identity) =
+        ai_memory_core::NativeSessionIdentity::parse(raw_session, &state.sanitizer)
+    else {
+        return Ok(ai_memory_core::PollAttachedSessionResponse::unattached());
+    };
+    let owner_user = crate::workstream::managed_run_owner_stamp(
+        &state.reader,
+        actor,
+        state.trusted_proxy_identity,
+    )
+    .await?;
+    let response = state
+        .writer
+        .poll_attached_session(ai_memory_store::PollAttachedSession {
+            workspace_id: ws,
+            project_id: proj,
+            repo_fingerprint: attach.repo_fingerprint,
+            worktree_fingerprint: attach.worktree_fingerprint,
+            agent,
+            native_session_id: native_identity.into_string(),
+            owner_user,
+            lease_micros: attach.params.lease_idle_secs.saturating_mul(1_000_000),
+        })
+        .await?;
+    Ok(response)
 }
 
 /// The `[briefing]` brief the query opted into, or `None`. `budget_ceiling`
@@ -4578,19 +5730,11 @@ fn has_publishable_scope_hint(cwd: Option<&str>, project_override: Option<&str>)
 /// the main checkout's project makes the first capture's checkout irrelevant.
 /// A project that already holds an identity is not offered, and the writer
 /// still decides whether this caller may claim the one that is.
-async fn main_checkout_candidate(
+async fn main_checkout_candidate_from_name(
     state: &HookState,
     workspace_id: WorkspaceId,
-    cwd: &str,
+    main_name: Option<String>,
 ) -> anyhow::Result<Option<ProjectId>> {
-    let owned = cwd.to_owned();
-    let main_name = state
-        .cwd_probes
-        .run(cwd, move || {
-            ai_memory_consolidate::linked_worktree_main_root(std::path::Path::new(&owned))
-                .and_then(|root| root.file_name()?.to_str().map(str::to_owned))
-        })
-        .await?;
     // A reserved scope is never captured into by name, and a main checkout
     // named like one must not hand it to a worktree either.
     let Some(main_name) =
@@ -4613,6 +5757,12 @@ async fn main_checkout_candidate(
         .map_err(|e| anyhow::anyhow!("scope_row_by_ids: {e}"))?
         .is_some_and(|row| row.identity.is_none());
     Ok(unclaimed.then_some(project))
+}
+
+fn canonicalize_project_path_for_cache(raw: &str) -> Option<(String, std::path::PathBuf)> {
+    let canon = std::fs::canonicalize(raw).ok()?;
+    let clean = strip_windows_verbatim_path(&canon);
+    Some((normalize_project_path_key(&clean.to_string_lossy()), clean))
 }
 
 /// Resolve the `(workspace_id, project_id)` pair for a hook event without
@@ -4696,43 +5846,83 @@ async fn resolve_project_ids_inner(
     // repo_path it returns regardless of the input casing.
     //
     // Both rungs touch the filesystem at the caller's cwd, so they run through
-    // `cwd_probes`, never on this async worker (#1514).
-    let (project_name, repo_path) = match (project_override, cwd_raw, cwd_norm.clone()) {
-        (Some(p), _, Some(c)) => {
-            let project = p.to_string();
-            let repo_path = state
-                .cwd_probes
-                .run(&c, {
-                    let (c, project) = (c.clone(), project.clone());
-                    move || repo_path_from_project_override(&c, &project, project_strategy)
-                })
-                .await?;
-            (project, repo_path)
-        }
-        (Some(p), _, None) => (p.to_string(), None),
-        (None, Some(raw), Some(_)) => {
-            let owned = raw.to_string();
-            match state
-                .cwd_probes
-                .run(raw, move || {
-                    derive_project_from_cwd(&owned, project_strategy)
-                })
-                .await?
-            {
-                Some(resolved) => resolved,
-                None => return Ok((state.workspace_id, state.project_id)),
+    // `cwd_probes`, never on this async worker (#1514). When `project_override`
+    // is absent, linked-worktree main-checkout discovery (#1880) and canonical
+    // path resolution (#2618) ride inside the same single blocking probe so a
+    // cold linked worktree never pays two sequential probes.
+    let need_linked_worktree_main = project_override.is_none()
+        && aliases.is_empty()
+        && identity.is_some()
+        && matches!(project_strategy, ProjectStrategy::Basename);
+    let has_identity = identity.is_some();
+    let (project_name, repo_path, linked_main_name, canon_cache_info) =
+        match (project_override, cwd_raw, cwd_norm.clone()) {
+            (Some(p), Some(raw), Some(c)) => {
+                let project = p.to_string();
+                let raw_owned = raw.to_string();
+                let (repo_path, canon) = state
+                    .cwd_probes
+                    .run_with_home(raw, state.home_dir.as_deref(), {
+                        let (c, project) = (c.clone(), project.clone());
+                        move || {
+                            let rp =
+                                repo_path_from_project_override(&c, &project, project_strategy);
+                            let canon = canonicalize_project_path_for_cache(&raw_owned).and_then(
+                                |(canon_key, _)| (canon_key != c).then_some((canon_key, None)),
+                            );
+                            (rp, canon)
+                        }
+                    })
+                    .await?;
+                (project, repo_path, None, canon)
             }
-        }
-        _ => {
-            // The early-return at the top of the function guards
-            // against a cwd-less, override-less event; the explicit
-            // fallback here keeps the resolver panic-free if that guard
-            // ever moves or gets refactored. Same effect as
-            // `unreachable!`, but visible at compile time instead of
-            // inside the panic message.
-            return Ok((state.workspace_id, state.project_id));
-        }
-    };
+            (Some(p), _, None) | (Some(p), None, _) => (p.to_string(), None, None, None),
+            (None, Some(raw), Some(c)) => {
+                let owned = raw.to_string();
+                match state
+                    .cwd_probes
+                    .run_with_home(raw, state.home_dir.as_deref(), move || {
+                        let derived = derive_project_from_cwd(&owned, project_strategy)?;
+                        let main_name = need_linked_worktree_main
+                            .then(|| {
+                                ai_memory_consolidate::linked_worktree_main_root(
+                                    std::path::Path::new(&owned),
+                                )
+                                .and_then(|root| root.file_name()?.to_str().map(str::to_owned))
+                            })
+                            .flatten();
+                        let canon = canonicalize_project_path_for_cache(&owned).and_then(
+                            |(canon_key, canon_path)| {
+                                if canon_key == c {
+                                    return None;
+                                }
+                                let canon_name = if has_identity {
+                                    None
+                                } else {
+                                    let canon_str = canon_path.to_string_lossy();
+                                    Some(derive_project_from_cwd(&canon_str, project_strategy)?.0)
+                                };
+                                Some((canon_key, canon_name))
+                            },
+                        );
+                        Some((derived, main_name, canon))
+                    })
+                    .await?
+                {
+                    Some(((name, rp), main_name, canon)) => (name, rp, main_name, canon),
+                    None => return Ok((state.workspace_id, state.project_id)),
+                }
+            }
+            _ => {
+                // The early-return at the top of the function guards
+                // against a cwd-less, override-less event; the explicit
+                // fallback here keeps the resolver panic-free if that guard
+                // ever moves or gets refactored. Same effect as
+                // `unreachable!`, but visible at compile time instead of
+                // inside the panic message.
+                return Ok((state.workspace_id, state.project_id));
+            }
+        };
 
     // The reserved global preferences scope (issue #154) and the profile
     // scopes are written only through explicit MCP `scope` requests — event
@@ -4940,8 +6130,8 @@ async fn resolve_project_ids_inner(
             }
         }
     };
-    let proj = if let Some(project) = alias_match {
-        project
+    let (proj, used_parent_redirect, identity_claimed) = if let Some(project) = alias_match {
+        (project, false, true)
     } else if let Some(identity) = identity {
         // A repository identity decides the project before any name does: the
         // project already carrying it wins, whatever it is called, and the
@@ -4952,11 +6142,11 @@ async fn resolve_project_ids_inner(
             (Some((parent_id, _)), _) => Some(parent_id),
             // A marker name or the repo-root strategy already names the main
             // checkout's project; the default basename names the worktree.
-            (None, Some(cwd))
+            (None, Some(_))
                 if project_override.is_none()
                     && matches!(project_strategy, ProjectStrategy::Basename) =>
             {
-                main_checkout_candidate(state, ws, cwd).await?
+                main_checkout_candidate_from_name(state, ws, linked_main_name).await?
             }
             (None, _) => None,
         };
@@ -4967,7 +6157,7 @@ async fn resolve_project_ids_inner(
                     ws,
                     identity.clone(),
                     identity_style,
-                    project_name,
+                    project_name.clone(),
                     repo_path,
                     candidate,
                     creator,
@@ -4980,7 +6170,7 @@ async fn resolve_project_ids_inner(
                     ws,
                     identity.clone(),
                     identity_style,
-                    project_name,
+                    project_name.clone(),
                     repo_path,
                     candidate,
                     creator,
@@ -5000,7 +6190,11 @@ async fn resolve_project_ids_inner(
             ?resolution,
             "hook router: resolved project by repository identity"
         );
-        proj
+        (
+            proj,
+            false,
+            resolution != ai_memory_store::IdentityResolution::Unclaimed,
+        )
     } else if let Some((parent_id, parent_name)) = parent
         && parent_name != project_name
     {
@@ -5011,21 +6205,68 @@ async fn resolve_project_ids_inner(
             "hook router: cwd inside existing project — using parent instead of \
              creating fragment"
         );
-        parent_id
+        (parent_id, true, false)
     } else {
         // `creator` is the authorized viewer, set only when per-repository
         // authorization is on. A repository this capture opens is granted to
         // them in the same transaction; without that the capture would create
         // it and then be refused on it, as would every capture after it.
-        state
+        let created = state
             .writer
-            .get_or_create_project_as(ws, project_name, repo_path, creator)
+            .get_or_create_project_as(ws, project_name.clone(), repo_path, creator)
             .await
             .map_err(|e| anyhow::anyhow!("get_or_create_project: {e}"))?
-            .0
+            .0;
+        (created, false, false)
     };
     let ids = (ws, proj);
-    state.project_cache.lock().await.insert(cache_key, ids);
+    let canon_cache_key = match canon_cache_info.as_ref() {
+        Some((canon, canon_name)) if Some(canon.as_str()) != cwd_norm.as_deref() => {
+            let allow_canon_cache = if project_override.is_some() || alias_match.is_some() {
+                true
+            } else if identity.is_some() {
+                identity_claimed
+            } else if canon_name.as_deref() == Some(project_name.as_str()) {
+                match state
+                    .reader
+                    .find_project_by_cwd_prefix(ws, canon.clone(), state.home_dir.as_deref())
+                    .await
+                {
+                    Ok(canon_parent) => {
+                        let canon_redirect = canon_parent
+                            .filter(|(_, cp_name)| cp_name != &project_name)
+                            .map(|(cp_id, _)| cp_id);
+                        let expected_redirect = used_parent_redirect.then_some(proj);
+                        canon_redirect == expected_redirect
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            allow_canon_cache.then(|| {
+                cache_key_for(
+                    Some(canon.as_str()),
+                    workspace_override,
+                    project_override,
+                    project_strategy,
+                    identity,
+                    identity_style,
+                    aliases,
+                    project_source,
+                    promote_alias,
+                )
+            })
+        }
+        _ => None,
+    };
+    {
+        let mut cache = state.project_cache.lock().await;
+        cache.insert(cache_key, ids);
+        if let Some(canon_key) = canon_cache_key {
+            cache.insert(canon_key, ids);
+        }
+    }
     Ok(ids)
 }
 
@@ -5915,8 +7156,9 @@ async fn process_authorized(
 
     // `AI_MEMORY_RUN_ID` is invocation-scoped. A valid active run links the
     // native session and switches only this hook invocation to managed
-    // workstream semantics; direct harness launches keep the legacy path.
-    let managed = env.managed_run.is_some();
+    // workstream semantics; direct harness launches keep the legacy path unless
+    // hook-driven workstream attach (#2113) owns a live run for this session.
+    let mut managed = env.managed_run.is_some();
     let managed_run = env.managed_run.as_deref().and_then(|raw| {
         ManagedRunId::from_str(raw)
             .map_err(|error| {
@@ -6027,6 +7269,42 @@ async fn process_authorized(
                 event = ?env.event,
                 "hook event outside its managed run's project or operator; link refused"
             );
+        }
+    } else if managed_run.is_none()
+        && env.agent == AgentKind::ClaudeCode
+        && let Some(attach) = &env.attach
+        && let Some(native_session_id) = env.session_id.as_deref().and_then(|value| {
+            ai_memory_core::NativeSessionIdentity::parse(value, &state.sanitizer).ok()
+        })
+    {
+        if env.event == HookEvent::SessionEnd {
+            if state
+                .writer
+                .release_attached_lease(
+                    ws,
+                    proj,
+                    env.agent,
+                    native_session_id.into_string(),
+                    owner_stamp.clone(),
+                )
+                .await?
+            {
+                managed = true;
+            }
+        } else if state
+            .writer
+            .renew_attached_lease(
+                ws,
+                proj,
+                env.agent,
+                native_session_id.into_string(),
+                owner_stamp.clone(),
+                attach.lease_idle_secs.saturating_mul(1_000_000),
+            )
+            .await?
+            .is_some()
+        {
+            managed = true;
         }
     }
     if publishable_scope {
@@ -6207,12 +7485,18 @@ async fn process_authorized(
         && !body_is_subagent(env.agent, &env.raw);
     if matches!(env.event, HookEvent::SessionEnd)
         || turn_checkpoint
-        || (env.agent == AgentKind::Pi && env.event == HookEvent::Stop)
+        || (env.event == HookEvent::Stop
+            && matches!(
+                env.agent,
+                AgentKind::Pi | AgentKind::OpenCode | AgentKind::AntigravityCli
+            ))
     {
         // Cumulative snapshots are independent of summary/handoff creation.
-        // Pi reports at agent_end too, while the session is still open.
-        // Admission above already pins the session identity and scope; maxima
-        // in the writer make repeated or out-of-order reports idempotent.
+        // Pi, OpenCode and Antigravity CLI report at Stop too, while the
+        // session is still open (including managed runs and non-checkpoint
+        // stops). Admission above already pins the session identity and scope;
+        // maxima in the writer make repeated or out-of-order reports
+        // idempotent.
         if let Some(usage) = parse_reported_session_usage(&env.raw, session_id)
             && let Err(e) = state.writer.upsert_session_usage(usage).await
         {
@@ -6628,10 +7912,11 @@ const MAX_REPORTED_SESSION_TOKENS: u64 = 1_000_000_000;
 const MAX_REPORTED_MODEL_BYTES: usize = 64;
 
 /// Parse the optional `_ai_memory_usage` snapshot from a native session-end
-/// hook or a Pi stop/session-end (see `ai-memory-cli`). Every field is
-/// optional and defaults to 0/`None` — a malformed number, an object with no
-/// usable fields at all, or the key's absence all read as "nothing to
-/// record" (`None`), never as a zeroed report that would clobber a real one.
+/// hook or a Pi/OpenCode/Antigravity CLI stop/session-end (see `ai-memory-cli`).
+/// Every field is optional and defaults to 0/`None` — a malformed number, an
+/// object with no usable fields at all, or the key's absence all read as
+/// "nothing to record" (`None`), never as a zeroed report that would clobber a
+/// real one.
 fn parse_reported_session_usage(
     raw: &serde_json::Value,
     session_id: SessionId,
@@ -7388,6 +8673,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 
@@ -10673,7 +11959,7 @@ pub(crate) mod tests {
             )
             .await
             .expect_err("no probe can run");
-            assert!(err.to_string().contains("did not finish"), "{err}");
+            assert!(err.to_string().contains("could not start"), "{err}");
         }
         assert!(state.project_cache.lock().await.entries.is_empty());
         assert_eq!(state.active_project.get(), None);
@@ -10690,6 +11976,665 @@ pub(crate) mod tests {
         .await
         .unwrap();
         assert_ne!(proj, state.project_id);
+    }
+
+    /// Adversarial boundary test (#2618, Row 11a): four distinct worktrees on
+    /// one external disk — reached via both local symlinks
+    /// `tmp/home/.tool/worktrees/wt-{1..4}` -> `<external_root>/wt-{1..4}` and
+    /// direct `<external_root>/wt-{1..4}` paths — block inside probes. All
+    /// eight requests share the external root's single serialization gate and
+    /// hold at most ONE global permit out of `CWD_PROBE_MAX_IN_FLIGHT` (4),
+    /// never stat'ing inside `<external_root>` or `/Volumes/<vol>` before
+    /// acquiring that gate, while an uncached healthy local checkout
+    /// `tmp/home/projects/healthy` resolves promptly on the remaining permits.
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn cwd_probes_cap_symlinked_and_direct_external_worktrees_to_one_permit() {
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let external_root = root.join("external-disk");
+        let local_home = root.join("home");
+        let symlink_parent = local_home.join(".tool/worktrees");
+        std::fs::create_dir_all(&symlink_parent).unwrap();
+
+        let mut symlink_worktrees = Vec::new();
+        let mut direct_worktrees = Vec::new();
+        for idx in 1..=4 {
+            let ext_wt = external_root.join(format!("wt-{idx}"));
+            std::fs::create_dir_all(&ext_wt).unwrap();
+            let link_wt = symlink_parent.join(format!("wt-{idx}"));
+            if !create_test_symlink_dir(&ext_wt, &link_wt) {
+                return;
+            }
+            symlink_worktrees.push(link_wt);
+            direct_worktrees.push(ext_wt);
+        }
+
+        #[cfg(unix)]
+        {
+            // Prove a local symlink into `/Volumes/<vol>` stops immediately at
+            // the lexical `/Volumes/<vol>` boundary without stat'ing `/Volumes`
+            // or anything inside it.
+            let volumes_link = symlink_parent.join("wt-volumes");
+            std::os::unix::fs::symlink("/Volumes/UnmountedTestDisk/wt-volumes", &volumes_link)
+                .unwrap();
+            let probe_inspector = CwdProbes::default();
+            let bucket = probe_inspector
+                .resolve_root_bucket(
+                    volumes_link.to_str().unwrap(),
+                    Some(local_home.to_str().unwrap()),
+                )
+                .await;
+            assert_eq!(bucket.as_deref(), Some("vol:/Volumes/UnmountedTestDisk"));
+            for inspected in probe_inspector.inspected_prefixes() {
+                assert!(
+                    !inspected.starts_with("/Volumes"),
+                    "must never stat inside /Volumes before holding its root gate: {inspected:?}"
+                );
+            }
+        }
+
+        let healthy_repo = local_home.join("projects/healthy");
+        init_repo_with_commit(&healthy_repo);
+
+        let mut state = make_state(&tmp).await;
+        state.home_dir = Some(local_home.to_string_lossy().into_owned());
+        let probes = CwdProbes::new(
+            CWD_PROBE_MAX_IN_FLIGHT,
+            std::time::Duration::from_millis(180),
+        )
+        .with_home_dir(state.home_dir.clone())
+        .with_external_roots([&external_root]);
+        state.cwd_probes = probes.clone();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let mut handles = Vec::new();
+        for path in symlink_worktrees.iter().chain(direct_worktrees.iter()) {
+            let probes = probes.clone();
+            let cwd = path.to_string_lossy().into_owned();
+            let home = state.home_dir.clone();
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            handles.push(tokio::spawn(async move {
+                probes
+                    .run_with_home(&cwd, home.as_deref(), move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5));
+                    })
+                    .await
+            }));
+        }
+        drop(entered_tx);
+
+        // Wait until the single external-root holder enters `spawn_blocking`,
+        // then yield briefly so the remaining 7 symlink + direct worktrees line
+        // up on the external-root gate.
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("first external worktree probe starts");
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+
+        for inspected in probes.inspected_prefixes() {
+            assert!(
+                !inspected.starts_with(&external_root),
+                "symlink walk must stop before stat'ing inside external_root: {inspected:?}"
+            );
+        }
+        assert_eq!(
+            probes.started_count(),
+            1,
+            "all 8 symlink + direct worktrees on one external root may start only 1 probe at a time"
+        );
+        assert_eq!(probes.peak_in_flight(), 1);
+        assert_eq!(
+            probes.permits.available_permits(),
+            CWD_PROBE_MAX_IN_FLIGHT - 1,
+            "3 of 4 global permits remain free for healthy checkouts"
+        );
+
+        // Legitimate control: an uncached healthy local repository resolves
+        // promptly while the external root is blocked.
+        let healthy_started = std::time::Instant::now();
+        let (_, healthy_proj) = resolve_project_ids(
+            &state,
+            Some(healthy_repo.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .expect("healthy local repository resolves on a free permit");
+        assert!(
+            healthy_started.elapsed() < std::time::Duration::from_millis(150),
+            "healthy repo should not wait on external root: {:?}",
+            healthy_started.elapsed()
+        );
+        assert_ne!(healthy_proj, state.project_id);
+        assert!(
+            probes.peak_in_flight() <= 2,
+            "at most 1 external + 1 healthy probe in flight, saw {}",
+            probes.peak_in_flight()
+        );
+
+        for handle in handles {
+            assert!(
+                handle.await.unwrap().is_err(),
+                "all blocked external-root probes fail closed at their deadline"
+            );
+        }
+        drop(release_tx);
+    }
+
+    #[tokio::test]
+    async fn cwd_probes_cooldown_fails_fast_and_recovers_on_completion_or_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Recovery as soon as the background probe completes `Ok`.
+        let probes = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(80),
+            std::time::Duration::from_secs(10),
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let first = probes
+            .run("/Volumes/slow-disk/wt-1", move || {
+                let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                "ok"
+            })
+            .await;
+        assert!(first.is_err(), "initial slow probe times out");
+
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let fast_started = std::time::Instant::now();
+        let second = probes
+            .run("/Volumes/slow-disk/wt-1/", {
+                let second_ran = second_ran.clone();
+                move || {
+                    second_ran.store(true, Ordering::SeqCst);
+                    "unexpected"
+                }
+            })
+            .await;
+        let fast_elapsed = fast_started.elapsed();
+        let err = second.expect_err("repeat probe during cooldown must fail fast");
+        assert!(err.to_string().contains("cooldown"), "{err}");
+        assert!(
+            fast_elapsed < std::time::Duration::from_millis(50),
+            "cooldown fail-fast took {fast_elapsed:?} (>= 50ms)"
+        );
+        assert!(!second_ran.load(Ordering::SeqCst));
+
+        // Unblock the background probe; its `Ok` completion clears cooldown
+        // immediately even though the 10s TTL has not elapsed.
+        let _ = release_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while probes.permits.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background probe releases permit");
+
+        let recovered = probes
+            .run("/Volumes/slow-disk/wt-1", || 42)
+            .await
+            .expect("completion clears cooldown immediately");
+        assert_eq!(recovered, 42);
+
+        // 2. Recovery on cooldown TTL expiry when the probe did not finish `Ok`,
+        // plus boundedness at `CWD_PROBE_COOLDOWN_MAX_ENTRIES` (512).
+        let probes_ttl = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(120),
+        );
+        let panicked = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || -> i32 {
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                panic!("simulated stuck probe abort");
+            })
+            .await;
+        assert!(panicked.is_err());
+
+        let during_ttl_started = std::time::Instant::now();
+        let during_ttl = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || 7)
+            .await;
+        assert!(during_ttl.is_err());
+        assert!(during_ttl_started.elapsed() < std::time::Duration::from_millis(50));
+
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let after_ttl = probes_ttl
+            .run("/Volumes/slow-disk/panicking-wt", || 99)
+            .await
+            .expect("probe recovers once cooldown expires");
+        assert_eq!(after_ttl, 99);
+
+        {
+            let now = tokio::time::Instant::now();
+            let until = now + std::time::Duration::from_secs(60);
+            let mut cooldowns = probes_ttl.cooldowns.lock().unwrap();
+            for idx in 0..600 {
+                cooldowns.record(format!("/Volumes/cap/wt-{idx}"), until, now);
+            }
+            assert_eq!(cooldowns.entries.len(), CWD_PROBE_COOLDOWN_MAX_ENTRIES);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn symlink_and_realpath_share_project_cache_and_linked_worktree_uses_one_probe() {
+        // 1. Symlink resolution populates both `cwd_norm` and `canon_norm` in
+        // `project_cache`, so a follow-up realpath event resolves with 0 probes
+        // even when `permits = 0`.
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let real_wt = root.join("ext/wt-1");
+        init_repo_with_commit(&real_wt);
+        let links_dir = root.join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let link_wt = links_dir.join("wt-1");
+        if !create_test_symlink_dir(&real_wt, &link_wt) {
+            return;
+        }
+
+        let mut state = make_state(&tmp).await;
+        let (ws_link, proj_link) = resolve_project_ids(
+            &state,
+            Some(link_wt.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.cwd_probes.started_count(), 1);
+
+        state.cwd_probes = CwdProbes::new(0, std::time::Duration::from_millis(20));
+        let (ws_real, proj_real) = resolve_project_ids(
+            &state,
+            Some(real_wt.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &ai_memory_core::ActorKey::default(),
+        )
+        .await
+        .expect("realpath hits warm project_cache with 0 probe permits");
+        assert_eq!((ws_real, proj_real), (ws_link, proj_link));
+        assert_eq!(state.cwd_probes.started_count(), 0);
+
+        // 2. A cold linked-worktree resolution with git identity runs 1
+        // combined probe instead of 2 sequential probes.
+        let tmp2 = TempDir::new().unwrap();
+        let root2 = strip_windows_verbatim_path(&std::fs::canonicalize(tmp2.path()).unwrap());
+        let (main_dir, worktree_dir) =
+            main_with_linked_worktree(&root2, "legacy-api", "legacy-api-wt");
+        let state2 = make_state(&tmp2).await;
+        let legacy_proj = state2
+            .writer
+            .get_or_create_project(
+                state2.workspace_id,
+                "legacy-api",
+                Some(main_dir.to_string_lossy().into_owned()),
+            )
+            .await
+            .unwrap();
+        let adopted_proj = capture_styled(
+            &state2,
+            &worktree_dir,
+            "github.com/acme/legacy-api",
+            Some("path"),
+        )
+        .await;
+        assert_eq!(adopted_proj, legacy_proj);
+        assert_eq!(
+            state2.cwd_probes.started_count(),
+            1,
+            "cold linked-worktree resolution must run 1 probe, not 2"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cwd_probes_keep_prefix_walk_off_async_worker_and_cooldown_stuck_prefix() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Zero-permit guard: non-lexical paths must not inspect the filesystem
+        // when `max_in_flight == 0`.
+        let zero_probes = CwdProbes::new(0, std::time::Duration::from_millis(20));
+        assert!(
+            zero_probes
+                .run("/non-lexical-mount/checkout", || 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            zero_probes.inspected_prefixes().is_empty(),
+            "zero-permit CwdProbes must not run prefix symlink_metadata"
+        );
+
+        // Current-thread async worker proof: a non-lexical prefix walk runs on
+        // the blocking pool (different ThreadId from the async worker), respects
+        // `deadline` when `symlink_metadata` hangs on a FUSE/NFS/TCC mount,
+        // enters cooldown so repeat calls fail fast without touching the mount,
+        // and leaves remaining `prefix_permits` free for healthy local paths.
+        let async_worker_tid = std::thread::current().id();
+        let ran_off_async_worker = Arc::new(AtomicBool::new(false));
+        let ran_off_bg = ran_off_async_worker.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let release_bg = release_rx.clone();
+
+        let probes = CwdProbes::new_with_cooldown(
+            2,
+            std::time::Duration::from_millis(60),
+            std::time::Duration::from_millis(120),
+        )
+        .with_prefix_hook(move |path| {
+            assert_ne!(
+                std::thread::current().id(),
+                async_worker_tid,
+                "prefix walk must never run on the tokio async worker thread ({path:?})"
+            );
+            ran_off_async_worker.store(true, Ordering::SeqCst);
+            if path.to_string_lossy().contains("hung-fuse-mount") {
+                let _ = release_bg
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5));
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = probes
+            .run("/hung-fuse-mount/project", || 1)
+            .await
+            .expect_err("hung prefix walk must time out at deadline");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "current_thread timer must fire while prefix walk is blocked: {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("did not finish within"), "{err}");
+        assert!(ran_off_bg.load(Ordering::SeqCst));
+        assert_eq!(probes.prefix_permits.available_permits(), 1);
+
+        // Repeat call on the same non-lexical path fails fast during cooldown.
+        let repeat_started = std::time::Instant::now();
+        let repeat_err = probes
+            .run("/hung-fuse-mount/project/", || 2)
+            .await
+            .expect_err("repeat call must fail fast during cooldown");
+        assert!(repeat_err.to_string().contains("cooldown"), "{repeat_err}");
+        assert!(repeat_started.elapsed() < std::time::Duration::from_millis(40));
+
+        // Even after cooldown expires while the kernel thread is still stuck in
+        // `symlink_metadata`, `turn` remains held inside the stuck prefix task
+        // so a fresh call on `/hung-fuse-mount/project` cannot consume a second
+        // `prefix_permit`.
+        tokio::time::sleep(std::time::Duration::from_millis(140)).await;
+        let post_cooldown_err = probes
+            .run("/hung-fuse-mount/project", || 3)
+            .await
+            .expect_err("second call after cooldown waits on turn and times out without leaking a second permit");
+        assert!(
+            post_cooldown_err
+                .to_string()
+                .contains("could not start within"),
+            "{post_cooldown_err}"
+        );
+        assert_eq!(
+            probes.prefix_permits.available_permits(),
+            1,
+            "one stuck non-lexical directory may hold at most 1 prefix_permit across cooldown windows"
+        );
+
+        // Healthy non-lexical path still resolves on the remaining prefix/probe permit.
+        let healthy = probes
+            .run("/healthy-local-checkout/project", || 77)
+            .await
+            .expect("healthy non-lexical path resolves on free permit");
+        assert_eq!(healthy, 77);
+
+        drop(release_tx);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn canon_cache_never_crosses_project_or_renamed_non_git_symlink_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let actor = ai_memory_core::ActorKey::default();
+
+        // 1. Symlink inside Project A pointing to Project B (`repo-a/shared -> repo-b/shared`).
+        let repo_a = root.join("repo-a");
+        let repo_b = root.join("repo-b");
+        init_repo_with_commit(&repo_a);
+        init_repo_with_commit(&repo_b);
+        let repo_b_shared = repo_b.join("shared");
+        std::fs::create_dir_all(&repo_b_shared).unwrap();
+        let repo_a_shared = repo_a.join("shared");
+        if !create_test_symlink_dir(&repo_b_shared, &repo_a_shared) {
+            return;
+        }
+
+        let state = make_state(&tmp).await;
+        let (_, proj_a) = resolve_project_ids(
+            &state,
+            Some(repo_a.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        let (_, proj_b) = resolve_project_ids(
+            &state,
+            Some(repo_b.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(proj_a, proj_b);
+
+        let (_, via_a_link) = resolve_project_ids(
+            &state,
+            Some(repo_a_shared.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(via_a_link, proj_a);
+
+        let (_, direct_b_sub) = resolve_project_ids(
+            &state,
+            Some(repo_b_shared.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_b_sub, proj_b,
+            "resolving symlink inside repo-a must never poison project_cache for repo-b/shared"
+        );
+
+        // 2. External symlink pointing inside Project B (`links/sub -> repo-b/sub`).
+        let repo_b_sub = repo_b.join("sub");
+        std::fs::create_dir_all(&repo_b_sub).unwrap();
+        let links_dir = root.join("links");
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let ext_link_sub = links_dir.join("sub");
+        assert!(create_test_symlink_dir(&repo_b_sub, &ext_link_sub));
+
+        let (_, via_ext_link) = resolve_project_ids(
+            &state,
+            Some(ext_link_sub.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(via_ext_link, proj_b);
+
+        let (_, direct_b_sub2) = resolve_project_ids(
+            &state,
+            Some(repo_b_sub.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::Basename,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            direct_b_sub2, proj_b,
+            "external symlink into repo-b/sub must never poison project_cache for repo-b/sub"
+        );
+
+        // 3. Non-git directory symlink with distinct basename (`links/alpha -> real/beta`)
+        // under ProjectStrategy::RepoRoot (falls back to basename) and Basename.
+        let real_beta = root.join("real/beta");
+        std::fs::create_dir_all(&real_beta).unwrap();
+        let link_alpha = links_dir.join("alpha");
+        assert!(create_test_symlink_dir(&real_beta, &link_alpha));
+
+        for strategy in [ProjectStrategy::RepoRoot, ProjectStrategy::Basename] {
+            let (_, proj_alpha) = resolve_project_ids(
+                &state,
+                Some(link_alpha.to_str().unwrap()),
+                None,
+                None,
+                strategy,
+                &actor,
+            )
+            .await
+            .unwrap();
+            let (_, proj_beta) = resolve_project_ids(
+                &state,
+                Some(real_beta.to_str().unwrap()),
+                None,
+                None,
+                strategy,
+                &actor,
+            )
+            .await
+            .unwrap();
+            assert_ne!(
+                proj_alpha, proj_beta,
+                "renamed non-git symlink must not alias alpha and beta under {strategy:?}"
+            );
+        }
+
+        // 4. Symlink inside git repo-a pointing to a non-git directory (`repo-a/plain -> plain-root/plain`)
+        // under ProjectStrategy::RepoRoot.
+        let plain_target = root.join("plain-root/plain");
+        std::fs::create_dir_all(&plain_target).unwrap();
+        let repo_a_plain = repo_a.join("plain");
+        assert!(create_test_symlink_dir(&plain_target, &repo_a_plain));
+
+        let (_, via_repo_a_plain) = resolve_project_ids(
+            &state,
+            Some(repo_a_plain.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &actor,
+        )
+        .await
+        .unwrap();
+        let (_, direct_plain) = resolve_project_ids(
+            &state,
+            Some(plain_target.to_str().unwrap()),
+            None,
+            None,
+            ProjectStrategy::RepoRoot,
+            &actor,
+        )
+        .await
+        .unwrap();
+        assert_ne!(
+            via_repo_a_plain, direct_plain,
+            "symlink from git repo to non-git directory must not alias under RepoRoot"
+        );
+    }
+
+    #[tokio::test]
+    async fn cwd_probes_collateral_timeout_names_in_flight_paths() {
+        let probes = CwdProbes::new(2, std::time::Duration::from_millis(80));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+
+        let mut stuck_handles = Vec::new();
+        for stuck_cwd in ["/Volumes/disk-alpha/wt-1", "/Volumes/disk-beta/wt-2"] {
+            let probes = probes.clone();
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            stuck_handles.push(tokio::spawn(async move {
+                probes
+                    .run(stuck_cwd, move || {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(std::time::Duration::from_secs(5));
+                    })
+                    .await
+            }));
+        }
+        drop(entered_tx);
+
+        tokio::task::spawn_blocking(move || {
+            for _ in 0..2 {
+                entered_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .expect("stuck probe enters blocking pool");
+            }
+        })
+        .await
+        .unwrap();
+
+        let err = probes
+            .run("/Users/dev/healthy-checkout", || 1)
+            .await
+            .expect_err("collateral probe cannot acquire a permit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("could not start within"),
+            "collateral error must report saturation rather than blaming the healthy path: {msg}"
+        );
+        assert!(!msg.contains("did not finish"), "{msg}");
+        assert!(msg.contains("\"/Volumes/disk-alpha/wt-1\""), "{msg}");
+        assert!(msg.contains("\"/Volumes/disk-beta/wt-2\""), "{msg}");
+
+        drop(release_tx);
+        for handle in stuck_handles {
+            let _ = handle.await;
+        }
     }
 
     // Catch-all guards on stickiness: a session accidentally started at a
@@ -22752,6 +24697,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 Some(axum::Extension(ai_memory_core::ActorContext {
                     issuer: Some("https://idp.example".into()),
@@ -23386,6 +25332,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let state = Arc::new(state);
         let session_start = |viewer: Option<ai_memory_core::UserId>| {
@@ -23483,6 +25430,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let state = Arc::new(state);
@@ -23599,6 +25547,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let (status, body) = read_handoff_response(
             handle_handoff(
@@ -23802,6 +25751,7 @@ pub(crate) mod tests {
                     identity_src: None,
                     identity_style: None,
                     aliases: None,
+                    ..Default::default()
                 }),
                 None,
                 None,
@@ -25316,6 +27266,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -25408,6 +27359,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -25491,6 +27443,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let empty_sid = "empty-native-session";
         let rendered = fetch_and_accept_handoff(&state, query(empty_sid), None, Vec::new(), None)
@@ -25657,6 +27610,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
         let rendered = fetch_and_accept_handoff(&state, query.clone(), None, Vec::new(), None)
             .await
@@ -25699,6 +27653,451 @@ pub(crate) mod tests {
                 .is_none(),
             "the combined handoff and managed packet must be delivered only once"
         );
+    }
+
+    // ── #2113: hook-driven managed-workstream attach (SessionStart branch) ──
+
+    /// Build a Claude SessionStart handoff query that opts into hook attach, with
+    /// valid host-side fingerprints. `repo`/`tree` are the forwarded sha256s.
+    fn attach_query(
+        cwd: &str,
+        session_id: &str,
+        select: Option<&str>,
+        repo: &str,
+        tree: &str,
+    ) -> HandoffQuery {
+        HandoffQuery {
+            agent: Some("claude-code".into()),
+            cwd: Some(cwd.into()),
+            workspace: Some("default".into()),
+            project: Some("scratch".into()),
+            session_id: Some(session_id.into()),
+            ws_attach: Some("1".into()),
+            ws_select: select.map(Into::into),
+            ws_idle: Some("900".into()),
+            ws_repo_fp: Some(repo.into()),
+            ws_worktree_fp: Some(tree.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_attach_opens_and_links_a_workstream_for_a_direct_launch() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "a".repeat(64);
+        let tree = "b".repeat(64);
+        let min_expiry = Timestamp::now().as_microsecond() + 900 * 1_000_000;
+
+        // No managed_run id (a direct launch), but the marker opted in: a brand
+        // new managed run is created and the native session linked to it.
+        let _ = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-fresh", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-fresh".to_string()],
+            "a hook attach must open and link exactly one managed run"
+        );
+        let (context_delivered, expiry) = state
+            .reader
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT context_delivered, lease_expires_at FROM managed_runs \
+                     WHERE native_session_id = 'claude-fresh'",
+                    [],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert!(context_delivered);
+        assert!(
+            expiry >= min_expiry,
+            "accepting startup context shortened the configured 900-second idle lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_is_idempotent_across_redelivery() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "c".repeat(64);
+        let tree = "d".repeat(64);
+
+        for _ in 0..3 {
+            let _ = fetch_and_accept_handoff(
+                &state,
+                attach_query(&cwd, "claude-dup", Some("newest"), &repo, &tree),
+                None,
+                Vec::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-dup".to_string()],
+            "a re-delivered SessionStart must renew, never fork a second run"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_without_fingerprints_does_not_attach() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+
+        // Opted in, but the host forwarded no (or malformed) fingerprints. The
+        // server cannot key a workstream and must fail closed — no run.
+        let mut query = attach_query(&cwd, "claude-nofp", Some("newest"), "", "");
+        query.ws_repo_fp = None;
+        query.ws_worktree_fp = Some("NOT-A-SHA".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "attach must fail closed without well-formed host fingerprints"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_refuses_a_non_claude_agent() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "e".repeat(64);
+        let tree = "f".repeat(64);
+
+        let mut query = attach_query(&cwd, "codex-nope", Some("newest"), &repo, &tree);
+        query.agent = Some("codex".into());
+        let _ = fetch_and_accept_handoff(&state, query, None, Vec::new(), None)
+            .await
+            .unwrap();
+
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "hook attach is Claude-only for now; a non-Claude agent must not attach"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_newest_never_steals_a_busy_workstream() {
+        use ai_memory_store::{PrepareWorkstreamRun, WorkstreamSelection};
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "1".repeat(64);
+        let tree = "2".repeat(64);
+
+        // A parallel session already holds the current workstream for this exact
+        // checkout, with a live lease.
+        let busy = state
+            .writer
+            .prepare_workstream_run(PrepareWorkstreamRun {
+                scope_by_id: false,
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                repo_fingerprint: repo.clone(),
+                worktree_fingerprint: tree.clone(),
+                cwd: cwd.clone(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Current,
+                lease_owner: "busy:1".into(),
+            })
+            .await
+            .unwrap();
+
+        // `newest` finds the current workstream busy and must open a fresh one
+        // rather than steal the live lease (#16: batons are owned), surfacing a
+        // startup notice naming the fresh workstream.
+        let startup = fetch_and_accept_handoff(
+            &state,
+            attach_query(&cwd, "claude-newest", Some("newest"), &repo, &tree),
+            None,
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("busy fallback emits startup notice");
+        assert!(
+            startup.contains("attach-claudenewest"),
+            "startup notice must name the fresh fallback workstream: {startup}"
+        );
+
+        let attached = state
+            .reader
+            .managed_run_status(busy.run_id)
+            .await
+            .unwrap()
+            .expect("the busy run must still exist");
+        assert_eq!(
+            attached.state, "active",
+            "the pre-existing live lease must not be stolen by a hook attach"
+        );
+        let active = state
+            .reader
+            .active_managed_run_native_session_ids()
+            .await
+            .unwrap();
+        assert_eq!(
+            active,
+            vec!["claude-newest".to_string()],
+            "the attach must link its own fresh workstream, leaving the busy one untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn hook_attach_enforces_write_grants_and_refuses_proxy_reserved_scopes() {
+        use ai_memory_core::{
+            ActorContext, AttachedSessionState, AuthLevel, AuthorizedViewer, NewUser,
+            PollAttachedSessionResponse, UserRole,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        let repo = "7".repeat(64);
+        let tree = "8".repeat(64);
+
+        // 1. Default-off: without `ws_attach=1`, a direct launch opens zero runs.
+        let mut default_off = attach_query(&cwd, "claude-plain", None, &repo, &tree);
+        default_off.ws_attach = None;
+        let _ = fetch_and_accept_handoff(&state, default_off, None, Vec::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "direct launch without ws_attach must open zero managed runs"
+        );
+
+        // 2. Restricted project: Read-only viewer cannot attach via GET /handoff
+        // or poll via POST /hook/attach/poll; Write-granted viewer succeeds.
+        state
+            .writer
+            .set_access_mode(state.project_id, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let make_user = |name: &'static str, level: ai_memory_store::GrantLevel| {
+            let writer = state.writer.clone();
+            let project_id = state.project_id;
+            async move {
+                let user = writer
+                    .create_human_user(
+                        NewUser {
+                            username: name.into(),
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                writer
+                    .grant_memory(user, project_id, level, None)
+                    .await
+                    .unwrap();
+                user
+            }
+        };
+        let reader_user = make_user("attach-reader", ai_memory_store::GrantLevel::Read).await;
+        let writer_user = make_user("attach-writer", ai_memory_store::GrantLevel::Write).await;
+        let state = Arc::new(state);
+
+        let reader_actor = ActorContext {
+            user: Some("attach-reader".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-reader",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(reader_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(reader_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a Read-only viewer on a restricted project must never open a managed run"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-reader",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(reader_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(reader_user))),
+        )
+        .await;
+        assert_eq!(
+            poll_resp.status(),
+            StatusCode::FORBIDDEN,
+            "POST /hook/attach/poll must refuse a Read-only viewer with 403"
+        );
+
+        // 3. `ScopeCaller::ProxyUser` (`AuthLevel::User` without `AuthorizedViewer`)
+        // cannot attach or poll in reserved `_global` or `_profile` scopes.
+        let proxy_actor = ActorContext {
+            user: Some("proxy-alice".into()),
+            ..Default::default()
+        };
+        for reserved in ["_global", "_profile"] {
+            let mut q = attach_query(&cwd, "claude-proxy", Some("newest"), &repo, &tree);
+            q.project = Some(reserved.into());
+            let _ = handle_handoff(
+                State(state.clone()),
+                Query(q.clone()),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+                HeaderMap::new(),
+            )
+            .await;
+            let poll_resp = handle_attach_poll(
+                State(state.clone()),
+                Query(q),
+                Some(axum::Extension(proxy_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                None,
+            )
+            .await;
+            assert_eq!(
+                poll_resp.status(),
+                StatusCode::FORBIDDEN,
+                "ProxyUser must be refused on reserved scope {reserved}"
+            );
+        }
+        assert!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty(),
+            "ProxyUser reserved-scope attempts must open zero managed runs"
+        );
+
+        // 4. Positive control (bite check): Write-granted viewer attaches and polls Active.
+        let writer_actor = ActorContext {
+            user: Some("attach-writer".into()),
+            ..Default::default()
+        };
+        let (status, _) = read_handoff_response(
+            handle_handoff(
+                State(state.clone()),
+                Query(attach_query(
+                    &cwd,
+                    "claude-writer",
+                    Some("newest"),
+                    &repo,
+                    &tree,
+                )),
+                Some(axum::Extension(writer_actor.clone())),
+                Some(axum::Extension(AuthLevel::User)),
+                Some(axum::Extension(AuthorizedViewer(writer_user))),
+                HeaderMap::new(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            state
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap(),
+            vec!["claude-writer".to_string()],
+            "a Write-granted viewer must attach cleanly"
+        );
+
+        let poll_resp = handle_attach_poll(
+            State(state.clone()),
+            Query(attach_query(
+                &cwd,
+                "claude-writer",
+                Some("newest"),
+                &repo,
+                &tree,
+            )),
+            Some(axum::Extension(writer_actor)),
+            Some(axum::Extension(AuthLevel::User)),
+            Some(axum::Extension(AuthorizedViewer(writer_user))),
+        )
+        .await;
+        assert_eq!(poll_resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(poll_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let parsed: PollAttachedSessionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.state, AttachedSessionState::Active);
+        assert!(parsed.run_id.is_some());
     }
 
     fn brief_page(
@@ -25786,6 +28185,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let named = ai_memory_core::ActorContext {
@@ -25878,6 +28278,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -26591,6 +28992,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         // Non-truthy opt-in: no handoff pending, nothing to inject.
@@ -26765,6 +29167,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         };
 
         let rendered =
@@ -27628,6 +30031,7 @@ pub(crate) mod tests {
                 identity_src: None,
                 identity_style: None,
                 aliases: None,
+                ..Default::default()
             },
             None,
             Vec::new(),
@@ -27941,7 +30345,8 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
 
-        let main_dir = tmp.path().join("repo");
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let main_dir = root.join("repo");
         init_repo_with_commit(&main_dir);
         let app_dir = main_dir.join("app");
         std::fs::create_dir_all(&app_dir).unwrap();
@@ -28086,7 +30491,8 @@ pub(crate) mod tests {
         let tmp = TempDir::new().unwrap();
         let state = make_state(&tmp).await;
 
-        let main_dir = tmp.path().join("repo");
+        let root = strip_windows_verbatim_path(&std::fs::canonicalize(tmp.path()).unwrap());
+        let main_dir = root.join("repo");
         init_repo_with_commit(&main_dir);
         let app_dir = main_dir.join("app");
         std::fs::create_dir_all(&app_dir).unwrap();
@@ -31823,6 +34229,212 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn opencode_and_antigravity_stop_and_session_end_persist_usage_idempotently() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let read_usage = |sid: SessionId| {
+            let state = state.clone();
+            async move {
+                state
+                    .reader
+                    .session_summary_scoped(
+                        state.workspace_id,
+                        state.project_id,
+                        sid,
+                        ai_memory_core::OwnerFilter::Any,
+                    )
+                    .await
+                    .unwrap()
+                    .and_then(|summary| summary.usage)
+            }
+        };
+
+        // 1. OpenCode non-checkpoint Stop (managed run + subagent) persists
+        //    cumulative `_ai_memory_usage` idempotently without ending session.
+        let opencode_stop = |session: &str, input: u64, output: u64, managed: bool| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    managed_run: managed.then(|| ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": session,
+                    "turn_checkpoint": false,
+                    "agent_id": "parent-session",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_read_tokens": 25,
+                        "cache_write_tokens": 10,
+                        "model": "claude-sonnet-4"
+                    }
+                }),
+            )
+        };
+        process(
+            &state,
+            opencode_stop("oc-managed", 120, 40, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        // Replay with identical or smaller values must not inflate or lower totals.
+        process(
+            &state,
+            opencode_stop("oc-managed", 80, 10, true),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let oc_sid = SessionId::from_native("oc-managed");
+        let oc_usage = read_usage(oc_sid)
+            .await
+            .expect("OpenCode managed Stop must persist usage");
+        assert_eq!(oc_usage.input_tokens, 120);
+        assert_eq!(oc_usage.output_tokens, 40);
+        assert_eq!(oc_usage.cache_read_tokens, 25);
+        assert_eq!(oc_usage.cache_write_tokens, 10);
+        assert_eq!(oc_usage.model.as_deref(), Some("claude-sonnet-4"));
+        let oc_session = state
+            .reader
+            .session_summary_scoped(
+                state.workspace_id,
+                state.project_id,
+                oc_sid,
+                ai_memory_core::OwnerFilter::Any,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            oc_session.ended_at.is_none(),
+            "an OpenCode Stop must not end the session"
+        );
+
+        // SessionEnd with higher counters updates monotonically.
+        let oc_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("opencode2".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "sessionID": "oc-managed",
+                "agent_id": "parent-session",
+                "_ai_memory_usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 75,
+                    "cache_read_tokens": 25,
+                    "cache_write_tokens": 10,
+                    "model": "claude-sonnet-4"
+                }
+            }),
+        );
+        process(&state, oc_end, None, Vec::new()).await.unwrap();
+        let oc_usage_after = read_usage(oc_sid).await.unwrap();
+        assert_eq!(oc_usage_after.input_tokens, 200);
+        assert_eq!(oc_usage_after.output_tokens, 75);
+
+        // 2. OpenCode `_ai_memory_usage_calls` deduplicates by call_id on Stop.
+        let oc_calls_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("opencode2".into()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "sessionID": "oc-calls",
+                    "turn_checkpoint": true,
+                    "_ai_memory_usage_calls": [{
+                        "call_id": "msg_001",
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 5,
+                        "cache_read_tokens": 30,
+                        "model": "claude-sonnet-4"
+                    }]
+                }),
+            )
+        };
+        process(&state, oc_calls_stop(100, 20), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, oc_calls_stop(100, 50), None, Vec::new())
+            .await
+            .unwrap();
+        let oc_calls_usage = read_usage(SessionId::from_native("oc-calls"))
+            .await
+            .expect("OpenCode usage calls must roll up into session_usage");
+        assert_eq!(oc_calls_usage.input_tokens, 100);
+        assert_eq!(oc_calls_usage.output_tokens, 50);
+        assert_eq!(oc_calls_usage.cache_read_tokens, 30);
+        assert_eq!(oc_calls_usage.cache_write_tokens, 5);
+
+        // 3. Antigravity CLI non-checkpoint Stop (e.g. fullyIdle=false or
+        //    managed run) and SessionEnd persist `_ai_memory_usage` idempotently.
+        let agy_stop = |input: u64, output: u64| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "stop".into(),
+                    agent: Some("antigravity-cli".into()),
+                    managed_run: Some(ManagedRunId::new().to_string()),
+                    ..Default::default()
+                },
+                serde_json::json!({
+                    "conversationId": "agy-conv-1",
+                    "fullyIdle": false,
+                    "terminationReason": "CANCELLED",
+                    "_ai_memory_usage": {
+                        "input_tokens": input,
+                        "output_tokens": output,
+                        "cache_write_tokens": 0,
+                        "cache_read_tokens": 0,
+                        "model": "Gemini 3.8 Flash"
+                    }
+                }),
+            )
+        };
+        process(&state, agy_stop(500, 150), None, Vec::new())
+            .await
+            .unwrap();
+        process(&state, agy_stop(400, 100), None, Vec::new())
+            .await
+            .unwrap();
+        let agy_sid = SessionId::from_native("agy-conv-1");
+        let agy_usage = read_usage(agy_sid)
+            .await
+            .expect("Antigravity non-checkpoint Stop must persist usage");
+        assert_eq!(agy_usage.input_tokens, 500);
+        assert_eq!(agy_usage.output_tokens, 150);
+        assert_eq!(agy_usage.model.as_deref(), Some("Gemini 3.8 Flash"));
+
+        let agy_end = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "session-end".into(),
+                agent: Some("antigravity-cli".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "conversationId": "agy-conv-1",
+                "_ai_memory_usage": {
+                    "input_tokens": 750,
+                    "output_tokens": 225,
+                    "model": "Gemini 3.8 Flash"
+                }
+            }),
+        );
+        process(&state, agy_end, None, Vec::new()).await.unwrap();
+        let agy_usage_after = read_usage(agy_sid).await.unwrap();
+        assert_eq!(agy_usage_after.input_tokens, 750);
+        assert_eq!(agy_usage_after.output_tokens, 225);
+    }
+
     /// Token-cost visibility: the native hook splices this object
     /// into a session-end body (see `ai-memory-cli`'s `hook.rs`). Every
     /// field is optional and untrusted client input, so parsing must be
@@ -32122,7 +34734,8 @@ pub(crate) mod tests {
                             AgentKind::ClaudeCode,
                             state.workspace_id,
                             state.project_id,
-                            None
+                            None,
+                            ai_memory_store::ScopeCaller::from(None),
                         )
                         .await
                         .unwrap(),
@@ -32204,6 +34817,7 @@ pub(crate) mod tests {
             identity_src: None,
             identity_style: None,
             aliases: None,
+            ..Default::default()
         }
     }
 

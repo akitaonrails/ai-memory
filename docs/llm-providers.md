@@ -288,12 +288,12 @@ export AI_MEMORY_EMBEDDING_DIM=1024
 ```
 
 `AI_MEMORY_EMBEDDING_DIM` is mandatory for openai-compat embeddings and must
-match the model. For English-only content the built-in local
-sentence-transformer (`AI_MEMORY_EMBEDDING_PROVIDER=local`, see
-[`local-embeddings.md`](local-embeddings.md)) is a valid alternative that
-avoids hosted egress; for non-English content, a multilingual hosted model
-(`baai/bge-m3`, `intfloat/multilingual-e5-large`, or similar) served by any
-provider that exposes a real `/v1/embeddings` endpoint is the practical choice.
+match the model. The built-in local sentence-transformer
+(`AI_MEMORY_EMBEDDING_PROVIDER=local`, see [`local-embeddings.md`](local-embeddings.md))
+avoids hosted egress (`all-MiniLM-L6-v2` by default, `bge-small-en-v1.5` for
+higher-recall English, or `multilingual-e5-small` for non-English wikis); for
+larger multilingual vectors, serve `baai/bge-m3`, `intfloat/multilingual-e5-large`,
+or similar on any provider that exposes a real `/v1/embeddings` endpoint.
 The two endpoints are still independent, so setting `AI_MEMORY_LLM_BASE_URL`
 alone does not redirect embeddings; set `AI_MEMORY_EMBEDDING_BASE_URL` too.
 
@@ -565,7 +565,12 @@ automatic PreCompact/PostCompaction checkpoint fall back to the deterministic
 rule-based page; admission, storage, and scope errors still fail closed. The
 validated minimums are 8,350 input and 1,000 output tokens at the default
 `input_token_safety_margin` of 0.8; a lower margin shrinks the character budget
-and needs a proportionally larger input target.
+and needs a proportionally larger input target. For long sessions whose
+observations exceed `max_input_tokens`, set optional `chunk_input_tokens` (0
+disables, else `>= 8,350` and `<= max_input_tokens`, or
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`) to split chronological windows
+into up to 8 chunks before merging the compiled session summary and extracted
+wiki pages.
 
 Every chat provider bounds each completion request at 300 seconds
 (`AI_MEMORY_LLM_TIMEOUT_SECS` to override, or `llm_timeout_secs = 900` in
@@ -586,8 +591,11 @@ untrusted data. A timeout, provider error, or incomplete/invalid score set
 preserves the normal order. The timeout is 20 seconds per query; raise it with
 `AI_MEMORY_RERANK_TIMEOUT_SECS` (or `rerank_timeout_secs` in `config.toml`)
 when a slow provider or a fallback chain needs longer to answer. `global=true` and supplemental global-preference
-hits keep their existing non-RRF ranking. Concurrent provider calls are capped
-at four; saturated queries keep their local ranking without waiting.
+hits keep their existing non-RRF ranking. Concurrent LLM calls across the server
+share `llm_max_concurrent` (`AI_MEMORY_LLM_MAX_CONCURRENT`, default `4`, bounded
+`1..=64`); when `>= 2`, the scheduler reserves one foreground slot for `rerank`
+and `query-answer` so background consolidation or lint cannot starve interactive
+queries, and saturated `rerank` calls keep their local ranking without waiting.
 
 `reranker = "decisions-choice"` (or `AI_MEMORY_RERANKER=decisions-choice`) sends one typed `POST /v1/decisions` request to OpenAI for each eligible query.
 It requires `OPENAI_API_KEY` through the existing configuration auth resolver and an explicit `llm_model`; it needs no generative provider.
@@ -602,11 +610,13 @@ Leave `min_relevance` unset globally, in project markers and on individual calls
 The existing filter behavior is unchanged; a fixed floor can remove different hits as the pool size changes.
 For an external judge endpoint instead, see the [Jev adapter](jev-reranker-adapter.md).
 
+`reranker = "local"` (alias `"hs-rerank-1"`, or `AI_MEMORY_RERANKER=local`) runs the MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT cross-encoder (98M embedding table plus 15M 8-layer transformer across `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, and `zh`, pinned to revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) in process on CPU via safe Candle. It needs no API key, generative provider, or data egress. When enabled, `ai-memory serve` fetches the ~250 MB bundle (`model.safetensors`, `tokenizer.json`, `config.json`) once into `<data_dir>/models/hs-rerank-1/` and verifies all three SHA-256 digests in memory before constructing the model; offline hosts can place the three pinned files there directly, while default `reranker = unset` downloads nothing. Each `(query, title + snippet)` pair uses the same byte budgets as `llm` (`1,000` / `200` / `600` bytes, capped at `1,024` tokens) and produces a calibrated `[0, 1]` sigmoid relevance score compatible with `min_relevance`, matching the upstream `CrossEncoder` reference to four decimal places (`0.9647` vs `0.0003`) at `123 ms` median for 10 candidates and `208 ms` median for 20 candidates on an AMD Ryzen 9 7950X3D CPU. Calls record in the `rerank` workload row and `recent_runs` ring even when no generative provider is configured.
+
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
-includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice call.
-Choice records its calls in the existing `rerank` row even without a generative provider.
+includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
+Choice and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
 Validated reported usage remains counted when the answer is refused or invalid; an invalid model or usage envelope supplies no trusted token count.
 The closed labels are `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream`, and `experience`.
@@ -624,9 +634,10 @@ closes a segment, and a window spanning restarts adds its segments.
 coarse four-characters-per-token estimate so structured and plain calls remain
 comparable. `reported_input_tokens` and `reported_output_tokens` count only
 responses for which the provider supplied usage; `usage_reported_calls` shows
-that coverage. Structured-output provider adapters currently return decoded
-JSON without usage, so their reported counters can remain zero even when the
-estimate is nonzero.
+that coverage. For structured output, the counters use the token counts on
+the response that supplied the decoded JSON. An explicit zero counts as a
+report. Providers that return only text, such as Cursor Agent, contribute
+only to the estimates.
 
 The telemetry stores no prompt, completion, scope, project, or caller-supplied
 label. A fallback chain is measured as one provider-interface invocation, not
@@ -634,7 +645,10 @@ as one call per internal candidate attempt; an outer caller retry is another
 invocation. The workload label itself never selects a provider or model. A
 task uses its own provider and fallback chain only when the config declares an
 `[llm.<task>]` profile for it (see `config.default.toml`); every other task
-uses the global provider and its fallback chain.
+uses the global provider and its fallback chain. `[[llm_fallbacks]]`,
+`[llm.<task>]`, and `[[llm.<task>.fallbacks]]` also accept an optional `headers`
+map layered case-insensitively over global `llm_headers` for gateway routing or
+custom auth headers.
 
 Embeddings are optional and separate from the LLM provider. Set
 `AI_MEMORY_EMBEDDING_PROVIDER=openai`, `voyage`, `google`/`gemini`,
@@ -716,8 +730,9 @@ before relying on it in production.
 
 `AI_MEMORY_EMBEDDING_PROVIDER=local` needs no key and no server at all:
 sentence embeddings run in-process (pure-Rust `all-MiniLM-L6-v2` by
-default, or `intfloat/multilingual-e5-small` / `multilingual-e5-small` for
-non-English wikis; both 384-dim), with the model fetched once into
+default, `intfloat/multilingual-e5-small` / `multilingual-e5-small` for
+non-English wikis, or `BAAI/bge-small-en-v1.5` / `bge-small-en-v1.5` for
+higher-recall English; all 384-dim), with the model fetched once into
 `<data_dir>/models/` under pinned checksums; see
 [`docs/local-embeddings.md`](local-embeddings.md).
 

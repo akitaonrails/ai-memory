@@ -470,6 +470,12 @@ fn fence_marker(line: &str) -> Option<(char, usize)> {
         return None;
     }
     let width = trimmed.chars().take_while(|c| *c == marker).count();
+    // A backtick fence's info string cannot contain a backtick, so
+    // ```` ```code``` text ```` is a paragraph with an inline span, not a
+    // fence that would hide every heading after it.
+    if marker == '`' && trimmed[width..].contains('`') {
+        return None;
+    }
     (width >= 3).then_some((marker, width))
 }
 
@@ -721,6 +727,43 @@ mod tests {
     }
 
     #[test]
+    fn a_backtick_run_with_a_backtick_after_it_does_not_open_a_fence() {
+        // CommonMark: a backtick fence's info string cannot contain a
+        // backtick, so this line is a paragraph with an inline code span.
+        // Read as a fence, it would hide `## Two` and stretch `## One` to
+        // the end of the page.
+        let body = "# T\n## One\n```npm ci``` installs deps.\n## Two\nother\n";
+        let anchors: Vec<_> = section_hashes(body)
+            .0
+            .into_iter()
+            .map(|section| section.anchor)
+            .collect();
+        assert_eq!(anchors, ["T", "One", "Two"]);
+
+        let patched = apply(
+            body,
+            &[PagePatchEdit::ReplaceSection {
+                anchor: "One".into(),
+                section_sha256: one_hash(body),
+                content: "new\n".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(patched, "# T\n## One\nnew\n## Two\nother\n");
+    }
+
+    #[test]
+    fn a_tilde_fence_may_carry_backticks_in_its_info_string() {
+        let body = "# T\n## One\n~~~ `md`\n## Hidden\n~~~\n## Two\n";
+        let anchors: Vec<_> = section_hashes(body)
+            .0
+            .into_iter()
+            .map(|section| section.anchor)
+            .collect();
+        assert_eq!(anchors, ["T", "One", "Two"]);
+    }
+
+    #[test]
     fn replaces_one_section_only_with_its_hash() {
         let body = "# T\n## One\nold\n### Child\nkept in section\n## Two\nother\n";
         let hash = section_hashes(body)
@@ -828,6 +871,22 @@ mod tests {
         assert_eq!(
             patched,
             "# T\n\n## One\n\n### Detail\n\nnew\n\n## Two\n\nother\n"
+        );
+    }
+
+    #[test]
+    fn replace_section_inline_backtick_run_does_not_mask_repeated_heading() {
+        let body = "# T\n\n## One\n\nold\n\n## Two\n\nother\n";
+        assert_eq!(
+            apply(
+                body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "One".into(),
+                    section_sha256: one_hash(body),
+                    content: "```code``` text\n## One\n".into(),
+                }]
+            ),
+            Err(PatchError::SectionContentRepeatsHeading("One".into()))
         );
     }
 

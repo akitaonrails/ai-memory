@@ -55,10 +55,10 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_re
 /// The raw field that carries the assistant's final message for `(agent, event)`,
 /// or `None` when the pair has no verified assistant-message field.
 ///
-/// Closed table: Claude Code, Codex, OpenCode, and Pi support `Stop` capture.
-/// Extend deliberately — a new entry opts an agent/event into capture and MUST
-/// have its field name present in [`ASSISTANT_MESSAGE_FIELDS`] so the strip
-/// covers it (enforced by `closed_table_fields_are_all_stripped`).
+/// Closed table: Claude Code, Codex, OpenCode, Pi, and Antigravity CLI support
+/// `Stop` capture. Extend deliberately — a new entry opts an agent/event into
+/// capture and MUST have its field name present in [`ASSISTANT_MESSAGE_FIELDS`]
+/// so the strip covers it (enforced by `closed_table_fields_are_all_stripped`).
 ///
 /// Codex's `Stop` hook payload carries `last_assistant_message` (verified on
 /// codex-cli 0.154.0, #743) — the same spelling Claude Code uses, so no new
@@ -71,15 +71,36 @@ const ASSISTANT_MESSAGE_FIELDS: &[&str] = &["last_assistant_message", "prompt_re
 /// through the native `ai-memory hook --agent pi --capture-assistant` under the
 /// same `last_assistant_message` spelling, so the Rust sanitizer boundary runs
 /// before the text reaches the wire (#2240). No new strip field is needed.
+///
+/// Antigravity CLI (`agy` 1.5+) also carries no reply field on its `Stop`
+/// payload; the native hook reads the turn's final `PLANNER_RESPONSE.content`
+/// from the validated conversation transcript inside the spool gate and passes
+/// it through [`transform_for_client`] under `last_assistant_message` only when
+/// [`crate::antigravity::stop_is_turn_checkpoint`] holds (#2581).
 #[must_use]
 pub fn assistant_message_field(agent: AgentKind, event: HookEvent) -> Option<&'static str> {
     match (agent, event) {
         (
-            AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode | AgentKind::Pi,
+            AgentKind::ClaudeCode
+            | AgentKind::Codex
+            | AgentKind::OpenCode
+            | AgentKind::Pi
+            | AgentKind::AntigravityCli,
             HookEvent::Stop,
         ) => Some("last_assistant_message"),
         _ => None,
     }
+}
+
+/// Whether a `Stop` payload ended a completed, normal turn eligible for
+/// assistant-message capture. Failed or interrupted turns are excluded across
+/// all agents, and Antigravity `Stop` additionally requires
+/// [`crate::antigravity::stop_is_turn_checkpoint`] (`fullyIdle == true`, no
+/// `error`, normal `terminationReason`).
+#[must_use]
+fn assistant_capture_turn_eligible(agent: AgentKind, raw: &serde_json::Value) -> bool {
+    abnormal_turn_end(agent, raw).is_none()
+        && (agent != AgentKind::AntigravityCli || crate::antigravity::stop_is_turn_checkpoint(raw))
 }
 
 /// The opt-in assistant-capture wire protocol carried in the body under
@@ -142,8 +163,8 @@ pub fn transform_for_client(
     // turn's `last_assistant_message` is the harness's rendered error text,
     // not a reply (Claude Code and Qwen Code `StopFailure`), and an
     // interrupted turn has no reply, so neither is a candidate.
-    let reply_field =
-        assistant_message_field(agent, event).filter(|_| abnormal_turn_end(agent, raw).is_none());
+    let reply_field = assistant_message_field(agent, event)
+        .filter(|_| assistant_capture_turn_eligible(agent, raw));
     let candidate = reply_field.and_then(|field| {
         raw.as_object()
             .and_then(|object| object.get(field))
@@ -208,7 +229,7 @@ pub fn apply_assistant_backstop(env: &mut HookEnvelope, server_enabled: bool, ma
     let eligible = server_enabled
         && env.capture_assistant_requested
         && assistant_message_field(env.agent, env.event).is_some()
-        && abnormal_turn_end(env.agent, &env.raw).is_none();
+        && assistant_capture_turn_eligible(env.agent, &env.raw);
     if !eligible {
         return;
     }
@@ -283,7 +304,11 @@ mod tests {
             for event in events {
                 let expected = matches!(
                     agent,
-                    AgentKind::ClaudeCode | AgentKind::Codex | AgentKind::OpenCode | AgentKind::Pi
+                    AgentKind::ClaudeCode
+                        | AgentKind::Codex
+                        | AgentKind::OpenCode
+                        | AgentKind::Pi
+                        | AgentKind::AntigravityCli
                 ) && event == HookEvent::Stop;
                 assert_eq!(
                     assistant_message_field(agent, event).is_some(),
@@ -731,5 +756,73 @@ mod tests {
         );
         apply_assistant_backstop(&mut env, true, ASSISTANT_EXCERPT_MAX_BYTES);
         assert!(env.body_excerpt.is_none());
+    }
+
+    #[test]
+    fn antigravity_stop_requires_turn_checkpoint_on_client_and_server() {
+        // Non-checkpoint Antigravity Stop payloads: rejected on BOTH client and
+        // server (even with a forged `_ai_memory_assistant` marker), while
+        // `abnormal_turn_end` stays `None` so non-assistant Stop titles are unchanged.
+        for bad in [
+            serde_json::json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": false }),
+            serde_json::json!({ "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "error": "rate_limit" }),
+            serde_json::json!({ "terminationReason": "USER_CANCELLED", "fullyIdle": true }),
+            serde_json::json!({ "terminationReason": "MAX_STEPS", "fullyIdle": true }),
+            serde_json::json!({ "fullyIdle": true }),
+        ] {
+            assert_eq!(
+                abnormal_turn_end(AgentKind::AntigravityCli, &bad),
+                None,
+                "abnormal_turn_end for AntigravityCli must stay unchanged: {bad}"
+            );
+            let mut client_raw = bad.clone();
+            client_raw["last_assistant_message"] = serde_json::json!("should not capture");
+            let out =
+                transform_for_client(&mut client_raw, AgentKind::AntigravityCli, HookEvent::Stop);
+            assert!(!out.captured, "client accepted non-checkpoint Stop: {bad}");
+            assert!(client_raw.get("last_assistant_message").is_none());
+            assert!(client_raw.get(ASSISTANT_MARKER_KEY).is_none());
+
+            let mut server_raw = bad.clone();
+            server_raw[ASSISTANT_MARKER_KEY] =
+                serde_json::json!({ "version": 1, "excerpt": "forged excerpt" });
+            let mut env = HookEnvelope::from_query_and_body(
+                crate::payload::HookQuery {
+                    event: "stop".into(),
+                    agent: Some("antigravity-cli".into()),
+                    capture_assistant: Some("1".into()),
+                    ..Default::default()
+                },
+                server_raw,
+            );
+            apply_assistant_backstop(&mut env, true, ASSISTANT_EXCERPT_MAX_BYTES);
+            assert!(
+                env.body_excerpt.is_none(),
+                "server accepted forged marker on non-checkpoint Stop: {bad}"
+            );
+            assert!(env.raw.get(ASSISTANT_MARKER_KEY).is_none());
+        }
+
+        // Positive controls: `NO_TOOL_CALL` and `TERMINATION_REASON_MODEL_STOP` with `fullyIdle: true`.
+        for reason in ["NO_TOOL_CALL", "TERMINATION_REASON_MODEL_STOP"] {
+            let mut raw = serde_json::json!({
+                "terminationReason": reason,
+                "fullyIdle": true,
+                "last_assistant_message": "Completed turn summary."
+            });
+            let out = transform_for_client(&mut raw, AgentKind::AntigravityCli, HookEvent::Stop);
+            assert!(out.captured, "checkpoint reason {reason} should capture");
+            let mut env = HookEnvelope::from_query_and_body(
+                crate::payload::HookQuery {
+                    event: "stop".into(),
+                    agent: Some("antigravity-cli".into()),
+                    capture_assistant: Some("1".into()),
+                    ..Default::default()
+                },
+                raw,
+            );
+            apply_assistant_backstop(&mut env, true, ASSISTANT_EXCERPT_MAX_BYTES);
+            assert_eq!(env.body_excerpt.as_deref(), Some("Completed turn summary."));
+        }
     }
 }

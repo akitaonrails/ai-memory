@@ -22,9 +22,8 @@ use ai_memory_llm::{
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 use ai_memory_mcp::{
-    AdminState, AiMemoryServer, ScopeInvalidation, admin_router_with_sweep_tuning,
-    expire_legacy_cookie_mw, internal_auth_router, public_auth_router, require_dual_auth,
-    session_auth_router,
+    AdminState, AiMemoryServer, ScopeInvalidation, expire_legacy_cookie_mw, internal_auth_router,
+    public_auth_router, require_dual_auth, session_auth_router,
 };
 use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
@@ -917,6 +916,12 @@ fn is_terminal_session_consolidation_error(
             !llm.is_transient() && !llm.is_quota_exhausted() && !llm.is_transport_unreachable()
         }
         ai_memory_consolidate::ConsolidatorError::Serde(_) => true,
+        // Map-reduce validation is deterministic on unchanged input: a
+        // second attempt re-sends the same expensive stages and fails the
+        // same way. One queue attempt per execution.
+        ai_memory_consolidate::ConsolidatorError::UngroundedExtractions(_)
+        | ai_memory_consolidate::ConsolidatorError::IncompleteCoverage(_)
+        | ai_memory_consolidate::ConsolidatorError::ChunkDoesNotFit => true,
         _ => false,
     }
 }
@@ -1298,6 +1303,25 @@ fn keepalive_listener(
     })
 }
 
+/// Print the boot warning to an operator-facing stream. The English text is
+/// the catalog key: `diagnostic` translates it at the terminal boundary.
+fn emit_migration_backup_warning<W: std::io::Write>(
+    out: &mut W,
+    i18n: &ai_memory_core::i18n::Localizer,
+    status: &ai_memory_store::SchemaStatus,
+) {
+    let text = crate::localization::diagnostic(
+        i18n,
+        format!(
+            "about to migrate the database schema without a new backup: this boot did not create a pre-migration package (current schema {current}, target schema {target}). Run `ai-memory backup` with the previous binary before upgrading to keep a restorable snapshot",
+            current = status.current,
+            target = status.target,
+        ),
+    );
+    // An unwritable stderr must not stop a server boot over a warning.
+    let _ = writeln!(out, "{text}");
+}
+
 /// Run the `serve` subcommand.
 ///
 /// # Errors
@@ -1351,8 +1375,41 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     let backup_dest_override = std::env::var("AI_MEMORY_BACKUP_DIR")
         .ok()
         .map(std::path::PathBuf::from);
-    migrations::snapshot_before_db_migration(&config.data_dir, backup_dest_override.as_deref())
-        .with_context(|| "taking the pre-migration safety backup")?;
+    let pre_migration_backup =
+        migrations::snapshot_before_db_migration(&config.data_dir, backup_dest_override.as_deref())
+            .with_context(|| "taking the pre-migration safety backup")?;
+
+    // The pre-open snapshot only takes a package on the 1.x→2.0 path, so
+    // every other schema migration (a 2.x→3.x upgrade of an already
+    // conformant store, for instance) would otherwise run with no backup at
+    // all. Warn when this boot is about to advance the schema without having
+    // created a package this boot. `None` also covers a package an earlier
+    // boot created and the receipt still points at: it may protect an older
+    // version than the one this migration starts from, so the warning says
+    // only that this boot made none. The version read is best-effort: a fresh
+    // install (no database, or no applied history yet) never warns, and an
+    // unreadable database must not block boot — `Store::open` below surfaces
+    // the real error.
+    if pre_migration_backup.is_none() {
+        let schema_status = match ai_memory_store::schema_status(&config.data_dir) {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "could not read the database schema version; \
+                     the pre-migration backup warning is skipped"
+                );
+                None
+            }
+        };
+        if let Some(status) = schema_status
+            && status.has_pending_migrations()
+        {
+            // A warning a log filter can silence is no warning at all: print
+            // it to stderr, translated at the terminal boundary.
+            emit_migration_backup_warning(&mut std::io::stderr(), &config.i18n, &status);
+        }
+    }
 
     let mut store = Store::open(&config.data_dir)
         .with_context(|| format!("opening store at {}", config.data_dir.display()))?;
@@ -1461,6 +1518,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     };
     let provider_health = ProviderHealth::default();
     let (wiki, embedder) = configure_embedder(config, &store, wiki, &provider_health).await?;
+    ensure_local_reranker_fetched(config).await?;
 
     // Make the wiki tree self-describing: write each scope's `_meta.md`
     // (workspace/project name + repo_path) if missing, so the markdown alone
@@ -1537,10 +1595,14 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_decay_params(decay_params)
         .with_decay_breadth_weight(config.decay.breadth_weight)
         .with_observation_retention(config.decay.observation_retention())
+        .with_token_call_tool_retention_days(config.decay.token_call_tool_retention_days)
         .with_ledger_retention(config.decay.ledger_retention())
         .with_compact_cold_episodic(config.decay.compact_cold_episodic)
         .with_contradiction_band(config.contradiction_band_min, config.contradiction_band_max)
         .with_auto_improve_require_approval(config.auto_improve.require_approval)
+        .with_auto_improve_require_approval_prefixes(
+            config.auto_improve.require_approval_prefixes.clone(),
+        )
         .with_auto_improve_review_config(auto_improve_review_config_from_settings(
             &config.auto_improve,
             config.consolidation.output_language.clone(),
@@ -1558,7 +1620,11 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             config.retrieval.history_retention_per_session,
         )
         .with_strip_root_combinators(config.strip_root_combinators)
-        .with_gemini_safe_schemas(config.gemini_safe_schemas);
+        .with_gemini_safe_schemas(config.gemini_safe_schemas)
+        .with_tool_profile(
+            args.mcp_tool_profile
+                .map_or(ai_memory_mcp::McpToolProfile::Full, Into::into),
+        );
     if let Some(e) = embedder.clone() {
         server = server.with_embedder(e);
     }
@@ -1771,7 +1837,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 project_briefs: ai_memory_hooks::ProjectBriefs::new(
                     config.routing.brief_on_project_change,
                 ),
-                cwd_probes: ai_memory_hooks::CwdProbes::default(),
+                cwd_probes: ai_memory_hooks::CwdProbes::default()
+                    .with_home_dir(config.home_dir.clone()),
                 consolidate_on_session_end: config.consolidate_on_session_end,
                 session_consolidation_notify,
                 profile_notify: Some(profile_notify.clone()),
@@ -1815,8 +1882,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 home_dir: config.home_dir.clone(),
                 trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
             });
-            let admin = admin_router_with_sweep_tuning(
+            let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
                 AdminState {
+                    compact_jobs: Default::default(),
                     ingest_metrics: ingest_metrics.clone(),
                     // The tool server's own instance, so /admin/metrics reads
                     // what memory_query records.
@@ -1826,6 +1894,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     wiki: wiki.clone(),
                     llm_providers,
                     auto_improve_require_approval: config.auto_improve.require_approval,
+                    auto_improve_require_approval_prefixes: config
+                        .auto_improve
+                        .require_approval_prefixes
+                        .clone(),
                     auto_improve_review_config: auto_improve_review_config_from_settings(
                         &config.auto_improve,
                         config.consolidation.output_language.clone(),
@@ -1855,6 +1927,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 config.decay.breadth_weight,
                 config.decay.observation_retention(),
                 config.decay.ledger_retention(),
+                config.decay.token_call_tool_retention_days,
                 config.decay.compact_cold_episodic,
             );
             // Multi-rung auth assembly:
@@ -2032,6 +2105,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                             && config.auto_improve.scheduler.interval_secs > 0
                             && config.auto_improve.scheduler.max_sessions_per_tick > 0,
                         review_requires_approval: config.auto_improve.require_approval,
+                        review_approval_prefixes: config
+                            .auto_improve
+                            .require_approval_prefixes
+                            .clone(),
                         maintenance_enabled: config.maintenance.enabled,
                         retention_scheduled: config.maintenance.forget_sweep_interval_secs > 0,
                         human_login: human_mode,
@@ -2389,6 +2466,7 @@ async fn start_maintenance_scheduler(
                             decay.breadth_weight,
                             decay.observation_retention(),
                             decay.ledger_retention(),
+                            decay.token_call_tool_retention_days,
                             decay.compact_cold_episodic,
                             decay.cold_cluster_dedup(dedup_embedding),
                             !idle_end_enabled,
@@ -2408,6 +2486,7 @@ async fn start_maintenance_scheduler(
                             expired = outcome.expired,
                             hard_deleted = outcome.hard_deleted,
                             observations_pruned = outcome.observations_pruned,
+                            token_call_tools_pruned = outcome.token_call_tools_pruned,
                             abandoned_sessions_closed = outcome.abandoned_sessions_closed,
                             ledgers_pruned = outcome.ledgers_pruned,
                             ledger_bytes_pruned = outcome.ledger_bytes_pruned,
@@ -2617,6 +2696,7 @@ async fn start_maintenance_scheduler(
                 output_language.clone(),
             ),
             require_approval: auto_improve.require_approval,
+            require_approval_prefixes: auto_improve.require_approval_prefixes.clone(),
             min_session_age_secs: scheduler.min_session_age_secs,
             max_sessions_per_tick: scheduler.max_sessions_per_tick,
             experience: (scheduler.experience_every_sessions > 0).then(|| {
@@ -2954,6 +3034,7 @@ struct ScheduledSweepTickOutcome {
     expired: usize,
     hard_deleted: usize,
     observations_pruned: usize,
+    token_call_tools_pruned: usize,
     ledgers_pruned: usize,
     ledger_bytes_pruned: u64,
     ledgers_undeleted: usize,
@@ -2972,6 +3053,7 @@ async fn run_scheduled_sweep_tick(
     breadth_weight: f64,
     retention: ObservationRetention,
     ledgers: ai_memory_consolidate::LedgerRetention,
+    token_call_tool_retention_days: i64,
     compact_cold_episodic: bool,
     dedup: ai_memory_consolidate::ColdClusterDedup,
     close_abandoned_sessions: bool,
@@ -2983,7 +3065,7 @@ async fn run_scheduled_sweep_tick(
     };
 
     for scope in scopes {
-        match ai_memory_consolidate::run_sweep_with_ledgers(
+        match ai_memory_consolidate::run_sweep_with_token_tool_retention(
             reader,
             writer,
             Some(wiki),
@@ -2995,6 +3077,7 @@ async fn run_scheduled_sweep_tick(
             compact_cold_episodic,
             dedup.clone(),
             ledgers,
+            token_call_tool_retention_days,
             false,
         )
         .await
@@ -3010,6 +3093,7 @@ async fn run_scheduled_sweep_tick(
                 outcome.expired += report.expired.len();
                 outcome.hard_deleted += report.hard_deleted;
                 outcome.observations_pruned += report.observations_pruned;
+                outcome.token_call_tools_pruned += report.token_call_tools_pruned;
                 outcome.ledgers_pruned += report.ledgers_pruned;
                 outcome.ledger_bytes_pruned += report.ledger_bytes_pruned;
                 outcome.ledgers_undeleted += report.ledgers_undeleted;
@@ -3156,6 +3240,8 @@ async fn run_scheduled_lint_tick(
                     // A scope whose LLM call fails keeps its last findings.
                     ScheduledLintPass::Llm => true,
                 },
+                repo_root: None,
+                client_code_stale: Vec::new(),
             },
         )
         .await
@@ -3453,6 +3539,30 @@ fn start_watcher(args: &ServeArgs, wiki: &Wiki) -> Result<Option<WatcherHandle>>
     Ok(Some(WatcherHandle::start(wiki.clone())?))
 }
 
+async fn ensure_local_reranker_fetched(config: &Config) -> Result<()> {
+    if config.reranker_choice()? != Some(RerankerBackend::Local) {
+        return Ok(());
+    }
+    let models_dir = config.data_dir.join("models");
+    if !ai_memory_llm::local_rerank_model_present(&models_dir) {
+        info!(
+            dir = %models_dir.display(),
+            model = ai_memory_llm::LOCAL_RERANK_MODEL,
+            approx_mb = ai_memory_llm::LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+            "local reranker model not present; fetching (~{} MB, one time)",
+            ai_memory_llm::LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+        );
+        ai_memory_llm::fetch_local_rerank_model(&models_dir)
+            .await
+            .context(
+                "fetching the local reranker model (hindsight-ai/hs-rerank-1); \
+                 download its pinned files into <data_dir>/models/hs-rerank-1/ \
+                 manually on an offline host",
+            )?;
+    }
+    Ok(())
+}
+
 fn configure_consolidator(
     config: &Config,
     mut server: AiMemoryServer,
@@ -3470,7 +3580,12 @@ fn configure_consolidator(
         .default
         .as_ref()
         .map(|llm| llm_retry_hint(llm.name(), llm.model()));
-    let providers = provider_health.wrap_llm_providers(providers, retry_hint);
+    let llm_scheduler = ai_memory_llm::LlmSlotScheduler::new(ai_memory_llm::LlmSchedulerConfig {
+        max_concurrent: config.llm_max_concurrent,
+        max_background_per_project: config.llm_max_background_per_project,
+    });
+    let providers =
+        provider_health.wrap_llm_providers_scheduled(providers, retry_hint, llm_scheduler);
     server = server.with_llm_providers(providers.clone());
 
     let consolidator = providers.get(LlmWorkload::Consolidation).map(|llm| {
@@ -3497,6 +3612,10 @@ fn configure_consolidator(
             .with_prompt_limits(
                 config.consolidation.max_input_tokens,
                 config.consolidation.max_output_tokens,
+                config.consolidation.input_token_safety_margin,
+            )
+            .with_chunking(
+                config.consolidation.chunk_input_tokens,
                 config.consolidation.input_token_safety_margin,
             ),
         )
@@ -3539,6 +3658,13 @@ fn configure_consolidator(
                     adapter = adapter.with_base_url(base_url);
                 }
                 Arc::new(adapter)
+            }
+            RerankerBackend::Local => {
+                let models_dir = config.data_dir.join("models");
+                let reranker = ai_memory_llm::LocalReranker::load(&models_dir)
+                    .context("loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)")?
+                    .with_health(provider_health.clone());
+                Arc::new(reranker)
             }
         };
         info!(
@@ -4027,6 +4153,57 @@ mod tests {
             hint.contains("anthropic") && hint.contains("claude-haiku-4-5"),
             "the hint must still name what failed: {hint}"
         );
+    }
+
+    /// The boot warning fires only when this boot's pre-open snapshot took
+    /// no package AND the schema still needs a migration: a fresh install
+    /// never warns, an up-to-date store never warns, and a package taken
+    /// this boot (the 1.x→2.0 path) covers the migration.
+    #[test]
+    fn the_pre_migration_backup_warning_fires_only_on_a_pending_schema_without_a_package() {
+        use ai_memory_store::SchemaStatus;
+        let target = 99_i32;
+        let pending = SchemaStatus {
+            current: 50,
+            target,
+        };
+        let current = SchemaStatus {
+            current: target,
+            target,
+        };
+        assert!(
+            pending.has_pending_migrations(),
+            "a pending schema with no package this boot must warn"
+        );
+        assert!(!current.has_pending_migrations());
+        assert!(
+            !SchemaStatus {
+                current: target + 1,
+                target,
+            }
+            .has_pending_migrations()
+        );
+    }
+
+    /// The boot warning reaches an operator in the configured language, with
+    /// both schema versions kept verbatim.
+    #[test]
+    fn the_pre_migration_backup_warning_is_localized() {
+        use ai_memory_core::i18n::{Language, Localizer};
+        use ai_memory_store::SchemaStatus;
+        let mut out = Vec::new();
+        emit_migration_backup_warning(
+            &mut out,
+            &Localizer::new(Language::PortugueseBrazil),
+            &SchemaStatus {
+                current: 50,
+                target: 99,
+            },
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("prestes a migrar o esquema"), "{text}");
+        assert!(text.contains("esquema atual 50"), "{text}");
+        assert!(text.contains("esquema destino 99"), "{text}");
     }
 
     #[cfg(feature = "management-ui")]
@@ -5790,6 +5967,10 @@ mod tests {
 
         let terminal = [
             ConsolidatorError::Serde("truncated json".into()),
+            // Map-reduce validation is deterministic: one queue attempt.
+            ConsolidatorError::UngroundedExtractions("private id".into()),
+            ConsolidatorError::IncompleteCoverage("private id".into()),
+            ConsolidatorError::ChunkDoesNotFit,
             ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
                 attempted: 1,
                 summary: "mixed provider failure".into(),
@@ -7762,6 +7943,7 @@ mod tests {
             0.0,
             ObservationRetention::default(),
             ai_memory_consolidate::LedgerRetention::default(),
+            0,
             false,
             ai_memory_consolidate::ColdClusterDedup::default(),
             true,

@@ -51,7 +51,7 @@ A marker whose only content is a `[capture]` section (see
 walk: `workspace`, `project`, `project_strategy`, and the other forwarded
 settings (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
 `[profile]`, `[retrieval] default_result_limit`, `[retrieval] min_relevance`,
-`[handoff]` and `[recovery]`
+`[handoff]`, `[recovery]`, `[messaging]`, and `[workstream]`
 keys) are resolved from the nearest
 ancestor marker that declares at least one of them, skipping past any nearer
 marker that declares nothing but `[capture]`. A subdirectory marker added only
@@ -65,8 +65,8 @@ generated OpenCode / OMP / Pi / OpenClaw TypeScript integrations. In all cases,
 hook capture and handoff lookup send the same `cwd`, `workspace`, `project`,
 `project_strategy`, `drop_subagent`, `default_global`, `briefing`,
 `briefing_budget`, `profile_contribute`, `profile_consume`,
-`default_result_limit`, `min_relevance`, `handoff`, and
-`recovery` query params to the server as applicable;
+`default_result_limit`, `min_relevance`, `handoff`,
+`recovery`, `ws_attach`, `ws_select`, and `ws_idle` query params to the server as applicable;
 handoff lookup also sends `cwd` when no marker exists so the default
 `project = basename(cwd)` route works consistently. Every client also sends
 `identity` / `identity_src` when the checkout has a repository identity (see
@@ -265,6 +265,17 @@ consume = false
 [retrieval]
 default_result_limit = 25
 min_relevance = 0.2
+
+# Optional. Opt direct Claude Code launches (Claude Desktop app, IDE extensions,
+# Remote Control) into managed workstreams through lifecycle hooks without
+# `ai-memory run` (docs/managed-workstreams.md). Off by default; ignored when an
+# `AI_MEMORY_RUN_ID` wrapper lease is present. `select` chooses `"newest"`
+# (default; opens a fresh `attach-<id>` workstream if busy rather than stealing),
+# `"new"`, or a named workstream; `lease_idle_secs` clamps to 60..=86400.
+[workstream]
+attach_direct_launches = true
+select = "newest"
+lease_idle_secs = 900
 ```
 
 **Naming** for `workspace` and `project`: the server stores both names
@@ -508,7 +519,7 @@ so they reach the server your hooks capture to: `run`, `resume`, `continue`,
 `show`, `workstreams`, `workstream-search`, `rename-workstream`, `doctor`,
 `search`, `recent`, `read-page`, `write-page`, `delete-page`,
 `restore-page`, `handoffs`, `message`, `pending-writes`, `profile`, `lint`,
-`forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
+`check-diff`, `forget-sweep`, `curator`, `auto-improve`, `auto-improve-report`, `embed`,
 `bootstrap`, `backfill`, `repair-backfill-timestamps`, `repair-split`,
 `finalize-session`, `rename-project`, `move-project`, `merge-project`,
 `move-session`, `purge-project` and `purge-session` (their preview without
@@ -1441,9 +1452,9 @@ Both entry points, as of v1.20:
   event, so session captures land in the declared scope.
 - **Client CLI commands** resolve `(workspace, project)` locally before
   calling the server: `run`, `bootstrap`, `search`, `read-page`,
-  `write-page`, `lint`, `curator`, `embed`, `pending-writes`,
+  `write-page`, `lint`, `check-diff`, `curator`, `embed`, `pending-writes`,
   `forget-sweep`, `auto-improve`, `purge-project`, `rename-project`,
-  `move-project` and `move-session --from-project` (source side), and friends.
+  `move-project`, `merge-project` and `move-session --from-project` (source side), and friends.
 
 Before v1.20 only the hooks read it. A checkout declaring
 `workspace = "acme"` therefore had its captures land in `acme` while every

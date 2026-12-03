@@ -180,8 +180,29 @@ pub(crate) enum WriteCmd {
         fingerprint: String,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    RecordConsolidationChunk {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        chunk_fingerprint: String,
+        extraction_json: String,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
+    LoadConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        reply: oneshot::Sender<StoreResult<Vec<ops::ConsolidationChunkRecord>>>,
+    },
+    ClearConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     UpsertPage {
         page: NewPage,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
     UpsertPageFromDisk {
@@ -196,6 +217,13 @@ pub(crate) enum WriteCmd {
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
+        cap_to_prior_lineage: bool,
+        reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
+    },
+    /// Atomically write or attach a summary and stamp its ended session.
+    BackfillSessionSummary {
+        candidate: crate::SessionSummaryBackfillCandidate,
+        page: Option<Box<NewPage>>,
         reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
     },
     UpsertPageBatch {
@@ -204,6 +232,7 @@ pub(crate) enum WriteCmd {
     },
     UpsertPageBatchIf {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
+        cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalBatchUpsert>>,
     },
     DeletePage {
@@ -511,6 +540,13 @@ pub(crate) enum WriteCmd {
         tombstone_id: PageId,
         expected_latest_id: Option<PageId>,
         cutoff_us: i64,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
+    PruneTokenCallTools {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     PruneConsolidatedObservations {
@@ -927,6 +963,27 @@ pub(crate) enum WriteCmd {
     },
     HeartbeatManagedRun {
         run_id: ManagedRunId,
+        reply: oneshot::Sender<StoreResult<bool>>,
+    },
+    RenewAttachedLease {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent: AgentKind,
+        native_session_id: String,
+        owner_user: Option<String>,
+        lease_micros: i64,
+        reply: oneshot::Sender<StoreResult<Option<crate::workstream::RenewedAttachLease>>>,
+    },
+    PollAttachedSession {
+        input: crate::workstream::PollAttachedSession,
+        reply: oneshot::Sender<StoreResult<ai_memory_core::PollAttachedSessionResponse>>,
+    },
+    ReleaseAttachedLease {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent: AgentKind,
+        native_session_id: String,
+        owner_user: Option<String>,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     CancelManagedRun {
@@ -1608,6 +1665,74 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ClearBootstrapProgress {
             fingerprint,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Durably record one validated map-reduce consolidation stage, keyed by
+    /// the full typed scope plus a content-derived fingerprint.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn record_consolidation_chunk(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        chunk_fingerprint: String,
+        extraction_json: String,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RecordConsolidationChunk {
+            workspace_id,
+            project_id,
+            session_id,
+            chunk_fingerprint,
+            extraction_json,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Load every recorded map-reduce stage for one session's scope.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn load_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Vec<ops::ConsolidationChunkRecord>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::LoadConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete every recorded map-reduce stage for one session's scope.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn clear_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ClearConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
             reply: tx,
         })
         .await?;
@@ -2700,6 +2825,29 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Delete one bounded batch of old token call tools for closed sessions.
+    ///
+    /// # Errors
+    /// Returns a writer or database error.
+    pub async fn prune_token_call_tools(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PruneTokenCallTools {
+            workspace_id,
+            project_id,
+            cutoff_us,
+            batch,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Delete one bounded batch of raw observations whose session was already
     /// consolidated into a live summary page, repairing the session end
     /// watermark in the same transaction.
@@ -3335,8 +3483,33 @@ impl WriterHandle {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatchIf { pages, reply: tx })
-            .await?;
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_pages_batch_if`], capping each entry's explicit
+    /// `trust_class` against its path's prior live, tombstoned, or deleted
+    /// lineage so an unattributed MCP batch cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_pages_batch_if_non_escalating`].
+    pub async fn upsert_pages_batch_if_non_escalating(
+        &self,
+        pages: Vec<(NewPage, ops::PagePrecondition)>,
+    ) -> StoreResult<ops::ConditionalBatchUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3348,7 +3521,30 @@ impl WriterHandle {
     /// propagates the SQL error from [`ops::upsert_page`].
     pub async fn upsert_page(&self, page: NewPage) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPage { page, reply: tx }).await?;
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page`], capping any explicit `page.trust_class` against
+    /// the path's prior live, tombstoned, or deleted lineage so an
+    /// unattributed MCP overwrite or recreate cannot escalate provenance.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error from [`ops::upsert_page_non_escalating`].
+    pub async fn upsert_page_non_escalating(&self, page: NewPage) -> StoreResult<PageId> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPage {
+            page,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3403,6 +3599,48 @@ impl WriterHandle {
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
+            cap_to_prior_lineage: false,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page_if`], capping any explicit `page.trust_class`
+    /// against the path's prior live, tombstoned, or deleted lineage.
+    ///
+    /// # Errors
+    /// As [`Self::upsert_page_if`].
+    pub async fn upsert_page_if_non_escalating(
+        &self,
+        page: NewPage,
+        precondition: ops::PagePrecondition,
+    ) -> StoreResult<ops::ConditionalUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageIf {
+            page,
+            precondition,
+            cap_to_prior_lineage: true,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Atomically write or attach the selected summary and stamp its ended
+    /// session. Returns a mismatch when the session or page moved.
+    ///
+    /// # Errors
+    /// Propagates store or writer errors.
+    pub async fn backfill_session_summary(
+        &self,
+        candidate: crate::SessionSummaryBackfillCandidate,
+        page: Option<NewPage>,
+    ) -> StoreResult<ops::ConditionalUpsert> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::BackfillSessionSummary {
+            candidate,
+            page: page.map(Box::new),
             reply: tx,
         })
         .await?;
@@ -4144,6 +4382,67 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Renew the lease of the active run a hook-attached (directly launched)
+    /// session owns, located by its native session id within the caller's own
+    /// scope and operator (#2113). Returns `None` when no still-live attached run
+    /// matches — a foreign scope/operator cannot renew another's lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn renew_attached_lease(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent: AgentKind,
+        native_session_id: impl Into<String>,
+        owner_user: Option<String>,
+        lease_micros: i64,
+    ) -> StoreResult<Option<crate::workstream::RenewedAttachLease>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RenewAttachedLease {
+            workspace_id,
+            project_id,
+            agent,
+            native_session_id: native_session_id.into(),
+            owner_user,
+            lease_micros,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Inspect and renew a hook-attached session's managed run (#2113).
+    pub async fn poll_attached_session(
+        &self,
+        input: crate::workstream::PollAttachedSession,
+    ) -> StoreResult<ai_memory_core::PollAttachedSessionResponse> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PollAttachedSession { input, reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Release any still-active hook-attached managed run on `SessionEnd` (#2113).
+    pub async fn release_attached_lease(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        agent: AgentKind,
+        native_session_id: impl Into<String>,
+        owner_user: Option<String>,
+    ) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ReleaseAttachedLease {
+            workspace_id,
+            project_id,
+            agent,
+            native_session_id: native_session_id.into(),
+            owner_user,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Release a managed-run lease after a handled launcher failure.
     pub async fn cancel_managed_run(&self, run_id: ManagedRunId) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
@@ -4674,8 +4973,54 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::clear_bootstrap_progress(&conn, &fingerprint);
                 send_or_warn(reply, result, "clear_bootstrap_progress");
             }
-            WriteCmd::UpsertPage { page, reply } => {
-                let result = ops::upsert_page(&mut conn, &page);
+            WriteCmd::RecordConsolidationChunk {
+                workspace_id,
+                project_id,
+                session_id,
+                chunk_fingerprint,
+                extraction_json,
+                reply,
+            } => {
+                let result = ops::record_consolidation_chunk(
+                    &conn,
+                    &workspace_id,
+                    &project_id,
+                    &session_id,
+                    &chunk_fingerprint,
+                    &extraction_json,
+                );
+                send_or_warn(reply, result, "record_consolidation_chunk");
+            }
+            WriteCmd::LoadConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                reply,
+            } => {
+                let result =
+                    ops::load_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
+                send_or_warn(reply, result, "load_consolidation_chunks");
+            }
+            WriteCmd::ClearConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                reply,
+            } => {
+                let result =
+                    ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
+                send_or_warn(reply, result, "clear_consolidation_chunks");
+            }
+            WriteCmd::UpsertPage {
+                page,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_non_escalating(&mut conn, &page)
+                } else {
+                    ops::upsert_page(&mut conn, &page)
+                };
                 send_or_warn(reply, result, "upsert_page");
             }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
@@ -4697,10 +5042,23 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::UpsertPageIf {
                 page,
                 precondition,
+                cap_to_prior_lineage,
                 reply,
             } => {
-                let result = ops::upsert_page_if(&mut conn, &page, precondition);
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_page_if_non_escalating(&mut conn, &page, precondition)
+                } else {
+                    ops::upsert_page_if(&mut conn, &page, precondition)
+                };
                 send_or_warn(reply, result, "upsert_page_if");
+            }
+            WriteCmd::BackfillSessionSummary {
+                candidate,
+                page,
+                reply,
+            } => {
+                let result = ops::backfill_session_summary(&mut conn, &candidate, page.as_deref());
+                send_or_warn(reply, result, "backfill_session_summary");
             }
             WriteCmd::DeletePage {
                 workspace_id,
@@ -4735,8 +5093,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::upsert_pages_batch(&mut conn, &pages);
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
-            WriteCmd::UpsertPageBatchIf { pages, reply } => {
-                let result = ops::upsert_pages_batch_if(&mut conn, &pages);
+            WriteCmd::UpsertPageBatchIf {
+                pages,
+                cap_to_prior_lineage,
+                reply,
+            } => {
+                let result = if cap_to_prior_lineage {
+                    ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages)
+                } else {
+                    ops::upsert_pages_batch_if(&mut conn, &pages)
+                };
                 send_or_warn(reply, result, "upsert_pages_batch_if");
             }
             WriteCmd::BeginSession { session, reply } => {
@@ -5233,6 +5599,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     cutoff_us,
                 );
                 send_or_warn(reply, result, "hard_delete_decayed_page_chain");
+            }
+            WriteCmd::PruneTokenCallTools {
+                workspace_id,
+                project_id,
+                cutoff_us,
+                batch,
+                reply,
+            } => {
+                let result = ops::prune_token_call_tools(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    cutoff_us,
+                    batch,
+                );
+                send_or_warn(reply, result, "prune_token_call_tools");
             }
             WriteCmd::PruneConsolidatedObservations {
                 workspace_id,
@@ -5909,6 +6291,48 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::HeartbeatManagedRun { run_id, reply } => {
                 let result = crate::workstream::heartbeat(&mut conn, run_id);
                 send_or_warn(reply, result, "heartbeat_managed_run");
+            }
+            WriteCmd::RenewAttachedLease {
+                workspace_id,
+                project_id,
+                agent,
+                native_session_id,
+                owner_user,
+                lease_micros,
+                reply,
+            } => {
+                let result = crate::workstream::renew_attached_lease(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    agent,
+                    &native_session_id,
+                    owner_user.as_deref(),
+                    lease_micros,
+                );
+                send_or_warn(reply, result, "renew_attached_lease");
+            }
+            WriteCmd::PollAttachedSession { input, reply } => {
+                let result = crate::workstream::poll_attached_session(&mut conn, &input);
+                send_or_warn(reply, result, "poll_attached_session");
+            }
+            WriteCmd::ReleaseAttachedLease {
+                workspace_id,
+                project_id,
+                agent,
+                native_session_id,
+                owner_user,
+                reply,
+            } => {
+                let result = crate::workstream::release_attached_lease(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    agent,
+                    &native_session_id,
+                    owner_user.as_deref(),
+                );
+                send_or_warn(reply, result, "release_attached_lease");
             }
             WriteCmd::CancelManagedRun { run_id, reply } => {
                 let result = crate::workstream::cancel_run(&mut conn, run_id);

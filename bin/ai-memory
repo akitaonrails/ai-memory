@@ -1381,6 +1381,13 @@ HELPER_ARGS+=(${ARCHIVE_MOUNT_ARGS[@]+"${ARCHIVE_MOUNT_ARGS[@]}"})
 HELPER_ARGS+=(${USER_ARGS[@]+"${USER_ARGS[@]}"})
 HELPER_ARGS+=("${DATA_ARGS[@]}")
 HELPER_ARGS+=(${ENV_ARGS[@]+"${ENV_ARGS[@]}"})
+# A matching image can signal that discovery was empty without writing an
+# archive. Older images ignore the opt-in and still get the host file check.
+REPORT_EMPTY_BACKUP=0
+if [ "${WRAPPER_SUBCOMMAND}" = "backup-agents" ] && [ -n "${EXPECTED_HOST_ARCHIVE}" ]; then
+  REPORT_EMPTY_BACKUP=1
+  HELPER_ARGS+=(-e AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1)
+fi
 HELPER_ARGS+=("${IMAGE}" ${WRAPPER_ARGS[@]+"${WRAPPER_ARGS[@]}"})
 
 # The native binary renders completions into a buffer so a short consumer such
@@ -1426,6 +1433,10 @@ if [ -n "${EXPECTED_HOST_ARCHIVE}" ]; then
     DOCKER_STATUS=0
   else
     DOCKER_STATUS=$?
+  fi
+  # See WRAPPER_EMPTY_BACKUP_STATUS in backup_agents.rs.
+  if [ "${REPORT_EMPTY_BACKUP}" -eq 1 ] && [ "${DOCKER_STATUS}" -eq 42 ]; then
+    exit 0
   fi
   if [ "${DOCKER_STATUS}" -ne 0 ]; then
     exit "${DOCKER_STATUS}"

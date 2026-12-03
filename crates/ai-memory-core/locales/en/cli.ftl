@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ wrote backup to { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = note: no .git found at { $value0 }; bootstrapping from README/docs/rules only (git-commit history skipped). Pass --repo-path or `git init` to include commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- machine-readable ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = no wiki checkpoints found
+cli-check-diff-not-a-git-repository = `{ $value0 }` is not inside a git repository
+cli-check-diff-invalid-git-revision = invalid git revision `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` returned 404; start the server with `--enable-api` or `--enable-web` (or upgrade an older server)
+cli-check-diff-no-changed-files = No changed files in repository diff.
+cli-check-diff-no-matches = No memory pages reference the { $value0 } changed file(s).
+cli-check-diff-matches-header = { $value0 } memory page(s) match { $value1 } changed file(s):
+cli-check-diff-matched-files = files: { $value0 }
 cli-commit-committed = committed: { $value0 }
 cli-commit-nothing-to-commit = nothing to commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact rewrites the whole database under an exclusive lock: every write blocks until it finishes, and it needs free disk space of roughly the database's own size.{ "\u000A" }{ "\u000A" }Check `ai-memory status` for the reclaimable figure first, then:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -52,6 +59,7 @@ cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $valu
 cli-curator-choose-either-dry-run-or-stage-not-both = choose either --dry-run or --stage, not both
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path was passed empty; specify the wiki page path to delete
 cli-delete-page-under = { $value0 } { $value1 } under { $value2 }/{ $value3 }
+cli-delete-page-dry-run-would-delete = delete-page --dry-run: would delete { $value0 } under { $value1 }/{ $value2 }
 cli-doctor-resolving-the-current-working-directory = resolving the current working directory
 cli-doctor-invalid-home-route-map-doctor-did-not-query-a-fallback-server-scope = invalid home route map; doctor did not query a fallback server scope
 cli-embed-dry-run-would-embed-would-page-s-skipped-already-up-to-date = dry-run: would embed { $value0 } page(s), { $value1 } already up-to-date
@@ -255,7 +263,7 @@ cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-
 cli-install-hooks-ai-memory-hooks-installing-for-user-user = [ai-memory] hooks installing for user: { $value0 }
 cli-install-hooks-ai-memory-capture-policy-capability-v1-enforced-by-this-selected-integration = [ai-memory] capture-policy capability v1 enforced by this selected integration; re-run --apply to refresh existing installs.
 cli-install-hooks-ai-memory-selected-shell-powershell-compatibility-path-does-not-enforce-capt = [ai-memory] selected shell/PowerShell compatibility path does not enforce capture-policy v1; use a native platform selection or generated integration.
-cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant requires --agent claude-code, codex, opencode2, or pi on a native hook platform (PosixNative/WindowsNative). The current selection uses the script fallback or a different agent, where the opt-in cannot take effect. Remove --capture-assistant or switch to a supported native install.
+cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant requires --agent claude-code, codex, opencode2, antigravity-cli, or pi on a native hook platform (PosixNative/WindowsNative). The current selection uses the script fallback or a different agent, where the opt-in cannot take effect. Remove --capture-assistant or switch to a supported native install.
 cli-install-hooks-no-capture-prompts-and-capture-prompts-require-agent-claude-code-other-agent = --no-capture-prompts and --capture-prompts require --agent claude-code. Other agents may use their prompt hook to deliver handoff context, so removing it could break cross-agent continuity.
 cli-install-hooks-capture-mode-capture-mode = capture mode: { $value0 }
 cli-install-hooks-repositories-without-a-ai-memory-toml-marker-emit-no-lifecycle-events = { "  " }repositories without a .ai-memory.toml marker emit no lifecycle events
@@ -447,6 +455,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }scope: no profile entries yet
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }digest at session start: { $value0 } (baseline for new projects: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }every project contributes
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projects that opted out ([profile] contribute = false):
 cli-profile-listing-the-profile = listing the profile
@@ -467,6 +476,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, { $value3 } more needed{ $value4 })
 cli-profile-edited-by-hand-left-alone = Edited by hand, left alone: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Forgotten, stays out until you say it again: { $value0 }
+cli-profile-blocked-by-do-not-record = Permanently blocked by do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Fix a wrong entry: `ai-memory profile forget <path>`; reword it by editing the page (it then stays yours).
 cli-profile-rebuilding-the-profile = rebuilding the profile
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Rebuilt the { $value0 } profile: read { $value1 } { $value2 ->

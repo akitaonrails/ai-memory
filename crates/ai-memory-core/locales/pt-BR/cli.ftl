@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ backup gravado em { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = nota: nenhum .git encontrado em { $value0 }; inicializando apenas com README/documentação/regras (histórico de commits ignorado). Informe --repo-path ou execute `git init` para incluir commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- formato legível por máquina ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = nenhum checkpoint da wiki encontrado
+cli-check-diff-not-a-git-repository = `{ $value0 }` não está dentro de um repositório git
+cli-check-diff-invalid-git-revision = revisão git inválida `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` retornou 404; inicie o servidor com `--enable-api` ou `--enable-web` (ou atualize um servidor antigo)
+cli-check-diff-no-changed-files = Nenhum arquivo alterado no diff do repositório.
+cli-check-diff-no-matches = Nenhuma página de memória referencia o(s) { $value0 } arquivo(s) alterado(s).
+cli-check-diff-matches-header = { $value0 } página(s) de memória correspondem a { $value1 } arquivo(s) alterado(s):
+cli-check-diff-matched-files = arquivos: { $value0 }
 cli-commit-committed = commit criado: { $value0 }
 cli-commit-nothing-to-commit = nada para registrar em commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact reescreve todo o banco de dados com bloqueio exclusivo: todas as gravações ficam bloqueadas até o término, e é necessário espaço livre em disco aproximadamente igual ao tamanho do banco.{ "\u000A" }{ "\u000A" }Verifique primeiro o espaço recuperável em `ai-memory status`, depois execute:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -52,6 +59,7 @@ cli-continue-session-checkout-now-resolves-to = o checkout agora resolve para { 
 cli-curator-choose-either-dry-run-or-stage-not-both = escolha --dry-run ou --stage, não ambos
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path foi informado vazio; especifique o caminho da página da wiki a excluir
 cli-delete-page-under = { $value0 } { $value1 } em { $value2 }/{ $value3 }
+cli-delete-page-dry-run-would-delete = delete-page --dry-run: excluiria { $value0 } em { $value1 }/{ $value2 }
 cli-doctor-resolving-the-current-working-directory = resolvendo o diretório de trabalho atual
 cli-doctor-invalid-home-route-map-doctor-did-not-query-a-fallback-server-scope = mapa de rotas do diretório pessoal inválido; doctor não consultou um escopo alternativo do servidor
 cli-embed-dry-run-would-embed-would-page-s-skipped-already-up-to-date = simulação: geraria embeddings de { $value0 } página(s), { $value1 } já atualizada(s)
@@ -255,7 +263,7 @@ cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-
 cli-install-hooks-ai-memory-hooks-installing-for-user-user = [ai-memory] instalando hooks para o usuário: { $value0 }
 cli-install-hooks-ai-memory-capture-policy-capability-v1-enforced-by-this-selected-integration = [ai-memory] capacidade de política de captura v1 imposta pela integração selecionada; execute --apply novamente para atualizar instalações existentes.
 cli-install-hooks-ai-memory-selected-shell-powershell-compatibility-path-does-not-enforce-capt = [ai-memory] o caminho de compatibilidade shell/PowerShell selecionado não impõe a política de captura v1; use uma seleção de plataforma nativa ou integração gerada.
-cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant exige --agent claude-code, codex, opencode2 ou pi em uma plataforma de hooks nativa (PosixNative/WindowsNative). A seleção atual usa scripts alternativos ou outro agente, onde a opção não pode ter efeito. Remova --capture-assistant ou mude para uma instalação nativa compatível.
+cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant exige --agent claude-code, codex, opencode2, antigravity-cli ou pi em uma plataforma de hooks nativa (PosixNative/WindowsNative). A seleção atual usa scripts alternativos ou outro agente, onde a opção não pode ter efeito. Remova --capture-assistant ou mude para uma instalação nativa compatível.
 cli-install-hooks-no-capture-prompts-and-capture-prompts-require-agent-claude-code-other-agent = --no-capture-prompts e --capture-prompts exigem --agent claude-code. Outros agentes podem usar o hook de prompt para entregar contexto de transferência; removê-lo pode interromper a continuidade entre agentes.
 cli-install-hooks-capture-mode-capture-mode = modo de captura: { $value0 }
 cli-install-hooks-repositories-without-a-ai-memory-toml-marker-emit-no-lifecycle-events = { "  " }repositórios sem marcador .ai-memory.toml não emitem eventos de ciclo de vida
@@ -447,6 +455,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }escopo: nenhuma entrada de perfil ainda
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }resumo no início da sessão: { $value0 } (base para novos projetos: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }todos os projetos contribuem
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projetos que não contribuem ([profile] contribute = false):
 cli-profile-listing-the-profile = listando o perfil
@@ -467,6 +476,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, faltam mais { $value3 }{ $value4 })
 cli-profile-edited-by-hand-left-alone = Editada manualmente, mantida sem alterações: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Esquecida, permanece fora até ser declarada novamente: { $value0 }
+cli-profile-blocked-by-do-not-record = Bloqueada permanentemente por do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Corrija uma entrada errada: `ai-memory profile forget <path>`; reformule editando a página (assim ela permanece sob seu controle).
 cli-profile-rebuilding-the-profile = reconstruindo o perfil
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Perfil { $value0 } reconstruído: { $value1 } { $value2 ->

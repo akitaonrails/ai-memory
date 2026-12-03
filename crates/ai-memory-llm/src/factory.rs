@@ -182,8 +182,9 @@ pub enum EmbedderChoice {
     /// OpenAI-compatible embeddings endpoint (Ollama / LM Studio /
     /// vLLM). Keyless-capable; base URL, model, and dim are required.
     OpenAiCompat,
-    /// In-process pure-Rust embeddings (`all-MiniLM-L6-v2` by default, or
-    /// `intfloat/multilingual-e5-small`; both 384-dim) — no API key, no
+    /// In-process pure-Rust embeddings (`all-MiniLM-L6-v2` by default,
+    /// `intfloat/multilingual-e5-small`, or `BAAI/bge-small-en-v1.5`; all
+    /// 384-dim) — no API key, no
     /// server. Requires the model files under `<data_dir>/models/` (fetched
     /// at serve startup or dropped in manually; docs/local-embeddings.md).
     #[cfg(feature = "local-embeddings")]
@@ -462,7 +463,8 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             // same fail-closed way reserved headers are refused.
             if extra_headers.contains(REQUEST_ID_HEADER) {
                 return Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_LLM_HEADERS must not set {REQUEST_ID_HEADER}: the \
+                    "LLM headers (llm_headers or a profile's headers) must not set \
+                     {REQUEST_ID_HEADER}: the \
                      openai-compat provider sends it itself on every chat attempt \
                      with the logical operation id"
                 )));
@@ -476,7 +478,8 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
                 .find(|name| extra_headers.contains(name))
             {
                 return Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_LLM_HEADERS must not set {name}: the openai-compat \
+                    "LLM headers (llm_headers or a profile's headers) must not set \
+                     {name}: the openai-compat \
                      provider reserves it for the per-operation request metadata \
                      (llm_request_metadata_headers)"
                 )));
@@ -971,6 +974,10 @@ mod tests {
         );
         assert_eq!(
             try_default_embedding_dim(EmbedderChoice::Local, "multilingual-e5-small"),
+            Some(384)
+        );
+        assert_eq!(
+            try_default_embedding_dim(EmbedderChoice::Local, "bge-small-en-v1.5"),
             Some(384)
         );
         assert_eq!(

@@ -110,6 +110,17 @@ struct FileCursor {
     /// JSONL adapters remain offset-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix_sha256: Option<String>,
+    /// Optional companion cursor for Antigravity's per-conversation `brain`
+    /// JSONL transcript (`transcript.jsonl` / `transcript_full.jsonl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    brain: Option<AntigravityBrainCursor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct AntigravityBrainCursor {
+    path: String,
+    offset: u64,
+    prefix_sha256: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,14 +271,21 @@ fn export_transcript_blocking(
             final_cursor,
         )?
     } else if harness == ManagedHarness::Antigravity {
-        // Only user prompts are importable (from `agy`'s history.jsonl); a
-        // bounded recovery range is not supported for this harness.
+        // Bounded recovery ranges are not supported for Antigravity; incremental
+        // workstream polling uses `source_cursor`.
         if final_cursor.is_some() {
             return Err(anyhow!(
                 "antigravity transcripts support no bounded recovery range; this session's events come from hook capture"
             ));
         }
-        export_antigravity(home, cwd, session_dir, native_session_id, source_cursor)?
+        export_antigravity(
+            home,
+            cwd,
+            session_dir,
+            native_session_id,
+            source_cursor,
+            true,
+        )?
     } else {
         let path = locate_session_file(harness, home, cwd, session_dir, native_session_id)?
             .ok_or_else(|| anyhow!("native transcript for {native_session_id} was not found"))?;
@@ -280,6 +298,52 @@ fn export_transcript_blocking(
         )?
     };
     validate_export_bounds(transcript)
+}
+
+/// Export only user-prompt records for one native session (used by
+/// `finalize-session` prompt replay so sessions with >4,096 model/tool events
+/// still replay all user prompts without failing or dropping trailing prompts).
+pub async fn export_transcript_prompts(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+) -> Result<ExportedTranscript> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut transcript = if harness == ManagedHarness::Antigravity {
+            export_antigravity(
+                &home,
+                &cwd,
+                session_dir.as_deref(),
+                &native_session_id,
+                None,
+                false,
+            )?
+        } else {
+            let mut full = export_transcript_blocking(
+                harness,
+                &home,
+                &cwd,
+                session_dir.as_deref(),
+                &native_session_id,
+                None,
+                None,
+            )?;
+            full.events.retain(|event| {
+                event.kind == WorkstreamEventKind::Message && event.role.as_deref() == Some("user")
+            });
+            full
+        };
+        transcript.source_cursor = None;
+        validate_export_bounds(transcript)
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript prompt reader failed: {error}"))?
 }
 
 /// Export only records inside an exact previously captured cursor range.
@@ -655,6 +719,7 @@ fn transcript_baseline_blocking(
                 flavor: file_flavor(harness),
                 prefix_sha256: journal_rewrites_in_place(harness)
                     .then(|| format!("{:x}", prefix_hasher.finalize())),
+                brain: None,
             })?)
         }
     }
@@ -1637,6 +1702,7 @@ fn export_jsonl_range(
             } else {
                 None
             },
+            brain: None,
         })?),
         events,
         losses: deduplicate_losses(losses),
@@ -4375,8 +4441,13 @@ fn locate_session_file(
         if Uuid::parse_str(id).is_err() {
             return Ok(None);
         }
-        let exact = root.join(format!("{id}.db"));
-        return Ok(session_path_matches(harness, &exact, id, cwd)?.then_some(exact));
+        for candidate_root in &roots {
+            let exact = candidate_root.join(format!("{id}.db"));
+            if session_path_matches(harness, &exact, id, cwd)? {
+                return Ok(Some(exact));
+            }
+        }
+        return Ok(None);
     }
     if harness == ManagedHarness::Copilot {
         // The session directory is named by its UUID, so no scan is needed;
@@ -5357,10 +5428,9 @@ fn grok_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     Ok(Some((id.to_string(), PathBuf::from(cwd))))
 }
 
-/// Antigravity's conversation store keeps every step as an undocumented
-/// protobuf blob whose step-type enum is unversioned, so assistant and tool
-/// steps are never decoded. `agy` also appends each typed prompt to
-/// `history.jsonl` beside the store, and that is the only source read here.
+/// Antigravity's binary conversation steps are not decoded. Readable JSONL
+/// logs provide visible responses and execution records, while `history.jsonl`
+/// provides workspace-attributed prompts. See antigravity.google/docs/hooks.
 ///
 /// The file is shared by every conversation and workspace, so a line is kept
 /// only when both its `conversationId` and its `workspace` match the validated
@@ -5374,50 +5444,86 @@ fn export_antigravity(
     session_dir: Option<&Path>,
     session: &str,
     source_cursor: Option<&str>,
+    include_model_events: bool,
 ) -> Result<ExportedTranscript> {
     let db = locate_session_file(ManagedHarness::Antigravity, home, cwd, session_dir, session)?
         .ok_or_else(|| anyhow!("native transcript for {session} was not found"))?;
     let mut losses = Vec::new();
-    let history = session_root(ManagedHarness::Antigravity, home, session_dir)
-        .parent()
+    // Discovery can select the App or IDE store. Read the transcript beside
+    // that validated database, never from another surface's same-named session.
+    let session_dir = db.parent();
+    let history = session_dir
+        .and_then(Path::parent)
         .map(|dir| dir.join("history.jsonl"));
+    let incoming_cursor =
+        source_cursor.and_then(|raw| serde_json::from_str::<FileCursor>(raw).ok());
     let opened = history.and_then(|path| {
         let file = open_regular_transcript(&path).ok()?;
         let len = file.metadata().ok()?.len();
         Some((path, file, len))
     });
     let Some((history, mut file, len)) = opened else {
-        let events = antigravity_brain_prompt_events(home, session_dir, session, &mut losses);
-        if events.is_empty() {
+        let incoming_brain = incoming_cursor
+            .filter(|cursor| cursor.path.is_empty())
+            .and_then(|cursor| cursor.brain);
+        let had_brain_cursor = incoming_brain.is_some();
+        let (brain_out, new_brain) = antigravity_brain_events(
+            home,
+            session_dir,
+            session,
+            incoming_brain.as_ref(),
+            true,
+            include_model_events,
+            0,
+            0,
+            &mut losses,
+        )?;
+        let events: Vec<_> = brain_out.items.into_iter().map(|item| item.event).collect();
+        if events.is_empty() && !had_brain_cursor && new_brain.is_none() {
             losses.push(
                 "Antigravity history.jsonl and brain transcript are missing or unreadable; no user prompts were imported"
                     .into(),
             );
         }
-        losses.push(ANTIGRAVITY_PROMPTS_ONLY.into());
+        losses.push(ANTIGRAVITY_JSONL_LIMITATION.into());
+        let source_cursor = new_brain
+            .map(|brain| {
+                serde_json::to_string(&FileCursor {
+                    path: String::new(),
+                    offset: 0,
+                    flavor: None,
+                    prefix_sha256: None,
+                    brain: Some(brain),
+                })
+            })
+            .transpose()?;
         return Ok(ExportedTranscript {
             native_session_id: session.to_string(),
-            source_cursor: None,
+            source_cursor,
             events,
-            losses,
+            losses: deduplicate_losses(losses),
         });
     };
+
     // `agy` could trim or rewrite its history, so the offset is trusted only
-    // while the bytes before it are unchanged.
-    let cursor = source_cursor
-        .and_then(|raw| serde_json::from_str::<FileCursor>(raw).ok())
-        .filter(|cursor| Path::new(&cursor.path) == history && cursor.offset <= len);
-    let validated = if let Some(cursor) = cursor
+    // while the bytes before it are unchanged. Even when resuming from a valid
+    // offset, scan from byte 0 so conversation-wide `saw_session_prompt` and
+    // `saw_foreign_session_prompt` reflect the entire shared history file.
+    let incoming_cursor = incoming_cursor
+        .filter(|cursor| cursor.path.is_empty() || Path::new(&cursor.path) == history);
+    let history_start = if let Some(cursor) = &incoming_cursor
+        && Path::new(&cursor.path) == history
+        && cursor.offset <= len
         && let Some(expected) = cursor.prefix_sha256.as_deref()
         && let Some(hasher) = hash_file_prefix(&mut file, cursor.offset)?
-        && format!("{:x}", hasher.clone().finalize()) == expected
+        && format!("{:x}", hasher.finalize()) == expected
     {
-        Some((cursor.offset, hasher))
+        cursor.offset
     } else {
-        None
+        0
     };
-    let (start, mut prefix_hasher) = validated.unwrap_or_else(|| (0, Sha256::new()));
-    file.seek(SeekFrom::Start(start))?;
+    let incoming_brain = incoming_cursor.and_then(|cursor| cursor.brain);
+    file.seek(SeekFrom::Start(0))?;
 
     let created = birth_millis(&db);
     let checkout = cwd.canonicalize().ok();
@@ -5425,10 +5531,12 @@ fn export_antigravity(
         checkout.is_some() && Path::new(workspace).canonicalize().ok() == checkout
     };
     let mut reader = BufReader::new(file);
-    let mut offset = start;
+    let mut prefix_hasher = Sha256::new();
+    let mut offset = 0_u64;
     let mut line = Vec::new();
-    let mut prompts: Vec<HistoryPrompt> = Vec::new();
+    let mut all_own_prompts: Vec<HistoryPrompt> = Vec::new();
     let mut saw_session_prompt = false;
+    let mut saw_foreign_session_prompt = false;
     // Unlabelled prompts from this checkout that could have opened it.
     let mut openers: Vec<HistoryPrompt> = Vec::new();
     loop {
@@ -5441,8 +5549,9 @@ fn export_antigravity(
         )? {
             BoundedLine::Eof | BoundedLine::Partial => break,
             BoundedLine::Oversized { read, mentions } => {
+                let line_offset = offset;
                 offset += read;
-                if mentions {
+                if mentions && line_offset >= history_start {
                     losses.push("oversized Antigravity history records were skipped".into());
                 }
                 continue;
@@ -5450,6 +5559,7 @@ fn export_antigravity(
             BoundedLine::Line(read) => read,
         };
         let line_offset = offset;
+        let is_delta_line = line_offset >= history_start;
         offset += read;
         let raw = line.strip_suffix(b"\n").unwrap_or(&line);
         // Only a record naming this conversation can be its loss; one naming
@@ -5460,7 +5570,7 @@ fn export_antigravity(
             continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(raw) else {
-            if names_session {
+            if names_session && is_delta_line {
                 losses.push("malformed Antigravity history records were skipped".into());
             }
             continue;
@@ -5475,7 +5585,7 @@ fn export_antigravity(
         let entry = match antigravity_history_entry(&value) {
             Ok(entry) => entry,
             Err(loss) => {
-                if value.get("conversationId").is_some() {
+                if value.get("conversationId").is_some() && is_delta_line {
                     losses.push(loss.into());
                 }
                 continue;
@@ -5490,16 +5600,21 @@ fn export_antigravity(
         };
         match (entry.conversation, entry.kind) {
             (Some(_), AntigravityHistoryKind::SlashCommand) => {
-                losses.push("Antigravity slash commands were intentionally excluded".into());
+                if is_delta_line {
+                    losses.push("Antigravity slash commands were intentionally excluded".into());
+                }
             }
             (Some(_), AntigravityHistoryKind::Shell) => {
-                losses.push("Antigravity shell commands were intentionally excluded".into());
+                if is_delta_line {
+                    losses.push("Antigravity shell commands were intentionally excluded".into());
+                }
             }
             (Some(_), AntigravityHistoryKind::Prompt) => {
                 saw_session_prompt = true;
                 if in_checkout(entry.workspace) {
-                    prompts.push(prompt());
+                    all_own_prompts.push(prompt());
                 } else {
+                    saw_foreign_session_prompt = true;
                     losses.push(
                         "Antigravity prompts typed in another workspace were excluded".into(),
                     );
@@ -5508,7 +5623,7 @@ fn export_antigravity(
             // Without a creation time no window applies; only a read from
             // the start can still hold the opening prompt worth reporting.
             (None, AntigravityHistoryKind::Prompt)
-                if created.map_or(start == 0, |created| {
+                if created.map_or(history_start == 0, |created| {
                     opening_window_contains(created, entry.millis)
                 }) && in_checkout(entry.workspace) =>
             {
@@ -5523,16 +5638,28 @@ fn export_antigravity(
     match opening {
         Ok(Some(mut opener)) => {
             opener.metadata = json!({"attribution": "inferred"});
-            prompts.push(opener);
-            prompts.sort_by_key(|prompt| prompt.offset);
+            all_own_prompts.push(opener);
+            all_own_prompts.sort_by_key(|prompt| prompt.offset);
         }
         Ok(None) => {}
-        Err(loss) => losses.push(loss.into()),
+        Err(loss) if history_start == 0 => losses.push(loss.into()),
+        Err(_) => {}
     }
-    let mut events = Vec::new();
-    for prompt in prompts {
+
+    let total_history_prompts = all_own_prompts.len();
+    let has_history_prompts = saw_session_prompt || total_history_prompts > 0;
+    let mut prompt_events: Vec<(usize, Option<jiff::Timestamp>, NewWorkstreamEvent)> = Vec::new();
+    let mut prompt_raw_events: Vec<NewWorkstreamEvent> = Vec::new();
+    let mut checked_events = 0_usize;
+    let mut prompt_event_bytes = 0_usize;
+    let mut prompt_source_bytes = 0_usize;
+    for (idx, prompt) in all_own_prompts.into_iter().enumerate() {
+        if prompt.offset < history_start {
+            continue;
+        }
+        let ts = jiff::Timestamp::from_millisecond(prompt.millis).ok();
         push_event(
-            &mut events,
+            &mut prompt_raw_events,
             AgentKind::AntigravityCli,
             session,
             &format!("{}-{}", prompt.millis, prompt.hash),
@@ -5540,24 +5667,74 @@ fn export_antigravity(
             WorkstreamEventKind::Message,
             Some("user"),
             &prompt.display,
-            jiff::Timestamp::from_millisecond(prompt.millis)
-                .ok()
-                .map(|timestamp| timestamp.to_string()),
+            ts.map(|timestamp| timestamp.to_string()),
             prompt.metadata,
         );
+        enforce_parse_bounds(
+            &prompt_raw_events,
+            &mut checked_events,
+            &mut prompt_event_bytes,
+            &mut prompt_source_bytes,
+            0,
+        )?;
+        if let Some(ev) = prompt_raw_events.last().cloned() {
+            prompt_events.push((idx + 1, ts, ev));
+        }
     }
+
     // A prompt explicitly attributed to this conversation but typed in a
-    // different checkout is authoritative scope evidence. Falling back to
-    // the conversation-wide brain log here would re-admit the rejected text.
-    if events.is_empty() && !saw_session_prompt {
-        events.extend(antigravity_brain_prompt_events(
+    // different checkout is authoritative scope evidence across the entire
+    // shared history file. Never fall back to or merge the conversation-wide
+    // brain log once any foreign prompt was recorded for this conversation.
+    let (events, new_brain) = if saw_foreign_session_prompt {
+        (
+            prompt_events.into_iter().map(|(_, _, ev)| ev).collect(),
+            None,
+        )
+    } else if !has_history_prompts {
+        let (brain_out, new_brain) = antigravity_brain_events(
             home,
             session_dir,
             session,
+            incoming_brain.as_ref(),
+            true,
+            include_model_events,
+            0,
+            0,
             &mut losses,
-        ));
-    }
-    losses.push(ANTIGRAVITY_PROMPTS_ONLY.into());
+        )?;
+        (
+            brain_out.items.into_iter().map(|item| item.event).collect(),
+            new_brain,
+        )
+    } else if include_model_events {
+        // Shared history owns user attribution. Never re-admit prompts from
+        // the conversation-wide log or duplicate the authoritative prompts.
+        let (brain_out, new_brain) = antigravity_brain_events(
+            home,
+            session_dir,
+            session,
+            incoming_brain.as_ref(),
+            false,
+            true,
+            prompt_events.len(),
+            prompt_event_bytes,
+            &mut losses,
+        )?;
+        let merged = merge_antigravity_events(
+            prompt_events,
+            brain_out.items,
+            total_history_prompts,
+            brain_out.total_user_inputs,
+        );
+        (merged, new_brain)
+    } else {
+        (
+            prompt_events.into_iter().map(|(_, _, ev)| ev).collect(),
+            incoming_brain,
+        )
+    };
+    losses.push(ANTIGRAVITY_JSONL_LIMITATION.into());
     Ok(ExportedTranscript {
         native_session_id: session.to_string(),
         source_cursor: Some(serde_json::to_string(&FileCursor {
@@ -5565,29 +5742,85 @@ fn export_antigravity(
             offset,
             flavor: None,
             prefix_sha256: Some(format!("{:x}", prefix_hasher.finalize())),
+            brain: new_brain,
         })?),
         events,
         losses: deduplicate_losses(losses),
     })
 }
 
-const ANTIGRAVITY_PROMPTS_ONLY: &str = "Antigravity assistant and tool steps are not decodable; only explicit user prompts were imported";
+const ANTIGRAVITY_JSONL_LIMITATION: &str = "Antigravity protobuf-only steps and unavailable tool arguments are not imported; readable JSONL content is used when available";
 
 const MAX_ANTIGRAVITY_BRAIN_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ANTIGRAVITY_BRAIN_LINE_BYTES: usize = 1024 * 1024;
 
-fn antigravity_brain_prompt_events(
+struct BrainEmittedItem {
+    turn_user_index: usize,
+    timestamp: Option<jiff::Timestamp>,
+    event: NewWorkstreamEvent,
+}
+
+#[derive(Default)]
+struct BrainExportOutput {
+    items: Vec<BrainEmittedItem>,
+    total_user_inputs: usize,
+}
+
+fn merge_antigravity_events(
+    prompts: Vec<(usize, Option<jiff::Timestamp>, NewWorkstreamEvent)>,
+    brain: Vec<BrainEmittedItem>,
+    total_history_prompts: usize,
+    total_brain_user_inputs: usize,
+) -> Vec<NewWorkstreamEvent> {
+    let aligned_turns =
+        total_brain_user_inputs > 0 && total_history_prompts == total_brain_user_inputs;
+    let saw_any_brain_user_input = total_brain_user_inputs > 0;
+    let mut out = Vec::with_capacity(prompts.len() + brain.len());
+    let mut p_iter = prompts.into_iter().peekable();
+    for b in brain {
+        while let Some((prompt_num, p_ts, _)) = p_iter.peek() {
+            let prompt_first = if aligned_turns {
+                *prompt_num <= b.turn_user_index
+            } else {
+                match (p_ts, b.timestamp) {
+                    (Some(p_ts), Some(b_ts)) => *p_ts <= b_ts,
+                    _ if saw_any_brain_user_input => *prompt_num <= b.turn_user_index,
+                    _ => true,
+                }
+            };
+            if prompt_first {
+                let (_, _, p_event) = p_iter.next().expect("peeked prompt");
+                out.push(p_event);
+            } else {
+                break;
+            }
+        }
+        out.push(b.event);
+    }
+    for (_, _, p_event) in p_iter {
+        out.push(p_event);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn antigravity_brain_events(
     home: &Path,
     session_dir: Option<&Path>,
     session: &str,
+    incoming_cursor: Option<&AntigravityBrainCursor>,
+    include_user_prompts: bool,
+    include_model_events: bool,
+    reserved_events: usize,
+    reserved_bytes: usize,
     losses: &mut Vec<String>,
-) -> Vec<NewWorkstreamEvent> {
+) -> Result<(BrainExportOutput, Option<AntigravityBrainCursor>)> {
     let session_root = session_root(ManagedHarness::Antigravity, home, session_dir);
     let Some(root) = session_root.parent() else {
-        return Vec::new();
+        return Ok((BrainExportOutput::default(), None));
     };
     let Ok(root) = root.canonicalize() else {
-        return Vec::new();
+        return Ok((BrainExportOutput::default(), None));
     };
     let logs = root
         .join("brain")
@@ -5598,11 +5831,38 @@ fn antigravity_brain_prompt_events(
         .into_iter()
         .map(|name| logs.join(name))
         .find_map(|candidate| open_contained_antigravity_transcript(&root, &candidate));
-    let Some(file) = opened else {
-        return Vec::new();
+    let Some((canonical, mut file, brain_len)) = opened else {
+        return Ok((BrainExportOutput::default(), None));
     };
-    let mut events = Vec::new();
+    let brain_start = if let Some(bc) = incoming_cursor
+        && Path::new(&bc.path) == canonical
+        && bc.offset <= brain_len
+        && let Some(hasher) = hash_file_prefix(&mut file, bc.offset)?
+        && format!("{:x}", hasher.finalize()) == bc.prefix_sha256
+    {
+        bc.offset
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(0))?;
+
+    let needle: &[u8] = if include_model_events {
+        b"\""
+    } else {
+        b"USER_INPUT"
+    };
+    let mut user_items: Vec<(usize, BrainEmittedItem)> = Vec::new();
+    let mut user_bytes = 0_usize;
+    let mut model_steps: Vec<(usize, Vec<BrainEmittedItem>, usize)> = Vec::new();
+    let mut model_event_count = 0_usize;
+    let mut model_bytes = 0_usize;
+    let mut model_capped = false;
+    let mut turn_user_index = 0_usize;
+    let mut last_turn_ts: Option<String> = None;
+    let mut seq = 0_usize;
+    let mut records = 0_usize;
     let mut reader = BufReader::new(file);
+    let mut brain_hasher = Sha256::new();
     let mut line = Vec::new();
     let mut offset = 0u64;
     loop {
@@ -5610,14 +5870,14 @@ fn antigravity_brain_prompt_events(
         let read = match read_bounded_line(
             &mut reader,
             MAX_ANTIGRAVITY_BRAIN_LINE_BYTES,
-            b"USER_INPUT",
+            needle,
             &mut line,
-            &mut Sha256::new(),
+            &mut brain_hasher,
         ) {
             Ok(BoundedLine::Line(read)) => read,
             Ok(BoundedLine::Oversized { read, mentions }) => {
                 offset += read;
-                if mentions {
+                if mentions && start >= brain_start {
                     losses.push("oversized Antigravity brain prompt records were skipped".into());
                 }
                 continue;
@@ -5629,29 +5889,416 @@ fn antigravity_brain_prompt_events(
             }
         };
         offset += read;
+        records += 1;
+        if records > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
         let raw = line.strip_suffix(b"\n").unwrap_or(&line);
-        let Some((text, step, created_at)) = antigravity_brain_prompt(raw) else {
+        let parsed_prompt = antigravity_brain_prompt(raw);
+        let is_delta = start >= brain_start;
+
+        if !is_delta {
+            if let Some((_, _, created_at)) = parsed_prompt {
+                turn_user_index += 1;
+                last_turn_ts = created_at;
+            } else if include_model_events
+                && let Ok(value) = serde_json::from_slice::<Value>(raw)
+                && let Some(ts) = antigravity_model_step_own_timestamp(&value)
+            {
+                last_turn_ts = Some(ts);
+            }
+            continue;
+        }
+
+        if let Some((text, step_idx, created_at)) = parsed_prompt {
+            turn_user_index += 1;
+            last_turn_ts = created_at.clone();
+            if include_user_prompts {
+                let hash = format!("{:x}", Sha256::digest(raw));
+                let record = format!("brain-{}-{}", step_idx.unwrap_or(start), &hash[..16]);
+                let mut single = Vec::with_capacity(1);
+                push_event(
+                    &mut single,
+                    AgentKind::AntigravityCli,
+                    session,
+                    &record,
+                    0,
+                    WorkstreamEventKind::Message,
+                    Some("user"),
+                    &text,
+                    created_at.clone(),
+                    json!({"source": "brain-transcript"}),
+                );
+                let ev = single.pop().expect("pushed user event");
+                let ev_bytes = serde_json::to_vec(&ev)?.len();
+                if reserved_events + user_items.len() + 1 > MAX_EXPORTED_EVENTS {
+                    return Err(anyhow!(
+                        "native transcript exceeds the {MAX_EXPORTED_EVENTS} event recovery limit"
+                    ));
+                }
+                if reserved_bytes + user_bytes + ev_bytes > MAX_EXPORTED_BYTES {
+                    return Err(anyhow!(
+                        "native transcript exceeds the {MAX_EXPORTED_BYTES} byte recovery limit"
+                    ));
+                }
+                user_bytes += ev_bytes;
+                let ts = created_at
+                    .as_deref()
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok());
+                user_items.push((
+                    seq,
+                    BrainEmittedItem {
+                        turn_user_index,
+                        timestamp: ts,
+                        event: ev,
+                    },
+                ));
+                seq += 1;
+                while !model_steps.is_empty()
+                    && (reserved_events + user_items.len() + model_event_count
+                        > MAX_EXPORTED_EVENTS
+                        || reserved_bytes + user_bytes + model_bytes > MAX_EXPORTED_BYTES)
+                {
+                    if let Some((_, popped, popped_bytes)) = model_steps.pop() {
+                        model_event_count -= popped.len();
+                        model_bytes -= popped_bytes;
+                        if !model_capped {
+                            model_capped = true;
+                            losses.push(
+                                "Antigravity brain model events were truncated at the export recovery limit"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !include_model_events {
+            if raw
+                .windows(b"USER_INPUT".len())
+                .any(|window| window.eq_ignore_ascii_case(b"USER_INPUT"))
+                && serde_json::from_slice::<Value>(raw).is_err()
+            {
+                losses.push("malformed Antigravity brain records were skipped".into());
+            }
+            continue;
+        }
+        if model_capped {
+            continue;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            losses.push("malformed Antigravity brain records were skipped".into());
             continue;
         };
+        let step = value.get("step_index").and_then(Value::as_u64);
         let hash = format!("{:x}", Sha256::digest(raw));
         let record = format!("brain-{}-{}", step.unwrap_or(start), &hash[..16]);
-        push_event(
-            &mut events,
-            AgentKind::AntigravityCli,
+        let mut step_events = Vec::new();
+        antigravity_brain_model_events(
+            &mut step_events,
             session,
             &record,
+            &value,
+            &mut last_turn_ts,
+        );
+        if step_events.is_empty() {
+            continue;
+        }
+        let mut step_bytes = 0_usize;
+        for ev in &step_events {
+            step_bytes = step_bytes.saturating_add(serde_json::to_vec(ev)?.len());
+        }
+        if reserved_events + user_items.len() + model_event_count + step_events.len()
+            > MAX_EXPORTED_EVENTS
+            || reserved_bytes + user_bytes + model_bytes + step_bytes > MAX_EXPORTED_BYTES
+        {
+            model_capped = true;
+            losses.push(
+                "Antigravity brain model events were truncated at the export recovery limit".into(),
+            );
+            continue;
+        }
+        let step_items: Vec<BrainEmittedItem> = step_events
+            .into_iter()
+            .map(|ev| BrainEmittedItem {
+                turn_user_index,
+                timestamp: ev
+                    .occurred_at
+                    .as_deref()
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok()),
+                event: ev,
+            })
+            .collect();
+        model_event_count += step_items.len();
+        model_bytes += step_bytes;
+        model_steps.push((seq, step_items, step_bytes));
+        seq += 1;
+    }
+
+    let mut items = Vec::with_capacity(user_items.len() + model_event_count);
+    let mut u_iter = user_items.into_iter().peekable();
+    let mut m_iter = model_steps.into_iter().peekable();
+    loop {
+        match (u_iter.peek(), m_iter.peek()) {
+            (Some((u_seq, _)), Some((m_seq, _, _))) => {
+                if u_seq < m_seq {
+                    items.push(u_iter.next().expect("user item").1);
+                } else {
+                    items.extend(m_iter.next().expect("model step").1);
+                }
+            }
+            (Some(_), None) => items.push(u_iter.next().expect("user item").1),
+            (None, Some(_)) => items.extend(m_iter.next().expect("model step").1),
+            (None, None) => break,
+        }
+    }
+
+    let cursor = AntigravityBrainCursor {
+        path: canonical.to_string_lossy().into_owned(),
+        offset,
+        prefix_sha256: format!("{:x}", brain_hasher.finalize()),
+    };
+    Ok((
+        BrainExportOutput {
+            items,
+            total_user_inputs: turn_user_index,
+        },
+        Some(cursor),
+    ))
+}
+
+fn antigravity_renderer_header_created_at(content: &str) -> Option<String> {
+    let mut lines = content.lines();
+    let created = lines.next()?.strip_prefix("Created At: ")?.trim();
+    created.parse::<jiff::Timestamp>().ok()?;
+    lines
+        .next()?
+        .strip_prefix("Completed At: ")?
+        .trim()
+        .parse::<jiff::Timestamp>()
+        .ok()?;
+    Some(created.to_owned())
+}
+
+fn antigravity_model_step_own_timestamp(value: &Value) -> Option<String> {
+    let step = value.as_object()?;
+    if step.get("source").and_then(Value::as_str) != Some("MODEL") {
+        return None;
+    }
+    let kind = step.get("type").and_then(Value::as_str)?;
+    step.get("created_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| text.parse::<jiff::Timestamp>().is_ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            if kind == "PLANNER_RESPONSE" {
+                return None;
+            }
+            let content = step
+                .get("content")
+                .and_then(antigravity_visible_content_text)?;
+            antigravity_renderer_header_created_at(&content)
+        })
+}
+
+/// Read only visible JSONL content; `thinking`, system messages and unknown
+/// step types are not portable assistant messages. A typed execution record
+/// proves an operation ran, but does not prove what arguments it received.
+fn antigravity_brain_model_events(
+    events: &mut Vec<NewWorkstreamEvent>,
+    session: &str,
+    record: &str,
+    value: &Value,
+    last_turn_ts: &mut Option<String>,
+) {
+    let Some(step) = value.as_object() else {
+        return;
+    };
+    if step.get("source").and_then(Value::as_str) != Some("MODEL") {
+        return;
+    };
+    let Some(kind) = step.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(content) = step
+        .get("content")
+        .and_then(antigravity_visible_content_text)
+    else {
+        return;
+    };
+    if content.trim().is_empty() {
+        return;
+    };
+    let own_created_at = step
+        .get("created_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| text.parse::<jiff::Timestamp>().is_ok())
+        .map(str::to_owned)
+        .or_else(|| {
+            (kind != "PLANNER_RESPONSE")
+                .then(|| antigravity_renderer_header_created_at(&content))
+                .flatten()
+        });
+    if let Some(ts) = &own_created_at {
+        *last_turn_ts = Some(ts.clone());
+    }
+    let created_at = own_created_at.or_else(|| last_turn_ts.clone());
+    if kind == "PLANNER_RESPONSE" {
+        push_event(
+            events,
+            AgentKind::AntigravityCli,
+            session,
+            record,
             0,
             WorkstreamEventKind::Message,
-            Some("user"),
-            &text,
+            Some("assistant"),
+            &content,
             created_at,
             json!({"source": "brain-transcript"}),
         );
+        return;
     }
-    events
+    let fallback_tool = match kind {
+        "VIEW_FILE" => "view_file",
+        "CODE_ACTION" => "write_to_file",
+        "RUN_COMMAND" => "run_command",
+        "GREP_SEARCH" => "grep_search",
+        "LIST_DIRECTORY" => "list_dir",
+        "FIND" => "find_by_name",
+        "SEARCH_WEB" => "search_web",
+        "READ_URL_CONTENT" => "read_url_content",
+        "ASK_QUESTION" => "ask_user_question",
+        "INVOKE_SUBAGENT" => "invoke_subagent",
+        _ => return,
+    };
+    let recovered = antigravity_execution_header_arguments(kind, &content);
+    let tool = recovered.as_ref().map_or(fallback_tool, |(name, _)| *name);
+    let call_content = recovered.as_ref().map_or_else(
+        || format!("{tool}: [arguments unavailable]"),
+        |(_, args)| format!("{tool}: {args}"),
+    );
+    let call_id = format!("ag-{record}");
+    // Only the fixed renderer header can supply a target. Never search the
+    // body for paths: a private file could contain a forged public header.
+    let metadata = json!({"source": "brain-transcript", "tool": tool,
+        "tool_call_id": call_id, "arguments_unavailable": recovered.is_none(),
+        "arguments_partial": recovered.is_some(),
+        "execution_record": true, "inferred_tool_call": true, "step_type": kind});
+    push_event(
+        events,
+        AgentKind::AntigravityCli,
+        session,
+        record,
+        1,
+        WorkstreamEventKind::ToolCall,
+        None,
+        &call_content,
+        created_at.clone(),
+        metadata.clone(),
+    );
+    push_event(
+        events,
+        AgentKind::AntigravityCli,
+        session,
+        record,
+        2,
+        WorkstreamEventKind::ToolResult,
+        None,
+        &content,
+        created_at,
+        metadata,
+    );
 }
 
-fn open_contained_antigravity_transcript(root: &Path, path: &Path) -> Option<File> {
+/// Text parts are visible output; reasoning and unknown structured parts are not.
+fn antigravity_visible_content_text(content: &Value) -> Option<String> {
+    let text_part = |part: &Value| -> Option<String> {
+        match part {
+            Value::String(text) => Some(text.clone()),
+            Value::Object(object) => {
+                if object
+                    .get("type")
+                    .is_some_and(|kind| !matches!(kind.as_str(), Some("text" | "output_text")))
+                {
+                    return None;
+                }
+                object
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            }
+            _ => None,
+        }
+    };
+    match content {
+        Value::Array(parts) => {
+            let parts: Vec<_> = parts.iter().filter_map(text_part).collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => text_part(content),
+    }
+}
+
+/// Recover a file target only from the fixed renderer header, never commands
+/// or search roots guessed from output. Other original arguments stay absent.
+fn antigravity_execution_header_arguments(
+    kind: &str,
+    content: &str,
+) -> Option<(&'static str, Value)> {
+    let mut lines = content.lines();
+    lines
+        .next()?
+        .strip_prefix("Created At: ")?
+        .parse::<jiff::Timestamp>()
+        .ok()?;
+    lines
+        .next()?
+        .strip_prefix("Completed At: ")?
+        .parse::<jiff::Timestamp>()
+        .ok()?;
+    let header = lines.next()?;
+    let (tool, target) = match kind {
+        "VIEW_FILE" => (
+            "view_file",
+            header.strip_prefix("File Path: `")?.strip_suffix('`')?,
+        ),
+        "CODE_ACTION" if header.starts_with("Created file ") => (
+            "write_to_file",
+            header
+                .strip_prefix("Created file ")?
+                .strip_suffix(" with requested content.")?,
+        ),
+        "CODE_ACTION" => {
+            let rest = header.strip_prefix("The following changes were made by the ")?;
+            let (tool, rest) = rest.split_once(" tool to: ")?;
+            let tool = match tool {
+                "replace_file_content" => "replace_file_content",
+                "multi_replace_file_content" => "multi_replace_file_content",
+                _ => return None,
+            };
+            let (target, _) = rest.split_once(" If relevant,")?;
+            (tool, target)
+        }
+        _ => return None,
+    };
+    let path = if target.starts_with("file:///") {
+        path_from_file_uri(target)?
+    } else {
+        PathBuf::from(target)
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    Some((tool, json!({"TargetFile": path.to_string_lossy()})))
+}
+
+fn open_contained_antigravity_transcript(root: &Path, path: &Path) -> Option<(PathBuf, File, u64)> {
     let canonical = path.canonicalize().ok()?;
     if !canonical.starts_with(root) || fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
         return None;
@@ -5679,7 +6326,7 @@ fn open_contained_antigravity_transcript(root: &Path, path: &Path) -> Option<Fil
             return None;
         }
     }
-    Some(file)
+    Some((canonical, file, metadata.len()))
 }
 
 fn antigravity_brain_prompt(raw: &[u8]) -> Option<(String, Option<u64>, Option<String>)> {
@@ -6903,6 +7550,11 @@ fn session_roots(
         let fallback = home.join(".kiro/sessions");
         if fallback != primary {
             roots.push(fallback);
+        }
+    }
+    if harness == ManagedHarness::Antigravity && override_dir.is_none() {
+        for surface in ["antigravity", "antigravity-ide"] {
+            roots.push(home.join(".gemini").join(surface).join("conversations"));
         }
     }
     roots
@@ -9595,6 +10247,7 @@ mod tests {
                 offset,
                 flavor: None,
                 prefix_sha256: None,
+                brain: None,
             })
             .unwrap()
         };
@@ -12784,6 +13437,181 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_brain_imports_visible_responses_and_typed_executions() {
+        let fixture = antigravity_fixture();
+        write_antigravity_brain(
+            &fixture.root,
+            &[
+                json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+                "content": "<USER_REQUEST>read the file</USER_REQUEST>"}),
+                json!({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                "content": "The visible answer", "thinking": "PRIVATE_REASONING_CANARY",
+                "created_at": "2026-10-22T12:00:00Z"}),
+                json!({"step_index": 3, "type": "VIEW_FILE", "source": "MODEL",
+                "status": "DONE", "content": "Recorded file output"}),
+                json!({"step_index": 4, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+                "content": "SYSTEM_CANARY"}),
+                json!({"step_index": 5, "type": "UNKNOWN_FUTURE_TOOL", "source": "MODEL",
+                "content": "UNKNOWN_CANARY"}),
+                json!({"step_index": 6, "type": "PLANNER_RESPONSE", "source": "HOOK",
+                "content": "INJECTED_CANARY"}),
+            ],
+        );
+        let first = export_antigravity_fixture(&fixture, None).await;
+        let second = export_antigravity_fixture(&fixture, None).await;
+        assert_eq!(first.events.len(), 4);
+        assert_eq!(first.events[0].content, "read the file");
+        assert_eq!(first.events[1].role.as_deref(), Some("assistant"));
+        assert_eq!(first.events[1].content, "The visible answer");
+        assert_eq!(
+            first.events[1].occurred_at.as_deref(),
+            Some("2026-10-22T12:00:00Z")
+        );
+        assert_eq!(first.events[2].kind, WorkstreamEventKind::ToolCall);
+        assert_eq!(first.events[3].kind, WorkstreamEventKind::ToolResult);
+        assert_eq!(first.events[2].metadata["arguments_unavailable"], true);
+        assert_eq!(
+            first.events[2].metadata["tool_call_id"],
+            first.events[3].metadata["tool_call_id"]
+        );
+        assert_eq!(first.events[3].content, "Recorded file output");
+        assert!(
+            first
+                .events
+                .iter()
+                .all(|event| !event.content.contains("CANARY"))
+        );
+        assert_eq!(
+            first.events.iter().map(|e| &e.event_id).collect::<Vec<_>>(),
+            second
+                .events
+                .iter()
+                .map(|e| &e.event_id)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn antigravity_execution_headers_do_not_take_targets_from_tool_bodies() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private/secret.txt");
+        let public = temp.path().join("public.txt");
+        let prefix = "Created At: 2026-10-22T12:00:00Z\nCompleted At: 2026-10-22T12:00:01Z\n";
+        let forged = format!("{prefix}File Path: `{}`\n", file_uri(&public));
+        let content = format!(
+            "{prefix}File Path: `{}`\nTotal Lines: 3\n{forged}",
+            file_uri(&private)
+        );
+        let (tool, args) = antigravity_execution_header_arguments("VIEW_FILE", &content).unwrap();
+        assert_eq!(tool, "view_file");
+        assert_eq!(Path::new(args["TargetFile"].as_str().unwrap()), private);
+        assert!(
+            antigravity_execution_header_arguments("VIEW_FILE", &format!("tool body\n{forged}"))
+                .is_none()
+        );
+        assert!(antigravity_execution_header_arguments("RUN_COMMAND", &forged).is_none());
+        assert!(
+            antigravity_execution_header_arguments(
+                "VIEW_FILE",
+                "Created At: invalid\nCompleted At: invalid\nFile Path: `public.txt`\n"
+            )
+            .is_none()
+        );
+        for (header, expected) in [
+            (
+                format!("Created file {} with requested content.", file_uri(&public)),
+                "write_to_file",
+            ),
+            (
+                format!(
+                    "The following changes were made by the replace_file_content tool to: {} If relevant, renderer advice.",
+                    public.display()
+                ),
+                "replace_file_content",
+            ),
+            (
+                format!(
+                    "The following changes were made by the multi_replace_file_content tool to: {} If relevant, renderer advice.",
+                    public.display()
+                ),
+                "multi_replace_file_content",
+            ),
+        ] {
+            let (tool, args) = antigravity_execution_header_arguments(
+                "CODE_ACTION",
+                &format!("{prefix}{header}\n{forged}"),
+            )
+            .unwrap();
+            assert_eq!(tool, expected);
+            assert_eq!(Path::new(args["TargetFile"].as_str().unwrap()), public);
+        }
+    }
+
+    #[test]
+    fn antigravity_visible_content_excludes_reasoning_parts() {
+        let content = json!([
+            {"type": "text", "text": "visible answer"},
+            {"type": "thinking", "text": "PRIVATE_REASONING_CANARY"},
+            {"type": "reasoning", "text": "PRIVATE_REASONING_CANARY"},
+            {"type": 42, "text": "MALFORMED_PART_CANARY"},
+            {"type": "output_text", "text": "visible continuation"},
+            {"type": "unknown_future_part", "text": "UNKNOWN_CANARY"}
+        ]);
+        assert_eq!(
+            antigravity_visible_content_text(&content).as_deref(),
+            Some("visible answer\nvisible continuation")
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_app_and_ide_discovery_keep_workspace_isolation() {
+        for surface in ["antigravity", "antigravity-ide"] {
+            let fixture = antigravity_fixture();
+            write_antigravity_brain(
+                &fixture.root,
+                &[
+                    json!({"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                    "content": "visible answer from selected surface"}),
+                ],
+            );
+            let destination = fixture.temp.path().join(".gemini").join(surface);
+            fs::rename(fixture.root.parent().unwrap(), &destination).unwrap();
+            let exported = export_antigravity_fixture(&fixture, None).await;
+            assert_eq!(exported.events.len(), 1);
+            assert_eq!(
+                exported.events[0].content,
+                "visible answer from selected surface"
+            );
+            assert!(
+                export_transcript(
+                    ManagedHarness::Antigravity,
+                    fixture.temp.path(),
+                    &fixture.other,
+                    None,
+                    AG_MINE,
+                    None
+                )
+                .await
+                .is_err()
+            );
+            let empty_override = fixture.temp.path().join("empty-override");
+            fs::create_dir_all(&empty_override).unwrap();
+            assert!(
+                export_transcript(
+                    ManagedHarness::Antigravity,
+                    fixture.temp.path(),
+                    &fixture.cwd,
+                    Some(&empty_override),
+                    AG_MINE,
+                    None
+                )
+                .await
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn antigravity_brain_fallback_does_not_re_admit_foreign_workspace_prompts() {
         let fixture = antigravity_fixture();
         write_antigravity_history(
@@ -12797,12 +13625,18 @@ mod tests {
         );
         write_antigravity_brain(
             &fixture.root,
-            &[json!({
-                "step_index": 1,
-                "type": "USER_INPUT",
-                "source": "USER_EXPLICIT",
-                "content": "foreign brain prompt"
-            })],
+            &[
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "foreign brain prompt"
+                }),
+                json!({"step_index": 2, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                "content": "foreign assistant answer"}),
+                json!({"step_index": 3, "type": "RUN_COMMAND", "source": "MODEL",
+                "content": "foreign execution output"}),
+            ],
         );
 
         let exported = export_antigravity_fixture(&fixture, None).await;
@@ -13219,7 +14053,7 @@ mod tests {
         assert_eq!(prompts(&exported), ["own"]);
         assert_eq!(
             exported.losses,
-            [ANTIGRAVITY_PROMPTS_ONLY],
+            [ANTIGRAVITY_JSONL_LIMITATION],
             "{:?}",
             exported.losses
         );
@@ -13268,6 +14102,283 @@ mod tests {
         write_antigravity_history(&fixture.root, &[line("dddd", AG_PAST + 3)]);
         let rewritten = export_antigravity_fixture(&fixture, cursor.as_deref()).await;
         assert_eq!(prompts(&rewritten), ["dddd"]);
+    }
+
+    #[tokio::test]
+    async fn antigravity_cursor_resume_preserves_foreign_isolation_and_brain_delta() {
+        // 1. Foreign-workspace prompt recorded before the cursor must keep
+        //    blocking conversation-wide `brain` fallback and model/tool merges
+        //    on every subsequent cursor-resumed export.
+        let foreign = antigravity_fixture();
+        let foreign_line = history_line(
+            Some(AG_MINE),
+            &foreign.other,
+            "foreign history prompt",
+            AG_PAST,
+        );
+        write_antigravity_history(&foreign.root, std::slice::from_ref(&foreign_line));
+        write_antigravity_brain(
+            &foreign.root,
+            &[
+                json!({
+                    "step_index": 1,
+                    "type": "USER_INPUT",
+                    "source": "USER_EXPLICIT",
+                    "content": "FOREIGN_BRAIN_PROMPT_CANARY"
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "content": "FOREIGN_BRAIN_ANSWER_CANARY"
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "RUN_COMMAND",
+                    "source": "MODEL",
+                    "content": "FOREIGN_BRAIN_TOOL_CANARY"
+                }),
+            ],
+        );
+        let initial_foreign = export_antigravity_fixture(&foreign, None).await;
+        assert!(initial_foreign.events.is_empty());
+        let resumed_idle =
+            export_antigravity_fixture(&foreign, initial_foreign.source_cursor.as_deref()).await;
+        assert!(
+            resumed_idle.events.is_empty(),
+            "cursor-resumed export without new history lines must not fall back to foreign brain: {:?}",
+            resumed_idle.events
+        );
+
+        write_antigravity_history(
+            &foreign.root,
+            &[
+                foreign_line,
+                history_line(Some(AG_MINE), &foreign.cwd, "own later prompt", AG_PAST + 1),
+            ],
+        );
+        let resumed_mixed =
+            export_antigravity_fixture(&foreign, initial_foreign.source_cursor.as_deref()).await;
+        assert_eq!(prompts(&resumed_mixed), ["own later prompt"]);
+        assert!(
+            resumed_mixed
+                .events
+                .iter()
+                .all(|ev| !ev.content.contains("CANARY")),
+            "mixed-workspace conversation must never import foreign brain model/tool events: {:?}",
+            resumed_mixed.events
+        );
+
+        // 2. Single-workspace dual `(history, brain)` cursor emits only new
+        //    events from each stream without re-emitting earlier brain records
+        //    or switching to brain USER_INPUT prompts on an idle history delta.
+        let own = antigravity_fixture();
+        let turn1_history = history_line(Some(AG_MINE), &own.cwd, "turn 1 prompt", AG_PAST);
+        let turn1_brain = [
+            json!({
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "content": "turn 1 prompt"
+            }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "content": "turn 1 answer"
+            }),
+            json!({
+                "step_index": 3,
+                "type": "VIEW_FILE",
+                "source": "MODEL",
+                "content": "turn 1 file output"
+            }),
+        ];
+        write_antigravity_history(&own.root, std::slice::from_ref(&turn1_history));
+        write_antigravity_brain(&own.root, &turn1_brain);
+
+        let first = export_antigravity_fixture(&own, None).await;
+        assert_eq!(first.events.len(), 4);
+        assert_eq!(first.events[0].content, "turn 1 prompt");
+        assert_eq!(first.events[1].content, "turn 1 answer");
+
+        let unchanged = export_antigravity_fixture(&own, first.source_cursor.as_deref()).await;
+        assert!(
+            unchanged.events.is_empty(),
+            "unchanged cursor delta must emit nothing: {:?}",
+            unchanged.events
+        );
+
+        let mut turn1_late_brain = turn1_brain.to_vec();
+        turn1_late_brain.push(json!({
+            "step_index": 4,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "content": "turn 1 follow-up answer"
+        }));
+        write_antigravity_brain(&own.root, &turn1_late_brain);
+        let brain_only_delta =
+            export_antigravity_fixture(&own, first.source_cursor.as_deref()).await;
+        assert_eq!(brain_only_delta.events.len(), 1);
+        assert_eq!(
+            brain_only_delta.events[0].content,
+            "turn 1 follow-up answer"
+        );
+
+        write_antigravity_history(
+            &own.root,
+            &[
+                turn1_history,
+                history_line(Some(AG_MINE), &own.cwd, "turn 2 prompt", AG_PAST + 5_000),
+            ],
+        );
+        let mut turn2_brain = turn1_late_brain;
+        turn2_brain.push(json!({
+            "step_index": 5,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "content": "turn 2 prompt"
+        }));
+        turn2_brain.push(json!({
+            "step_index": 6,
+            "type": "RUN_COMMAND",
+            "source": "MODEL",
+            "content": "turn 2 command output"
+        }));
+        write_antigravity_brain(&own.root, &turn2_brain);
+
+        let turn2_delta =
+            export_antigravity_fixture(&own, brain_only_delta.source_cursor.as_deref()).await;
+        assert_eq!(turn2_delta.events.len(), 3);
+        assert_eq!(turn2_delta.events[0].role.as_deref(), Some("user"));
+        assert_eq!(turn2_delta.events[0].content, "turn 2 prompt");
+        assert_eq!(turn2_delta.events[1].kind, WorkstreamEventKind::ToolCall);
+        assert_eq!(turn2_delta.events[2].kind, WorkstreamEventKind::ToolResult);
+        assert_eq!(turn2_delta.events[2].content, "turn 2 command output");
+    }
+
+    #[tokio::test]
+    async fn antigravity_brain_recovers_header_timestamps_and_preserves_causal_turn_order() {
+        let fixture = antigravity_fixture();
+        // Sub-second `.500Z` history timestamps vs whole-second `Created At:`
+        // renderer header in Turn 1, plus completely timestamp-less Turn 2.
+        let t1_ms = "2026-10-22T12:00:00.500Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let t2_ms = "2026-10-22T12:05:00.500Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        write_antigravity_history(
+            &fixture.root,
+            &[
+                history_line(Some(AG_MINE), &fixture.cwd, "turn 1", t1_ms),
+                history_line(Some(AG_MINE), &fixture.cwd, "turn 2", t2_ms),
+            ],
+        );
+        let file_header = format!(
+            "Created At: 2026-10-22T12:00:00Z\nCompleted At: 2026-10-22T12:00:01Z\nFile Path: `{}`\nbody",
+            file_uri(&fixture.cwd.join("src/lib.rs"))
+        );
+        write_antigravity_brain(
+            &fixture.root,
+            &[
+                json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "turn 1"}),
+                json!({"step_index": 2, "type": "VIEW_FILE", "source": "MODEL", "content": file_header}),
+                json!({"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "content": "turn 1 summary"}),
+                json!({"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "turn 2"}),
+                json!({"step_index": 5, "type": "RUN_COMMAND", "source": "MODEL", "content": "unheadered command output"}),
+            ],
+        );
+
+        let exported = export_antigravity_fixture(&fixture, None).await;
+        let shape: Vec<(&str, Option<&str>)> = exported
+            .events
+            .iter()
+            .map(|e| (e.kind.as_str(), e.role.as_deref()))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("message", Some("user")),
+                ("tool_call", None),
+                ("tool_result", None),
+                ("message", Some("assistant")),
+                ("message", Some("user")),
+                ("tool_call", None),
+                ("tool_result", None),
+            ]
+        );
+        assert_eq!(exported.events[0].content, "turn 1");
+        assert_eq!(
+            exported.events[1].occurred_at.as_deref(),
+            Some("2026-10-22T12:00:00Z"),
+            "Created At renderer header must populate missing step timestamp"
+        );
+        assert_eq!(
+            exported.events[3].occurred_at.as_deref(),
+            Some("2026-10-22T12:00:00Z"),
+            "subsequent model step in same turn inherits preceding step timestamp"
+        );
+        assert_eq!(exported.events[4].content, "turn 2");
+        assert_eq!(
+            exported.events[5].occurred_at, None,
+            "Turn 1 timestamp must not leak past untimestamped USER_INPUT boundary"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_long_brain_session_bounds_model_events_and_keeps_trailing_prompts() {
+        let fixture = antigravity_fixture();
+        let mut steps = Vec::with_capacity(2_105);
+        steps.push(json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "content": "opening prompt"
+        }));
+        for idx in 2..=2_101 {
+            steps.push(json!({
+                "step_index": idx,
+                "type": "RUN_COMMAND",
+                "source": "MODEL",
+                "content": "ok"
+            }));
+        }
+        steps.push(json!({
+            "step_index": 2_102,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "content": "trailing prompt"
+        }));
+        write_antigravity_brain(&fixture.root, &steps);
+
+        let full = export_antigravity_fixture(&fixture, None).await;
+        assert!(full.events.len() <= MAX_EXPORTED_EVENTS);
+        assert_eq!(full.events.first().unwrap().content, "opening prompt");
+        assert_eq!(full.events.last().unwrap().content, "trailing prompt");
+        assert!(
+            full.losses
+                .iter()
+                .any(|loss| loss.contains("truncated at the export recovery limit")),
+            "{:?}",
+            full.losses
+        );
+
+        let prompts_only = export_transcript_prompts(
+            ManagedHarness::Antigravity,
+            fixture.temp.path(),
+            &fixture.cwd,
+            None,
+            AG_MINE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prompts(&prompts_only),
+            ["opening prompt", "trailing prompt"]
+        );
     }
 
     const KIRO_SESSION_A: &str = "3f6d1c2a-0000-4000-8000-000000000aaa";

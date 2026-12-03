@@ -1932,6 +1932,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     build_antigravity_payload_for_platform(
@@ -1942,6 +1943,7 @@ pub(crate) fn build_antigravity_payload_with_data_dir(
         "antigravity-cli",
         data_dir,
         project_strategy,
+        capture_assistant,
         absolute_paths,
     )
 }
@@ -1955,6 +1957,7 @@ fn build_antigravity_payload_for_platform(
     agent: &str,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> serde_json::Value {
     let mut group = serde_json::Map::new();
@@ -1989,6 +1992,7 @@ fn build_antigravity_payload_for_platform(
             server_url,
             auth_token,
             HookCommandContext::new(platform, agent, data_dir, project_strategy)
+                .with_capture_assistant(capture_assistant && *event == "Stop")
                 .with_absolute_paths(absolute_paths),
             HookShape::Flat,
         ));
@@ -1996,6 +2000,52 @@ fn build_antigravity_payload_for_platform(
     }
 
     json!({ "ai-memory": group })
+}
+
+/// Build the Antigravity CLI `statusLine.command` string that observes
+/// measured session token usage and optionally chains a pre-existing user
+/// `statusLine` command (base64-encoded so quoting and round-trip restore
+/// stay exact across shells).
+pub(crate) fn build_antigravity_statusline_command(
+    data_dir: &Path,
+    absolute_paths: bool,
+    chain_command: Option<&str>,
+) -> String {
+    let exe = if absolute_paths {
+        embedded_exe_from(std::env::current_exe().ok())
+    } else {
+        PathBuf::from(FALLBACK_HOOK_EXE)
+    };
+    // The status line uses cmd /c on Windows, like the lifecycle hooks.
+    // https://antigravity.google/docs/cli/statusline/#configuration
+    let quote = if cfg!(windows) {
+        NativeQuote::WindowsBare
+    } else {
+        NativeQuote::Posix
+    };
+    antigravity_statusline_command_with_exe(&exe, data_dir, chain_command, quote)
+}
+
+fn antigravity_statusline_command_with_exe(
+    exe: &Path,
+    data_dir: &Path,
+    chain_command: Option<&str>,
+    quote: NativeQuote,
+) -> String {
+    use base64::Engine as _;
+    let exe = exe.to_string_lossy();
+    let exe = strip_windows_verbatim_prefix(&exe);
+    let mut cmd = format!(
+        "{}{} hook --event statusline --agent antigravity-cli",
+        quote.path(&exe),
+        native_data_dir_arg(Some(data_dir), quote),
+    );
+    if let Some(chain) = chain_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(chain);
+        cmd.push_str(" --chain-command-b64 ");
+        cmd.push_str(&quote.field(&encoded));
+    }
+    cmd
 }
 
 /// Build a hook payload for `profile`. The output is always
@@ -5866,6 +5916,7 @@ if (inheritOnly) {
             None,
             None,
             false,
+            false,
         );
         assert!(
             antigravity
@@ -5890,6 +5941,7 @@ if (inheritOnly) {
             "antigravity-cli",
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
+            false,
             false,
         );
         let cmd = ag
@@ -5923,6 +5975,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\me\AppData\Local\ai-memory")),
             None,
             false,
+            false,
         );
         let other_cmd = other
             .pointer("/ai-memory/PreInvocation/0/command")
@@ -5935,6 +5988,34 @@ if (inheritOnly) {
         assert!(
             !other_cmd.contains("^ "),
             "quoted agents must not caret-escape spaces: {other_cmd}"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_command_uses_the_native_shell() {
+        let windows = antigravity_statusline_command_with_exe(
+            Path::new(r"C:\Users\Example\bin\ai-memory.exe"),
+            Path::new(r"C:\Users\Example\AppData\Local\ai-memory"),
+            Some("echo ok"),
+            NativeQuote::WindowsBare,
+        );
+        assert_eq!(
+            windows,
+            concat!(
+                r"C:\Users\Example\bin\ai-memory.exe --data-dir C:\Users\Example\AppData\Local\ai-memory",
+                " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+            )
+        );
+
+        let posix = antigravity_statusline_command_with_exe(
+            Path::new("/tmp/ai memory/bin/ai-memory"),
+            Path::new("/tmp/memory data"),
+            None,
+            NativeQuote::Posix,
+        );
+        assert_eq!(
+            posix,
+            "'/tmp/ai memory/bin/ai-memory' --data-dir '/tmp/memory data' hook --event statusline --agent antigravity-cli"
         );
     }
 
@@ -6080,6 +6161,7 @@ if (inheritOnly) {
             Some(Path::new(r"C:\Users\Felipe Leite\AppData\Local\ai-memory")),
             Some("repo root"),
             false,
+            false,
         );
         let cmd = ag
             .pointer("/ai-memory/PreToolUse/0/hooks/0/command")
@@ -6107,6 +6189,7 @@ if (inheritOnly) {
                 agent,
                 Some(Path::new(r"C:\Users\Felipe Leite\AppData")),
                 None,
+                false,
                 false,
             );
             let other_cmd = other
@@ -6338,6 +6421,7 @@ if (inheritOnly) {
             None,
             Some("repo-root"),
             false,
+            false,
         );
 
         for pointer in [
@@ -6450,6 +6534,7 @@ $payload = [Console]::In.ReadToEnd()
             None,
             None,
             false,
+            false,
         );
 
         // Top-level key is the named group "ai-memory", not "hooks"
@@ -6551,6 +6636,7 @@ $payload = [Console]::In.ReadToEnd()
             "antigravity-cli",
             None,
             None,
+            false,
             false,
         );
         for (event, token) in [
@@ -7178,6 +7264,7 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                    false,
                     false,
                 ))
             }),

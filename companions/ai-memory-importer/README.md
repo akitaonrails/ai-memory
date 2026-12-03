@@ -16,31 +16,50 @@ directories. It reads only top-level `*.md` files, skips `index.md` and
 
 ### Generic external conversations
 
-`external-conversation` accepts one deliberately small interchange format:
+`external-conversation` accepts one deliberately small interchange format from a
+regular file (`--file <path>`) or bounded standard input (`--file -`):
 
 ```json
 {
   "project": "my-project",
-  "source": "chatgpt",
+  "source": "openbot",
   "session_id": "exported-conversation-id",
+  "started_at": "2026-12-02T10:00:00Z",
+  "ended_at": "2026-12-02T10:05:00Z",
   "messages": [
-    { "role": "user", "content": "What evidence supports this claim?" },
-    { "role": "assistant", "content": "The source supports only part of it." }
+    {
+      "role": "user",
+      "content": "What evidence supports this claim?",
+      "occurred_at": "2026-12-02T10:00:05Z"
+    },
+    {
+      "role": "assistant",
+      "content": "The source supports only part of it.",
+      "occurred_at": "2026-12-02T10:00:12Z"
+    }
   ]
 }
 ```
 
-Roles are `system`, `user`, or `assistant`. Product-specific ChatGPT, Claude
-Desktop, Markdown, or other export adapters intentionally stay outside this
-repository; they only need to emit the generic envelope.
+Roles are `system`, `user`, or `assistant`. `started_at`, `ended_at`, and
+per-message `occurred_at` are optional RFC 3339 timestamps forwarded as
+`occurred_at` on the corresponding `session-start`, message, and `session-end`
+hook payloads. Product-specific OpenBot, ChatGPT, Claude Desktop, Markdown, or
+other SQLite/export adapters intentionally stay outside this repository; they
+only need to emit the generic envelope (for example, piping `sqlite3` / `jq`
+output into `--file -` on a periodic timer for hookless desktop harnesses).
 
 The importer replays the conversation through ai-memory's public hook pipeline:
 one `session-start`, the ordered messages, and one `session-end`. User messages
 use the canonical `user-prompt` event. Assistant/system messages use the
 validated `ai-memory-importer` extension vocabulary so their role and body stay
-available to later consolidation. The whole sequence uses `/hook/batch`, whose
-inline processing preserves order and does not return until the session page
-and other SessionEnd effects have landed.
+available to later consolidation. Events are delivered sequentially through
+`/hook/batch` in chunks of up to 256 items with `session-end` last, preserving
+order and waiting for the session page and SessionEnd effects to land. Pass
+`--no-handoff` (`auto_handoff=0`) when importing historical archives that should
+not create an automatic SessionEnd handoff; omit it for live/timer sync so each
+new turn refreshes the session summary and supersedes any unclaimed auto-handoff
+via `ReEnd`.
 
 Imported sessions use the dedicated `agent=external-import` wire identity,
 never a live `codex` or `claude-code` identity. Core's tolerant unknown-agent
@@ -249,8 +268,9 @@ character references retain their original spelling.
 - Auth comes only from `AI_MEMORY_AUTH_TOKEN`; there is intentionally no CLI
   token argument.
 - External conversations are fully parsed, schema-checked, bounded, and
-  sanitized before any manifest or HTTP request is created. Unknown fields and
-  roles fail closed. Limits are 2 MiB per file, 128 messages, and 1 MiB total
+  sanitized before any manifest or HTTP request is created. Unknown fields,
+  roles, and malformed or control-character timestamps fail closed. Limits are
+  2 MiB per file (or `--file -` stdin stream), 1,000 messages, and 1 MiB total
   message content. Oversized individual messages are UTF-8-safely truncated to
   the same durable hook caps: 16 KiB for user prompts and 2,000 bytes for
   extension messages. The dry-run and manifest report the truncation count.
@@ -258,18 +278,23 @@ character references retain their original spelling.
   and then cross ai-memory's normal server sanitizer as a second boundary.
   The [shared private privacy helpers](../ai-memory-client) scrub nested values
   before event hashes, previews, manifests and delivery. Sensitive native source
-  identities are refused before deriving an imported session ID or writing a
-  manifest. Valid native session strings are preserved exactly. UTF-8 byte caps
-  keep complete redaction markers, and numeric token metrics use an exact
-  11-name allowlist. Body provenance remains untrusted and cannot supply actor
-  or destination authority.
+  identities and timestamps are refused before deriving an imported session ID
+  or writing a manifest. Valid native session strings are preserved exactly.
+  UTF-8 byte caps keep complete redaction markers, and numeric token metrics use
+  an exact 11-name allowlist. Body provenance remains untrusted and cannot
+  supply actor or destination authority.
 - Stable session IDs derive from `(workspace, project, source, session_id)`.
-  Each replay event has a stable `ingest_key`; a changed transcript gets a new
-  terminal generation key, so rerunning an interrupted import is safe and
-  appending to an export re-runs SessionEnd after the new messages.
-- A live conversation import is one ordered hook batch. If the server accepts
-  only a prefix, the manifest is marked failed with its accepted count; rerun
-  the same source to resume via the stable keys.
+  Each replay event has a deterministic `ingest_key` over
+  `(session_id, index, role, sanitized_content)` (excluding `occurred_at` and
+  `ended_at`); periodic timer reruns over an unchanged chat are completely
+  idempotent, while new messages rotate the terminal `session-end` key so the
+  server runs `ReEnd` to refresh the session summary and supersede any prior
+  unclaimed auto-handoff.
+- A live conversation import delivers ordered `/hook/batch` chunks of up to 256
+  events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
+  automatic handoffs are unwanted). If the server accepts only a prefix, the
+  manifest is marked failed with its accepted count; rerun the same source to
+  resume via the stable keys.
 - There is no inbox or watch-folder mode. Import is an explicit one-shot
   operation.
 
@@ -321,9 +346,10 @@ layout over it, and the old version stays in the page's history.
 The document route adds these boundaries:
 
 - It accepts one explicit regular file on Unix, refuses a final-component
-  symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source is
-  capped at 32 MiB. Document import currently fails closed on native Windows;
-  use WSL2 until equivalent handle identity checks are implemented.
+  symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source
+  defaults to a 32 MiB cap (configurable via `--max-file-bytes` up to 128 MiB).
+  Document import currently fails closed on native Windows; use WSL2 until
+  equivalent handle identity checks are implemented.
 - Office ZIP containers are preflighted before extraction: at most 4,096
   entries, 16 MiB per entry, and 64 MiB claimed expanded size. XLSX extraction
   streams at most 64 sheets and 100,000 actual cells without materializing the
@@ -419,7 +445,7 @@ cargo run --manifest-path companions/ai-memory-importer/Cargo.toml -- \
   --workspace default --show-body
 ```
 
-Live replay:
+Live replay (from file or `--file -` stdin, optional `--no-handoff`):
 
 ```bash
 AI_MEMORY_AUTH_TOKEN=... \
@@ -429,10 +455,11 @@ cargo run --manifest-path companions/ai-memory-importer/Cargo.toml -- \
   --manifest-out /tmp/conversation-import-manifest.json
 ```
 
-The envelope's `project` and the CLI's `--workspace` are both explicit. The
-destination must already exist unless `--create-destination` is passed. Source
-files are read once; adapters should write their completed generic JSON export
-before invoking the importer.
+The envelope's `project` and the CLI's `--workspace` are both explicit, and
+`--manifest-out <path>` remains required with `--apply` even when reading JSON
+from `--file -`. The destination must already exist unless `--create-destination`
+is passed. Pass `--no-handoff` to suppress automatic SessionEnd handoff creation
+for historical backfills.
 
 ## agentmemory usage
 

@@ -624,37 +624,71 @@ if (-not [string]::IsNullOrEmpty($ArchiveMode)) {
                 [Console]::Error.WriteLine("ai-memory: archive parent directory does not exist on the host: $ArchiveParent")
                 exit 1
             }
-            # A preview can list assets without a destination. An existing
-            # parent still needs mapping so the preview can exclude a prior archive.
-            if ($ArchiveParentExists) {
-                $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
-                $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
-                if ($HostArchiveDir -ceq "/" -or
-                    (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
-                        $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
-                    [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
-                    exit 1
+        }
+        # A preview can list assets without a destination. An existing
+        # parent still needs mapping so the preview can exclude a prior archive.
+        if (-not $IsDataContainerPath -and $ArchiveParentExists) {
+            $HostArchiveDir = (Resolve-Path -LiteralPath $ArchiveParent).Path
+            $HostArchiveRoot = [IO.Path]::GetPathRoot($HostArchiveDir)
+            if ($HostArchiveDir -ceq "/" -or
+                (-not [string]::IsNullOrEmpty($HostArchiveRoot) -and
+                    $HostArchiveDir.Equals($HostArchiveRoot, [StringComparison]::OrdinalIgnoreCase))) {
+                [Console]::Error.WriteLine("ai-memory: refusing to bind-mount filesystem root '$HostArchiveDir' for archive path '$ArchiveRawPath'")
+                exit 1
+            }
+            # Parity with the POSIX wrapper: when the archive's resolved host
+            # parent already lives under the mounted work dir (a relative
+            # target) or $HOME, the container reaches it through the existing
+            # mount, so add no separate /host-archive bind and leave the
+            # forwarded path untouched. A `..` segment always mounts explicitly.
+            $CanonWorkDir = (Resolve-Path -LiteralPath $WorkPath).Path.TrimEnd([char[]]@('/', '\'))
+            $RawHomePrefix = $HOME.TrimEnd([char[]]@('/', '\')) + [IO.Path]::DirectorySeparatorChar
+            $NeedsArchiveMount = $true
+            if ("/$ArchiveRawPath/" -notlike "*/../*" -and "/$ArchiveRawPath/" -notlike "*\..\*") {
+                if ($ArchiveRawPath.StartsWith($RawHomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    if ($HostArchiveDir.Equals($HomeRoot, [StringComparison]::OrdinalIgnoreCase) -or
+                        $HostArchiveDir.StartsWith($HomePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $NeedsArchiveMount = $false
+                    }
+                } elseif (-not [IO.Path]::IsPathRooted($ArchiveRawPath)) {
+                    $CanonWorkPrefix = $CanonWorkDir + [IO.Path]::DirectorySeparatorChar
+                    if ($HostArchiveDir.Equals($CanonWorkDir, [StringComparison]::OrdinalIgnoreCase) -or
+                        $HostArchiveDir.StartsWith($CanonWorkPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $NeedsArchiveMount = $false
+                    }
                 }
+            }
+            if ($NeedsArchiveMount) {
                 if ($ArchiveMode -ceq "read") {
                     $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive:ro")
                 } else {
                     $ArchiveMountArgs = @("-v", "${HostArchiveDir}:/host-archive")
                 }
                 $ForwardedArgs[$ArchiveArgIndex] = "${ArchiveRewritePrefix}/host-archive/${ArchiveBasename}"
-                if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
-                    $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
-                }
+            }
+            if ($ArchiveMode -ceq "write" -and -not $ArchiveDryRun) {
+                $ExpectedHostArchive = Join-Path $HostArchiveDir $ArchiveBasename
             }
         }
     }
 }
 
 $DockerArgs += $ArchiveMountArgs
+# Older images ignore this opt-in and still get the host file check.
+$ReportEmptyBackup = $ResolvedSubcommand -ceq "backup-agents" -and
+    -not [string]::IsNullOrEmpty($ExpectedHostArchive)
+if ($ReportEmptyBackup) {
+    $DockerArgs += @("-e", "AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1")
+}
 $DockerArgs += $Image
 $DockerArgs += $ForwardedArgs
 
 & $Docker @DockerArgs
 $DockerExitCode = $LASTEXITCODE
+# See WRAPPER_EMPTY_BACKUP_STATUS in backup_agents.rs.
+if ($ReportEmptyBackup -and $DockerExitCode -eq 42) {
+    exit 0
+}
 if ($DockerExitCode -ne 0) {
     exit $DockerExitCode
 }

@@ -1673,419 +1673,450 @@ async fn drain_with_live_token_and_connect_timeout(
                 chunk.push((next_path, next_entry));
             }
 
-            let Some(payload) = batch_payload(&chunk) else {
-                bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
-                result.remaining += chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
-                break;
-            };
-            let Some(remaining_budget) = total_budget.checked_sub(started.elapsed()) else {
-                result.remaining += chunk.len() + files.len().saturating_sub(idx);
-                break;
-            };
-            let batch_timeout =
-                batch_request_timeout(per_event_timeout, remaining_budget, chunk.len());
-            match post_batch_with_connect_timeout(
-                &client,
-                &base,
-                &payload,
-                bearer.as_deref(),
-                batch_timeout,
-                connect_timeout,
-            )
-            .await
-            {
-                BatchOutcome::Detailed {
-                    outcomes,
-                    failed_index,
-                } => {
-                    if outcomes.len() > chunk.len()
-                        || failed_index.is_some_and(|index| index >= chunk.len())
-                    {
-                        bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
-                        result.remaining +=
-                            chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
-                        break;
-                    }
-                    for ((path, entry), outcome) in chunk.iter().zip(&outcomes) {
-                        settle_item(path, entry, outcome, max_attempts, &mut result);
-                    }
-                    if let Some(failed_index) = failed_index {
-                        bump_or_drop(
-                            &chunk[failed_index].0,
-                            &chunk[failed_index].1,
-                            max_attempts,
-                            &mut result,
-                        );
-                    }
-                    result.remaining += chunk
-                        .len()
-                        .saturating_sub(outcomes.len())
-                        .saturating_sub(usize::from(failed_index.is_some()));
-                }
-                BatchOutcome::Accepted(k) => {
-                    let k = k.min(chunk.len());
-                    for (path, _) in &chunk[..k] {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    result.sent += k;
-                    if k < chunk.len() {
-                        // The (idx+k)th event is the one the server stopped on
-                        // (fail-fast). Charge it a failed attempt and skip past it
-                        // so a single bad event can't wedge the rest — the
-                        // per-event loop also advances past a failed entry.
-                        bump_or_drop(&chunk[k].0, &chunk[k].1, max_attempts, &mut result);
-                        result.remaining +=
-                            chunk.len().saturating_sub(k + 1) + files.len().saturating_sub(idx);
-                        break;
-                    }
-                }
-                BatchOutcome::AcceptedIndices {
-                    indices,
-                    failed_index,
-                } => {
-                    let sent = delete_accepted_indices(&chunk, &indices);
-                    result.sent += sent;
-                    if let Some(failed_index) = failed_index.and_then(|i| chunk.get(i).map(|_| i)) {
-                        bump_or_drop(
-                            &chunk[failed_index].0,
-                            &chunk[failed_index].1,
-                            max_attempts,
-                            &mut result,
-                        );
-                        result.remaining += chunk.len().saturating_sub(sent).saturating_sub(1)
-                            + files.len().saturating_sub(idx);
-                        break;
-                    }
-                    result.remaining += chunk.len().saturating_sub(sent);
-                }
-                BatchOutcome::Saturated(k) => {
-                    // Server ingest filled after committing a leading prefix.
-                    // Delete only that prefix; leave the saturated item and all
-                    // later entries queued without bumping attempts (parity with
-                    // per-event 429 handling).
-                    let k = k.min(chunk.len());
-                    for (path, _) in &chunk[..k] {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    result.sent += k;
-                    result.remaining += chunk.len().saturating_sub(k);
-                    saturated_endpoints.insert(base);
-                }
-                BatchOutcome::SaturatedIndices(indices) => {
-                    let sent = delete_accepted_indices(&chunk, &indices);
-                    result.sent += sent;
-                    result.remaining += chunk.len().saturating_sub(sent);
-                    saturated_endpoints.insert(base);
-                }
-                BatchOutcome::Unsupported => {
-                    // Pre-upgrade server with no /hook/batch: fall back to the
-                    // per-event path for the current chunk and the rest of the
-                    // drain. Do not rewind: entries skipped while building this
-                    // chunk (unparseable/stale/malformed) have already been
-                    // handled locally and must not be charged twice.
-                    batch_supported = false;
-                    for (pos, (path, entry)) in chunk.iter().enumerate() {
-                        if started.elapsed() >= total_budget {
-                            result.remaining += chunk.len() - pos + files.len().saturating_sub(idx);
-                            break 'drain;
-                        }
-                        let item_bearer =
-                            entry_bearer(entry, &client, data_dir, &mut oidc_cache).await;
-                        match post_hook_with_connect_timeout(
-                            &client,
-                            &entry.url,
-                            &entry.body,
-                            item_bearer.as_deref(),
-                            per_event_timeout,
-                            connect_timeout,
-                        )
-                        .await
-                        {
-                            PostOutcome::Delivered => {
-                                let _ = std::fs::remove_file(path);
-                                result.sent += 1;
-                            }
-                            PostOutcome::Saturated => {
-                                result.remaining += chunk.len() - pos;
-                                saturated_endpoints.insert(base.clone());
-                                break;
-                            }
-                            PostOutcome::Failed => {
-                                bump_or_drop(path, entry, max_attempts, &mut result);
-                            }
-                            PostOutcome::Refused => {
-                                // Never retried: see `PostOutcome::Refused`.
-                                // Dropped rather than charged an attempt, so
-                                // it cannot sit in the spool being re-sent.
-                                let _ = std::fs::remove_file(path);
-                                result.dropped += 1;
-                            }
-                            PostOutcome::Unreachable => {
-                                // Same reasoning as the batch arm: the address
-                                // is dead, not the entry — an endpoint-level
-                                // outage never charges the retry budget. Leave
-                                // it queued and skip its siblings for the rest
-                                // of the pass.
-                                result.remaining += 1;
-                                unreachable_endpoints.insert(batch_endpoint(&entry.url));
-                            }
-                            PostOutcome::Unauthorized => {
-                                // Credential rejected, not the entry. Retry once
-                                // with this drain's live token (#542).
-                                let retry = static_retry_token(
-                                    entry,
-                                    item_bearer.as_deref(),
-                                    live_token,
-                                    &mut profile_tokens,
-                                );
-                                let retried = match retry {
-                                    Some(token) => Some(
-                                        post_hook_with_connect_timeout(
-                                            &client,
-                                            &entry.url,
-                                            &entry.body,
-                                            Some(&token),
-                                            per_event_timeout,
-                                            connect_timeout,
-                                        )
-                                        .await,
-                                    ),
-                                    None => None,
-                                };
-                                if retried == Some(PostOutcome::Saturated) {
-                                    result.remaining += chunk.len() - pos;
-                                    saturated_endpoints.insert(base.clone());
-                                    break;
-                                } else if retried == Some(PostOutcome::Delivered) {
-                                    let _ = std::fs::remove_file(path);
-                                    result.sent += 1;
-                                } else {
-                                    bump_or_drop(path, entry, max_attempts, &mut result);
-                                }
-                            }
-                        }
-                    }
-                }
-                BatchOutcome::Unreachable => {
-                    // Nothing is listening where this entry was captured. The
-                    // envelope froze the address at capture time, so a server
-                    // that came back on a different port leaves the whole
-                    // spool addressed somewhere dead (#493).
-                    //
-                    // Before giving up, retry once against the address this
-                    // store is actually configured to use — but only when the
-                    // recorded host is loopback, where the authority can only
-                    // ever have meant "this machine" and a stale port is
-                    // unambiguous. A remote host is left alone: re-pointing it
-                    // would misdeliver a spool captured against another server
-                    // on purpose.
-                    //
-                    // This runs only for an endpoint that has already failed to
-                    // connect, so a healthy drain is untouched by it.
-                    let configured = configured_server
-                        .get_or_insert_with(|| configured_server_url(data_dir))
-                        .clone();
-                    // A profile entry is left alone too: `config.toml`'s
-                    // address is the install default, and re-pointing a
-                    // profile's capture there is the cross-server delivery
-                    // profiles exist to prevent (#992).
-                    let retry = configured.as_deref().and_then(|server| {
-                        if chunk[0].1.profile.is_some()
-                            || !crate::http_client::is_loopback_url(&chunk[0].1.url)
-                        {
-                            return None;
-                        }
-                        let rerooted = batch_endpoint(&reroot_url(&chunk[0].1.url, server)?);
-                        (rerooted != base && !saturated_endpoints.contains(&rerooted))
-                            .then_some(rerooted)
-                    });
-
-                    // Whether the configured-address retry reached a server
-                    // that answered — any HTTP status is post-connect and
-                    // keeps today's charging semantics for the entry tried.
-                    let mut reroot_answered = false;
-                    if let Some(rerooted) = retry {
-                        match post_batch_with_connect_timeout(
-                            &client,
-                            &rerooted,
-                            &payload,
-                            bearer.as_deref(),
-                            batch_timeout,
-                            connect_timeout,
-                        )
-                        .await
-                        {
-                            BatchOutcome::Detailed { outcomes, .. } => {
-                                settle_retried_detailed(&chunk, &outcomes, &mut result);
-                                continue;
-                            }
-                            BatchOutcome::Accepted(k) => {
-                                let k = k.min(chunk.len());
-                                for (path, _) in &chunk[..k] {
-                                    let _ = std::fs::remove_file(path);
-                                }
-                                result.sent += k;
-                                result.remaining += chunk.len().saturating_sub(k);
-                                continue;
-                            }
-                            BatchOutcome::AcceptedIndices { indices, .. } => {
-                                let sent = delete_accepted_indices(&chunk, &indices);
-                                result.sent += sent;
-                                result.remaining += chunk.len().saturating_sub(sent);
-                                continue;
-                            }
-                            BatchOutcome::Saturated(k) => {
-                                let k = k.min(chunk.len());
-                                for (path, _) in &chunk[..k] {
-                                    let _ = std::fs::remove_file(path);
-                                }
-                                result.sent += k;
-                                result.remaining += chunk.len().saturating_sub(k);
-                                saturated_endpoints.insert(rerooted);
-                                unreachable_endpoints.insert(base);
-                                continue;
-                            }
-                            BatchOutcome::SaturatedIndices(indices) => {
-                                let sent = delete_accepted_indices(&chunk, &indices);
-                                result.sent += sent;
-                                result.remaining += chunk.len().saturating_sub(sent);
-                                saturated_endpoints.insert(rerooted);
-                                unreachable_endpoints.insert(base);
-                                continue;
-                            }
-                            // The configured address is itself unreachable:
-                            // still an endpoint-level outage — fall through to
-                            // the no-charge skip path below.
-                            BatchOutcome::Unreachable => {}
-                            // The configured address answered but did not take
-                            // the batch: post-connect, charge conservatively as
-                            // before the outage fix.
-                            _ => {
-                                reroot_answered = true;
-                            }
-                        }
-                    }
-
-                    if reroot_answered {
-                        // A server answered and refused: charge the entry
-                        // actually tried, mark the endpoint, and keep going:
-                        // entries addressed elsewhere are still deliverable.
-                        bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
-                        result.remaining += chunk.len().saturating_sub(1);
-                    } else {
-                        // Endpoint-level outage: no server was ever reached,
-                        // so the entry did not fail delivery — leave the whole
-                        // chunk queued WITHOUT charging attempts. Charging
-                        // here burnt the queue head's budget once per pass,
-                        // deleting the OLDEST events at ~1 per `max_attempts`
-                        // passes while the server was down — structural data
-                        // loss ahead of the 7-day TTL. A permanently dead
-                        // address stays bounded by that TTL and the 10k file
-                        // cap instead.
-                        result.remaining += chunk.len();
-                    }
-                    unreachable_endpoints.insert(base.clone());
-                    continue;
-                }
-                BatchOutcome::Unauthorized => {
-                    // The envelope froze its credential at capture time, so a
-                    // rotated token leaves every entry captured under the old
-                    // one failing identically — the credential half of the
-                    // same problem #493 fixed for the address (#542).
-                    //
-                    // Retry once with the token this drain was handed, which is
-                    // current by construction. Runs only for a batch that has
-                    // already been rejected, so a healthy drain never pays for
-                    // it.
-                    let retry = static_retry_token(
-                        &chunk[0].1,
-                        bearer.as_deref(),
-                        live_token,
-                        &mut profile_tokens,
-                    );
-                    let mut credential_refused = true;
-                    if let Some(token) = retry {
-                        match post_batch_with_connect_timeout(
-                            &client,
-                            &base,
-                            &payload,
-                            Some(&token),
-                            batch_timeout,
-                            connect_timeout,
-                        )
-                        .await
-                        {
-                            BatchOutcome::Detailed { outcomes, .. } => {
-                                settle_retried_detailed(&chunk, &outcomes, &mut result);
-                                continue;
-                            }
-                            BatchOutcome::Accepted(k) => {
-                                let k = k.min(chunk.len());
-                                for (path, _) in &chunk[..k] {
-                                    let _ = std::fs::remove_file(path);
-                                }
-                                result.sent += k;
-                                result.remaining += chunk.len().saturating_sub(k);
-                                continue;
-                            }
-                            BatchOutcome::AcceptedIndices { indices, .. } => {
-                                let sent = delete_accepted_indices(&chunk, &indices);
-                                result.sent += sent;
-                                result.remaining += chunk.len().saturating_sub(sent);
-                                continue;
-                            }
-                            BatchOutcome::Saturated(k) => {
-                                let k = k.min(chunk.len());
-                                for (path, _) in &chunk[..k] {
-                                    let _ = std::fs::remove_file(path);
-                                }
-                                result.sent += k;
-                                result.remaining += chunk.len().saturating_sub(k);
-                                saturated_endpoints.insert(base);
-                                continue;
-                            }
-                            BatchOutcome::SaturatedIndices(indices) => {
-                                let sent = delete_accepted_indices(&chunk, &indices);
-                                result.sent += sent;
-                                result.remaining += chunk.len().saturating_sub(sent);
-                                saturated_endpoints.insert(base);
-                                continue;
-                            }
-                            // The current token is no better — the server is
-                            // rejecting more than a stale credential. Fall
-                            // through and charge conservatively.
-                            BatchOutcome::Unauthorized => {}
-                            // The retry hit a failure or the endpoint went
-                            // away, rather than refusing the credential, so
-                            // the pass stops as for `Failed`.
-                            _ => credential_refused = false,
-                        }
-                    }
-
-                    // Same conservative accounting as `Failed`: the server
-                    // refused the whole batch, so nothing in it was processed.
-                    bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
-                    if !credential_refused {
-                        result.remaining +=
-                            chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
-                        break;
-                    }
-                    result.remaining += chunk.len().saturating_sub(1);
-                    rejected_credentials.insert(credential);
-                    continue;
-                }
-                BatchOutcome::Failed => {
-                    // The batch didn't land (server answered with an unexpected
-                    // status, or the body did not parse).
-                    // The server may have processed none, some, or all items before
-                    // the client saw the failure. Charge only the first item
-                    // conservatively and leave the rest queued for a future pass so
-                    // a timeout cannot burn attempts for events that may never have
-                    // been attempted.
+            'chunk: while !chunk.is_empty() {
+                let Some(payload) = batch_payload(&chunk) else {
                     bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
                     result.remaining +=
                         chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
-                    break;
+                    break 'drain;
+                };
+                let Some(remaining_budget) = total_budget
+                    .checked_sub(started.elapsed())
+                    .filter(|budget| !budget.is_zero())
+                else {
+                    result.remaining += chunk.len() + files.len().saturating_sub(idx);
+                    break 'drain;
+                };
+                let batch_timeout =
+                    batch_request_timeout(per_event_timeout, remaining_budget, chunk.len());
+                match post_batch_with_connect_timeout(
+                    &client,
+                    &base,
+                    &payload,
+                    bearer.as_deref(),
+                    batch_timeout,
+                    connect_timeout,
+                )
+                .await
+                {
+                    BatchOutcome::Detailed {
+                        outcomes,
+                        failed_index,
+                    } => {
+                        if outcomes.len() > chunk.len()
+                            || failed_index
+                                .is_some_and(|index| index >= chunk.len() || index < outcomes.len())
+                        {
+                            bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
+                            result.remaining +=
+                                chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
+                            break 'drain;
+                        }
+                        for ((path, entry), outcome) in chunk.iter().zip(&outcomes) {
+                            settle_item(path, entry, outcome, max_attempts, &mut result);
+                        }
+                        if let Some(failed_index) = failed_index {
+                            result.remaining += failed_index.saturating_sub(outcomes.len());
+                            bump_or_drop(
+                                &chunk[failed_index].0,
+                                &chunk[failed_index].1,
+                                max_attempts,
+                                &mut result,
+                            );
+                            chunk.drain(..=failed_index);
+                            continue 'chunk;
+                        }
+                        result.remaining += chunk.len().saturating_sub(outcomes.len());
+                        continue 'drain;
+                    }
+                    BatchOutcome::Accepted(k) => {
+                        let k = k.min(chunk.len());
+                        for (path, _) in &chunk[..k] {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        result.sent += k;
+                        if k < chunk.len() {
+                            // The kth event is the one the server stopped on
+                            // (fail-fast). Charge it a failed attempt and keep
+                            // draining `&chunk[k + 1..]` so a single bad or
+                            // timed-out event cannot stall healthy events behind
+                            // it in the same chunk (#2618).
+                            bump_or_drop(&chunk[k].0, &chunk[k].1, max_attempts, &mut result);
+                            chunk.drain(..=k);
+                            continue 'chunk;
+                        }
+                        continue 'drain;
+                    }
+                    BatchOutcome::AcceptedIndices {
+                        indices,
+                        failed_index,
+                    } => {
+                        if let Some(failed_index) = failed_index.filter(|&i| i < chunk.len()) {
+                            let accepted: std::collections::HashSet<usize> = indices
+                                .iter()
+                                .copied()
+                                .filter(|&i| i < chunk.len() && i != failed_index)
+                                .collect();
+                            for &i in &accepted {
+                                let _ = std::fs::remove_file(&chunk[i].0);
+                            }
+                            result.sent += accepted.len();
+                            bump_or_drop(
+                                &chunk[failed_index].0,
+                                &chunk[failed_index].1,
+                                max_attempts,
+                                &mut result,
+                            );
+                            result.remaining +=
+                                (0..failed_index).filter(|i| !accepted.contains(i)).count();
+                            let mut tail =
+                                Vec::with_capacity(chunk.len().saturating_sub(failed_index + 1));
+                            for (i, item) in chunk.into_iter().enumerate() {
+                                if i > failed_index && !accepted.contains(&i) {
+                                    tail.push(item);
+                                }
+                            }
+                            chunk = tail;
+                            continue 'chunk;
+                        }
+                        let sent = delete_accepted_indices(&chunk, &indices);
+                        result.sent += sent;
+                        result.remaining += chunk.len().saturating_sub(sent);
+                        continue 'drain;
+                    }
+                    BatchOutcome::Saturated(k) => {
+                        // Server ingest filled after committing a leading prefix.
+                        // Delete only that prefix; leave the saturated item and all
+                        // later entries queued without bumping attempts (parity with
+                        // per-event 429 handling).
+                        let k = k.min(chunk.len());
+                        for (path, _) in &chunk[..k] {
+                            let _ = std::fs::remove_file(path);
+                        }
+                        result.sent += k;
+                        result.remaining += chunk.len().saturating_sub(k);
+                        saturated_endpoints.insert(base);
+                        continue 'drain;
+                    }
+                    BatchOutcome::SaturatedIndices(indices) => {
+                        let sent = delete_accepted_indices(&chunk, &indices);
+                        result.sent += sent;
+                        result.remaining += chunk.len().saturating_sub(sent);
+                        saturated_endpoints.insert(base);
+                        continue 'drain;
+                    }
+                    BatchOutcome::Unsupported => {
+                        // Pre-upgrade server with no /hook/batch: fall back to the
+                        // per-event path for the current chunk and the rest of the
+                        // drain. Do not rewind: entries skipped while building this
+                        // chunk (unparseable/stale/malformed) have already been
+                        // handled locally and must not be charged twice.
+                        batch_supported = false;
+                        for (pos, (path, entry)) in chunk.iter().enumerate() {
+                            if started.elapsed() >= total_budget {
+                                result.remaining +=
+                                    chunk.len() - pos + files.len().saturating_sub(idx);
+                                break 'drain;
+                            }
+                            let item_bearer =
+                                entry_bearer(entry, &client, data_dir, &mut oidc_cache).await;
+                            match post_hook_with_connect_timeout(
+                                &client,
+                                &entry.url,
+                                &entry.body,
+                                item_bearer.as_deref(),
+                                per_event_timeout,
+                                connect_timeout,
+                            )
+                            .await
+                            {
+                                PostOutcome::Delivered => {
+                                    let _ = std::fs::remove_file(path);
+                                    result.sent += 1;
+                                }
+                                PostOutcome::Saturated => {
+                                    result.remaining += chunk.len() - pos;
+                                    saturated_endpoints.insert(base.clone());
+                                    break;
+                                }
+                                PostOutcome::Failed => {
+                                    bump_or_drop(path, entry, max_attempts, &mut result);
+                                }
+                                PostOutcome::Refused => {
+                                    // Never retried: see `PostOutcome::Refused`.
+                                    // Dropped rather than charged an attempt, so
+                                    // it cannot sit in the spool being re-sent.
+                                    let _ = std::fs::remove_file(path);
+                                    result.dropped += 1;
+                                }
+                                PostOutcome::Unreachable => {
+                                    // Same reasoning as the batch arm: the address
+                                    // is dead, not the entry — an endpoint-level
+                                    // outage never charges the retry budget. Leave
+                                    // it queued and skip its siblings for the rest
+                                    // of the pass.
+                                    result.remaining += 1;
+                                    unreachable_endpoints.insert(batch_endpoint(&entry.url));
+                                }
+                                PostOutcome::Unauthorized => {
+                                    // Credential rejected, not the entry. Retry once
+                                    // with this drain's live token (#542).
+                                    let retry = static_retry_token(
+                                        entry,
+                                        item_bearer.as_deref(),
+                                        live_token,
+                                        &mut profile_tokens,
+                                    );
+                                    let retried = match retry {
+                                        Some(token) => Some(
+                                            post_hook_with_connect_timeout(
+                                                &client,
+                                                &entry.url,
+                                                &entry.body,
+                                                Some(&token),
+                                                per_event_timeout,
+                                                connect_timeout,
+                                            )
+                                            .await,
+                                        ),
+                                        None => None,
+                                    };
+                                    if retried == Some(PostOutcome::Saturated) {
+                                        result.remaining += chunk.len() - pos;
+                                        saturated_endpoints.insert(base.clone());
+                                        break;
+                                    } else if retried == Some(PostOutcome::Delivered) {
+                                        let _ = std::fs::remove_file(path);
+                                        result.sent += 1;
+                                    } else {
+                                        bump_or_drop(path, entry, max_attempts, &mut result);
+                                    }
+                                }
+                            }
+                        }
+                        continue 'drain;
+                    }
+                    BatchOutcome::Unreachable => {
+                        // Nothing is listening where this entry was captured. The
+                        // envelope froze the address at capture time, so a server
+                        // that came back on a different port leaves the whole
+                        // spool addressed somewhere dead (#493).
+                        //
+                        // Before giving up, retry once against the address this
+                        // store is actually configured to use — but only when the
+                        // recorded host is loopback, where the authority can only
+                        // ever have meant "this machine" and a stale port is
+                        // unambiguous. A remote host is left alone: re-pointing it
+                        // would misdeliver a spool captured against another server
+                        // on purpose.
+                        //
+                        // This runs only for an endpoint that has already failed to
+                        // connect, so a healthy drain is untouched by it.
+                        let configured = configured_server
+                            .get_or_insert_with(|| configured_server_url(data_dir))
+                            .clone();
+                        // A profile entry is left alone too: `config.toml`'s
+                        // address is the install default, and re-pointing a
+                        // profile's capture there is the cross-server delivery
+                        // profiles exist to prevent (#992).
+                        let retry = configured.as_deref().and_then(|server| {
+                            if chunk[0].1.profile.is_some()
+                                || !crate::http_client::is_loopback_url(&chunk[0].1.url)
+                            {
+                                return None;
+                            }
+                            let rerooted = batch_endpoint(&reroot_url(&chunk[0].1.url, server)?);
+                            (rerooted != base && !saturated_endpoints.contains(&rerooted))
+                                .then_some(rerooted)
+                        });
+
+                        // Whether the configured-address retry reached a server
+                        // that answered — any HTTP status is post-connect and
+                        // keeps today's charging semantics for the entry tried.
+                        let mut reroot_answered = false;
+                        if let Some(rerooted) = retry {
+                            match post_batch_with_connect_timeout(
+                                &client,
+                                &rerooted,
+                                &payload,
+                                bearer.as_deref(),
+                                batch_timeout,
+                                connect_timeout,
+                            )
+                            .await
+                            {
+                                BatchOutcome::Detailed { outcomes, .. } => {
+                                    settle_retried_detailed(&chunk, &outcomes, &mut result);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::Accepted(k) => {
+                                    let k = k.min(chunk.len());
+                                    for (path, _) in &chunk[..k] {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                    result.sent += k;
+                                    result.remaining += chunk.len().saturating_sub(k);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::AcceptedIndices { indices, .. } => {
+                                    let sent = delete_accepted_indices(&chunk, &indices);
+                                    result.sent += sent;
+                                    result.remaining += chunk.len().saturating_sub(sent);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::Saturated(k) => {
+                                    let k = k.min(chunk.len());
+                                    for (path, _) in &chunk[..k] {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                    result.sent += k;
+                                    result.remaining += chunk.len().saturating_sub(k);
+                                    saturated_endpoints.insert(rerooted);
+                                    unreachable_endpoints.insert(base);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::SaturatedIndices(indices) => {
+                                    let sent = delete_accepted_indices(&chunk, &indices);
+                                    result.sent += sent;
+                                    result.remaining += chunk.len().saturating_sub(sent);
+                                    saturated_endpoints.insert(rerooted);
+                                    unreachable_endpoints.insert(base);
+                                    continue 'drain;
+                                }
+                                // The configured address is itself unreachable:
+                                // still an endpoint-level outage — fall through to
+                                // the no-charge skip path below.
+                                BatchOutcome::Unreachable => {}
+                                // The configured address answered but did not take
+                                // the batch: post-connect, charge conservatively as
+                                // before the outage fix.
+                                _ => {
+                                    reroot_answered = true;
+                                }
+                            }
+                        }
+
+                        if reroot_answered {
+                            // A server answered and refused: charge the entry
+                            // actually tried, mark the endpoint, and keep going:
+                            // entries addressed elsewhere are still deliverable.
+                            bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
+                            result.remaining += chunk.len().saturating_sub(1);
+                        } else {
+                            // Endpoint-level outage: no server was ever reached,
+                            // so the entry did not fail delivery — leave the whole
+                            // chunk queued WITHOUT charging attempts. Charging
+                            // here burnt the queue head's budget once per pass,
+                            // deleting the OLDEST events at ~1 per `max_attempts`
+                            // passes while the server was down — structural data
+                            // loss ahead of the 7-day TTL. A permanently dead
+                            // address stays bounded by that TTL and the 10k file
+                            // cap instead.
+                            result.remaining += chunk.len();
+                        }
+                        unreachable_endpoints.insert(base.clone());
+                        continue 'drain;
+                    }
+                    BatchOutcome::Unauthorized => {
+                        // The envelope froze its credential at capture time, so a
+                        // rotated token leaves every entry captured under the old
+                        // one failing identically — the credential half of the
+                        // same problem #493 fixed for the address (#542).
+                        //
+                        // Retry once with the token this drain was handed, which is
+                        // current by construction. Runs only for a batch that has
+                        // already been rejected, so a healthy drain never pays for
+                        // it.
+                        let retry = static_retry_token(
+                            &chunk[0].1,
+                            bearer.as_deref(),
+                            live_token,
+                            &mut profile_tokens,
+                        );
+                        let mut credential_refused = true;
+                        if let Some(token) = retry {
+                            match post_batch_with_connect_timeout(
+                                &client,
+                                &base,
+                                &payload,
+                                Some(&token),
+                                batch_timeout,
+                                connect_timeout,
+                            )
+                            .await
+                            {
+                                BatchOutcome::Detailed { outcomes, .. } => {
+                                    settle_retried_detailed(&chunk, &outcomes, &mut result);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::Accepted(k) => {
+                                    let k = k.min(chunk.len());
+                                    for (path, _) in &chunk[..k] {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                    result.sent += k;
+                                    result.remaining += chunk.len().saturating_sub(k);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::AcceptedIndices { indices, .. } => {
+                                    let sent = delete_accepted_indices(&chunk, &indices);
+                                    result.sent += sent;
+                                    result.remaining += chunk.len().saturating_sub(sent);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::Saturated(k) => {
+                                    let k = k.min(chunk.len());
+                                    for (path, _) in &chunk[..k] {
+                                        let _ = std::fs::remove_file(path);
+                                    }
+                                    result.sent += k;
+                                    result.remaining += chunk.len().saturating_sub(k);
+                                    saturated_endpoints.insert(base);
+                                    continue 'drain;
+                                }
+                                BatchOutcome::SaturatedIndices(indices) => {
+                                    let sent = delete_accepted_indices(&chunk, &indices);
+                                    result.sent += sent;
+                                    result.remaining += chunk.len().saturating_sub(sent);
+                                    saturated_endpoints.insert(base);
+                                    continue 'drain;
+                                }
+                                // The current token is no better — the server is
+                                // rejecting more than a stale credential. Fall
+                                // through and charge conservatively.
+                                BatchOutcome::Unauthorized => {}
+                                // The retry hit a failure or the endpoint went
+                                // away, rather than refusing the credential, so
+                                // the pass stops as for `Failed`.
+                                _ => credential_refused = false,
+                            }
+                        }
+
+                        // Same conservative accounting as `Failed`: the server
+                        // refused the whole batch, so nothing in it was processed.
+                        bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
+                        if !credential_refused {
+                            result.remaining +=
+                                chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
+                            break 'drain;
+                        }
+                        result.remaining += chunk.len().saturating_sub(1);
+                        rejected_credentials.insert(credential);
+                        continue 'drain;
+                    }
+                    BatchOutcome::Failed => {
+                        // The batch didn't land (server answered with an unexpected
+                        // status, or the body did not parse).
+                        // The server may have processed none, some, or all items before
+                        // the client saw the failure. Charge only the first item
+                        // conservatively and leave the rest queued for a future pass so
+                        // a timeout cannot burn attempts for events that may never have
+                        // been attempted.
+                        bump_or_drop(&chunk[0].0, &chunk[0].1, max_attempts, &mut result);
+                        result.remaining +=
+                            chunk.len().saturating_sub(1) + files.len().saturating_sub(idx);
+                        break 'drain;
+                    }
                 }
             }
         } else {
@@ -6115,16 +6146,173 @@ mod tests {
         )
         .await;
 
-        assert_eq!(r.sent, 1);
+        assert_eq!(r.sent, 2);
         assert_eq!(r.dropped, 0);
-        assert_eq!(r.remaining, 2);
-        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(r.remaining, 1);
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 2);
         let (mut files, _) = list_entries(&spool).unwrap();
         files.sort();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("evt-1.json"));
-        assert!(files[1].ends_with("evt-2.json"));
-        assert_eq!(sorted_attempts(&spool), vec![1, 0]);
+        assert_eq!(sorted_attempts(&spool), vec![1]);
+    }
+
+    #[tokio::test]
+    async fn batch_drain_continues_past_failed_index_in_same_pass() {
+        use tokio::io::AsyncWriteExt as _;
+
+        // 1. Modern `Detailed` reply with `failed_index: 0` on
+        // `[failing_item_0, healthy_item_1, healthy_item_2]`: `healthy_item_1`
+        // and `healthy_item_2` must deliver in the same drain pass (#2618).
+        let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        {
+            let rc = req_count.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let rc = rc.clone();
+                    tokio::spawn(async move {
+                        let buf = read_test_http_request(&mut s).await;
+                        rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let req = String::from_utf8_lossy(&buf);
+                        let payload = req.split("\r\n\r\n").nth(1).unwrap_or("[]");
+                        let items: Vec<serde_json::Value> =
+                            serde_json::from_str(payload).unwrap_or_default();
+                        let body = if let Some(fail_pos) = items.iter().position(|item| {
+                            item.get("url")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|u| u.contains("event=failing"))
+                        }) {
+                            let results: Vec<serde_json::Value> = (0..fail_pos)
+                                .map(|i| serde_json::json!({"index": i, "outcome": "stored"}))
+                                .collect();
+                            let indices: Vec<usize> = (0..fail_pos).collect();
+                            serde_json::json!({
+                                "accepted": fail_pos,
+                                "accepted_indices": indices,
+                                "failed_index": fail_pos,
+                                "results": results,
+                            })
+                            .to_string()
+                        } else {
+                            let results: Vec<serde_json::Value> = (0..items.len())
+                                .map(|i| serde_json::json!({"index": i, "outcome": "stored"}))
+                                .collect();
+                            serde_json::json!({
+                                "accepted": items.len(),
+                                "results": results,
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let spool = spool_dir(tmp.path());
+        write_spool_entry(
+            &spool,
+            "evt-0.json",
+            format!("http://{addr}/hook?event=failing"),
+        );
+        write_spool_entry(
+            &spool,
+            "evt-1.json",
+            format!("http://{addr}/hook?event=healthy-1"),
+        );
+        write_spool_entry(
+            &spool,
+            "evt-2.json",
+            format!("http://{addr}/hook?event=healthy-2"),
+        );
+
+        let r = drain(
+            &spool,
+            tmp.path(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await;
+
+        assert_eq!(r.sent, 2, "healthy_item_1 and healthy_item_2 delivered");
+        assert_eq!(r.durable, 2);
+        assert_eq!(r.dropped, 0);
+        assert_eq!(r.remaining, 1, "only failing_item_0 remains queued");
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (mut files, _) = list_entries(&spool).unwrap();
+        files.sort();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("evt-0.json"));
+        assert_eq!(sorted_attempts(&spool), vec![1]);
+
+        // 2. Non-contiguous `AcceptedIndices` with `failed_index: 0` also
+        // continues draining `&chunk[1..]` in the same pass.
+        let idx_reqs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        {
+            let rc = idx_reqs.clone();
+            tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener2.accept().await {
+                    let rc = rc.clone();
+                    tokio::spawn(async move {
+                        let buf = read_test_http_request(&mut s).await;
+                        let call = rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let req = String::from_utf8_lossy(&buf);
+                        let payload = req.split("\r\n\r\n").nth(1).unwrap_or("[]");
+                        let items: Vec<serde_json::Value> =
+                            serde_json::from_str(payload).unwrap_or_default();
+                        let body = if call == 0 {
+                            r#"{"accepted":0,"accepted_indices":[],"failed_index":0}"#.to_string()
+                        } else {
+                            let indices: Vec<usize> = (0..items.len()).collect();
+                            serde_json::json!({
+                                "accepted": items.len(),
+                                "accepted_indices": indices,
+                            })
+                            .to_string()
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+        }
+
+        let tmp2 = tempfile::tempdir().unwrap();
+        let spool2 = spool_dir(tmp2.path());
+        for (i, ev) in ["failing-0", "healthy-1", "healthy-2"].iter().enumerate() {
+            write_spool_entry(
+                &spool2,
+                &format!("evt-{i}.json"),
+                format!("http://{addr2}/hook?event={ev}"),
+            );
+        }
+
+        let r2 = drain(
+            &spool2,
+            tmp2.path(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(r2.sent, 2);
+        assert_eq!(r2.remaining, 1);
+        assert_eq!(idx_reqs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (files2, _) = list_entries(&spool2).unwrap();
+        assert_eq!(files2.len(), 1);
+        assert!(files2[0].ends_with("evt-0.json"));
+        assert_eq!(sorted_attempts(&spool2), vec![1]);
     }
 
     #[tokio::test]

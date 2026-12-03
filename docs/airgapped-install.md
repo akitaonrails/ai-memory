@@ -38,28 +38,33 @@ unless the files are pre-seeded.
   embedding provider (below) to stay fully offline.
 - **`capture_assistant`** and **`AI_MEMORY_RERANKER=llm`** or
   **`AI_MEMORY_RERANKER=decisions-choice`** (direct to OpenAI), all off by
-  default; see `DATA_HANDLING.md`.
+  default; see `DATA_HANDLING.md`. Opt-in **`AI_MEMORY_RERANKER=local`**
+  (alias `hs-rerank-1`) sends no queries or snippets off-host and only fetches
+  its pinned model bundle once unless pre-seeded below.
 
-## Local embeddings without a network dependency
+## Local embeddings and local reranking without a network dependency
 
 For semantic search without a cloud API key or a self-hosted inference
 server, set the embedding provider to `local`
 ([`docs/local-embeddings.md`](local-embeddings.md)). On first use it fetches
-three model files into `<data_dir>/models/<dir>/` — either the default
-`all-MiniLM-L6-v2` (~87 MB total, Apache-2.0) in `all-MiniLM-L6-v2/`, or
+three model files into `<data_dir>/models/<dir>/` — the default
+`all-MiniLM-L6-v2` (~87 MB total, Apache-2.0) in `all-MiniLM-L6-v2/`,
 `intfloat/multilingual-e5-small` (~470 MB total, MIT, for non-English
-wikis) in `multilingual-e5-small/` — each checked against a sha256 pinned
-in source so a tampered or drifted file fails with an error instead of
-loading.
+wikis) in `multilingual-e5-small/`, or `BAAI/bge-small-en-v1.5` (~128 MB
+total, MIT, higher-recall English) in `bge-small-en-v1.5/` — each checked
+against a sha256 pinned in source so a tampered or drifted file fails with
+an error instead of loading. Opt-in local cross-encoder reranking
+(`reranker = "local"`, alias `hs-rerank-1`) uses the same mechanism for
+`hindsight-ai/hs-rerank-1` (~250 MB total, MIT) under `<data_dir>/models/hs-rerank-1/`.
 
 For a fully offline install, download those three files
 (`model.safetensors`, `tokenizer.json`, `config.json`) from the pinned
-Hugging Face URL listed in `docs/local-embeddings.md` ("Offline installs")
-on a network-connected machine and place them in the model's directory
-before first start; the loader verifies the same checksums and never
-touches the network. After that, embeddings run entirely on-host via the
-bundled `candle` (pure Rust) runtime, with no ONNX runtime or other native
-library to source separately.
+Hugging Face URL listed in `docs/local-embeddings.md` ("Offline installs") or
+`docs/llm-providers.md` (for `hs-rerank-1`) on a network-connected machine and
+place them in the model's directory before first start; the loader verifies the
+same checksums and never touches the network. After that, embeddings and local
+reranking run entirely on-host via the bundled `candle` (pure Rust) runtime,
+with no ONNX runtime or other native library to source separately.
 
 ## What still needs a decision from you
 

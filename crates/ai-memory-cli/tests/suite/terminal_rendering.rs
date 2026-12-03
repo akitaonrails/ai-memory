@@ -15,7 +15,7 @@ const SAFE: &str = "café?[31mforged?";
 const ID: &str = "11111111-2222-4333-8444-555555555555";
 
 #[test]
-fn assistant_capture_help_and_rejection_include_pi() {
+fn assistant_capture_help_and_rejection_include_antigravity_and_pi() {
     let temp = tempfile::tempdir().unwrap();
     for language in ["en", "pt-BR"] {
         let installer = || {
@@ -30,27 +30,35 @@ fn assistant_capture_help_and_rejection_include_pi() {
         let help = installer().arg("--help").output().unwrap();
         assert!(help.status.success(), "{help:?}");
         let stdout = String::from_utf8_lossy(&help.stdout);
-        let help_mentions_pi = stdout
+        let section = stdout
             .lines()
             .skip_while(|line| line.trim() != "--capture-assistant")
             .skip(1)
             .take_while(|line| !line.trim().is_empty())
-            .any(|line| line.split_whitespace().any(|word| word == "Pi"));
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            section.contains("Antigravity CLI")
+                && section.split_whitespace().any(|word| word == "Pi"),
+            "{language}: --capture-assistant help missing Antigravity CLI or Pi: {section}"
+        );
 
         let failed = installer()
             .env("AI_MEMORY_HOOK_PLATFORM", "posix")
-            .args(["--agent", "pi", "--capture-assistant"])
+            .args(["--agent", "antigravity", "--capture-assistant"])
             .output()
             .unwrap();
         assert!(!failed.status.success(), "{failed:?}");
         let stderr = String::from_utf8_lossy(&failed.stderr);
-        let hints_mention_pi = stderr
-            .lines()
-            .filter(|line| line.contains("--capture-assistant") && line.contains("opencode2"))
-            .any(|line| line.split_whitespace().any(|word| word == "pi"));
         assert!(
-            help_mentions_pi && hints_mention_pi,
-            "{language}: capture-assistant help mentions Pi: {help_mentions_pi}, rejection: {stderr}"
+            stderr.contains("antigravity-cli")
+                && stderr
+                    .lines()
+                    .filter(
+                        |line| line.contains("--capture-assistant") && line.contains("opencode2")
+                    )
+                    .any(|line| line.split_whitespace().any(|word| word == "pi")),
+            "{language}: rejection missing antigravity-cli or pi: {stderr}"
         );
     }
 }
@@ -179,6 +187,9 @@ fn assert_human(output: &Output, success: bool, replacements: usize) {
 #[case::delete_page(
     &["delete-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md"],
     "/admin/delete-page", json!({"path": TEXT, "deleted": true}), 1)]
+#[case::delete_page_dry_run(
+    &["delete-page", "--dry-run", "--workspace", TEXT, "--project", TEXT, "--path", "notes/café\u{1b}[31mforged\r.md"],
+    "/admin/delete-page", json!({}), 3)]
 #[case::write_page(
     &["write-page", "--workspace", "ws", "--project", "proj", "--path", "notes/a.md", "--body", "body"],
     "/admin/write-page", json!({"page_id": "page", "path": TEXT, "manifest_warning": TEXT}), 2)]

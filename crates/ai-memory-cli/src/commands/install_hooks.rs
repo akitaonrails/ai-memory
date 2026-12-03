@@ -674,6 +674,16 @@ pub(crate) fn antigravity_hooks_path() -> anyhow::Result<std::path::PathBuf> {
         .join("hooks.json"))
 }
 
+/// `~/.gemini/antigravity-cli/settings.json` — Antigravity CLI settings
+/// (including `statusLine` for measured token-usage observation, #2486).
+pub(crate) fn antigravity_settings_path() -> anyhow::Result<std::path::PathBuf> {
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.gemini/antigravity-cli/settings.json")?
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json"))
+}
+
 /// `~/.grok/hooks/ai-memory.json` — Grok Build CLI lifecycle hooks.
 pub(crate) fn grok_hooks_path() -> anyhow::Result<std::path::PathBuf> {
     grok_hooks_path_in(std::env::var_os("GROK_HOME"))
@@ -1216,15 +1226,21 @@ fn run_with_hook_connection(
             AgentChoice::OpenCode2 => {
                 apply_to_opencode2_plugin(&config.i18n, &server_url, auth, &args, &capture_mode)
             }
-            AgentChoice::Pi => apply_to_pi_extension(
-                &config.i18n,
-                &server_url,
-                auth,
-                &args,
-                &capture_mode,
-                config.pi_tool_exposure,
-                config.pi_direct_tools.as_deref(),
-            ),
+            AgentChoice::Pi => {
+                let tool_overrides = config.load_pi_tool_overrides()?;
+                apply_to_pi_extension(
+                    &config.i18n,
+                    &server_url,
+                    auth,
+                    &args,
+                    &capture_mode,
+                    PiToolOptions {
+                        exposure: config.pi_tool_exposure,
+                        direct_tools: config.pi_direct_tools.as_deref(),
+                        tool_overrides: tool_overrides.as_ref(),
+                    },
+                )
+            }
             AgentChoice::Omp => {
                 apply_to_omp_extension(&config.i18n, &server_url, auth, &args, &capture_mode)
             }
@@ -1497,15 +1513,21 @@ fn run_with_hook_connection(
             &preview_capture_mode,
             args.capture_assistant,
         ),
-        AgentChoice::Pi => render_pi_extension(
-            &server_url,
-            auth,
-            strategy,
-            &preview_capture_mode,
-            args.capture_assistant,
-            config.pi_tool_exposure,
-            config.pi_direct_tools.as_deref(),
-        ),
+        AgentChoice::Pi => {
+            let tool_overrides = config.load_pi_tool_overrides()?;
+            render_pi_extension(
+                &server_url,
+                auth,
+                strategy,
+                &preview_capture_mode,
+                args.capture_assistant,
+                PiToolOptions {
+                    exposure: config.pi_tool_exposure,
+                    direct_tools: config.pi_direct_tools.as_deref(),
+                    tool_overrides: tool_overrides.as_ref(),
+                },
+            )
+        }
         AgentChoice::Omp => render_omp_extension(
             &server_url,
             auth,
@@ -1839,7 +1861,10 @@ fn baked_capture_assistant(existing: &str) -> Option<bool> {
         return Some(existing.contains("const CAPTURE_ASSISTANT = true;"));
     }
     let document: serde_json::Value = serde_json::from_str(existing).ok()?;
-    let hooks = document.get("hooks")?.as_object()?;
+    let hooks = document
+        .get("hooks")
+        .or_else(|| document.get("ai-memory"))?
+        .as_object()?;
     let mut saw_ai_memory = false;
     let mut has_marker = false;
     for entries in hooks.values().filter_map(serde_json::Value::as_array) {
@@ -2780,15 +2805,20 @@ fn overlay_kiro_cli_event_hooks(
 }
 
 /// Whether `--capture-assistant` may take effect for this agent + platform
-/// (#196, #743, #2240): Claude Code, Codex, OpenCode 2 and Pi on a native hook
-/// platform. OpenCode 2 and Pi forward completed text through the same native
-/// Stop sanitizer. Any other agent or a script-fallback
-/// platform cannot honor the opt-in, so the installer bails instead of enabling
-/// it silently.
+/// (#196, #743, #2240, #2581): Claude Code, Codex, OpenCode 2, Pi, and
+/// Antigravity CLI on a native hook platform. OpenCode 2 and Pi forward
+/// completed text through the same native Stop sanitizer, and Antigravity CLI
+/// reads the turn's final `PLANNER_RESPONSE.content` inside the native Stop
+/// hook. Any other agent or a script-fallback platform cannot honor the opt-in,
+/// so the installer bails instead of enabling it silently.
 fn capture_assistant_agent_supported(agent: AgentChoice) -> bool {
     matches!(
         agent,
-        AgentChoice::ClaudeCode | AgentChoice::Codex | AgentChoice::OpenCode2 | AgentChoice::Pi
+        AgentChoice::ClaudeCode
+            | AgentChoice::Codex
+            | AgentChoice::OpenCode2
+            | AgentChoice::Pi
+            | AgentChoice::AntigravityCli
     )
 }
 
@@ -3856,6 +3886,7 @@ fn apply_to_antigravity_settings(
         data_dir,
         strategy,
         &path,
+        args.capture_assistant,
         args.absolute_paths,
     )?;
     println!(
@@ -3868,9 +3899,128 @@ fn apply_to_antigravity_settings(
             ApplyOutcome::NoOp => "already up to date",
         }
     );
+    if args.config_file.is_none() {
+        let settings_path = antigravity_settings_path()?;
+        let statusline_outcome =
+            merge_antigravity_statusline(data_dir, &settings_path, args.absolute_paths)?;
+        println!(
+            "✓ {} {} ({})",
+            statusline_outcome.verb(),
+            settings_path.display(),
+            match statusline_outcome {
+                ApplyOutcome::Created => "new file",
+                ApplyOutcome::Updated => "backup written next to it",
+                ApplyOutcome::NoOp => "already up to date",
+            }
+        );
+    }
     println!();
     print!("{ANTIGRAVITY_FINALIZATION_GUIDANCE}");
     Ok(())
+}
+
+/// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
+///
+/// Returns `None` if `command` is not an ai-memory statusline wrapper.
+/// Returns `Some(None)` if it is an ai-memory statusline wrapper with no
+/// chained user command. Returns `Some(Some(original))` if it wraps a
+/// pre-existing user `statusLine` command via `--chain-command-b64`.
+pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
+    use base64::Engine as _;
+    let is_ours = command.contains("ai-memory")
+        && command.contains("hook")
+        && (command.contains("--event statusline --agent antigravity-cli")
+            || command.contains("--agent antigravity-cli --event statusline"));
+    if !is_ours {
+        return None;
+    }
+    const FLAG: &str = "--chain-command-b64 ";
+    let Some(pos) = command.find(FLAG) else {
+        return Some(None);
+    };
+    let rest = command[pos + FLAG.len()..].trim_start();
+    let token = if let Some(after_quote) = rest.strip_prefix('\'') {
+        after_quote.split('\'').next().unwrap_or("")
+    } else if let Some(after_quote) = rest.strip_prefix('"') {
+        after_quote.split('"').next().unwrap_or("")
+    } else {
+        rest.split_whitespace().next().unwrap_or("")
+    };
+    if token.is_empty() {
+        return Some(None);
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(token)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Some(decoded)
+}
+
+/// Merge ai-memory's lightweight `statusLine` token-usage observer into
+/// Antigravity CLI's `settings.json` (`~/.gemini/antigravity-cli/settings.json`).
+///
+/// - When no `statusLine` exists, inserts one with `stack_with_default: true`
+///   so Antigravity's built-in status bar stays intact while ai-memory observes
+///   measured token totals silently.
+/// - When a user `statusLine.command` already exists, wraps it with
+///   `--chain-command-b64` while preserving all other `statusLine` settings.
+/// - On reinstall, recognizes the existing ai-memory wrapper and preserves its
+///   original chained command without double-wrapping.
+pub(crate) fn merge_antigravity_statusline(
+    data_dir: &Path,
+    settings_path: &Path,
+    absolute_paths: bool,
+) -> Result<ApplyOutcome> {
+    apply_atomic(settings_path, |existing| {
+        mutate_json(existing, |root| {
+            let had_statusline = root.get("statusLine").is_some();
+            let status_line = root
+                .entry("statusLine")
+                .or_insert_with(|| {
+                    serde_json::json!({
+                        "type": "command",
+                        "enabled": true,
+                        "stack_with_default": true,
+                    })
+                })
+                .as_object_mut()
+                .context("`statusLine` is present in settings.json but not an object")?;
+            let existing_cmd = status_line
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let chain_command: Option<String> = match existing_cmd {
+                None => None,
+                Some(cmd) => match parse_antigravity_statusline_command(cmd) {
+                    Some(existing_chain) => existing_chain,
+                    None => Some(cmd.to_owned()),
+                },
+            };
+            if !had_statusline || !status_line.contains_key("type") {
+                status_line.insert(
+                    "type".to_string(),
+                    serde_json::Value::String("command".into()),
+                );
+            }
+            if !had_statusline {
+                status_line.insert("enabled".to_string(), serde_json::Value::Bool(true));
+                status_line.insert(
+                    "stack_with_default".to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            let rendered = super::render_shared::build_antigravity_statusline_command(
+                data_dir,
+                absolute_paths,
+                chain_command.as_deref(),
+            );
+            status_line.insert("command".to_string(), serde_json::Value::String(rendered));
+            Ok(())
+        })
+    })
 }
 
 const ANTIGRAVITY_FINALIZATION_GUIDANCE: &str = "\
@@ -3883,6 +4033,7 @@ opt-in consolidation. To close a conversation now, hand its baton over at once\n
 and queue opt-in SessionEnd consolidation, run\n\
 `ai-memory finalize-session --agent antigravity-cli`.\n";
 
+#[allow(clippy::too_many_arguments)]
 fn merge_antigravity_hooks(
     staged: &Path,
     server_url: &str,
@@ -3890,6 +4041,7 @@ fn merge_antigravity_hooks(
     data_dir: &Path,
     project_strategy: Option<&str>,
     config_path: &Path,
+    capture_assistant: bool,
     absolute_paths: bool,
 ) -> Result<ApplyOutcome> {
     let payload = build_antigravity_payload_with_data_dir(
@@ -3898,6 +4050,7 @@ fn merge_antigravity_hooks(
         auth_token,
         Some(data_dir),
         project_strategy,
+        capture_assistant,
         absolute_paths,
     );
     let our_group = payload
@@ -4837,6 +4990,17 @@ const OPENCODE2_BINDING: &str = r#"
     type SessionInfo = Awaited<ReturnType<typeof ctx.session.get>>;
     const sessions = new Map<SessionID, Promise<SessionInfo>>();
     const assistantText = new Map<SessionID, string>();
+    type UsageCall = {
+      call_id: string;
+      input_tokens: number;
+      output_tokens: number;
+      cache_write_tokens: number;
+      cache_read_tokens: number;
+      model?: string;
+    };
+    const usageCalls = new Map<SessionID, Map<string, UsageCall>>();
+    const MAX_USAGE_CALLS_PER_SESSION = 256;
+    const SAFE_CALL_ID = /^[A-Za-z0-9._:-]{1,128}$/;
     // Failed startup-context fetches per root session. A failure is retried on
     // the next model request, but only a few times: the `context` hook fires on
     // every model call, and a server slower than the fetch timeout keeps
@@ -4851,6 +5015,58 @@ const OPENCODE2_BINDING: &str = r#"
     // Stops listening on unload. Deliveries keep `hookAbort` until the queued
     // events have had their drain budget.
     const unload = new AbortController();
+
+    function nonNegInt(value: unknown): value is number {
+      return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    }
+
+    function recordUsage(sessionID: SessionID, rawCallID: unknown, tokens: any, rawModel: unknown): void {
+      if (typeof rawCallID !== "string" || !SAFE_CALL_ID.test(rawCallID)) return;
+      if (!tokens || typeof tokens !== "object") return;
+      const input = tokens.input === undefined ? 0 : tokens.input;
+      const output = tokens.output === undefined ? 0 : tokens.output;
+      const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : undefined;
+      const cacheRead = cache?.read === undefined ? 0 : cache.read;
+      const cacheWrite = cache?.write === undefined ? 0 : cache.write;
+      if (!nonNegInt(input) || !nonNegInt(output) || !nonNegInt(cacheRead) || !nonNegInt(cacheWrite)) {
+        return;
+      }
+      if (input + output + cacheRead + cacheWrite === 0) return;
+      const model = typeof rawModel === "string" && rawModel.trim().length > 0
+        ? rawModel.trim().slice(0, 64)
+        : undefined;
+      let perSession = usageCalls.get(sessionID);
+      if (!perSession) {
+        perSession = new Map();
+        usageCalls.set(sessionID, perSession);
+      }
+      const existing = perSession.get(rawCallID);
+      if (existing) {
+        existing.input_tokens = Math.max(existing.input_tokens, input);
+        existing.output_tokens = Math.max(existing.output_tokens, output);
+        existing.cache_read_tokens = Math.max(existing.cache_read_tokens, cacheRead);
+        existing.cache_write_tokens = Math.max(existing.cache_write_tokens, cacheWrite);
+        if (model) existing.model = model;
+        return;
+      }
+      if (perSession.size >= MAX_USAGE_CALLS_PER_SESSION) return;
+      const entry: UsageCall = {
+        call_id: rawCallID,
+        input_tokens: input,
+        output_tokens: output,
+        cache_write_tokens: cacheWrite,
+        cache_read_tokens: cacheRead,
+      };
+      if (model) entry.model = model;
+      perSession.set(rawCallID, entry);
+    }
+
+    function takeUsagePayload(id: SessionID): { _ai_memory_usage_calls?: UsageCall[] } {
+      const perSession = usageCalls.get(id);
+      if (!perSession || perSession.size === 0) return {};
+      usageCalls.delete(id);
+      return { _ai_memory_usage_calls: Array.from(perSession.values()) };
+    }
 
     function sessionMarkersDir(): string {
       return join(dirname(hookSpoolDir()), "opencode2-sessions");
@@ -4955,6 +5171,7 @@ const OPENCODE2_BINDING: &str = r#"
     function forgetSession(id: SessionID): void {
       sessions.delete(id);
       assistantText.delete(id);
+      usageCalls.delete(id);
       handoffFetches.delete(id);
       handoffFailures.delete(id);
       recapFetches.delete(id);
@@ -5000,7 +5217,7 @@ const OPENCODE2_BINDING: &str = r#"
       if (!session) return;
       const text = assistantText.get(id);
       assistantText.delete(id);
-      const payload = { ...hookPayload(id, session), turn_checkpoint: !session.parentID };
+      const payload = { ...hookPayload(id, session), turn_checkpoint: !session.parentID, ...takeUsagePayload(id) };
       if (!NATIVE_HOOK || !text) {
         postHook("stop", payload);
         return;
@@ -5052,6 +5269,27 @@ const OPENCODE2_BINDING: &str = r#"
               } else {
                 assistantText.delete(event.data.sessionID);
               }
+            } else if (event.type === "message.updated") {
+              const info = event.data?.info ?? event.data?.message ?? event.data;
+              const id = info?.sessionID ?? event.data?.sessionID;
+              if (id && (info?.role === undefined || info.role === "assistant") && info?.tokens) {
+                if (!(await ensureSession(id))) continue;
+                const model = typeof info.modelID === "string" ? info.modelID
+                  : typeof info.model?.id === "string" ? info.model.id : undefined;
+                recordUsage(id, info.id ?? info.messageID, info.tokens, model);
+              }
+            } else if (event.type === "message.part.updated" || event.type === "session.step.ended") {
+              const part = event.data?.part ?? event.data;
+              const id = part?.sessionID ?? event.data?.sessionID;
+              if (id && (event.type === "session.step.ended" || part?.type === "step-finish") && part?.tokens) {
+                if (!(await ensureSession(id))) continue;
+                const model = typeof part.modelID === "string" ? part.modelID
+                  : typeof part.model?.id === "string" ? part.model.id : undefined;
+                // Native step events identify the assistant response as assistantMessageID.
+                // https://github.com/anomalyco/opencode/blob/v2.0.14/packages/schema/src/session-event.ts
+                const callID = part.assistantMessageID ?? part.messageID ?? part.id;
+                recordUsage(id, callID, part.tokens, model);
+              }
             } else if (event.type === "session.execution.succeeded" ||
                        event.type === "session.execution.failed" ||
                        event.type === "session.execution.interrupted") {
@@ -5063,7 +5301,7 @@ const OPENCODE2_BINDING: &str = r#"
               if (startedSessions.has(id)) {
                 removeSessionMarker(id);
                 const session = await sessions.get(id)?.catch(() => undefined);
-                endSession(id, directory, undefined, subagentMarker(session));
+                endSession(id, directory, undefined, { ...subagentMarker(session), ...takeUsagePayload(id) });
                 forgetSession(id);
               } else {
                 const marker = readSessionMarker(id);
@@ -5072,6 +5310,7 @@ const OPENCODE2_BINDING: &str = r#"
                     sessionID: id,
                     cwd: marker.cwd,
                     ...(marker.parentID ? { agent_id: marker.parentID } : {}),
+                    ...takeUsagePayload(id),
                   });
                   forgetSession(id);
                 }
@@ -5248,12 +5487,12 @@ export default AiMemoryOpencode2;
 /// purpose: `findMarker` stays untouched, well-exercised, nearest-marker
 /// behavior for every other caller.
 pub(crate) const TS_FIND_SETTINGS_MARKER: &str = r#"function declaresSettings(text: string): boolean {
-  for (const key of ["workspace", "project", "project_strategy", "drop_subagent_captures", "identity", "identity_style"]) {
+  for (const key of ["workspace", "project", "project_strategy", "drop_subagent_captures", "identity", "identity_style", "select"]) {
     if (tomlKey(text, key) !== undefined) return true;
   }
   if (/^\s*aliases\s*=/m.test(text)) return true;
   if (/^\s*server\s*=/m.test(text)) return true;
-  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance"]) {
+  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs"]) {
     if (tomlFlag(text, key) !== undefined) return true;
   }
   return false;
@@ -6693,25 +6932,30 @@ fn resolve_omp_extension_path(args: &InstallHooksArgs) -> Result<PathBuf> {
     omp_extension_path(args.profile.as_deref())
 }
 
+#[derive(Clone, Copy)]
+struct PiToolOptions<'a> {
+    exposure: PiToolExposure,
+    direct_tools: Option<&'a [String]>,
+    tool_overrides: Option<&'a std::collections::BTreeMap<String, crate::config::PiToolOverride>>,
+}
+
 fn apply_to_pi_extension(
     i18n: &ai_memory_core::i18n::Localizer,
     server_url: &str,
     auth_token: Option<&str>,
     args: &InstallHooksArgs,
     capture_mode: &str,
-    exposure: PiToolExposure,
-    direct_tools: Option<&[String]>,
+    tool_options: PiToolOptions<'_>,
 ) -> Result<()> {
     let path = resolve_pi_extension_path(args)?;
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
-    let body = build_pi_extension(
+    let body = build_pi_extension_with_options(
         server_url,
         auth_token,
         strategy,
         capture_mode,
         args.capture_assistant,
-        exposure,
-        direct_tools,
+        tool_options,
     );
 
     let outcome = apply_atomic(&path, move |_existing| Ok(body.clone()))?;
@@ -6751,8 +6995,7 @@ fn render_pi_extension(
     project_strategy: Option<&str>,
     capture_mode: &str,
     capture_assistant: bool,
-    exposure: PiToolExposure,
-    direct_tools: Option<&[String]>,
+    tool_options: PiToolOptions<'_>,
 ) -> Result<()> {
     println!(
         "// Pi extension — write to {}",
@@ -6763,14 +7006,13 @@ fn render_pi_extension(
     println!();
     println!(
         "{}",
-        build_pi_extension(
+        build_pi_extension_with_options(
             server_url,
             auth_token,
             project_strategy,
             capture_mode,
             capture_assistant,
-            exposure,
-            direct_tools,
+            tool_options,
         )
     );
     Ok(())
@@ -6845,6 +7087,7 @@ async function postPiStop(ctx: any): Promise<void> {
 }
 "#;
 
+#[cfg(test)]
 fn build_pi_extension(
     server_url: &str,
     auth_token: Option<&str>,
@@ -6854,6 +7097,30 @@ fn build_pi_extension(
     exposure: PiToolExposure,
     direct_tools: Option<&[String]>,
 ) -> String {
+    build_pi_extension_with_options(
+        server_url,
+        auth_token,
+        project_strategy,
+        capture_mode,
+        capture_assistant,
+        PiToolOptions {
+            exposure,
+            direct_tools,
+            tool_overrides: None,
+        },
+    )
+}
+
+fn build_pi_extension_with_options(
+    server_url: &str,
+    auth_token: Option<&str>,
+    project_strategy: Option<&str>,
+    capture_mode: &str,
+    capture_assistant: bool,
+    tool_options: PiToolOptions<'_>,
+) -> String {
+    let exposure = tool_options.exposure;
+    let direct_tools = tool_options.direct_tools;
     // When capture is off the output is byte-identical to the pre-#2240 Pi
     // extension: no `CAPTURE_ASSISTANT`/`NATIVE_HOOK` consts, no `spawn` import,
     // no funnel, and the Stop post stays the plain direct-HTTP path.
@@ -6888,7 +7155,7 @@ fn build_pi_extension(
     let export_injection = format!(
         "{}\n{}{}\nexport default function AiMemoryExtension(pi: any): void {{\n  try {{ void bootstrapMcpBridge(pi); }} catch (_e) {{}}",
         pi_session_usage_source(),
-        pi_mcp_bridge_source(exposure, direct_tools),
+        pi_mcp_bridge_source(tool_options),
         capture_source,
     );
     let mut lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
@@ -6981,10 +7248,15 @@ const PI_TOOL_LABEL_LINE: &str = "          label: tool.name,\n";
 /// `deferred`, and attaches a single `promptGuidelines` discovery hint (#2428).
 /// Values per
 /// <https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md#tool-exposure>.
-fn pi_mcp_bridge_source(exposure: PiToolExposure, direct_tools: Option<&[String]>) -> String {
+fn pi_mcp_bridge_source(options: PiToolOptions<'_>) -> String {
+    const TIMEOUT_LINE: &str = "const MCP_REQUEST_TIMEOUT_MS = 10000;\n";
+    const SCHEMA_FN_LINE: &str = "function toolInputSchema(tool: any): any {\n";
+    const REGISTER_DESC_PARAMS: &str =
+        "          description: tool.description,\n          parameters: toolInputSchema(tool),\n";
+
     let source = PI_MCP_BRIDGE_SOURCE;
     debug_assert_eq!(source.matches(PI_TOOL_LABEL_LINE).count(), 1);
-    match (exposure, direct_tools) {
+    let mut rendered = match (options.exposure, options.direct_tools) {
         (PiToolExposure::Direct, None) => source.to_string(),
         (PiToolExposure::Codemode, _) => source.replacen(
             PI_TOOL_LABEL_LINE,
@@ -6992,7 +7264,6 @@ fn pi_mcp_bridge_source(exposure: PiToolExposure, direct_tools: Option<&[String]
             1,
         ),
         (PiToolExposure::Direct, Some(tools)) => {
-            const TIMEOUT_LINE: &str = "const MCP_REQUEST_TIMEOUT_MS = 10000;\n";
             const LOOP_LINE: &str = "    for (const tool of listed?.tools ?? []) {\n";
             debug_assert_eq!(source.matches(TIMEOUT_LINE).count(), 1);
             debug_assert_eq!(source.matches(LOOP_LINE).count(), 1);
@@ -7024,7 +7295,70 @@ fn pi_mcp_bridge_source(exposure: PiToolExposure, direct_tools: Option<&[String]
                     1,
                 )
         }
+    };
+
+    if let Some(overrides) = options.tool_overrides {
+        debug_assert_eq!(rendered.matches(TIMEOUT_LINE).count(), 1);
+        debug_assert_eq!(rendered.matches(SCHEMA_FN_LINE).count(), 1);
+        debug_assert_eq!(rendered.matches(REGISTER_DESC_PARAMS).count(), 1);
+        let serialized = serde_json::to_string(overrides)
+            .expect("serializing pi_tool_overrides to JSON cannot fail");
+        const APPLY_OVERRIDES_FN: &str = r#"function applyToolOverrides(tool: any): any {
+  const override = Object.prototype.hasOwnProperty.call(TOOL_OVERRIDES, tool?.name)
+    ? TOOL_OVERRIDES[tool.name]
+    : undefined;
+  if (!override) return tool;
+  const next: any = { ...tool };
+  if (typeof override.description === "string") {
+    next.description = override.description;
+  }
+  if (override.params && next.inputSchema && typeof next.inputSchema === "object" && !Array.isArray(next.inputSchema)) {
+    const srcProps = next.inputSchema.properties;
+    if (srcProps && typeof srcProps === "object" && !Array.isArray(srcProps)) {
+      const filteredProps: Record<string, any> = {};
+      for (const [key, desc] of Object.entries(override.params)) {
+        if (Object.prototype.hasOwnProperty.call(srcProps, key)) {
+          const prop = srcProps[key];
+          filteredProps[key] = prop && typeof prop === "object" && !Array.isArray(prop)
+            ? { ...prop, description: desc }
+            : { description: desc };
+        }
+      }
+      next.inputSchema = { ...next.inputSchema, properties: filteredProps };
     }
+  }
+  return next;
+}
+
+"#;
+        const REGISTER_CALL: &str = "        pi.registerTool({\n";
+        debug_assert_eq!(rendered.matches(REGISTER_CALL).count(), 1);
+        rendered = rendered
+            .replacen(
+                TIMEOUT_LINE,
+                &format!(
+                    "{TIMEOUT_LINE}const TOOL_OVERRIDES: Record<string, {{ description?: string; params?: Record<string, string> }}> = {serialized};\n"
+                ),
+                1,
+            )
+            .replacen(
+                SCHEMA_FN_LINE,
+                &format!("{APPLY_OVERRIDES_FN}{SCHEMA_FN_LINE}"),
+                1,
+            )
+            .replacen(
+                REGISTER_CALL,
+                &format!("        const effective = applyToolOverrides(tool);\n{REGISTER_CALL}"),
+                1,
+            )
+            .replacen(
+                REGISTER_DESC_PARAMS,
+                "          description: effective.description,\n          parameters: toolInputSchema(effective),\n",
+                1,
+            );
+    }
+
+    rendered
 }
 
 const PI_MCP_BRIDGE_SOURCE: &str = r#"
@@ -10524,7 +10858,6 @@ mod tests {
             OpenCode,
             Omp,
             Openclaw,
-            AntigravityCli,
             Grok,
             Zero,
             Devin,
@@ -10541,9 +10874,10 @@ mod tests {
             );
         }
         // Claude Code and Codex (#743) both carry last_assistant_message on Stop,
-        // OpenCode 2 funnels its reply through the native plugin, and Pi (#2240)
-        // funnels the session reply through the native binary — all track the
-        // native-platform gate exactly.
+        // OpenCode 2 funnels its reply through the native plugin, Pi (#2240)
+        // funnels the session reply through the native binary, and Antigravity
+        // CLI (#2581) reads the turn's final PLANNER_RESPONSE inside the native
+        // Stop hook — all track the native-platform gate exactly.
         assert_eq!(
             capture_assistant_allowed(ClaudeCode),
             local_hook_policy_v1_supported()
@@ -10558,6 +10892,10 @@ mod tests {
         );
         assert_eq!(
             capture_assistant_allowed(Pi),
+            local_hook_policy_v1_supported()
+        );
+        assert_eq!(
+            capture_assistant_allowed(AntigravityCli),
             local_hook_policy_v1_supported()
         );
     }
@@ -10598,6 +10936,7 @@ mod tests {
                 AgentChoice::Codex => "Codex",
                 AgentChoice::OpenCode2 => "OpenCode 2",
                 AgentChoice::Pi => "Pi",
+                AgentChoice::AntigravityCli => "Antigravity CLI",
                 other => panic!(
                     "update capture_assistant locale/help sync contract for newly supported {other:?}"
                 ),
@@ -15459,11 +15798,11 @@ model = "gpt-5"
         assert!(plugin.contains("function declaresSettings"));
         assert!(plugin.contains("let marker = findSettingsMarker(cwd);"));
         assert!(plugin.contains(
-            "for (const key of [\"workspace\", \"project\", \"project_strategy\", \"drop_subagent_captures\", \"identity\", \"identity_style\"])"
+            "for (const key of [\"workspace\", \"project\", \"project_strategy\", \"drop_subagent_captures\", \"identity\", \"identity_style\", \"select\"])"
         ));
         assert!(plugin.contains("if (/^\\s*aliases\\s*=/m.test(text)) return true;"));
         assert!(plugin.contains(
-            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\"])"
+            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\", \"attach_direct_launches\", \"lease_idle_secs\"])"
         ));
         assert!(plugin.contains("if (declaresSettings(text)) return marker;"));
         assert!(plugin.contains(
@@ -18435,6 +18774,221 @@ process.stdout.write(JSON.stringify({
         }
     }
 
+    /// #2493: `install-hooks --agent pi --apply` respects `pi_tool_overrides`,
+    /// is idempotent on re-run, composes orthogonally with `pi_tool_exposure`
+    /// and `pi_direct_tools`, and restores the byte-identical baseline when
+    /// `pi_tool_overrides` is unset.
+    #[test]
+    fn pi_apply_follows_pi_tool_overrides_idempotently() {
+        let home = TempDir::new().unwrap();
+        let extension = home.path().join("ai-memory-pi.ts");
+        let overrides_file = home.path().join("pi-tool-overrides.json");
+        fs::write(
+            &overrides_file,
+            r#"{
+              "memory_recent": {
+                "description": "Short recent pages.",
+                "params": {
+                  "limit": "Max pages."
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut config =
+            crate::config::Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let args = || InstallHooksArgs {
+            agent: AgentChoice::Pi,
+            apply: true,
+            server_url: Some("http://127.0.0.1:49374".to_string()),
+            config_file: Some(extension.clone()),
+            ..default_hook_args()
+        };
+
+        run(&config, args()).unwrap();
+        let baseline = fs::read_to_string(&extension).unwrap();
+        assert!(!baseline.contains("TOOL_OVERRIDES"), "{baseline}");
+        assert!(!baseline.contains("applyToolOverrides"), "{baseline}");
+
+        config.pi_tool_overrides = Some("pi-tool-overrides.json".to_string());
+        run(&config, args()).unwrap();
+        let overridden = fs::read_to_string(&extension).unwrap();
+        assert!(overridden.contains("const TOOL_OVERRIDES"), "{overridden}");
+        assert!(
+            overridden.contains("function applyToolOverrides"),
+            "{overridden}"
+        );
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), overridden);
+
+        // Orthogonal with `pi_direct_tools` and `pi_tool_exposure = "codemode"`.
+        config.pi_direct_tools = Some(vec!["memory_recent".to_string()]);
+        run(&config, args()).unwrap();
+        let with_direct = fs::read_to_string(&extension).unwrap();
+        assert!(with_direct.contains("DIRECT_TOOLS"), "{with_direct}");
+        assert!(with_direct.contains("TOOL_OVERRIDES"), "{with_direct}");
+
+        config.pi_direct_tools = None;
+        config.pi_tool_exposure = PiToolExposure::Codemode;
+        run(&config, args()).unwrap();
+        let with_codemode = fs::read_to_string(&extension).unwrap();
+        assert!(
+            with_codemode.contains("exposure: \"codemode\","),
+            "{with_codemode}"
+        );
+        assert!(with_codemode.contains("TOOL_OVERRIDES"), "{with_codemode}");
+
+        config.pi_tool_exposure = PiToolExposure::Direct;
+        config.pi_tool_overrides = None;
+        run(&config, args()).unwrap();
+        assert_eq!(fs::read_to_string(&extension).unwrap(), baseline);
+    }
+
+    /// #2493 in Node: verifies `applyToolOverrides` replaces `description`,
+    /// filters `parameters.properties` while preserving types/enums/`required`/
+    /// `additionalProperties`, and leaves non-overridden tools untouched.
+    #[test]
+    fn pi_tool_overrides_rewrites_registered_tools_in_node() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        const HARNESS: &str = r#"
+import { pathToFileURL } from "node:url";
+globalThis.fetch = async (url: any, options: any) => {
+  const target = new URL(url);
+  if (target.pathname !== "/mcp") return new Response(null, { status: 202 });
+  const body = JSON.parse(options.body);
+  if (body.id === undefined) return new Response(null, { status: 202 });
+  const result = body.method === "tools/list"
+    ? {
+        tools: [
+          {
+            name: "memory_query",
+            description: "Original long memory_query description",
+            inputSchema: {
+              type: "object",
+              required: ["query"],
+              additionalProperties: false,
+              properties: {
+                query: { type: "string", description: "Original query desc" },
+                limit: { type: "integer", minimum: 1, description: "Original limit desc" },
+                mode: { type: "string", enum: ["fast", "deep"], description: "Original mode desc" },
+                dropped_opt: { type: "boolean", description: "Should be filtered out" },
+              },
+            },
+          },
+          {
+            name: "memory_briefing",
+            description: "Untouched briefing description",
+            inputSchema: {
+              type: "object",
+              properties: {
+                topic: { type: "string", description: "Untouched topic desc" },
+              },
+            },
+          },
+        ],
+      }
+    : {};
+  return Response.json({ jsonrpc: "2.0", id: body.id, result });
+};
+const tools: any[] = [];
+const { default: extension } = await import(pathToFileURL(process.argv[2]).href);
+extension({
+  on: () => {},
+  registerTool: (tool: any) => tools.push(tool),
+});
+for (let i = 0; i < 200 && tools.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+process.stdout.write(JSON.stringify(tools.map((t) => ({
+  name: t.name,
+  description: t.description,
+  parameters: t.parameters,
+}))) + "\n", (error) => process.exit(error ? 1 : 0));
+"#;
+
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert(
+            "memory_query".to_string(),
+            crate::config::PiToolOverride {
+                description: Some("Short query.".to_string()),
+                params: Some(std::collections::BTreeMap::from([
+                    ("query".to_string(), "Terms.".to_string()),
+                    ("mode".to_string(), "Search mode.".to_string()),
+                ])),
+            },
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let extension = tmp.path().join("ai-memory-pi.ts");
+        fs::write(
+            &extension,
+            build_pi_extension_with_options(
+                "http://127.0.0.1:49600",
+                None,
+                None,
+                "denylist",
+                false,
+                PiToolOptions {
+                    exposure: PiToolExposure::Direct,
+                    direct_tools: None,
+                    tool_overrides: Some(&overrides),
+                },
+            ),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("harness.ts"), HARNESS).unwrap();
+        let mut command = Command::new("node");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("AI_MEMORY_") {
+                command.env_remove(&key);
+            }
+        }
+        let output = command
+            .args(["--experimental-strip-types", "--no-warnings", "harness.ts"])
+            .arg(&extension)
+            .current_dir(tmp.path())
+            .env("HOME", tmp.path())
+            .env("USERPROFILE", tmp.path())
+            .env("AI_MEMORY_DATA_DIR", tmp.path().join("data"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "harness failed\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let seen: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(
+            seen,
+            serde_json::json!([
+                {
+                    "name": "memory_query",
+                    "description": "Short query.",
+                    "parameters": {
+                        "type": "object",
+                        "required": ["query"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["fast", "deep"], "description": "Search mode." },
+                            "query": { "type": "string", "description": "Terms." },
+                        },
+                    },
+                },
+                {
+                    "name": "memory_briefing",
+                    "description": "Untouched briefing description",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "topic": { "type": "string", "description": "Untouched topic desc" },
+                        },
+                    },
+                },
+            ])
+        );
+    }
+
     // Windows 11 + Git Bash support matters for regulated enterprise setups
     // where Git Bash is the approved shell available from the corporate
     // repository, so this installer contract should be exercised anywhere
@@ -19245,6 +19799,7 @@ process.stdout.write(JSON.stringify({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
 
@@ -19318,6 +19873,7 @@ process.stdout.write(JSON.stringify({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
 
@@ -19359,6 +19915,7 @@ process.stdout.write(JSON.stringify({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
         assert_ne!(
@@ -19375,9 +19932,163 @@ process.stdout.write(JSON.stringify({
             None,
             &config_path,
             false,
+            false,
         )
         .unwrap();
         assert_eq!(second, ApplyOutcome::NoOp, "second apply must be a no-op");
+    }
+
+    #[test]
+    fn antigravity_bakes_capture_assistant_on_stop_only_and_preserves_on_bare_reapply() {
+        let hooks_tmp = TempDir::new().unwrap();
+        stub_scripts(
+            hooks_tmp.path(),
+            &[
+                "session-start.sh",
+                "pre-invocation.sh",
+                "pre-tool-use.sh",
+                "post-tool-use.sh",
+                "stop.sh",
+            ],
+        );
+        let config_tmp = TempDir::new().unwrap();
+        let config_path = config_tmp.path().join("hooks.json");
+
+        merge_antigravity_hooks(
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            None,
+            &config_path,
+            true,
+            false,
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&config_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let stop_cmd = parsed["ai-memory"]["Stop"][0]["command"].as_str().unwrap();
+        if local_hook_policy_v1_supported() {
+            assert!(
+                stop_cmd.contains("--capture-assistant"),
+                "Stop command must bake --capture-assistant: {stop_cmd}"
+            );
+            assert_eq!(baked_capture_assistant(&raw), Some(true));
+        }
+        for non_stop in ["SessionStart", "PreInvocation"] {
+            let cmd = parsed["ai-memory"][non_stop][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !cmd.contains("--capture-assistant"),
+                "{non_stop} must not carry --capture-assistant: {cmd}"
+            );
+        }
+        for tool_ev in ["PreToolUse", "PostToolUse"] {
+            let cmd = parsed["ai-memory"][tool_ev][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap();
+            assert!(
+                !cmd.contains("--capture-assistant"),
+                "{tool_ev} must not carry --capture-assistant: {cmd}"
+            );
+        }
+
+        // Turning it off produces `Some(false)` from `baked_capture_assistant`.
+        let off_path = config_tmp.path().join("hooks-off.json");
+        merge_antigravity_hooks(
+            hooks_tmp.path(),
+            "http://127.0.0.1:49374",
+            None,
+            config_tmp.path(),
+            None,
+            &off_path,
+            false,
+            false,
+        )
+        .unwrap();
+        if local_hook_policy_v1_supported() {
+            assert_eq!(
+                baked_capture_assistant(&fs::read_to_string(&off_path).unwrap()),
+                Some(false)
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_statusline_installs_wraps_user_command_and_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        // 1. Fresh settings.json: creates statusLine with stack_with_default=true.
+        let fresh = tmp.path().join("fresh-settings.json");
+        let outcome = merge_antigravity_statusline(&data_dir, &fresh, false).unwrap();
+        assert_eq!(outcome, ApplyOutcome::Created);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fresh).unwrap()).unwrap();
+        assert_eq!(parsed["statusLine"]["type"].as_str(), Some("command"));
+        assert_eq!(parsed["statusLine"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["statusLine"]["stack_with_default"].as_bool(),
+            Some(true)
+        );
+        let cmd = parsed["statusLine"]["command"].as_str().unwrap();
+        assert_eq!(parse_antigravity_statusline_command(cmd), Some(None));
+        // Reinstall is a NoOp.
+        assert_eq!(
+            merge_antigravity_statusline(&data_dir, &fresh, false).unwrap(),
+            ApplyOutcome::NoOp
+        );
+
+        // 2. Existing user statusLine: preserves user fields and chains command without double-wrapping.
+        let existing = tmp.path().join("user-settings.json");
+        let user_cmd = "~/.gemini/antigravity-cli/my-status.sh --theme 'dark'";
+        std::fs::write(
+            &existing,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "theme": "solarized",
+                "statusLine": {
+                    "type": "command",
+                    "command": user_cmd,
+                    "enabled": true,
+                    "stack_with_default": false,
+                    "padding": 2
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let first = merge_antigravity_statusline(&data_dir, &existing, false).unwrap();
+        assert_eq!(first, ApplyOutcome::Updated);
+        let wrapped: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(wrapped["theme"].as_str(), Some("solarized"));
+        assert_eq!(
+            wrapped["statusLine"]["stack_with_default"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(wrapped["statusLine"]["padding"].as_u64(), Some(2));
+        let wrapped_cmd = wrapped["statusLine"]["command"].as_str().unwrap();
+        assert_eq!(
+            parse_antigravity_statusline_command(wrapped_cmd),
+            Some(Some(user_cmd.to_string()))
+        );
+        // Reinstall must not double-wrap.
+        let second = merge_antigravity_statusline(&data_dir, &existing, false).unwrap();
+        assert_eq!(second, ApplyOutcome::NoOp);
+        // Reinstall with a new data dir updates the wrapper while keeping the exact original user command.
+        let data_dir2 = tmp.path().join("data2");
+        let third = merge_antigravity_statusline(&data_dir2, &existing, false).unwrap();
+        assert_eq!(third, ApplyOutcome::Updated);
+        let rewrapped: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(
+            parse_antigravity_statusline_command(
+                rewrapped["statusLine"]["command"].as_str().unwrap()
+            ),
+            Some(Some(user_cmd.to_string()))
+        );
     }
 
     // ----------------------------------------------------------------
