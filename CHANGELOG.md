@@ -24,6 +24,13 @@ version in [`docs/changelog/`](docs/changelog/):
   actionable status and message still show; a rejected key or auth header
   quoted in the upstream body no longer does.
 
+### Fixed
+
+- Gave every installed Claude Code hook event a bounded timeout so a starved
+  host cannot hold a tool call for the harness's 600-second default.
+  `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
+  30, and the tool, turn-end, and subagent events get 10. (#2621)
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed

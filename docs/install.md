@@ -344,7 +344,9 @@ configure ai-memory@ai-memory`:
   copy to remove. While the plugin is enabled, `ai-memory setup` and
   `ai-memory run` stop writing Claude's settings hooks, MCP entry and
   skills; run `ai-memory install-hooks --agent claude-code --apply` (or
-  `install-mcp`, `install-skills`) to add them anyway.
+  `install-mcp`, `install-skills`) to add them anyway. Each settings hook
+  carries a bounded timeout: 30 seconds for the events that fetch a handoff,
+  15 for `SessionEnd`, and 10 for the tool, turn-end, and subagent events.
 - Folderless sessions (a desktop scratch workspace with no project folder)
   are not captured through the plugin.
 - Eleven events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
