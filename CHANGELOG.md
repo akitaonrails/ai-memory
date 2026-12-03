@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Made the scheduled backup example use the configured data directory and
+  the native macOS default so it can find the data to mirror and snapshot.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
