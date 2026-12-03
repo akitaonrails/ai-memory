@@ -21,6 +21,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Let the first Pi prompt wait up to three seconds for MCP tool discovery so
   tools can appear on the first provider request when the bridge is ready. (#2622)
 
+### Fixed
+
+- Stopped the local reranker from starting new candidate scores after its
+  request is canceled or times out.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
