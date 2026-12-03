@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Reduced repeated session scans when resuming `backfill-session-summaries`
+  with a cursor, including runs across all projects. (#2544)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
