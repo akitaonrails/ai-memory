@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
   30, and the tool, turn-end, and subagent events get 10. (#2621)
 
+### Fixed
+
+- `status` and `doctor` now exit quietly when a pipe reader closes stdout
+  before the report is fully written. (#2653)
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed

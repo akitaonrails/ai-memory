@@ -1,7 +1,7 @@
-//! Explicit formatting for human diagnostic reports. Never intercepts output.
+//! Formatting and stdout delivery for diagnostic reports.
 
 use std::fmt::Arguments;
-use std::io::IsTerminal as _;
+use std::io::{self, ErrorKind, IsTerminal as _, Write};
 
 use crossterm::style::{Color, Stylize as _};
 
@@ -13,16 +13,27 @@ pub(crate) fn color_enabled(tty: bool, env: &RuntimeEnv) -> bool {
     tty && env.var_os("NO_COLOR").is_none() && env.var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
+/// A reader that has closed stdout already has all the report it wants.
+pub(crate) fn write_stdout(args: Arguments<'_>) -> io::Result<()> {
+    write_report(io::stdout().lock(), args)
+}
+
+fn write_report(mut output: impl Write, args: Arguments<'_>) -> io::Result<()> {
+    match output.write_fmt(args).and_then(|()| output.flush()) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 pub(crate) struct Terminal {
-    pub(crate) i18n: ai_memory_core::i18n::Localizer,
     color: bool,
     columns: usize,
+    report: String,
 }
 
 impl Terminal {
-    pub(crate) fn stdout(env: &RuntimeEnv, i18n: &ai_memory_core::i18n::Localizer) -> Self {
+    pub(crate) fn stdout(env: &RuntimeEnv) -> Self {
         Self {
-            i18n: i18n.clone(),
             columns: crossterm::terminal::size().map_or(80, |(columns, _)| usize::from(columns)),
             ..Self::new(std::io::stdout().is_terminal(), env)
         }
@@ -30,35 +41,41 @@ impl Terminal {
 
     fn new(tty: bool, env: &RuntimeEnv) -> Self {
         Self {
-            i18n: ai_memory_core::i18n::Localizer::default(),
             columns: 80,
+            report: String::new(),
             color: color_enabled(tty, env),
         }
     }
 
-    pub(crate) fn header(&self, command: &str) {
+    pub(crate) fn header(&mut self, command: &str) {
         if self.color {
-            println!(
-                "\n  {}\n  {}\n  {}\n",
+            self.report.push_str(&format!(
+                "\n  {}\n  {}\n  {}\n\n",
                 "◈ ai-memory".cyan().bold(),
                 command,
                 "────────────────────────────────────────────────".dark_grey(),
-            );
+            ));
         }
     }
 
-    pub(crate) fn section(&self, title: &str) {
+    pub(crate) fn section(&mut self, title: &str) {
         if self.color {
-            println!("\n  {}", title.to_uppercase().cyan().bold());
+            self.report
+                .push_str(&format!("\n  {}\n", title.to_uppercase().cyan().bold()));
         }
     }
 
-    pub(crate) fn line(&self, args: Arguments<'_>) {
-        println!("{}", self.paint(&args.to_string()));
+    pub(crate) fn line(&mut self, args: Arguments<'_>) {
+        self.text(&args.to_string());
+        self.report.push('\n');
     }
 
-    pub(crate) fn text(&self, text: &str) {
-        print!("{}", self.paint(text));
+    pub(crate) fn text(&mut self, text: &str) {
+        self.report.push_str(&self.paint(text));
+    }
+
+    pub(crate) fn finish(self) -> io::Result<()> {
+        write_stdout(format_args!("{}", self.report))
     }
 
     /// Plain reports remain exact; interactive reports add margins and wrap prose.
@@ -138,6 +155,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn report_write_ignores_broken_pipe_and_propagates_other_errors() {
+        struct FailingWriter(ErrorKind);
+
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        assert!(write_report(FailingWriter(ErrorKind::BrokenPipe), format_args!("report")).is_ok());
+        let error = write_report(
+            FailingWriter(ErrorKind::PermissionDenied),
+            format_args!("report"),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
     fn redirects_no_color_and_dumb_terminals_keep_exact_report_text() {
         let text = "  pages: 12\n⚠ Review hooks\n    ai-memory install-hooks --agent codex --apply\n  db: C:\\memory dir\\db.sqlite\n";
         for (tty, pairs) in [
@@ -155,9 +195,9 @@ mod tests {
     #[test]
     fn interactive_margins_and_wrapping_keep_words_and_nested_indentation() {
         let terminal = Terminal {
-            i18n: ai_memory_core::i18n::Localizer::default(),
             color: true,
             columns: 48,
+            report: String::new(),
         };
         for text in [
             "ai-memory 3.0.0 (server)",
