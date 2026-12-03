@@ -1239,6 +1239,48 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
     assert!(!work_dir.path().join("empty-local.tar.gz").exists());
 
+    let home = Command::new(ps)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n[Console]::Write($HOME)",
+        ])
+        .output()
+        .unwrap();
+    assert!(home.status.success(), "{home:?}");
+    let home = String::from_utf8(home.stdout).unwrap();
+    let home_archive_dir = tempfile::tempdir_in(home).unwrap();
+    let archive = home_archive_dir.path().join("snapshot.tar.gz");
+    std::fs::write(&archive, b"backup fixture").unwrap();
+    let container_archive = format!(
+        "/host-home/{}/snapshot.tar.gz",
+        home_archive_dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    let (out, recorded) = run_ps1(
+        &["backup", &format!("--to={}", archive.display())],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        recorded.contains(&format!("--to={container_archive}")),
+        "{recorded}"
+    );
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
+    let (out, recorded) = run_ps1(
+        &["restore", "--from", &archive.to_string_lossy()],
+        "unshared",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(recorded.contains(&container_archive), "{recorded}");
+    assert!(!recorded.contains("/host-archive"), "{recorded}");
+
     let (out, recorded) = run_ps1(&["backup", "--to", &empty.to_string_lossy()], "exit-42");
     assert_eq!(out.status.code(), Some(42));
     assert!(!recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS"));

@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Mapped absolute archive paths under the user's home to the existing
+  `/host-home` mount in the PowerShell Docker wrapper.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
