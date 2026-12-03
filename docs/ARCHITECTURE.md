@@ -550,6 +550,14 @@ elsewhere; the name is checked against Hermes' profile-id pattern first) when th
 holds its own `.ai-memory.toml`, and otherwise keeps the process cwd. Every
 Hermes event routes from there, and tool events can still move by their own
 locations.
+Codex 0.166 and later report a tool call's resolved working directory (the
+command's `workdir`) as the event cwd while running the hook in the session's
+directory (openai/codex #57198, #57203). When a Codex tool event's reported cwd
+lies in no repository and under no marker, the native hook and the script
+bundles route it by the hook's own working directory instead, so a per-call
+`workdir` such as `/tmp/x` does not mint an `x` project; a workdir inside a
+checkout keeps the reported cwd. Like Hermes' `workdir`, it is a tool location,
+not a move of the session.
 
 Hermes' lifecycle maps by meaning: `on_session_start` is `session-start` and
 only records the start (Hermes ignores its stdout), `pre_llm_call` is
