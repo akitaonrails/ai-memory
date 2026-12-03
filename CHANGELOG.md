@@ -80,6 +80,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Web search now applies the selected kind and tier to recent pages when
   the search box is empty, in both project and cross-project views.
 
+### Fixed
+
+- Preserved empty TSV cells and blank lines or trailing spaces inside CSV
+  fields when importing a delimited text document.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
