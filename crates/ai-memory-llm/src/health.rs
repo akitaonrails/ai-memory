@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use ai_memory_core::sanitize::Sanitizer;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -527,7 +529,8 @@ pub struct ProviderRoleHealthSnapshot {
     pub last_error_at: Option<Timestamp>,
     /// HTTP status captured from the last error, when available.
     pub last_error_status: Option<u16>,
-    /// Truncated message captured from the last error, when available.
+    /// Truncated message captured from the last error, with credential
+    /// material scrubbed, when available.
     pub last_error_message: Option<String>,
     /// Manual retry command hint. Set only for LLM provider errors.
     pub retry_hint: Option<String>,
@@ -1148,9 +1151,26 @@ pub fn error_status_and_message(err: &LlmError) -> (Option<u16>, String) {
             e.status().map(|status| status.as_u16()),
             truncate_error_message(&e.to_string()),
         ),
-        LlmError::Provider { status, body, .. } => (Some(*status), truncate_error_message(body)),
+        LlmError::Provider { status, body, .. } => (
+            Some(*status),
+            truncate_error_message(&scrub_provider_body(body)),
+        ),
         _ => (None, truncate_error_message(&err.to_string())),
     }
+}
+
+/// Remove credential material from a provider error body before it is kept
+/// for `/admin/status` and `/web/health`.
+///
+/// Providers routinely quote the rejected key or the request's auth header
+/// in the error body. The snapshot is root-only, but it is also a diagnostic
+/// surface operators paste into issues, and the rest of this module records
+/// content-free telemetry. Reusing the store's built-in sanitizer keeps the
+/// redaction rules in one place. Scrub before truncating so a secret that
+/// straddles the 1 KiB boundary cannot survive as a prefix.
+fn scrub_provider_body(body: &str) -> String {
+    static SANITIZER: OnceLock<Sanitizer> = OnceLock::new();
+    SANITIZER.get_or_init(Sanitizer::builtin).scrub(body)
 }
 
 fn truncate_error_message(message: &str) -> String {
@@ -1559,6 +1579,25 @@ mod tests {
         assert_eq!(after_error.last_error_status, Some(401));
         assert_eq!(after_error.last_error_message.as_deref(), Some("bad token"));
         assert_eq!(after_error.retry_hint.as_deref(), Some(retry_hint.as_str()));
+    }
+
+    /// Provider errors often quote the rejected credential. The health
+    /// snapshot keeps the actionable text but never the secret it carried.
+    #[test]
+    fn provider_error_bodies_are_scrubbed_before_they_reach_the_snapshot() {
+        let body = r#"{"error":{"message":"Invalid API key sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345","authorization":"Bearer abcdef0123456789ABCDEF0123456789"}}"#;
+        let (status, message) = error_status_and_message(&LlmError::Provider {
+            status: 401,
+            body: body.to_string(),
+            retry_after: None,
+        });
+        assert_eq!(status, Some(401));
+        assert!(!message.contains("sk-ant-api03"), "{message}");
+        assert!(!message.contains("abcdef0123456789"), "{message}");
+        assert!(
+            message.contains("Invalid API key"),
+            "the actionable text must survive redaction: {message}"
+        );
     }
 
     /// #1981: the counters say when they started, the value holds while they
