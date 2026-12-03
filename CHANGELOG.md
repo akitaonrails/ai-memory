@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `memory_read_page` and `memory_patch_page` treating lines inside
+  standalone HTML comments as Markdown headings.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
