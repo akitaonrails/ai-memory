@@ -9640,9 +9640,11 @@ pub fn delete_workspace(
         });
     }
 
-    // Same cross-scope query-signal cleanup as `purge_project`, before the
-    // cascade removes the sessions it matches against.
+    // Same cross-scope query-signal and retrieval-history cleanup as
+    // `purge_project`, before the cascade removes the sessions it matches
+    // against.
     delete_query_signals_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
+    delete_retrieval_history_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
     // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
     tx.execute(
         "DELETE FROM consolidation_chunk_progress WHERE workspace_id = ?1",
