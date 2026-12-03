@@ -16,6 +16,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Made the SessionStart profile digest tell agents to read each reference with
   its exact path and `scope: "profile"`. (#2623)
 
+### Fixed
+
+- Let the first Pi prompt wait up to three seconds for MCP tool discovery so
+  tools can appear on the first provider request when the bridge is ready. (#2622)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
