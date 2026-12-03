@@ -73,6 +73,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Hook spool draining now keeps batching for other servers when one endpoint
   requires per-event delivery (#2661).
 
+### Fixed
+
+- Made the scheduled backup example use the configured data directory and
+  the native macOS default so it can find the data to mirror and snapshot.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
