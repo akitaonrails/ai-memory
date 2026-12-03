@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Stopped the local reranker from starting new candidate scores after its
-  request is canceled or times out.
+  request is canceled or times out (#2637).
 
 ## [3.7.0] - 2026-12-02
 
