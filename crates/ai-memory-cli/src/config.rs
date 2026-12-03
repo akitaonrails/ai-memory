@@ -1072,6 +1072,15 @@ impl RuntimeEnv {
         self.process_cwd.as_deref()
     }
 
+    /// This environment with its process working directory set, as a hook
+    /// started in `cwd` would capture it.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_process_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.process_cwd = Some(cwd.into());
+        self
+    }
+
     /// Operator home captured by the single config-read path.
     #[must_use]
     pub fn home_dir(&self) -> Option<&str> {
