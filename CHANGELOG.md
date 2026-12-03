@@ -13,8 +13,70 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped the macOS menu-bar app from following an HTTP redirect on its
+  `/admin/status` poll, which could carry the bearer token to another origin.
+  The client now refuses redirects, matching the TypeScript SDK. (#1930)
+
+- Scrubbed credential material from provider error bodies before they are
+  kept in the `/admin/status` and `/web/health` provider snapshot. The
+  actionable status and message still show; a rejected key or auth header
+  quoted in the upstream body no longer does. (#2649)
+
+- Gave every installed Claude Code hook event a bounded timeout so a starved
+  host cannot hold a tool call for the harness's 600-second default.
+  `SessionEnd` keeps its 15-second budget, the events that fetch a handoff get
+  30, and the tool, turn-end, and subagent events get 10. (#2621)
+
+- `status` and `doctor` now exit quietly when a pipe reader closes stdout
+  before the report is fully written. (#2653)
+
+- Kept a Codex tool call that ran in a scratch directory with its session.
+  Codex 0.166 and later report the command's `workdir` as the hook's `cwd`
+  while running the hook in the session's directory, so a command run in
+  `/tmp/x` created an `x` project and split the session across projects, and
+  escaped the session checkout's capture policy and server profile. A reported
+  `cwd` in no repository and under no marker now routes by the hook's own
+  directory, in the native hook and in the POSIX and PowerShell bundles; a
+  `workdir` inside a checkout keeps its `cwd`. (#2646)
+
+- Deleted a purged session's opt-in retrieval history in every project it
+  searched. A record is filed under the queried project, so `purge-session`,
+  which deleted only the rows in the session's own project, and
+  `purge-project` and `delete-workspace`, which relied on the cascade, left
+  the query text a session had sent to a sibling project, while its query
+  signals were already removed there. The three now remove those records too;
+  a `purge-project` whose workspace and project ids do not belong together
+  still deletes nothing. (#2642)
+
+- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
+  on the server, as the native hook already does before it spools (#2342).
+  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
+  and direct posts send the prompt whole, and the server cut it to its first
+  16 KiB, so a correction at the end of a long prompt was lost for all of
+  them. A prompt over two scrub windows is scrubbed as its first and last
+  window only, so the #2452 bound on scrub work still holds, and the marker
+  counts every omitted byte. (#2644)
+
+- Restored building the CLI from source with warnings treated as errors when
+  Cargo resolves rustls 0.23.48, which deprecated the `ring` crypto provider
+  the MCP bridge deliberately selects to keep the aws-lc-rs toolchain out of
+  the build. (#2665)
+
+- Scheduled hollow-project cleanup preserves projects with recorded retrieval
+  history, including queries that returned no hits or have no session in the
+  queried project (#2660).
+
+- Hook spool draining now keeps batching for other servers when one endpoint
+  requires per-event delivery (#2661).
+
+- Made the scheduled backup example use the configured data directory and
+  the native macOS default so it can find the data to mirror and snapshot (#2662).
+
 - Preserved empty TSV cells and blank lines or trailing spaces inside CSV
-  fields when importing a delimited text document.
+  fields when importing a delimited text document. (#2656)
+
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit
+  (#2664).
 
 ## [3.7.1] - 2026-12-03
 
