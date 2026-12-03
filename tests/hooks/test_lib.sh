@@ -2316,6 +2316,7 @@ if "[Console]::Out.Write" in outside_text:
     print("raw-console-out-in-lib"); sys.exit(0)
 
 for p in sorted(glob.glob("hooks/**/*.ps1", recursive=True)):
+    p = p.replace("\\", "/")  # glob yields OS separators; normalize for the lib exclusion on Windows
     b = open(p, "rb").read()
     if b.startswith(b"\xef\xbb\xbf") or b"\r" in b:
         print(f"bom-or-crlf:{p}"); sys.exit(0)
