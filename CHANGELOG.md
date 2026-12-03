@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Corrected the air-gapped install guide's Cargo dependency preparation and
+  linked the pinned local reranker files.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
