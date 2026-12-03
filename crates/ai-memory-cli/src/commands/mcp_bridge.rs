@@ -647,6 +647,10 @@ async fn run_inbox_channel(
 fn install_crypto_provider() -> Result<()> {
     // `Err` means another component installed a provider first, which is fine — the
     // postcondition we need is only that *some* provider is present.
+    #[allow(
+        deprecated,
+        reason = "rustls 0.23.48 deprecated ring; the bridge explicitly selects it to avoid the aws-lc-rs toolchain"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         anyhow::bail!(
