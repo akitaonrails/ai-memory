@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Scrubbed credential material from provider error bodies before they are
+  kept in the `/admin/status` and `/web/health` provider snapshot. The
+  actionable status and message still show; a rejected key or auth header
+  quoted in the upstream body no longer does.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
