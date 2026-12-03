@@ -637,7 +637,10 @@ and older clients cannot bypass it. The typed sanitizer boundary then applies a
 separately gated Claude Code, Codex, OpenCode, Antigravity CLI (`Stop`
 checkpoint, `#2581`), and Pi assistant/Stop excerpt remains capped at 2 KB. Native clients scrub the complete admitted text before retaining
 both the beginning and ending of oversized user prompts and assistant excerpts,
-with an explicit omitted-byte marker between them. Assistant inputs over 64 KiB
+with an explicit omitted-byte marker between them. The server keeps both ends
+of an oversized user prompt too, so script hooks, generated plugins, the relay
+and direct posts store the same selection; it scrubs a prompt longer than two
+scrub windows as its first and last window only. Assistant inputs over 64 KiB
 remain rejected. Notification and post-compaction selection is unchanged.
 This positional selection can omit an important middle passage and can retain
 private prose that does not match a sanitizer rule; it does not rank importance
