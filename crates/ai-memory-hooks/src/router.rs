@@ -31480,6 +31480,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// End to end: a long prompt from a generated plugin (Pi), which posts the
+    /// prompt whole, is stored with its ending.
+    #[tokio::test]
+    async fn a_long_prompt_from_a_generated_plugin_keeps_its_ending() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let sid = SessionId::new();
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "user-prompt".into(),
+                agent: Some("pi".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid.to_string(),
+                "cwd": "/repo",
+                "prompt": format!(
+                    "update the parser {} FINAL_CORRECTION: only touch the lexer",
+                    "a".repeat(20_000)
+                ),
+            }),
+        );
+        process(&state, env, None, Vec::new()).await.unwrap();
+        let observations = state.reader.observations_for_session(sid).await.unwrap();
+        let body = &observations
+            .iter()
+            .find(|o| o.kind == ObservationKind::UserPrompt)
+            .expect("user-prompt observation was recorded")
+            .body;
+        assert!(body.starts_with("update the parser"));
+        assert!(
+            body.ends_with("FINAL_CORRECTION: only touch the lexer"),
+            "the stored prompt lost its ending"
+        );
+    }
+
     /// Regression for #2452: a multi-MiB `PostToolUse` `tool_response` must
     /// finish `durable_body` and ingest well under 1s instead of running every
     /// sanitizer regex and shadow-view pass over megabytes that are immediately
