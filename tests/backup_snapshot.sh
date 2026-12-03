@@ -27,14 +27,16 @@ EOF
 cat > "$fixture/bin/ai-memory" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-[[ "$1" = --data-dir && "$2" = "$DATA_SRC" && "$3" = backup && "$4" = --to ]]
+expected_data_src="${SNAPSHOT_EXPECT_DATA_SRC:-$DATA_SRC}"
+[[ "$1" = --data-dir && "$2" = "$expected_data_src" && "$3" = backup && "$4" = --to ]]
 printf 'backup\n' >> "$SNAPSHOT_CALLS"
 printf 'test archive\n' > "$5"
 EOF
 chmod +x "$fixture/remote/hooks/pre-receive" "$fixture/bin/ai-memory"
 
 first_status=0
-bash "$root/docs/examples/backup/ai-memory-snapshot.sh" || first_status=$?
+AI_MEMORY_DATA_DIR="$fixture/ignored-source" \
+    bash "$root/docs/examples/backup/ai-memory-snapshot.sh" || first_status=$?
 local_head="$(git -C "$REPO_DIR" rev-parse HEAD)"
 test "$first_status" -ne 0
 test "$local_head" != "$initial"
@@ -85,3 +87,18 @@ CFG_SRC="$fixture/absent-override" bash "$root/docs/examples/backup/ai-memory-sn
 test "$override_status" -ne 0
 test "$(wc -l < "$SNAPSHOT_CALLS")" -eq 4
 test -f "$REPO_DIR/config/current.toml"
+
+# The server's configured data directory is also the snapshot source when
+# DATA_SRC is unset. A relative source must still resolve after the script
+# changes to the mirror directory.
+configured_data_src="$fixture/native data"
+mkdir -p "$configured_data_src/wiki"
+printf 'A page in the configured data directory\n' > "$configured_data_src/wiki/configured.md"
+(
+    cd "$fixture"
+    env -u DATA_SRC AI_MEMORY_DATA_DIR='native data' SNAPSHOT_EXPECT_DATA_SRC="$configured_data_src" \
+        bash "$root/docs/examples/backup/ai-memory-snapshot.sh"
+)
+test "$(wc -l < "$SNAPSHOT_CALLS")" -eq 5
+cmp "$configured_data_src/wiki/configured.md" "$REPO_DIR/data/wiki/configured.md"
+git --git-dir="$fixture/remote" cat-file -e 'refs/heads/main:data/wiki/configured.md'

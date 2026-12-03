@@ -106,7 +106,7 @@ pub use routing_snippet::{
 };
 pub use sanitize::{
     OBSERVATION_BODY_MAX_BYTES, SanitizeConfig, Sanitized, Sanitizer, truncate_for_title,
-    truncate_utf8_bytes, truncate_utf8_bytes_head_tail,
+    truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
 };
 pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,

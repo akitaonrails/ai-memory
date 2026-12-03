@@ -68,7 +68,10 @@ for the live-process guard.
 session is gone from the API, from `status` counts and from search.
 It removes both earlier and later summary versions identified as belonging to
 that session; hand-written versions at the same path remain, including a later
-live wiki file.
+live wiki file. The session's query text goes too: its query signals and opt-in
+retrieval history are filed under the project it queried, so the purge deletes
+them in every project. `purge-project` and `delete-workspace` do the same for
+their sessions.
 
 ```bash
 ai-memory purge-session \

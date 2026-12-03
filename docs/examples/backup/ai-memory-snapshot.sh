@@ -20,7 +20,21 @@
 # Configure these variables for your host, or export them from the
 # systemd unit's Environment= lines. Sample values are commented out.
 : "${REPO_DIR:=$HOME/ai-memory-backup}"           # local mirror checkout, `git init`'d and pointed at a remote
-: "${DATA_SRC:=$HOME/.local/share/ai-memory}"     # ai-memory data dir
+if [[ -z "${DATA_SRC:-}" ]]; then
+    if [[ "$OSTYPE" == darwin* ]]; then
+        data_home="$HOME/Library/Application Support"
+    elif [[ "${XDG_DATA_HOME:-}" == /* ]]; then
+        data_home="$XDG_DATA_HOME"
+    else
+        data_home="$HOME/.local/share"
+    fi
+    DATA_SRC="${AI_MEMORY_DATA_DIR:-$data_home/ai-memory}"
+fi
+# Both rsync and the backup command read this path, but the command runs
+# after changing to the mirror checkout.
+if [[ "$DATA_SRC" != /* ]]; then
+    DATA_SRC="$PWD/$DATA_SRC"
+fi
 cfg_src_is_default=false
 if [[ -z "${CFG_SRC:-}" ]]; then
     CFG_SRC="$HOME/.config/ai-memory"              # may hold provider env files
