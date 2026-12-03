@@ -8835,14 +8835,15 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![session_id.to_string()],
     )?;
 
-    // Opt-in retrieval history (#2038) this session recorded. Scoped to this
-    // project because the row is keyed by `(workspace, project, session)` and a
-    // session recorded its retrievals only in the project it queried; the
-    // per-hit rows cascade from the `retrieval_history` delete.
+    // Opt-in retrieval history (#2038) this session recorded. Not scoped to
+    // this project, for the reason the query signals above are not: a record
+    // is filed under the project the session QUERIED, so a session that
+    // searched a sibling scope left its query text there. A session id names
+    // one session, so the delete reaches only this session's rows; the per-hit
+    // rows cascade from it.
     tx.execute(
-        "DELETE FROM retrieval_history \
-          WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
-        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+        "DELETE FROM retrieval_history WHERE session_id = ?1",
+        rusqlite::params![&sid[..]],
     )?;
 
     // Map-reduce consolidation checkpoints for this session. FK cascade covers
