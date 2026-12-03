@@ -358,6 +358,95 @@ async fn purge_session_deletes_the_history_it_left_in_another_project() {
     );
 }
 
+/// Adversarial: purging project A reaches the record an A session left in
+/// project B. A project id paired with another workspace deletes no project,
+/// so it must not take that live project's B record either (Preview and
+/// Commit). Control: B's own session keeps its record.
+#[tokio::test]
+async fn purge_project_deletes_its_sessions_history_in_other_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, app) = scope(&store, "default", "app").await;
+    let (_, other) = scope(&store, "default", "other").await;
+    let (foreign_ws, _) = scope(&store, "foreign", "scratch").await;
+    let app_session = SessionId::from_native(SESSION);
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(
+        &store,
+        ws,
+        app,
+        app_session,
+        "app notes",
+        "notes/a.md",
+        true,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    store
+        .writer
+        .record_retrieval_history(
+            record(
+                ws,
+                other,
+                app_session,
+                "private question about other",
+                vec![hit(0, "notes/o.md", Some(0.7))],
+            ),
+            500,
+        )
+        .await
+        .unwrap();
+
+    for mode in [
+        ai_memory_store::PurgeMode::Preview,
+        ai_memory_store::PurgeMode::Commit,
+    ] {
+        store
+            .writer
+            .purge_project(
+                foreign_ws,
+                app,
+                "foreign/app",
+                None,
+                false,
+                ai_memory_store::Compaction::Skip,
+                mode,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            history_total(&store, ws, other, app_session).await,
+            1,
+            "a mismatched pair ({mode:?}) deletes no project and keeps its history"
+        );
+    }
+
+    store
+        .writer
+        .purge_project(
+            ws,
+            app,
+            "default/app",
+            None,
+            false,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_total(&store, ws, other, app_session).await,
+        0,
+        "purge-project must delete its sessions' query text from sibling projects"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
 async fn history_total(store: &Store, ws: WorkspaceId, proj: ProjectId, sid: SessionId) -> i64 {
     store
         .reader
