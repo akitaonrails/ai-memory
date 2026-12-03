@@ -623,6 +623,41 @@ async fn doctor_identity() {
     );
 }
 
+#[rstest::rstest]
+#[case::status(&["status"])]
+#[case::status_json(&["status", "--json"])]
+#[case::doctor(&["doctor"])]
+#[case::doctor_json(&["doctor", "--json"])]
+#[tokio::test]
+async fn diagnostic_reports_accept_a_closed_stdout(#[case] args: &[&str]) {
+    let fixture = Fixture::json(
+        "/admin/status",
+        json!({"version": "fixture", "data_dir": "/data", "db_path": "/data/memory.sqlite",
+            "bind": "127.0.0.1:0", "counts": {"pages_latest": 0, "pages_all": 0,
+                "sessions": 0, "observations": 0}}),
+    )
+    .await;
+    let root = tempfile::tempdir().unwrap();
+    // Close the reader before spawning the CLI so the first write fails every time.
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        command(root.path(), &fixture.url, args)
+            .env("RUST_LOG", "off")
+            .stdout(std::process::Stdio::from(writer))
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+            .wait_with_output(),
+    )
+    .await
+    .expect("CLI exceeded the fixture deadline")
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 #[tokio::test]
 async fn status_server_fields() {
     let fixture = Fixture::json("/admin/status", json!({"version": TEXT, "data_dir": TEXT,

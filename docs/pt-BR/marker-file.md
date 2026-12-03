@@ -1393,6 +1393,15 @@ quando definido). É um marcador local normal: `workspace`, `project`,
 `[capture]` e `server` se aplicam. Sem ele, o evento mantém o diretório
 do gateway. Veja [install.md](install.md#hermes-agent-nous-research).
 
+O Codex 0.166 e posteriores informam o `workdir` de uma chamada de ferramenta como `cwd` do
+evento, enquanto executam o hook no diretório da sessão (openai/codex #57198, #57203). Um evento
+de ferramenta do Codex cujo `cwd` informado não esteja em nenhum repositório nem sob nenhum
+marcador é, portanto, roteado pelo próprio diretório de trabalho do hook, e um comando executado
+em `/tmp/x` fica com a sessão em vez de dar nome a um projeto `x`. Um `workdir` dentro de um
+checkout, o da sessão ou outro, mantém o `cwd` informado e segue as regras acima. Hooks nativos
+gravam a substituição no evento; os pacotes de script resolvem a partir dela o marcador e a
+identidade de repositório que enviam, e o servidor roteia por eles.
+
 Independentemente desta configuração, sob `project_strategy = "repo-root"` um
 evento no meio da sessão cujo cwd esteja fora de qualquer repositório git *e* de qualquer marcador (diretórios
 temporários do agente, `/tmp`, pastas de dados) já herda o projeto da sessão

@@ -13,7 +13,10 @@ use crate::reranker::{
     QUERY_BUDGET_BYTES, RERANK_MAX_CANDIDATES, SNIPPET_BUDGET_BYTES, TITLE_BUDGET_BYTES,
     truncate_prompt_value,
 };
-use crate::{LlmError, LlmResult, ProviderHealth, RerankCandidate, RerankScore, Reranker, Usage};
+use crate::scheduler::LlmSlotScheduler;
+use crate::{
+    LlmError, LlmResult, LlmWorkload, ProviderHealth, RerankCandidate, RerankScore, Reranker, Usage,
+};
 
 const MAX_REQUEST_BYTES: usize = 65_536;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -28,6 +31,7 @@ pub struct DecisionsReranker {
     base_url: String,
     timeout: Duration,
     health: Option<ProviderHealth>,
+    scheduler: Option<LlmSlotScheduler>,
 }
 
 impl DecisionsReranker {
@@ -52,6 +56,7 @@ impl DecisionsReranker {
             base_url: crate::openai::DEFAULT_BASE_URL.into(),
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
             health: None,
+            scheduler: None,
         })
     }
 
@@ -73,6 +78,13 @@ impl DecisionsReranker {
     #[must_use]
     pub fn with_health(mut self, health: ProviderHealth) -> Self {
         self.health = Some(health);
+        self
+    }
+
+    /// Share foreground slots with the server's other LLM workloads.
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: LlmSlotScheduler) -> Self {
+        self.scheduler = Some(scheduler);
         self
     }
 
@@ -262,6 +274,10 @@ impl Reranker for DecisionsReranker {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
+        let _permit = match &self.scheduler {
+            Some(scheduler) => Some(scheduler.acquire(LlmWorkload::Rerank, None).await),
+            None => None,
+        };
         let mut recording = RerankRecording {
             health: self.health.as_ref(),
             started: Instant::now(),
