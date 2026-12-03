@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-03
+
 ### Fixed
 
 - Made the SessionStart profile digest tell agents to read each reference with
@@ -7199,7 +7201,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...HEAD
+[3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7
 [3.6.6]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.6
