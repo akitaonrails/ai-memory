@@ -1047,7 +1047,8 @@ HTTP de 10 MiB. Prompts do usuário e resumos pós-compactação retêm até 16 
 notificações e trechos de ferramentas retêm até 2 KB. Comandos nativos `ai-memory hook`
 truncam esses campos com segurança para UTF-8 antes de entrarem no spool local
 ou na rede. O servidor repete os limites específicos por evento para todas as integrações,
-incluindo clientes em script e gerados, aplicando em seguida um teto final de 16 KiB após
+incluindo clientes em script e gerados, mantendo o início e o fim de um prompt de usuário
+acima do limite como os hooks nativos fazem, aplicando em seguida um teto final de 16 KiB após
 a higienização antes que qualquer observação alcance o SQLite ou FTS. Comandos de hook nativos
 invocam o binário instalado diretamente, portanto atualizar esse binário é suficiente para
 receber o limite do lado do cliente.

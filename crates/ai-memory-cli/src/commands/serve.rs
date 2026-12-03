@@ -3585,7 +3585,7 @@ fn configure_consolidator(
         max_background_per_project: config.llm_max_background_per_project,
     });
     let providers =
-        provider_health.wrap_llm_providers_scheduled(providers, retry_hint, llm_scheduler);
+        provider_health.wrap_llm_providers_scheduled(providers, retry_hint, llm_scheduler.clone());
     server = server.with_llm_providers(providers.clone());
 
     let consolidator = providers.get(LlmWorkload::Consolidation).map(|llm| {
@@ -3648,7 +3648,9 @@ fn configure_consolidator(
                 let auth = ProviderAuth::required_api_key_from_env("OPENAI_API_KEY", Some(key));
                 let mut adapter = ai_memory_llm::DecisionsReranker::new(auth, model)?
                     .with_timeout_secs(config.rerank_timeout_secs)
-                    .with_health(provider_health.clone());
+                    .with_health(provider_health.clone())
+                    .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
                 if let Some(base_url) = config
                     .llm_base_url
                     .as_deref()

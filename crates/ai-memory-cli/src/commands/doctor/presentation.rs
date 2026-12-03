@@ -3,8 +3,11 @@
 use super::super::show::terminal_text;
 use super::*;
 
-pub(super) fn render(report: &DoctorReport, terminal: &crate::terminal::Terminal) {
-    let i18n = &terminal.i18n;
+pub(super) fn render(
+    i18n: &ai_memory_core::i18n::Localizer,
+    report: &DoctorReport,
+    terminal: &mut crate::terminal::Terminal,
+) {
     terminal.header(&i18n.text("cli-presentation-doctor-capture-coverage"));
     terminal.section(&i18n.text("cli-presentation-connection"));
     terminal.line(format_args!(
