@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Restore now checks the API-key pepper from the explicit `--config` file
   that the server will keep using before replacing local data, even when
-  the backup's config is installed inside the data directory.
+  the backup's config is installed inside the data directory (#2636).
 
 ## [3.7.0] - 2026-12-02
 
