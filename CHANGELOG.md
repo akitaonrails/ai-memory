@@ -16,44 +16,35 @@ version in [`docs/changelog/`](docs/changelog/):
 - Made the SessionStart profile digest tell agents to read each reference with
   its exact path and `scope: "profile"`. (#2623)
 
-### Fixed
-
 - Let the first Pi prompt wait up to three seconds for MCP tool discovery so
   tools can appear on the first provider request when the bridge is ready. (#2622)
 
-### Fixed
-
 - Stopped the local reranker from starting new candidate scores after its
   request is canceled or times out (#2637).
-
-### Fixed
 
 - Restore now checks the API-key pepper from the explicit `--config` file
   that the server will keep using before replacing local data, even when
   the backup's config is installed inside the data directory (#2636).
 
-### Fixed
-
 - Recorded acknowledged wikisync imports before reading them back so retries
   can reconcile the file with the server after a transient readback failure
   (#2635).
 
-### Fixed
-
 - Fixed `memory_read_page` and `memory_patch_page` treating lines inside
   standalone HTML comments as Markdown headings. (#2630)
 
-### Fixed
+- Stopped the page descriptor shown for search hits without a matched term,
+  and for pinned and recent pages, from reading fenced code as prose. A page
+  that opened with a command block was described as
+  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
+  descriptor now skips fenced blocks the way the SessionStart brief excerpt
+  does. (#2619)
 
 - Corrected the air-gapped install guide's Cargo dependency preparation and
   linked the pinned local reranker files (#2633).
 
-### Fixed
-
 - Mapped absolute archive paths under the user's home to the existing
-  `/host-home` mount in the PowerShell Docker wrapper.
-
-### Fixed
+  `/host-home` mount in the PowerShell Docker wrapper (#2628).
 
 - Reduced repeated session scans when resuming `backfill-session-summaries`
   with a cursor, including runs across all projects. (#2544)
@@ -450,13 +441,6 @@ version in [`docs/changelog/`](docs/changelog/):
   equally-matching tool-output pages (`poison_hijack_rate == 0.0` on
   `ai-memory-eval poison`) while sole-matching `tool_result` pages remain
   retrievable (#2164).
-
-- Stopped the page descriptor shown for search hits without a matched term,
-  and for pinned and recent pages, from reading fenced code as prose. A page
-  that opened with a command block was described as
-  ```` ```sh ./deploy.sh prod ``` ```` ahead of its first sentence. The
-  descriptor now skips fenced blocks the way the SessionStart brief excerpt
-  does. (#2619)
 
 ## [3.6.7] - 2026-12-01
 
