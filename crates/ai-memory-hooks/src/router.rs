@@ -31450,6 +31450,36 @@ pub(crate) mod tests {
         assert_eq!(body, truncate_utf8_bytes_head_tail(&prompt, cap));
     }
 
+    /// Adversarial: a prompt is scrubbed before its ends are cut, so a secret
+    /// straddling the cut of either kept end is matched whole. Covers a prompt
+    /// scrubbed whole and one scrubbed as two windows; a window that did not
+    /// reach past the kept tail by the overlap would leave a fragment too
+    /// short to match.
+    #[test]
+    fn durable_body_redacts_a_secret_straddling_either_kept_end_of_a_long_prompt() {
+        let sanitizer = Sanitizer::builtin();
+        let cap = crate::payload::USER_PROMPT_EXCERPT_MAX_BYTES;
+        let half = (cap - 48) / 2;
+        let secret = format!(" ghp_{} ", "Q7".repeat(20));
+        for total in [40_000_usize, 400_000] {
+            let mut prompt = "log line ".repeat(total / 9);
+            // One secret across the head cut, one across the tail cut.
+            prompt.replace_range(half - 10..half - 10 + secret.len(), &secret);
+            let tail_cut = prompt.len() - half;
+            prompt.replace_range(tail_cut - 10..tail_cut - 10 + secret.len(), &secret);
+            let body = durable_body(HookEvent::UserPrompt, Some(&prompt), &sanitizer);
+            assert!(
+                !body.contains("ghp_") && !body.contains("Q7Q7Q7"),
+                "a secret fragment survived the cut of a {total}-byte prompt: {body:?}"
+            );
+            assert!(
+                body.matches("[REDACTED:github_token]").count() >= 1,
+                "the sanitizer never matched the secret in a {total}-byte prompt"
+            );
+            assert!(body.len() <= cap);
+        }
+    }
+
     /// Regression for #2452: a multi-MiB `PostToolUse` `tool_response` must
     /// finish `durable_body` and ingest well under 1s instead of running every
     /// sanitizer regex and shadow-view pass over megabytes that are immediately
