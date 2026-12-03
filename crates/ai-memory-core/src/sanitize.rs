@@ -2176,6 +2176,68 @@ mod tests {
         assert!(truncated.ends_with('T'));
     }
 
+    /// Cutting from the two ends of a text stores exactly what cutting the
+    /// whole text stores, marker count included, for ASCII and for
+    /// multibyte text whose window edges fall inside a code point.
+    #[test]
+    fn head_tail_around_matches_a_cut_of_the_whole_text() {
+        for (text, window) in [
+            (format!("HEAD{}TAIL", "x".repeat(5_000)), 1_000),
+            (format!("H{}T", "é".repeat(5_000)), 1_002),
+            (format!("start {} 末尾", "語".repeat(4_000)), 998),
+        ] {
+            let head = &text[..text.floor_char_boundary(window)];
+            let tail = &text[text.ceil_char_boundary(text.len() - window)..];
+            let skipped = text.len() - head.len() - tail.len();
+            assert_eq!(
+                truncate_utf8_bytes_head_tail_around(head, skipped, tail, 512),
+                truncate_utf8_bytes_head_tail(&text, 512),
+                "window {window} over {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn head_tail_around_counts_the_skipped_middle() {
+        let cut = truncate_utf8_bytes_head_tail_around(
+            &format!("HEAD{}", "a".repeat(300)),
+            10_000,
+            &format!("{}TAIL", "b".repeat(300)),
+            128,
+        );
+        assert!(cut.starts_with("HEAD"));
+        assert!(cut.ends_with("TAIL"));
+        assert!(cut.len() <= 128);
+        // 40 bytes kept from each 304-byte end: 264 + 10,000 + 264 left out.
+        assert!(cut.contains("[truncated 10528 bytes]"), "{cut}");
+    }
+
+    #[test]
+    fn head_tail_around_without_a_gap_is_a_plain_head_tail_cut() {
+        assert_eq!(
+            truncate_utf8_bytes_head_tail_around("short ", 0, "body", 128),
+            "short body"
+        );
+        let joined = format!("HEAD{}TAIL", "x".repeat(200));
+        assert_eq!(
+            truncate_utf8_bytes_head_tail_around(&joined[..100], 0, &joined[100..], 128),
+            truncate_utf8_bytes_head_tail(&joined, 128)
+        );
+    }
+
+    #[test]
+    fn head_tail_around_small_budget_falls_back_to_head_only() {
+        let cut = truncate_utf8_bytes_head_tail_around(
+            "HEADxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            50,
+            "TAIL",
+            32,
+        );
+        assert!(cut.ends_with('…'));
+        assert!(!cut.contains("TAIL"));
+    }
+
     #[test]
     fn extra_patterns_compile_and_apply() {
         let cfg = SanitizeConfig {
