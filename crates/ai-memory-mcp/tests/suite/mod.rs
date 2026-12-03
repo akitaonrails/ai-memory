@@ -61,4 +61,5 @@ mod trust_class;
 
 #[cfg(feature = "management-ui")]
 mod management;
+mod web_browser_csrf;
 mod web_search_parity;

@@ -601,6 +601,7 @@ queries, and saturated `rerank` calls keep their local ranking without waiting.
 It requires `OPENAI_API_KEY` through the existing configuration auth resolver and an explicit `llm_model`; it needs no generative provider.
 The request contains one Choice question over the candidate IDs, with the same query/title/snippet budgets and 30-candidate cap.
 The request body is capped at 64 KiB and the response at 1 MiB.
+The adapter shares the server's foreground LLM slots, and the rerank deadline includes time spent waiting for a slot.
 Timeouts, refusals, HTTP errors and malformed probabilities keep the local order, without retries or redirects.
 The key goes only to `https://api.openai.com:443`; `llm_base_url` may select an HTTP loopback IP origin for tests, which receives no Authorization header.
 The client ignores inherited proxy settings so loopback traffic stays local.

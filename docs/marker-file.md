@@ -1398,6 +1398,16 @@ home, `<Hermes home>/profiles/<name>/.ai-memory.toml` (under the gateway's
 `[capture]` and `server` all apply. Without it the event keeps the gateway's
 directory. See [install.md](install.md#hermes-agent-nous-research).
 
+Codex 0.166 and later report a tool call's `workdir` as the event's `cwd`
+while running the hook in the session's directory (openai/codex #57198,
+#57203). A Codex tool event whose reported `cwd` lies in no repository and
+under no marker therefore routes by the hook's own working directory, so a
+command run in `/tmp/x` stays with the session instead of naming an `x`
+project. A `workdir` inside a checkout, the session's or another one, keeps
+the reported `cwd` and follows the rules above. Native hooks stamp the
+replacement into the event; the script bundles resolve the marker and
+repository identity they send from it, and the server routes by those.
+
 Independently of this setting, under `project_strategy = "repo-root"` a
 mid-session event whose cwd is outside any git repo *and* any marker (agent
 scratch directories, `/tmp`, data folders) already inherits the session's

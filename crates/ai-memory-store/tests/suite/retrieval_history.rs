@@ -1,6 +1,7 @@
 //! Per-session retrieval history (#2038, Workstream 2): records and their hits
-//! round-trip, retention keeps the newest-N, a session purge removes them, and —
-//! the adversarial half — the history is keyed by the full
+//! round-trip, retention keeps the newest-N, a session, project or workspace
+//! purge removes them in every project its sessions queried, and — the
+//! adversarial half — the history is keyed by the full
 //! `(workspace_id, project_id, session_id)` coordinate, so a sibling project or
 //! a foreign workspace never reads another scope's rows through the same session
 //! id.
@@ -280,6 +281,241 @@ async fn purge_session_deletes_the_history() {
         .await
         .unwrap();
     assert_eq!(kept.total, 1, "a sibling session's history is untouched");
+}
+
+/// Adversarial: a record is filed under the QUERIED project, so a session in
+/// project A that searched project B left its query text in B. Purging the
+/// session must reach that B row too. Controls: a B session's own record in B
+/// survives, and so does the B record of a sibling session in A.
+#[tokio::test]
+async fn purge_session_deletes_the_history_it_left_in_another_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, app) = scope(&store, "default", "app").await;
+    let (_, other) = scope(&store, "default", "other").await;
+    let purged = SessionId::from_native(SESSION);
+    let sibling = SessionId::from_native("22222222-2222-4222-8222-222222222222");
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(&store, ws, app, purged, "app notes", "notes/a.md", false).await;
+    seed_history(
+        &store,
+        ws,
+        app,
+        sibling,
+        "sibling notes",
+        "notes/s.md",
+        false,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    for (sid, query) in [
+        (purged, "private question about other"),
+        (sibling, "sibling question about other"),
+    ] {
+        store
+            .writer
+            .record_retrieval_history(
+                record(ws, other, sid, query, vec![hit(0, "notes/o.md", Some(0.7))]),
+                500,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(history_total(&store, ws, other, purged).await, 1);
+
+    store
+        .writer
+        .purge_session(
+            ws,
+            app,
+            purged,
+            None,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        history_total(&store, ws, app, purged).await,
+        0,
+        "its own project's record is gone"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, purged).await,
+        0,
+        "purge-session must delete its query text from the project it queried"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, sibling).await,
+        1,
+        "a sibling session's record stays"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
+/// Adversarial: purging project A reaches the record an A session left in
+/// project B. A project id paired with another workspace deletes no project,
+/// so it must not take that live project's B record either (Preview and
+/// Commit). Control: B's own session keeps its record.
+#[tokio::test]
+async fn purge_project_deletes_its_sessions_history_in_other_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, app) = scope(&store, "default", "app").await;
+    let (_, other) = scope(&store, "default", "other").await;
+    let (foreign_ws, _) = scope(&store, "foreign", "scratch").await;
+    let app_session = SessionId::from_native(SESSION);
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(
+        &store,
+        ws,
+        app,
+        app_session,
+        "app notes",
+        "notes/a.md",
+        true,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    store
+        .writer
+        .record_retrieval_history(
+            record(
+                ws,
+                other,
+                app_session,
+                "private question about other",
+                vec![hit(0, "notes/o.md", Some(0.7))],
+            ),
+            500,
+        )
+        .await
+        .unwrap();
+
+    for mode in [
+        ai_memory_store::PurgeMode::Preview,
+        ai_memory_store::PurgeMode::Commit,
+    ] {
+        store
+            .writer
+            .purge_project(
+                foreign_ws,
+                app,
+                "foreign/app",
+                None,
+                false,
+                ai_memory_store::Compaction::Skip,
+                mode,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            history_total(&store, ws, other, app_session).await,
+            1,
+            "a mismatched pair ({mode:?}) deletes no project and keeps its history"
+        );
+    }
+
+    store
+        .writer
+        .purge_project(
+            ws,
+            app,
+            "default/app",
+            None,
+            false,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_total(&store, ws, other, app_session).await,
+        0,
+        "purge-project must delete its sessions' query text from sibling projects"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
+/// Adversarial: deleting a workspace reaches the record one of its sessions
+/// left in a project of another workspace. Control: that project's own
+/// session keeps its record.
+#[tokio::test]
+async fn delete_workspace_deletes_its_sessions_history_elsewhere() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, other) = scope(&store, "default", "other").await;
+    let (far_ws, far) = scope(&store, "elsewhere", "far").await;
+    let far_session = SessionId::from_native(SESSION);
+    let own = SessionId::from_native("33333333-3333-4333-8333-333333333333");
+
+    seed_history(
+        &store,
+        far_ws,
+        far,
+        far_session,
+        "far notes",
+        "notes/f.md",
+        true,
+    )
+    .await;
+    seed_history(&store, ws, other, own, "other notes", "notes/o.md", false).await;
+    store
+        .writer
+        .record_retrieval_history(
+            record(
+                ws,
+                other,
+                far_session,
+                "private question about other",
+                vec![hit(0, "notes/o.md", Some(0.7))],
+            ),
+            500,
+        )
+        .await
+        .unwrap();
+    assert_eq!(history_total(&store, ws, other, far_session).await, 1);
+
+    store
+        .writer
+        .delete_workspace(
+            far_ws,
+            true,
+            ai_memory_store::Compaction::Skip,
+            ai_memory_store::PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        history_total(&store, ws, other, far_session).await,
+        0,
+        "deleting a workspace must delete its sessions' query text elsewhere"
+    );
+    assert_eq!(
+        history_total(&store, ws, other, own).await,
+        1,
+        "the queried project's own record stays"
+    );
+}
+
+async fn history_total(store: &Store, ws: WorkspaceId, proj: ProjectId, sid: SessionId) -> i64 {
+    store
+        .reader
+        .retrieval_history_page(ws, proj, sid, 0, 100)
+        .await
+        .unwrap()
+        .total
 }
 
 async fn seed_history(

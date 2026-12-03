@@ -7,7 +7,7 @@ _lib_dir="$(dirname "$0")"
 
 SERVER="${AI_MEMORY_HOOK_URL:-http://127.0.0.1:49374}"
 PAYLOAD=$(cat)
-CWD=$(ai_memory_extract_cwd "$PAYLOAD")
+CWD=$(ai_memory_codex_tool_cwd "$(ai_memory_extract_cwd "$PAYLOAD")")
 QS=$(ai_memory_marker_qs "$CWD")
 
 printf '%s' "$PAYLOAD" \
