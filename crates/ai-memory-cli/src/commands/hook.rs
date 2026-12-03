@@ -6348,6 +6348,103 @@ mod tests {
         );
     }
 
+    /// Run one Codex hook event as a process started in `session_dir` would.
+    async fn run_codex(data_dir: &Path, event: &str, payload: String, session_dir: &Path) {
+        let mut args = devin_hook_args(event);
+        args.agent = "codex".into();
+        run_with_payload_in_home(
+            Some(data_dir.to_path_buf()),
+            args,
+            payload,
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            None,
+            RuntimeEnv::default().with_process_cwd(session_dir),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A Codex `PostToolUse` whose reported cwd is the command's workdir.
+    fn codex_tool_payload(cwd: &Path, call: &str, command: &str) -> String {
+        serde_json::json!({
+            "session_id": "codex-session",
+            "cwd": cwd,
+            "hook_event_name": "PostToolUse",
+            "turn_id": "turn-1",
+            "tool_name": "Bash",
+            "tool_use_id": call,
+            "tool_input": {"command": command},
+            "tool_response": "SENTINEL_OUTPUT"
+        })
+        .to_string()
+    }
+
+    /// End to end through the native hook: a Codex tool event that ran in a
+    /// scratch directory is spooled with the session's directory as its cwd,
+    /// one that ran in another checkout keeps that checkout, and another
+    /// agent's scratch cwd is left as reported.
+    #[tokio::test]
+    async fn codex_tool_event_from_a_scratch_workdir_spools_the_session_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = tmp.path().join("api");
+        git2::Repository::init(&session).unwrap();
+        let scratch = tmp.path().join("scratch1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let checkout = tmp.path().join("web");
+        git2::Repository::init(&checkout).unwrap();
+        let spooled_cwd = |data_dir: &Path| {
+            let entries = spooled_entries(data_dir);
+            assert_eq!(entries.len(), 1, "one event spooled");
+            let body: serde_json::Value = serde_json::from_str(&entries[0].body).unwrap();
+            (
+                body["cwd"].as_str().unwrap().to_owned(),
+                entries[0].url.clone(),
+            )
+        };
+
+        let data = tmp.path().join("data-scratch");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&scratch, "call-scratch", "ls"),
+            &session,
+        )
+        .await;
+        let (cwd, url) = spooled_cwd(&data);
+        assert_eq!(cwd, session.to_string_lossy());
+        assert!(
+            !url.contains("scratch1"),
+            "the route must not name the scratch directory: {url}"
+        );
+
+        let data = tmp.path().join("data-checkout");
+        run_codex(
+            &data,
+            "post-tool-use",
+            codex_tool_payload(&checkout, "call-checkout", "ls"),
+            &session,
+        )
+        .await;
+        assert_eq!(spooled_cwd(&data).0, checkout.to_string_lossy());
+
+        let data = tmp.path().join("data-other-agent");
+        let mut args = devin_hook_args("post-tool-use");
+        args.agent = "claude-code".into();
+        run_with_payload_in_home(
+            Some(data.clone()),
+            args,
+            codex_tool_payload(&scratch, "call-other", "ls"),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            None,
+            RuntimeEnv::default().with_process_cwd(&session),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spooled_cwd(&data).0, scratch.to_string_lossy());
+    }
+
     /// Spool one native hook event and return what reached the spool.
     async fn spool_one(
         data_dir: &Path,
