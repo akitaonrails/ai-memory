@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The Fedora RPM now installs the bundled hook scripts under
+  `/usr/share/ai-memory/hooks/` so `setup-agent` and script-based
+  `install-hooks` can find them on a fresh installation.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
