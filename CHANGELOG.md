@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The web Agent inbox & messaging guide now shows the installation status
+  cards and links to setup instructions, including the inbox guide.
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
