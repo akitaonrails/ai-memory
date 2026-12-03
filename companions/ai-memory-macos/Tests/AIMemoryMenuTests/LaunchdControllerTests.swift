@@ -4,6 +4,59 @@ import Testing
 @testable import AIMemoryMenuCore
 
 struct LaunchdControllerTests {
+    @Test(arguments: [true, false], [true, false])
+    func startBootstrapsAStoppedAgent(wasLoaded: Bool, changedDataDir: Bool) throws {
+        let fixture = try RestartFixture()
+        defer { fixture.remove() }
+        try fixture.controller.writePlist(template: fixture.template, binary: fixture.binary, dataDir: nil)
+        var previous = try fixture.installedValues()
+        previous["Nice"] = 5
+        let original = try PropertyListSerialization.data(fromPropertyList: previous, format: .xml, options: 0)
+        try original.write(to: fixture.controller.plistDestination)
+        fixture.runner.results = [
+            ProcessResult(exitCode: wasLoaded ? 0 : 113, stdout: wasLoaded ? "state = spawn scheduled" : "", stderr: "")
+        ]
+
+        let selectedDataDir = changedDataDir ? fixture.home.appending(path: "new data") : nil
+        try fixture.controller.start(template: fixture.template, binary: fixture.binary, dataDir: selectedDataDir)
+
+        let bootstrap = ["bootstrap", "gui/\(getuid())", fixture.controller.plistDestination.path]
+        let expectedCalls = [["print", fixture.domainService]] + (wasLoaded ? fixture.reloadCalls : [bootstrap])
+        #expect(fixture.runner.calls == expectedCalls)
+        let values = try fixture.installedValues()
+        #expect((values["EnvironmentVariables"] as? [String: String])?["AI_MEMORY_DATA_DIR"] == selectedDataDir?.path)
+        if !changedDataDir {
+            #expect(try Data(contentsOf: fixture.controller.plistDestination) == original)
+        }
+    }
+
+    @Test func failedStartConfigurationLeavesTheLoadedJobAlone() throws {
+        let fixture = try RestartFixture()
+        defer { fixture.remove() }
+        try fixture.controller.writePlist(template: fixture.template, binary: fixture.binary, dataDir: nil)
+        let original = try Data(contentsOf: fixture.controller.plistDestination)
+        try FileManager.default.removeItem(at: fixture.controller.logDirectory)
+        try Data().write(to: fixture.controller.logDirectory)
+        fixture.runner.results = [ProcessResult(exitCode: 0, stdout: "state = spawn scheduled", stderr: "")]
+
+        #expect(throws: (any Error).self) {
+            try fixture.controller.start(template: fixture.template, binary: fixture.binary, dataDir: fixture.home)
+        }
+        #expect(fixture.runner.calls == [["print", fixture.domainService]])
+        #expect(try Data(contentsOf: fixture.controller.plistDestination) == original)
+    }
+
+    @Test func startLeavesAnAlreadyRunningAgentAlone() throws {
+        let fixture = try RestartFixture()
+        defer { fixture.remove() }
+        fixture.runner.results = [ProcessResult(exitCode: 0, stdout: "state = running", stderr: "")]
+
+        try fixture.controller.start(template: fixture.template, binary: fixture.binary, dataDir: nil)
+
+        #expect(fixture.runner.calls == [["print", fixture.domainService]])
+        #expect(!FileManager.default.fileExists(atPath: fixture.controller.plistDestination.path))
+    }
+
     @Test func substitutesPlaceholders() {
         let template = """
         <string>__AI_MEMORY_BIN__</string>

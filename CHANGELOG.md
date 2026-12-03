@@ -90,6 +90,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the changelog check reporting success when a branch restored an older
   copy of the file and removed release notes it had already inherited.
 
+### Fixed
+
+- The macOS menu bar's **Start Server** can start a stopped LaunchAgent
+  even when launchd still has its label registered after a failed launch.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
