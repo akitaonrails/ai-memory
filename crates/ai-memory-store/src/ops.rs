@@ -1297,8 +1297,8 @@ fn insert_project_with_identity(
 /// Delete "hollow" project rows: zero pages (any version), zero sessions,
 /// zero observations, zero handoffs, zero managed workstreams, zero sent or
 /// received agent messages (including claimed/cancelled history), zero
-/// auto-improve runs/proposals/rejections, zero purge tombstones, and older
-/// than `min_age_days`.
+/// retrieval history, zero auto-improve runs/proposals/rejections, zero
+/// purge tombstones, and older than `min_age_days`.
 /// (The per-project scheduler-state row is bookkeeping created for every
 /// project and does not count as data.) These are pure bookkeeping noise left
 /// behind by probes, renames, and failed first events — nothing exists to lose,
@@ -1314,9 +1314,9 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
     let cutoff =
         Timestamp::now().as_microsecond() - i64::from(min_age_days) * 24 * 60 * 60 * 1_000_000;
     let tx = conn.transaction()?;
-    // Both message endpoints are NOT NULL. Build their project-id set once
-    // per statement: the pending-only mailbox indexes cannot cover retained
-    // claimed/cancelled history for a correlated lookup per project.
+    // Message endpoints and retrieval-history project IDs are NOT NULL.
+    // Build their project-id set once per statement to include retained
+    // history without scanning it for each project.
     let names: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT name FROM projects
@@ -1332,6 +1332,7 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
                AND id NOT IN (
                    SELECT from_project_id FROM agent_messages
                    UNION SELECT to_project_id FROM agent_messages
+                   UNION SELECT project_id FROM retrieval_history
                )
                AND NOT EXISTS (SELECT 1 FROM auto_improve_runs      WHERE project_id = projects.id)
                AND NOT EXISTS (SELECT 1 FROM auto_improve_proposals WHERE project_id = projects.id)
@@ -1358,6 +1359,7 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
                AND id NOT IN (
                    SELECT from_project_id FROM agent_messages
                    UNION SELECT to_project_id FROM agent_messages
+                   UNION SELECT project_id FROM retrieval_history
                )
                AND NOT EXISTS (SELECT 1 FROM auto_improve_runs      WHERE project_id = projects.id)
                AND NOT EXISTS (SELECT 1 FROM auto_improve_proposals WHERE project_id = projects.id)
@@ -8835,14 +8837,15 @@ pub(crate) fn purge_session_with_owner(
         rusqlite::params![session_id.to_string()],
     )?;
 
-    // Opt-in retrieval history (#2038) this session recorded. Scoped to this
-    // project because the row is keyed by `(workspace, project, session)` and a
-    // session recorded its retrievals only in the project it queried; the
-    // per-hit rows cascade from the `retrieval_history` delete.
+    // Opt-in retrieval history (#2038) this session recorded. Not scoped to
+    // this project, for the reason the query signals above are not: a record
+    // is filed under the project the session QUERIED, so a session that
+    // searched a sibling scope left its query text there. A session id names
+    // one session, so the delete reaches only this session's rows; the per-hit
+    // rows cascade from it.
     tx.execute(
-        "DELETE FROM retrieval_history \
-          WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
-        rusqlite::params![&sid[..], &wid[..], &pid[..]],
+        "DELETE FROM retrieval_history WHERE session_id = ?1",
+        rusqlite::params![&sid[..]],
     )?;
 
     // Map-reduce consolidation checkpoints for this session. FK cascade covers
@@ -9345,11 +9348,12 @@ pub fn purge_project(
         });
     }
 
-    // Query signals this project's sessions filed under OTHER projects carry
-    // their query text; the cascade below only reaches this project's rows.
+    // Query signals and retrieval history this project's sessions filed under
+    // OTHER projects carry their query text; the cascade below only reaches
+    // this project's rows.
     // Must run before the cascade removes the sessions it matches against.
     // A project id paired with another workspace deletes no project, so it
-    // must not take that live project's signals either.
+    // must not take that live project's signals or history either.
     let owned: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND workspace_id = ?2)",
         rusqlite::params![&pid[..], workspace_id.as_bytes()],
@@ -9357,6 +9361,7 @@ pub fn purge_project(
     )?;
     if owned {
         delete_query_signals_of_sessions(&tx, "project_id = ?1", &pid[..])?;
+        delete_retrieval_history_of_sessions(&tx, "project_id = ?1", &pid[..])?;
     }
 
     // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
@@ -9442,6 +9447,26 @@ fn delete_query_signals_of_sessions(
                      || substr(hex(id), 13, 4) || '-' || substr(hex(id), 17, 4) || '-' \
                      || substr(hex(id), 21, 12)) \
              FROM sessions WHERE {sessions_where})"
+    );
+    Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
+}
+
+/// Delete the retrieval-history records (#2038) of the sessions
+/// `sessions_where` selects, in any project.
+///
+/// Like a query signal, a record is filed under the project that was queried,
+/// so a purge's own cascade misses the records its sessions left in sibling
+/// scopes, and each still holds the session's query text. The per-hit rows
+/// cascade from the delete. No index leads with `session_id`; this rare path
+/// scans the opt-in table rather than make every record maintain one.
+fn delete_retrieval_history_of_sessions(
+    tx: &rusqlite::Transaction<'_>,
+    sessions_where: &str,
+    id: &[u8],
+) -> StoreResult<u64> {
+    let sql = format!(
+        "DELETE FROM retrieval_history WHERE session_id IN ( \
+           SELECT id FROM sessions WHERE {sessions_where})"
     );
     Ok(tx.execute(&sql, rusqlite::params![id])? as u64)
 }
@@ -9617,9 +9642,11 @@ pub fn delete_workspace(
         });
     }
 
-    // Same cross-scope query-signal cleanup as `purge_project`, before the
-    // cascade removes the sessions it matches against.
+    // Same cross-scope query-signal and retrieval-history cleanup as
+    // `purge_project`, before the cascade removes the sessions it matches
+    // against.
     delete_query_signals_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
+    delete_retrieval_history_of_sessions(&tx, "workspace_id = ?1", &wid[..])?;
     // Explicit cleanup for map-reduce checkpoints alongside the FK cascade.
     tx.execute(
         "DELETE FROM consolidation_chunk_progress WHERE workspace_id = ?1",
@@ -19975,6 +20002,52 @@ pub(crate) mod tests {
 
         // Idempotent: a second pass deletes nothing.
         assert!(sweep_hollow_projects(&mut conn, 7).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sweep_hollow_projects_preserves_projects_with_only_retrieval_history() {
+        let (_tmp, mut conn, workspace_id, _scratch) = fresh_db();
+        let with_history =
+            get_or_create_project(&mut conn, &workspace_id, "query-only", None).unwrap();
+        let empty = get_or_create_project(&mut conn, &workspace_id, "empty-probe", None).unwrap();
+        let eight_days_us: i64 = 8 * 24 * 60 * 60 * 1_000_000;
+        conn.execute(
+            "UPDATE projects SET created_at = created_at - ?1 WHERE id IN (?2, ?3)",
+            params![eight_days_us, with_history.as_bytes(), empty.as_bytes()],
+        )
+        .unwrap();
+
+        crate::retrieval_history::record_retrieval_history(
+            &mut conn,
+            &crate::NewRetrievalHistory {
+                workspace_id,
+                project_id: with_history,
+                session_id: ai_memory_core::SessionId::new(),
+                query: "no hits yet".into(),
+                scope_kind: "project".into(),
+                source: "fts".into(),
+                result_limit: None,
+                min_relevance: None,
+                filters: None,
+                duration_us: 0,
+                result_count: 0,
+                notice: None,
+                hits: Vec::new(),
+            },
+            crate::DEFAULT_RETRIEVAL_HISTORY_RETENTION,
+        )
+        .unwrap();
+
+        let deleted = sweep_hollow_projects(&mut conn, 7).unwrap();
+        assert_eq!(deleted, vec!["empty-probe"]);
+        let recorded: String = conn
+            .query_row(
+                "SELECT query FROM retrieval_history WHERE project_id = ?1",
+                [with_history.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, "no hits yet");
     }
 
     #[test]
