@@ -21,16 +21,19 @@ fn repo_root() -> PathBuf {
 }
 
 /// Each case prints `R` when the reported cwd is kept, `S` when the session's
-/// directory replaces it, `?` otherwise.
+/// directory, as `Get-Location` reports it, replaces it, `?` otherwise.
 const PROGRAM: &str = r#". '__HELPER__'; $Error.Clear()
 $r = $env:AI_MEMORY_TEST_ROOT
 $h = Join-Path $r 'home'
 $env:HOME = $h; $env:USERPROFILE = $h
 $s = Join-Path $h 'codex\api'
 Set-Location $s
+# The session directory as PowerShell reports it: the runner's temp path can
+# come back in another spelling (an 8.3 short name expanded) than the one set.
+$here = (Get-Location).Path
 function Case([string]$cwd) {
     $res = [string](Get-AiMemoryCodexToolCwd -Cwd $cwd)
-    if ($res -eq $cwd) { 'R' } elseif ($res -eq $s) { 'S' } else { '?' }
+    if ($res -eq $cwd) { 'R' } elseif ($res -eq $here) { 'S' } else { '?' }
 }
 $out = @(
     (Case (Join-Path $h 'codex\scratch1')),
