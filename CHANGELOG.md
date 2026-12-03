@@ -11,6 +11,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept both the beginning and the ending of a user prompt over the 16 KiB cap
+  on the server, as the native hook already does before it spools (#2342).
+  Script hooks, the generated OpenCode, Pi, OMP and OpenClaw plugins, the relay
+  and direct posts send the prompt whole, and the server cut it to its first
+  16 KiB, so a correction at the end of a long prompt was lost for all of
+  them. A prompt over two scrub windows is scrubbed as its first and last
+  window only, so the #2452 bound on scrub work still holds, and the marker
+  counts every omitted byte. (#2644)
+
 ## [3.7.0] - 2026-12-02
 
 ### Added
