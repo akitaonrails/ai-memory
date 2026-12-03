@@ -78,6 +78,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Made the scheduled backup example use the configured data directory and
   the native macOS default so it can find the data to mirror and snapshot (#2662).
 
+### Fixed
+
+- Made Decisions Choice reranking respect the server-wide LLM concurrency limit.
+
 ## [3.7.1] - 2026-12-03
 
 ### Fixed
