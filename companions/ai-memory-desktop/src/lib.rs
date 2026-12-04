@@ -391,6 +391,20 @@ mod tests {
         ] {
             assert_eq!(setup_url(&bad), None, "{bad}");
         }
+        // Hex case is not a boundary: uppercase digits name the same secret.
+        let upper = "AB".repeat(32);
+        let upper_url = format!("http://127.0.0.1:41234/s/{upper}/");
+        assert_eq!(setup_url(&upper_url).as_deref(), Some(upper_url.as_str()));
+        // A second URL, a header or a query smuggled into the printed address
+        // is refused, so the window cannot be steered off the one setup chose.
+        for bad in [
+            format!("http://127.0.0.1:41234/s/{secret}/\r\nX-Evil: 1"),
+            format!("http://127.0.0.1:41234/s/{secret}/?x=1"),
+            format!("http://127.0.0.1:41234/s/{secret}/#frag"),
+            format!("http://127.0.0.1:412345/s/{secret}/"),
+        ] {
+            assert_eq!(setup_url(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]
