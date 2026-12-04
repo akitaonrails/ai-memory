@@ -24,6 +24,13 @@ version in [`docs/changelog/`](docs/changelog/):
   leaves every event on the harness's 600-second default, which no other
   signal shows (#2621).
 
+- Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
+  to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
+  `x86_64`), each with a `.sha256` checksum, so a cron/timer host no longer
+  needs a Rust toolchain to follow upgrades. The importer also resolves its
+  bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
+  `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
+
 ### Fixed
 
 - The external-conversation importer now reports each event's terminal

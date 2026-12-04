@@ -54,6 +54,8 @@ pub(crate) struct VaultArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write the pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -130,7 +132,11 @@ pub(crate) async fn run(args: VaultArgs) -> Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow!("--apply requires --manifest-out <path>"))?;
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     let destinations = plan.pages.iter().map(|p| p.destination.clone()).collect();
     if let Err(error) = preflight(&client, &destinations, args.create_destination).await {
         return Err(manifest.fail(manifest_path, error));
@@ -561,6 +567,7 @@ pub(crate) mod tests {
             project: Some("p".into()),
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: url.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.to_path_buf()),
             create_destination: false,

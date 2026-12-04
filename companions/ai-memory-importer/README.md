@@ -5,6 +5,14 @@ running ai-memory server. This crate is deliberately isolated from the root
 workspace: its `Cargo.toml` has its own `[workspace]`, uses only crates.io
 dependencies, and is not included in root `cargo test --workspace`.
 
+Prebuilt `ai-memory-importer-<platform>.tar.gz` archives (with `.sha256`
+checksums) ship next to the server archives in each GitHub release for Linux
+(`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`), so a cron/timer host no
+longer needs a Rust toolchain to follow upgrades. The importer must match the
+server version — use the archive from the same release tag. Build from source
+with `cargo build --release --manifest-path companions/ai-memory-importer/Cargo.toml`
+only on platforms without a prebuilt asset.
+
 ## Supported sources
 
 ### OMC wiki directory
@@ -265,8 +273,13 @@ character references retain their original spelling.
   sync their contents, and atomically replace the previous manifest. For
   file-based imports, choose a manifest path separate from the source and
   any mapping file.
-- Auth comes only from `AI_MEMORY_AUTH_TOKEN`; there is intentionally no CLI
-  token argument.
+- The bearer token resolves, first non-empty winning: `AI_MEMORY_AUTH_TOKEN`,
+  then `--auth-token-file <PATH>`, then `<--data-dir>/auth-tokens/default` (the
+  CLI's stored root credential). A timer host that already ran `ai-memory init`
+  / `auth enable` can point `--data-dir` at its install instead of exporting the
+  token by hand. The token value itself is never a CLI argument. An explicit
+  `--auth-token-file` that is missing or empty is an error; an absent default
+  data-dir token simply falls through to an anonymous request.
 - External conversations are fully parsed, schema-checked, bounded, and
   sanitized before any manifest or HTTP request is created. Unknown fields,
   roles, and malformed or control-character timestamps fail closed. Limits are
@@ -399,6 +412,11 @@ Options:
 - `--server-url URL`: ai-memory server URL; defaults to
   `http://127.0.0.1:49374`, or `AI_MEMORY_SERVER_URL` when set. A URL path is
   treated as the base path.
+- `--auth-token-file PATH`: read the bearer from this file instead of
+  `AI_MEMORY_AUTH_TOKEN`.
+- `--data-dir PATH`: ai-memory data directory; its `auth-tokens/default` file
+  is used when no token is given another way. These two flags are shared by
+  every import subcommand.
 - `--create-destination`: allow `/admin/write-page` to auto-create the
   workspace/project after the read preflight fails.
 - `--overwrite`: replace existing destination pages.

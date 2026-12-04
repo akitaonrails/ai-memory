@@ -70,6 +70,8 @@ pub(crate) struct DocumentArgs {
         default_value = crate::DEFAULT_SERVER_URL
     )]
     server_url: String,
+    #[command(flatten)]
+    auth: crate::AuthArgs,
     /// Perform the conditional MCP write. Without this flag, only print a plan.
     #[arg(long)]
     apply: bool,
@@ -276,7 +278,11 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow!("--apply requires --manifest-out <path>"))?;
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     if let Err(error) = preflight(&client, &plan, args.create_destination).await {
         manifest.fail(manifest_path, &error)?;
         return Err(error);
@@ -1741,6 +1747,7 @@ mod tests {
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             title: None,
             server_url: server_url.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.to_path_buf()),
             create_destination: false,

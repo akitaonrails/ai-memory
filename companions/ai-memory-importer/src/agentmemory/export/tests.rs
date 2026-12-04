@@ -161,6 +161,7 @@ fn args(fixture: &Fixture, url: &str) -> ExportArgs {
         mapping: fixture.mapping.clone(),
         dest_prefix: DEFAULT_DEST_PREFIX.into(),
         server_url: url.into(),
+        auth: Default::default(),
         apply: true,
         manifest_out: Some(fixture.manifest.clone()),
         create_destination: true,
