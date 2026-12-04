@@ -305,7 +305,9 @@ ai-memory-wikisync uninstall-hook --dest docs/wiki   # removes only its block
 In CI, `sync --check` writes nothing and exits `0` in sync, `3` when the
 repository and the server differ, and `4` on conflicts or refusals. A CI
 checkout has no sync state, so it compares the repository with the server
-directly. A GitHub Actions job that flags drift on wiki pull requests:
+directly. If contributors or runners use `core.autocrlf`, configure Git to
+[preserve the wiki's line endings](../companions/ai-memory-wikisync/README.md#preserve-page-line-endings-in-git)
+before committing the first export. A GitHub Actions job that flags drift on wiki pull requests:
 
 ```yaml
 name: team-wiki
