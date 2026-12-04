@@ -4285,6 +4285,11 @@ pub fn insert_observation_keyed(
 /// `moved_from_cwd` marks an explicit native relocation (OpenCode
 /// `session.moved`): when the stored cwd still matches it, the live session
 /// row is rebound to this event's scope and cwd in the same transaction.
+///
+/// The non-retaining shortcut used by the store's own tests; production hook
+/// ingestion goes through [`admit_hook_session_event_retained`] from the
+/// writer so `ingest_retain` is honored.
+#[cfg(test)]
 pub fn admit_hook_session_event(
     conn: &mut Connection,
     session: &NewSession,
@@ -4293,6 +4298,35 @@ pub fn admit_hook_session_event(
     ingest_key: Option<&str>,
     moved_from_cwd: Option<&str>,
     display_name: Option<&ai_memory_core::SessionDisplayName>,
+) -> StoreResult<HookSessionAdmission> {
+    admit_hook_session_event_retained(
+        conn,
+        session,
+        obs,
+        owner_filter,
+        ingest_key,
+        moved_from_cwd,
+        display_name,
+        false,
+    )
+}
+
+/// Like [`admit_hook_session_event`], but `retain` marks this event's ingest
+/// key durable: it is kept for the imported session's lifetime rather than
+/// swept on the 30-day ordinary-key TTL, so a periodic external-corpus
+/// re-import stays idempotent indefinitely (#2626). Retained non-recovery keys
+/// still dedup by key string alone, so an unchanged replay is skipped and only
+/// genuinely new events are written.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_hook_session_event_retained(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    owner_filter: &OwnerFilter,
+    ingest_key: Option<&str>,
+    moved_from_cwd: Option<&str>,
+    display_name: Option<&ai_memory_core::SessionDisplayName>,
+    retain: bool,
 ) -> StoreResult<HookSessionAdmission> {
     if obs.session_id != session.id
         || obs.workspace_id != session.workspace_id
@@ -4486,6 +4520,17 @@ pub fn admit_hook_session_event(
                 {
                     return Err(StoreError::SessionCollision);
                 }
+                // Upgrade an already-claimed key to retained in place (never
+                // downgrades). This is what makes the fix lossless on upgrade:
+                // keys written by an older importer before this change are
+                // retained the first time the timer re-imports, so they are
+                // never swept and the transcript is never re-duplicated (#2626).
+                if retain {
+                    tx.execute(
+                        "UPDATE ingest_keys SET recovery_retained = 1 WHERE project_id = ?1 AND key = ?2",
+                        params![obs.project_id.as_bytes(), key],
+                    )?;
+                }
                 if done.is_some() {
                     IngestObservationOutcome::AlreadyComplete
                 } else {
@@ -4504,7 +4549,7 @@ pub fn admit_hook_session_event(
                         recovery.then_some(session.agent_kind.as_str()),
                         recovery.then_some(obs.kind.as_str()),
                         event_identity,
-                        i64::from(recovery)
+                        i64::from(recovery || retain)
                     ],
                 )?;
                 IngestObservationOutcome::Inserted(insert_observation_row(&tx, obs)?)
@@ -14548,6 +14593,179 @@ pub(crate) mod tests {
                 panic!("expected admitted session")
             }
         }
+    }
+
+    fn session_observation_count(conn: &Connection, session: &NewSession) -> u64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+            params![session.id.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// #2626: a retained ingest key survives the 30-day ordinary-key sweep, so
+    /// a periodic external-corpus re-import past the TTL stays idempotent. The
+    /// `retain = false` leg is the control: it proves the bug bites (the aged
+    /// key is swept and the unchanged replay duplicates the observation).
+    #[test]
+    fn retained_ingest_key_survives_the_sweep_so_imports_stay_idempotent_past_the_ttl() {
+        for (retain, expected_after_replay) in [(false, 2u64), (true, 1u64)] {
+            let (_tmp, mut conn, ws, proj) = fresh_db();
+            let session = hook_session(SessionId::new(), ws, proj, None);
+            begin_session(&mut conn, &session).unwrap();
+            let obs = hook_observation(&session);
+            let key = "external-prefix-event";
+
+            admit_hook_session_event_retained(
+                &mut conn,
+                &session,
+                &obs,
+                &OwnerFilter::Any,
+                Some(key),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+            assert_eq!(session_observation_count(&conn, &session), 1);
+
+            // Age the claimed key past the ordinary-key TTL.
+            conn.execute(
+                "UPDATE ingest_keys SET seen_at = seen_at - ?1",
+                params![INGEST_KEY_TTL_MICROS + 1],
+            )
+            .unwrap();
+
+            // A later keyed admit runs the opportunistic sweep first; a
+            // non-retained aged key is deleted here, a retained one is kept.
+            let other = hook_session(SessionId::new(), ws, proj, None);
+            begin_session(&mut conn, &other).unwrap();
+            admit_hook_session_event_retained(
+                &mut conn,
+                &other,
+                &hook_observation(&other),
+                &OwnerFilter::Any,
+                Some("external-other-event"),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+
+            // Re-import the original event verbatim.
+            admit_hook_session_event_retained(
+                &mut conn,
+                &session,
+                &obs,
+                &OwnerFilter::Any,
+                Some(key),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+
+            assert_eq!(
+                session_observation_count(&conn, &session),
+                expected_after_replay,
+                "retain = {retain}: expected {expected_after_replay} observation(s) after replay"
+            );
+        }
+    }
+
+    /// #2626 lossless upgrade: a key written by an older importer (retained = 0)
+    /// is upgraded in place the next time the timer re-imports with
+    /// `ingest_retain`, so it is never swept and an upgrade does not
+    /// re-duplicate an in-flight session's transcript.
+    #[test]
+    fn an_unretained_import_key_is_upgraded_in_place_so_upgrades_do_not_reduplicate() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let session = hook_session(SessionId::new(), ws, proj, None);
+        begin_session(&mut conn, &session).unwrap();
+        let obs = hook_observation(&session);
+        let key = "external-legacy-event";
+
+        // Older importer: claims an ordinary, unretained key.
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let retained: i64 = conn
+            .query_row(
+                "SELECT recovery_retained FROM ingest_keys WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 0);
+
+        // Post-upgrade re-import with ingest_retain upgrades the key in place.
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let retained: i64 = conn
+            .query_row(
+                "SELECT recovery_retained FROM ingest_keys WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            retained, 1,
+            "re-import upgraded the existing key to retained"
+        );
+
+        // The upgraded key now survives the sweep: no re-duplication.
+        conn.execute(
+            "UPDATE ingest_keys SET seen_at = seen_at - ?1",
+            params![INGEST_KEY_TTL_MICROS + 1],
+        )
+        .unwrap();
+        let other = hook_session(SessionId::new(), ws, proj, None);
+        begin_session(&mut conn, &other).unwrap();
+        admit_hook_session_event_retained(
+            &mut conn,
+            &other,
+            &hook_observation(&other),
+            &OwnerFilter::Any,
+            Some("external-other-event-2"),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            session_observation_count(&conn, &session),
+            1,
+            "upgraded key survived the sweep; upgrade did not re-duplicate"
+        );
     }
 
     fn page(

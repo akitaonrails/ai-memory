@@ -33,6 +33,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- A periodic re-import of an external conversation no longer re-duplicates the
+  transcript once its ingest keys age past the 30-day ordinary-key TTL. The
+  importer now asks the server to retain each event's ingest key for the
+  imported session's lifetime (`ingest_retain=1`), so the sweep keeps it and a
+  later unchanged replay is still deduplicated. Keys written by an earlier
+  importer are upgraded to retained in place the first time the new importer
+  re-imports, so existing installs see no duplication on upgrade. (#2626)
+
 - The external-conversation importer now reports each event's terminal
   server outcome. A delivery the server acknowledged but then dropped by
   capture policy was counted as imported; the manifest gains an `outcomes`

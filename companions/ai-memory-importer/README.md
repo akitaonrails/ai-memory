@@ -299,13 +299,14 @@ character references retain their original spelling.
 - Stable session IDs derive from `(workspace, project, source, session_id)`.
   Each replay event has a deterministic `ingest_key` over
   `(session_id, index, role, sanitized_content)` (excluding `occurred_at` and
-  `ended_at`). The server deduplicates unchanged events for 30 days from the
-  first acceptance of each event. Replays do not renew that window. A rerun
-  after an event key expires can create duplicate observations in the same
-  session, including when the envelope appends messages. While the prefix keys
-  are retained, new messages rotate the terminal `session-end` key so the
-  server runs `ReEnd` to refresh the session summary and supersede any prior
-  unclaimed auto-handoff.
+  `ended_at`). The importer sends `ingest_retain=1`, so the server keeps each
+  event's key for the imported session's lifetime instead of sweeping it on the
+  ordinary 30-day key TTL. A timer may rerun the same source indefinitely:
+  unchanged events stay deduplicated and only new messages are written. Keys
+  written by an older importer are upgraded to retained in place on the first
+  re-import, so upgrading does not re-duplicate the transcript. New messages
+  rotate the terminal `session-end` key so the server runs `ReEnd` to refresh
+  the session summary and supersede any prior unclaimed auto-handoff.
 - A live conversation import delivers ordered `/hook/batch` chunks of up to 256
   events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
   automatic handoffs are unwanted). If the server accepts only a prefix, the

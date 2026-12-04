@@ -1074,6 +1074,12 @@ fn build_hook_url(
         if no_handoff {
             query.append_pair("auto_handoff", "0");
         }
+        // External conversations are a deterministic corpus replayed by a
+        // timer. Ask the server to retain these ingest keys for the session's
+        // lifetime so a periodic re-import stays idempotent instead of
+        // re-writing every message once the ordinary 30-day key TTL sweeps
+        // them (#2626).
+        query.append_pair("ingest_retain", "1");
     }
     Ok(url.into())
 }
@@ -2288,6 +2294,15 @@ mod tests {
             );
             assert_ne!(query.get("agent").map(String::as_str), Some("codex"));
             assert_ne!(query.get("agent").map(String::as_str), Some("claude-code"));
+            // Every external-conversation event opts its ingest key into
+            // server-side retention so periodic re-imports stay idempotent
+            // past the ordinary-key TTL (#2626).
+            assert_eq!(
+                query.get("ingest_retain").map(String::as_str),
+                Some("1"),
+                "{} event must request ingest-key retention",
+                event.event
+            );
         }
         let assistant_query: HashMap<_, _> = Url::parse(&plan.events[3].url)
             .unwrap()

@@ -7104,13 +7104,14 @@ async fn process_authorized(
         };
         let result = state
             .writer
-            .admit_hook_session_event_with_name(
+            .admit_hook_session_event_retained(
                 new_session,
                 sanitized,
                 owner_filter.clone(),
                 ingest_key.clone(),
                 moved_from_cwd.clone(),
                 display_name.clone(),
+                env.ingest_retain,
             )
             .await;
         match result {

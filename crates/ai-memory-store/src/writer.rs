@@ -320,6 +320,7 @@ pub(crate) enum WriteCmd {
         ingest_key: Option<String>,
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
         reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
     },
     EndAdmittedSession {
@@ -1999,6 +2000,33 @@ impl WriterHandle {
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
     ) -> StoreResult<HookSessionAdmission> {
+        self.admit_hook_session_event_retained(
+            session,
+            obs,
+            owner_filter,
+            ingest_key,
+            moved_from_cwd,
+            display_name,
+            false,
+        )
+        .await
+    }
+
+    /// Admit an event, optionally renaming the session, and mark its ingest
+    /// key durable when `retain_ingest_key` is set (external-corpus replays,
+    /// #2626). A durable key is kept for the session's lifetime instead of
+    /// being swept on the 30-day ordinary-key TTL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_hook_session_event_retained(
+        &self,
+        session: NewSession,
+        obs: Sanitized<NewObservation>,
+        owner_filter: OwnerFilter,
+        ingest_key: Option<String>,
+        moved_from_cwd: Option<String>,
+        display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
+    ) -> StoreResult<HookSessionAdmission> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AdmitHookSessionEvent {
             session,
@@ -2007,6 +2035,7 @@ impl WriterHandle {
             ingest_key,
             moved_from_cwd,
             display_name,
+            retain_ingest_key,
             reply: tx,
         })
         .await?;
@@ -5201,9 +5230,10 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 ingest_key,
                 moved_from_cwd,
                 display_name,
+                retain_ingest_key,
                 reply,
             } => {
-                let result = ops::admit_hook_session_event(
+                let result = ops::admit_hook_session_event_retained(
                     &mut conn,
                     &session,
                     &obs,
@@ -5211,6 +5241,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     ingest_key.as_deref(),
                     moved_from_cwd.as_deref(),
                     display_name.as_ref(),
+                    retain_ingest_key,
                 );
                 send_or_warn(reply, result, "admit_hook_session_event");
             }

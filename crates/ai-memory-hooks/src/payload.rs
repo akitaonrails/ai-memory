@@ -132,6 +132,12 @@ pub struct HookQuery {
     /// clients; older servers ignore it — both directions keep today's
     /// behavior.
     pub ingest_key: Option<String>,
+    /// Opt-in for durable ingest keys (`ingest_retain=1`), set by the importer
+    /// when replaying an external corpus. A truthy value tells the server to
+    /// retain this event's ingest key for the imported session's lifetime
+    /// instead of sweeping it on the 30-day ordinary-key TTL, so a periodic
+    /// re-import stays idempotent forever (#2626). Absent on live clients.
+    pub ingest_retain: Option<String>,
     /// Explicit root-only recovery propagation from `finalize-session --all-owners`.
     pub all_owners: Option<String>,
     /// Provenance of the `project` override: `marker` when a
@@ -244,6 +250,10 @@ pub struct HookEnvelope {
     /// ASCII `[A-Za-z0-9_-]` chars, else dropped at parse time. `Some` makes
     /// the ingest path dedup the event against a replayed delivery.
     pub ingest_key: Option<String>,
+    /// `ingest_retain=1` query flag: retain this event's ingest key for the
+    /// session's lifetime rather than sweeping it on the ordinary-key TTL
+    /// (#2626). Set by the importer for deterministic external-corpus replays.
+    pub ingest_retain: bool,
     /// Optional title hint extracted from the body.
     pub title_hint: Option<String>,
     /// Optional body excerpt extracted from the agent's raw payload.
@@ -296,6 +306,7 @@ impl std::fmt::Debug for HookEnvelope {
             .field("attach", &self.attach)
             .field("session_origin", &self.session_origin)
             .field("auto_handoff_off", &self.auto_handoff_off)
+            .field("ingest_retain", &self.ingest_retain)
             .field(
                 "capture_assistant_requested",
                 &self.capture_assistant_requested,
@@ -1011,6 +1022,7 @@ impl HookEnvelope {
             })
         };
         let ingest_key = query.ingest_key.filter(|k| valid_ingest_key(k));
+        let ingest_retain = query_flag_truthy(query.ingest_retain.as_deref());
         // Original event time (RFC 3339), when the client carried one — currently
         // only `ai-memory backfill`, replaying a transcript's own per-event
         // timestamps. This is numeric metadata, not text, so it never goes
@@ -1052,6 +1064,7 @@ impl HookEnvelope {
             auto_handoff_off,
             capture_assistant_requested,
             ingest_key,
+            ingest_retain,
             extension,
             source_event,
             title_hint,
@@ -2752,6 +2765,27 @@ mod tests {
             );
         }
         assert_eq!(fire(None).ingest_key, None);
+    }
+
+    /// `ingest_retain=1` opts the event's ingest key into durable retention
+    /// (#2626); absent or falsy keeps the ordinary-key TTL behavior.
+    #[test]
+    fn ingest_retain_flag_parses_into_the_envelope() {
+        let fire = |retain: Option<&str>| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "user-prompt".into(),
+                    ingest_retain: retain.map(str::to_string),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": "r-1" }),
+            )
+            .ingest_retain
+        };
+        assert!(fire(Some("1")));
+        assert!(fire(Some("true")));
+        assert!(!fire(Some("0")));
+        assert!(!fire(None));
     }
 
     #[test]
