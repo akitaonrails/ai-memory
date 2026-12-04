@@ -1,0 +1,170 @@
+"""HTTP client for a remote ai-memory server.
+
+Speaks only ai-memory's public surfaces: the read-only ``/api/v1`` REST API for
+recall and the session brief, and ``POST /hook`` for lifecycle capture. No
+ai-memory binary is required on the Hermes side. See
+``docs/design-hermes-memory-provider-plugin.md`` in the ai-memory repository.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+log = logging.getLogger("ai_memory_hermes")
+
+# ai-memory records this plugin's captures under the Hermes agent identity.
+AGENT = "hermes"
+
+_MARK = re.compile(r"</?mark>")
+
+
+def _strip_marks(text: str) -> str:
+    """Remove the ``<mark>`` highlight tags ai-memory wraps matched terms in."""
+    return _MARK.sub("", text)
+
+
+class AiMemoryClient:
+    """A thin, synchronous client for one ai-memory project scope.
+
+    One instance is bound to a single ``(workspace, project)`` coordinate, which
+    the provider resolves once at ``initialize`` time. Recall and the brief are
+    read-only GETs; capture is a fire-and-forget POST whose failure is logged
+    and dropped rather than raised into Hermes's turn loop.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        token: str | None = None,
+        workspace: str = "default",
+        project: str = "default",
+        timeout: float = 10.0,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.workspace = workspace
+        self.project = project
+        headers = {"authorization": f"Bearer {token}"} if token else {}
+        self._client = http_client or httpx.Client(
+            base_url=self.base_url, headers=headers, timeout=timeout
+        )
+        self._owns_client = http_client is None
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> AiMemoryClient:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    # -- recall -------------------------------------------------------------
+
+    def search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        """Project-scoped recall. Ranks like the native ``memory_query``.
+
+        Returns the raw hit objects (``title``, ``path``, ``kind``, ``snippet``,
+        ``rank``). An empty query or a transport error yields ``[]`` so a recall
+        failure never breaks a turn.
+        """
+        query = (query or "").strip()
+        if not query:
+            return []
+        try:
+            resp = self._client.get(
+                "/api/v1/search",
+                params={
+                    "q": query,
+                    "workspace": self.workspace,
+                    "project": self.project,
+                    "limit": limit,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("ai-memory recall failed: %s", exc)
+            return []
+        if isinstance(data, list):
+            return data
+        # Tolerate a future envelope without breaking recall.
+        return data.get("hits", []) if isinstance(data, dict) else []
+
+    def recall_text(self, query: str, *, limit: int = 10, max_chars: int) -> str:
+        """Recall formatted as a plain-text context block for a prompt.
+
+        Each hit becomes ``- Title (path): snippet`` with highlight tags
+        stripped. The whole block is truncated to ``max_chars`` so it respects
+        Hermes's prefetch spill ceiling.
+        """
+        hits = self.search(query, limit=limit)
+        lines = []
+        for hit in hits:
+            title = str(hit.get("title") or hit.get("path") or "").strip()
+            path = str(hit.get("path") or "").strip()
+            snippet = _strip_marks(str(hit.get("snippet") or "")).strip()
+            label = f"{title} ({path})" if title and path else (title or path)
+            lines.append(f"- {label}: {snippet}" if snippet else f"- {label}")
+        block = "\n".join(lines)
+        if len(block) > max_chars:
+            block = block[:max_chars]
+        return block
+
+    # -- session brief ------------------------------------------------------
+
+    def briefing(self, *, limit: int = 5) -> dict[str, Any]:
+        """The project's SessionStart brief snapshot (rules, recent pages,
+        pending handoff/message counts). Returns ``{}`` on failure."""
+        try:
+            resp = self._client.get(
+                f"/api/v1/workspaces/{quote(self.workspace, safe='')}"
+                f"/projects/{quote(self.project, safe='')}/briefing",
+                params={"limit": limit},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("ai-memory briefing failed: %s", exc)
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    # -- capture ------------------------------------------------------------
+
+    def capture(
+        self,
+        event: str,
+        *,
+        session_id: str | None = None,
+        body: dict[str, Any] | None = None,
+    ) -> bool:
+        """Send one lifecycle event to ``POST /hook``.
+
+        Returns ``True`` when the server accepted it (``2xx``). Any rejection or
+        transport error is logged and reported as ``False``; the caller drops
+        it rather than raising into Hermes.
+        """
+        params = {
+            "event": event,
+            "agent": AGENT,
+            "workspace": self.workspace,
+            "project": self.project,
+        }
+        if session_id:
+            params["session_id"] = session_id
+        try:
+            resp = self._client.post("/hook", params=params, json=body or {})
+        except httpx.HTTPError as exc:
+            log.warning("ai-memory capture %s failed: %s", event, exc)
+            return False
+        if resp.status_code >= 400:
+            log.warning("ai-memory capture %s rejected: %s", event, resp.status_code)
+            return False
+        return True

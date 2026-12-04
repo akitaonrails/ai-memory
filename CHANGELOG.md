@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
+  It stores a Hermes session's memory in a remote ai-memory server over HTTP,
+  so a containerized Hermes needs no co-located binary: recall and the session
+  brief over the read-only `/api/v1` API, turn and lifecycle capture over
+  `POST /hook`. Its one dependency is `httpx`. (#2183)
+
 - `ai-memory doctor` now reports installed Claude Code settings hooks that
   carry no bounded timeout. An install made before `install-hooks` wrote one
   leaves every event on the harness's 600-second default, which no other

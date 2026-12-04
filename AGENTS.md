@@ -264,6 +264,9 @@ companions/ai-memory-ts/        optional TypeScript client SDK (npm, Node 22+); 
                            member and never shipped with the server.
 companions/ai-memory-desktop/   Tauri v2 desktop installer (plain HTML, no npm) that installs the
                            binary and runs `setup --web` in a window; own workspace.
+companions/ai-memory-hermes/    first-party Hermes memory-provider plugin (Python, httpx) that talks
+                           to a remote server over `/api/v1` + `/hook`; NOT a workspace member —
+                           `ruff check . && pytest` under `companions/ai-memory-hermes/`.
 hooks/                     per-agent lifecycle hook bundles (shell/native).
 plugins/                   generated Claude Code + Codex marketplace plugins (catalogs in
                            `.claude-plugin/`, `.agents/plugins/`); edit the templates in
@@ -372,6 +375,12 @@ covers the same tests, slower, no tiers.
   (real server, schema drift test, examples). npm tooling and its lockfile
   stay inside that directory; nothing in the core workspace or the server
   distribution depends on Node.
+- Run the Hermes memory-provider plugin separately, from
+  `companions/ai-memory-hermes`: `ruff check .` and `pytest` (unit tests over a
+  stubbed `httpx` transport, no binary needed), plus
+  `AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration` against a
+  real server. It is Python with one dependency (`httpx`); nothing in the core
+  workspace or the server distribution depends on it.
 
 ### Platform notes
 
