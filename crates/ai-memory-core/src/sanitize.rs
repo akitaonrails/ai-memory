@@ -670,6 +670,21 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // captured output, so that suffix must be qualified by an auth word.
     // Unambiguous words (`password`, `secret`, `authorization`) stand alone.
     //
+    // The hyphen between the auth word and the suffix is optional: JSON keys
+    // and connection strings write the two as one word. `sts assume-role` and
+    // the `credential_process` JSON of `configure export-credentials` print
+    // `SecretAccessKey` and `SessionToken` (`iam create-access-key` prints the
+    // first), and `sso get-role-credentials` spells them in camelCase. Azure
+    // Service Bus and Event Hubs connection strings carry `SharedAccessKey=`,
+    // and SignalR's carry `AccessKey=`. `nextToken` and `PartitionKey` still
+    // lack an auth word, and in `SharedAccessKeyName=` the name runs on past
+    // the suffix, so all three stay as written.
+    // <https://docs.aws.amazon.com/cli/latest/reference/sts/assume-role.html>
+    // <https://docs.aws.amazon.com/sdkref/latest/guide/feature-process-credentials.html>
+    // <https://docs.aws.amazon.com/cli/latest/reference/sso/get-role-credentials.html>
+    // <https://learn.microsoft.com/en-us/azure/event-hubs/event-hubs-get-connection-string>
+    // <https://learn.microsoft.com/en-us/azure/azure-signalr/concept-connection-string>
+    //
     // The value floor keeps short literals such as CORS
     // `Access-Control-Allow-Credentials: true` intact. A single clean Tier-2
     // marker (`[REDACTED:<kind>]` with no unredacted prefix or suffix) is left
@@ -682,7 +697,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // quotes, so the quote around a key or value accepts them; a `.env`
     // nested that deep is not covered (#1963).
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-(?:key|token))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
