@@ -1590,6 +1590,34 @@ or one whose manifests were removed by hand. If `reindex` reports a missing mani
 start the server once against that data directory and let the backfill write
 it, then stop the server and reindex again.
 
+#### Staged rebuild: a failed reindex is safe to retry (#2658)
+
+`reindex` writes workspace and project rows before it reads the pages, so a
+single page that fails to parse used to leave those rows committed in the live
+database. The clean-store guard then refused the retry (`refusing to reindex
+into a non-empty SQLite store (workspaces=1, projects=1)`) even after the
+operator fixed the offending file, and the only recovery was a second, clean
+data directory.
+
+The rebuild is now **staged**: it builds into a throwaway database in a
+`.reindex-staging-<pid>` directory beside `db/` (same filesystem), reading the
+markdown from the real `wiki/`, and the finished database is published into
+`db/` with a single rename only after the whole rebuild succeeds. This is the
+"publish the SQLite output only on success" option from the issue, and it
+follows the atomic-write invariant the rest of the wiki already uses.
+
+Two properties make this correct and the simplest safe choice. First, the
+clean-store guard runs first and requires **every** table empty, not just
+pages, so a rebuild only ever starts from an empty store and nothing it writes
+is irreplaceable. Second, because the live `db/` is never written until the
+staged rebuild is complete, a failed run leaves it exactly as the guard found
+it — empty — so a corrected retry starts clean with no manual cleanup. A failed
+run also removes its staging directory; a staging directory left by a hard kill
+is inert clutter that the next run clears, never a block on retry. The
+alternative the issue raised — keeping a named failed-rebuild artifact and an
+explicit discard flag — would add operator surface and a new disk state for no
+gain over a rebuild that simply never dirties the live store.
+
 ### Map-reduce consolidation (opt-in)
 
 `[consolidation] chunk_input_tokens` (env

@@ -1568,6 +1568,37 @@ ou uma cujos manifestos tenham sido removidos manualmente. Se o `reindex` relata
 inicie o servidor uma vez contra esse diretório de dados e deixe o backfill gravá-lo,
 depois pare o servidor e reindexe novamente.
 
+#### Reconstrução encenada: um reindex que falha é seguro para repetir (#2658)
+
+O `reindex` grava as linhas de espaço de trabalho e de projeto antes de ler as
+páginas, então uma única página que falhe ao ser interpretada deixava essas
+linhas gravadas no banco de dados ativo. A verificação de banco limpo então
+recusava a nova tentativa (`refusing to reindex into a non-empty SQLite store
+(workspaces=1, projects=1)`) mesmo depois de o operador corrigir o arquivo
+problemático, e a única recuperação era um segundo diretório de dados limpo.
+
+A reconstrução agora é **encenada**: ela é montada em um banco de dados
+descartável em um diretório `.reindex-staging-<pid>` ao lado de `db/` (mesmo
+sistema de arquivos), lendo o markdown do `wiki/` real, e o banco de dados
+concluído é publicado em `db/` com um único rename apenas depois que toda a
+reconstrução tiver sucesso. Esta é a opção de "publicar a saída SQLite somente
+em caso de sucesso" levantada na issue, e segue o invariante de escrita atômica
+que o resto do wiki já usa.
+
+Duas propriedades tornam isso correto e a escolha segura mais simples. Primeira,
+a verificação de banco limpo roda antes e exige **todas** as tabelas vazias, não
+apenas as páginas, então uma reconstrução só começa de um banco vazio e nada que
+ela grave é insubstituível. Segunda, como o `db/` ativo nunca é gravado até a
+reconstrução encenada terminar, uma execução que falha o deixa exatamente como a
+verificação o encontrou — vazio — então uma nova tentativa corrigida começa
+limpa, sem limpeza manual. Uma execução que falha também remove seu diretório de
+staging; um diretório de staging deixado por um encerramento abrupto é lixo
+inerte que a próxima execução remove, nunca um bloqueio para a nova tentativa. A
+alternativa levantada pela issue — manter um artefato de reconstrução falha
+identificado e um sinalizador explícito para descartá-lo — acrescentaria
+superfície para o operador e um novo estado em disco sem ganho sobre uma
+reconstrução que simplesmente nunca suja o banco ativo.
+
 ### Consolidação map-reduce (opcional)
 
 `[consolidation] chunk_input_tokens` (variável
