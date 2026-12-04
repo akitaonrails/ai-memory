@@ -9913,6 +9913,20 @@ pub fn move_project_workspace(
             params![&to[..], &pid[..], &from[..]],
         )?;
     }
+    // Map-reduce consolidation checkpoints carry the workspace too, and a
+    // resumed consolidation reads them under the project's new one. Rows an
+    // earlier move left in any other workspace come along. A stage the
+    // destination already holds for the same session and fingerprint was
+    // computed from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1 \
+         WHERE project_id = ?2 AND workspace_id != ?1",
+        params![&to[..], &pid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1 AND workspace_id != ?2",
+        params![&pid[..], &to[..]],
+    )?;
     // A message names the project on both ends: pending mail addressed to the
     // moved project and mail it sent, which it can still cancel.
     tx.execute(
@@ -10186,6 +10200,20 @@ pub fn merge_project(
             params![dst, src],
         )?;
     }
+    // Map-reduce consolidation checkpoints follow their sessions. Left on the
+    // source, the project delete below would cascade them away and the
+    // resumed consolidation would repeat every completed stage. A stage the
+    // target already holds for the same session and fingerprint was computed
+    // from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE project_id = ?3",
+        params![ws, dst, src],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1",
+        params![src],
+    )?;
 
     // Coalesce singleton/project-keyed state instead of discarding either
     // side. A later watermark wins; the earliest initialization remains the
@@ -10749,6 +10777,22 @@ pub fn move_session(
         "DELETE FROM ingest_keys \
          WHERE session_id = ?1 AND project_id != ?2",
         params![&sid[..], &to_proj[..]],
+    )?;
+
+    // Map-reduce consolidation checkpoints. A resumed consolidation reads
+    // them under the session's new scope, and its publish prunes them there.
+    // A stage the target already holds under the same fingerprint (left by
+    // an earlier move) was computed from the same input, so it wins and the
+    // duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE session_id = ?3 AND NOT (workspace_id = ?1 AND project_id = ?2)",
+        params![&to_ws[..], &to_proj[..], &sid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
+        params![&sid[..], &to_ws[..], &to_proj[..]],
     )?;
 
     // Page rows to handle: the source scope's in a real move; in a re-home,
