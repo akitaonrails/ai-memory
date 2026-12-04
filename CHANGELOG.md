@@ -26,6 +26,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- The external-conversation importer now reports each event's terminal
+  server outcome. A delivery the server acknowledged but then dropped by
+  capture policy was counted as imported; the manifest gains an `outcomes`
+  breakdown and the receipt warns when any delivery was dropped rather
+  than stored. (#2659)
+
+- `doctor` no longer reports a Hermes hook as not allowlisted when its
+  `command:` is unquoted and a `timeout:` key follows on the next line.
+  The config parser folded the timeout into the command, so the exact
+  allowlist match failed. (#2669)
+
 - Stopped the macOS menu-bar app from following an HTTP redirect on its
   `/admin/status` poll, which could carry the bearer token to another origin.
   The client now refuses redirects, matching the TypeScript SDK. (#1930)
@@ -87,6 +98,58 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Made Decisions Choice reranking respect the server-wide LLM concurrency limit
   (#2664).
+
+- `read-page`, `search`, `recent` and `list-projects` now exit quietly too
+  when a pipe reader such as `head` closes stdout early, in text and `--json`
+  output. They panicked with exit code 101 before. (#2668)
+
+- Fixed undercounted session totals for streamed Claude Code responses.
+  Repeated records for the same response can increase individual token counts
+  after the first record, including in subagent transcripts. (#2667)
+
+- Fixed `repair-backfill-timestamps --json` printing a human summary when
+  there are no local timestamps to send. It now returns an empty report array. (#2666)
+
+- The macOS menu bar's **Start Server** can start a stopped LaunchAgent
+  even when launchd still has its label registered after a failed launch. (#2663)
+
+- Fixed the changelog check reporting success when a branch restored an older
+  copy of the file and removed release notes it had already inherited. (#2657)
+
+- Preserved empty TSV cells and blank lines or trailing spaces inside CSV
+  fields when importing a delimited text document. (#2656)
+
+- Web search now applies the selected kind and tier to recent pages when
+  the search box is empty, in both project and cross-project views. (#2655)
+
+- Lint now skips missing source files whose recorded commit is unavailable
+  in the checkout, avoiding false `code_stale` warnings in shallow clones. (#2641)
+
+- The web Agent inbox & messaging guide now shows the installation status
+  cards and links to setup instructions, including the inbox guide. (#2640)
+
+- Fixed a TypeScript SDK race where a delayed capability probe could replace
+  the cached server capabilities after a newer refresh had completed. (#2639)
+
+- The Fedora RPM now installs the bundled hook scripts under
+  `/usr/share/ai-memory/hooks/` so `setup-agent` and script-based
+  `install-hooks` can find them on a fresh installation. (#2638)
+
+- Preserved existing OKF path field targets when exporting legacy bundles
+  as v0.3 by making bundle-root fallbacks explicit in the archive. (#2625)
+
+- Documented the 30-day deduplication window for `external-conversation`
+  imports, including the risk of duplicate observations when rerunning a
+  timer over older conversations (#2626).
+
+- Made `setup-agent` reject a bundle with no hook scripts before staging files
+  or printing a config that refers to missing scripts. (#2612)
+
+- Included the recorded concurrency of each run in `retrieval-compare`
+  so comparisons expose scheduling differences. (#1854, #2609)
+
+- Restored `backup-agents --dry-run` previews in Docker wrappers when the
+  destination's parent directory has yet to be created. (#2608)
 
 ## [3.7.1] - 2026-12-03
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
@@ -226,6 +227,13 @@ struct ConversationManifest {
     planned_events: usize,
     truncated_messages: usize,
     accepted_events: usize,
+    /// Count of each terminal server outcome across every acknowledged batch
+    /// (e.g. `stored`, `replayed`, `dropped_policy`). Empty against a server
+    /// too old to report per-index outcomes. `accepted_events` counts every
+    /// acknowledged delivery, including ones the server then dropped by policy;
+    /// this map is what reveals those drops.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    outcomes: BTreeMap<String, usize>,
     status: ConversationManifestStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -325,6 +333,17 @@ struct HookBatchAck {
     accepted_indices: Option<Vec<usize>>,
     #[serde(default)]
     failed_index: Option<usize>,
+    /// Per-index terminal outcome from servers new enough to report it. An
+    /// older server omits it, leaving this empty. Only the `outcome` string is
+    /// read; the index is ignored here because the importer aggregates by
+    /// outcome, not by position.
+    #[serde(default)]
+    results: Vec<HookBatchItemResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HookBatchItemResult {
+    outcome: String,
 }
 
 struct HookBatchDelivery {
@@ -458,6 +477,9 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
             }
         };
         let ack = delivery.ack;
+        for result in &ack.results {
+            *manifest.outcomes.entry(result.outcome.clone()).or_insert(0) += 1;
+        }
         accepted_total += ack.accepted_count();
         manifest.accepted_events = accepted_total;
         if !delivery.status.is_success() || !ack.accepted_every_event(chunk.len()) {
@@ -483,6 +505,26 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
         plan.project,
         plan.stable_session_id
     );
+    if !manifest.outcomes.is_empty() {
+        let breakdown = manifest
+            .outcomes
+            .iter()
+            .map(|(outcome, count)| format!("{outcome}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!("  server outcomes: {breakdown}");
+        let dropped: usize = manifest
+            .outcomes
+            .iter()
+            .filter(|(outcome, _)| outcome.starts_with("dropped"))
+            .map(|(_, count)| *count)
+            .sum();
+        if dropped > 0 {
+            println!(
+                "  warning: {dropped} event(s) were acknowledged but dropped by server policy and not stored"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1164,6 +1206,7 @@ fn conversation_manifest(plan: &ConversationPlan) -> ConversationManifest {
         planned_events: plan.events.len(),
         truncated_messages: plan.truncated_messages,
         accepted_events: 0,
+        outcomes: BTreeMap::new(),
         status: ConversationManifestStatus::Planned,
         error: None,
     }
@@ -2331,6 +2374,59 @@ mod tests {
         assert_eq!(persisted["planned_events"], 5);
     }
 
+    #[tokio::test]
+    async fn live_import_records_server_dropped_outcomes_in_the_manifest() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut preflight, _) = listener.accept().unwrap();
+            let (headers, _) = read_http_request(&mut preflight);
+            assert!(
+                headers.starts_with("GET /api/v1/workspaces/default/projects/memory-lab/pages ")
+            );
+            respond_json(&mut preflight, "200 OK", "[]");
+
+            let (mut hook, _) = listener.accept().unwrap();
+            let (headers, _) = read_http_request(&mut hook);
+            assert!(headers.starts_with("POST /hook/batch "));
+            // Accept all five, but report that one was dropped by capture
+            // policy and one was an empty session end.
+            respond_json(
+                &mut hook,
+                "200 OK",
+                r#"{"accepted":5,"results":[{"index":0,"outcome":"stored"},{"index":1,"outcome":"stored"},{"index":2,"outcome":"dropped_policy"},{"index":3,"outcome":"stored"},{"index":4,"outcome":"ignored_end"}]}"#,
+            );
+        });
+
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        let manifest = td.path().join("manifest.json");
+        run_conversation(ConversationArgs {
+            file,
+            workspace: Some("default".into()),
+            server_url: format!("http://{address}"),
+            apply: true,
+            manifest_out: Some(manifest.clone()),
+            create_destination: false,
+            show_body: false,
+            no_handoff: false,
+        })
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        assert_eq!(persisted["status"], "imported");
+        // Every delivery was acknowledged, so the legacy count stays 5, but the
+        // outcome breakdown now reveals the policy drop and the ignored end
+        // instead of implying all five became stored observations.
+        assert_eq!(persisted["accepted_events"], 5);
+        assert_eq!(persisted["outcomes"]["stored"], 3);
+        assert_eq!(persisted["outcomes"]["dropped_policy"], 1);
+        assert_eq!(persisted["outcomes"]["ignored_end"], 1);
+    }
+
     #[test]
     fn conversation_caps_reject_before_planning_events() {
         let td = tempdir().unwrap();
@@ -2380,6 +2476,7 @@ mod tests {
                 accepted: 3,
                 accepted_indices: None,
                 failed_index: None,
+                results: Vec::new(),
             }
             .accepted_every_event(3)
         );
@@ -2388,6 +2485,7 @@ mod tests {
                 accepted: 0,
                 accepted_indices: Some(vec![0, 1, 2]),
                 failed_index: None,
+                results: Vec::new(),
             }
             .accepted_every_event(3)
         );
@@ -2396,6 +2494,7 @@ mod tests {
                 accepted: 1,
                 accepted_indices: Some(vec![0, 2]),
                 failed_index: Some(1),
+                results: Vec::new(),
             }
             .accepted_every_event(3)
         );

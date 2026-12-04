@@ -209,6 +209,7 @@ cli-setup-agent-opencode-dialect-is-valid-only-with-agent-opencode-not = --openc
 cli-setup-agent-cline-discovers-generated-hook-files-in-the-host-user-s-hook-directory-run-a = O Cline descobre arquivos de hooks gerados no diretório de hooks do usuário do host; execute `ai-memory install-hooks --agent cline --apply` nesse host
 cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks = interno: a integração gerada deveria ter retornado antes de preparar os hooks
 cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes = [ai-memory] setup-agent emite pacotes de hooks shell/PowerShell para { $value0 }; esses pacotes remotos/de compatibilidade não impõem a capacidade de política de captura v1. Instale hooks nativos locais quando for necessário impor a política.
+cli-setup-agent-empty-hook-bundle = Nenhum script de hook encontrado em { $value0 }. Verifique o pacote ou passe --source <dir>.
 cli-setup-agent-extracted-copied-hook-script-s-from-to = ✓ { $value0 } script(s) de hooks extraído(s) de { $value1 } para { $value2 }
 cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h = interno: a integração gerada deveria ter retornado antes de emitir os hooks preparados
 cli-setup-agent-label-uses-a-typescript-extension-plugin-not-extracted-shell-scripts = # { $value0 } usa uma extensão/plugin TypeScript, não scripts shell extraídos.

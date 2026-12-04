@@ -16,7 +16,7 @@
 //! transcripts (a Claude Code JSONL and Codex rollout files up to 103 MB),
 //! not just documentation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -415,12 +415,9 @@ const MAX_SUBAGENT_TRANSCRIPTS: usize = 256;
 /// session produces (observed up to 103 MB locally).
 const CODEX_TAIL_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Sum `message.usage` across every non-meta assistant record in a Claude
-/// Code JSONL transcript, deduplicating by `message.id`. Verified against a
-/// real 2096-line/531-assistant-record local transcript: Claude Code's own
-/// writer emits the same finalized message twice in a row (streaming, then
-/// finalized) with byte-identical usage on every duplicate observed —
-/// summing without the dedup roughly doubled the true total there.
+/// Sum the highest usage counters reported for each Claude Code response.
+/// Streamed records can repeat a `message.id` with identical usage or
+/// update individual counters as the response finishes.
 ///
 /// The session's subagent transcripts are summed with it, since the session
 /// transcript holds none of their responses. They share its
@@ -446,21 +443,30 @@ pub fn extract_claude_code_usage(transcript_path: &Path) -> Option<SessionUsage>
         budget = rest;
         totals.add(std::io::BufReader::new(file));
     }
-    totals.usage.model = model;
-    totals.any.then_some(totals.usage)
+    if totals.by_id.is_empty() {
+        return None;
+    }
+    let mut usage = SessionUsage {
+        model,
+        ..SessionUsage::default()
+    };
+    for [input, output, cache_write, cache_read] in totals.by_id.into_values() {
+        usage.input_tokens += input;
+        usage.output_tokens += output;
+        usage.cache_write_tokens += cache_write;
+        usage.cache_read_tokens += cache_read;
+    }
+    Some(usage)
 }
 
 /// Responses summed across the transcripts of one Claude Code session.
 #[derive(Default)]
 struct ClaudeCodeTotals {
-    usage: SessionUsage,
-    seen_ids: HashSet<String>,
-    any: bool,
+    by_id: HashMap<String, [u64; 4]>,
 }
 
 impl ClaudeCodeTotals {
-    /// Add one transcript's responses, skipping ids already counted. Returns
-    /// the last model it names.
+    /// Add one transcript's usage updates and return the last new response's model.
     fn add(&mut self, reader: impl std::io::BufRead) -> Option<String> {
         let mut model = None;
         for line in reader.lines() {
@@ -483,20 +489,26 @@ impl ClaudeCodeTotals {
             let Some(id) = message.get("id").and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            if !self.seen_ids.insert(id.to_owned()) {
-                continue;
-            }
-            let Some(usage) = message.get("usage") else {
+            let Some(usage) = message.get("usage").filter(|value| value.is_object()) else {
                 continue;
             };
-            self.usage.input_tokens += u64_field(usage, "input_tokens");
-            self.usage.output_tokens += u64_field(usage, "output_tokens");
-            self.usage.cache_write_tokens += u64_field(usage, "cache_creation_input_tokens");
-            self.usage.cache_read_tokens += u64_field(usage, "cache_read_input_tokens");
-            if let Some(name) = message.get("model").and_then(serde_json::Value::as_str) {
-                model = Some(name.to_owned());
+            let highest = match self.by_id.entry(id.to_owned()) {
+                Entry::Vacant(entry) => {
+                    if let Some(name) = message.get("model").and_then(serde_json::Value::as_str) {
+                        model = Some(name.to_owned());
+                    }
+                    entry.insert([0; 4])
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
+            };
+            for (counter, field) in highest.iter_mut().zip([
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]) {
+                *counter = (*counter).max(u64_field(usage, field));
             }
-            self.any = true;
         }
         model
     }
@@ -1202,6 +1214,35 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn claude_code_session_totals_include_final_usage_from_streamed_responses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let placeholder = r#"{"type":"assistant","message":{"id":"msg_2"}}"#;
+        let final_row = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {"input_tokens": 10, "output_tokens": 60, "cache_read_input_tokens": 0}
+            }
+        })
+        .to_string();
+        let rows = [
+            claude_line("msg_1", 10, 2, 5, 3),
+            placeholder.to_owned(),
+            claude_line("msg_2", 4, 8, 1, 9),
+            final_row.clone(),
+            final_row,
+        ];
+        std::fs::write(&path, rows.join("\n")).unwrap();
+
+        let usage = extract_claude_code_usage(&path).unwrap();
+        assert_eq!(usage.input_tokens, 14);
+        assert_eq!(usage.output_tokens, 68);
+        assert_eq!(usage.cache_write_tokens, 6);
+        assert_eq!(usage.cache_read_tokens, 12);
     }
 
     #[test]

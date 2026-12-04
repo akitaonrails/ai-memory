@@ -168,13 +168,20 @@ def frozen(base_ref, root):
 
     newest = base_released[0][0]
     if newest not in head_sections:
-        print(f"check-changelog-frozen: HEAD predates {newest}; nothing to compare.")
-        return 0
+        # A pre-release branch and a branch that deleted the release both lack
+        # its heading. Only their shared history distinguishes the two.
+        common = subprocess.run(
+            ["git", "merge-base", base_ref, "HEAD"], cwd=root, capture_output=True, text=True
+        )
+        ancestor = read_ref(common.stdout.strip(), root) if common.returncode == 0 else None
+        inherited, _ = collect(ancestor[0] if ancestor else [])
+        if newest not in inherited:
+            print(f"check-changelog-frozen: no shared release [{newest}] to compare.")
+            return 0
 
     problems = []
-    # HEAD carries the base's newest release, so it carries every older one
-    # too: a section missing from both CHANGELOG.md and the archive was
-    # deleted, not merely moved.
+    # The branch inherited the newest release or carries it in the worktree.
+    # A section missing from both CHANGELOG.md and the archive was deleted.
     for version, text in base_sections.items():
         if version not in head_sections:
             problems.append(f"section [{version}] was removed")

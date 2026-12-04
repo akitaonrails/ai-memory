@@ -172,8 +172,14 @@ pub(crate) async fn page(
             doc.id == "features"
                 || (doc.id != "changelog"
                     && !doc.id.starts_with("changelog")
-                    && ["install", "usage", "cookbook", "messaging", "architecture"]
-                        .contains(&doc.id)
+                    && [
+                        "install",
+                        "usage",
+                        "cookbook",
+                        "agent-messaging",
+                        "architecture",
+                    ]
+                    .contains(&doc.id)
                     && ["capture", "tokens", "inbox", "external-clients"].contains(&f.id))
         })
         .map(|f| {

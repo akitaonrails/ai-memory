@@ -199,15 +199,11 @@ final class AppModel {
                 _ = try BundledCLI(runtime: runtime, runner: self.runner).initDataDir(self.dataDir)
             }
             let template = try String(contentsOf: runtime.plistTemplate, encoding: .utf8)
-            if controller.state() == .running {
-                try? controller.bootout()
-            }
-            try controller.writePlist(
+            try controller.start(
                 template: template,
                 binary: runtime.binary,
                 dataDir: self.settings.dataDirOverride
             )
-            try controller.bootstrap()
         }
         clearStartingIfFailed()
         await poll()
@@ -219,12 +215,11 @@ final class AppModel {
             let runtime = try self.requireRuntime()
             let controller = self.launchdController()
             let template = try String(contentsOf: runtime.plistTemplate, encoding: .utf8)
-            try controller.writePlist(
+            try controller.start(
                 template: template,
                 binary: runtime.binary,
                 dataDir: self.settings.dataDirOverride
             )
-            try controller.bootstrap()
         }
         clearStartingIfFailed()
         await poll()

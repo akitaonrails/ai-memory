@@ -842,6 +842,57 @@ async fn web_search_without_a_term_lists_recent_pages() {
     assert!(!empty.contains("most recently updated pages"), "{empty}");
 }
 
+#[tokio::test]
+async fn web_search_without_a_term_filters_recent_pages_before_the_limit() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let mut matching = new_page(ws, project, "keep.md", "Matching decision", "body");
+    matching.frontmatter_json = serde_json::json!({"kind": "decision"});
+    store.writer.upsert_page(matching).await.unwrap();
+
+    // The ten newest pages each match one of the two filters.
+    for i in 0..10 {
+        let mut newer = new_page(
+            ws,
+            project,
+            &format!("recent-{i}.md"),
+            "Other recent page",
+            "body",
+        );
+        if i % 2 == 0 {
+            newer.frontmatter_json = serde_json::json!({"kind": "decision"});
+            newer.tier = Tier::Episodic;
+        }
+        store.writer.upsert_page(newer).await.unwrap();
+    }
+
+    let web = router(store.reader, wiki);
+    for uri in [
+        "/search?kind=decision&tier=semantic",
+        "/search?scope=default/scratch&kind=decision&tier=semantic",
+    ] {
+        let (status, html) = get_text(&web, uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Matching decision"),
+            "{uri} omitted the matching page"
+        );
+        assert!(
+            !html.contains("Other recent page"),
+            "{uri} included an unrelated page"
+        );
+    }
+}
+
 async fn search_body_with_pages_at(n: usize, uri: &str) -> String {
     let (_tmp, store, wiki) = setup().await;
     let ws = store

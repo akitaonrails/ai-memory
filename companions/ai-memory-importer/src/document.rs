@@ -396,7 +396,20 @@ fn plan_document(
     validate_planned_path(&destination_path, &prefix)?;
 
     let extracted = extract(format, path, &bytes)?;
-    let sanitized = sanitize_external_text(&normalize_text(&extracted));
+    let extension = path.extension().unwrap_or_default();
+    let normalized =
+        if extension.eq_ignore_ascii_case("csv") || extension.eq_ignore_ascii_case("tsv") {
+            // Tabs and blank lines can be field data. Omit only the final record
+            // terminator before appending the page's provenance block.
+            let mut text = extracted.replace("\r\n", "\n").replace('\r', "\n");
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            text
+        } else {
+            normalize_text(&extracted)
+        };
+    let sanitized = sanitize_external_text(&normalized);
     if sanitized.trim().is_empty() {
         let hint = if format == DocumentFormat::Pdf {
             "; image-only PDFs need OCR before import"
@@ -1777,6 +1790,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titled.title, "token=[REDACTED]");
+    }
+
+    #[test]
+    fn delimited_text_keeps_empty_cells_and_whitespace_in_quoted_fields() {
+        let temp = TempDir::new().unwrap();
+        for (filename, source, expected) in [
+            (
+                "quarters.TSV",
+                "\u{feff}\tQ1\tQ2\r\nRevenue\t17\t\r\n\t\t\r\n\t\t\r\n",
+                "\tQ1\tQ2\nRevenue\t17\t\n\t\t\n\t\t",
+            ),
+            (
+                "notes.csv",
+                "name,notes\r\nA,\"line one  \r\n\r\n\r\nline four\"\r\n",
+                "name,notes\nA,\"line one  \n\n\nline four\"",
+            ),
+        ] {
+            let file = temp.path().join(filename);
+            fs::write(&file, source).unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert_eq!(plan.format, DocumentFormat::Text);
+            assert!(
+                plan.body
+                    .contains(&format!("## Extracted content\n\n{expected}\n\n")),
+                "{filename}: {:?}",
+                plan.body
+            );
+            assert_eq!(plan.extracted_bytes, expected.len());
+        }
     }
 
     #[test]
