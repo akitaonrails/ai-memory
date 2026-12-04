@@ -397,18 +397,20 @@ fn plan_document(
 
     let extracted = extract(format, path, &bytes)?;
     let extension = path.extension().unwrap_or_default();
-    let normalized =
-        if extension.eq_ignore_ascii_case("csv") || extension.eq_ignore_ascii_case("tsv") {
-            // Tabs and blank lines can be field data. Omit only the final record
-            // terminator before appending the page's provenance block.
-            let mut text = extracted.replace("\r\n", "\n").replace('\r', "\n");
-            if text.ends_with('\n') {
-                text.pop();
-            }
-            text
-        } else {
-            normalize_text(&extracted)
-        };
+    let normalized = if format == DocumentFormat::Markdown
+        || extension.eq_ignore_ascii_case("csv")
+        || extension.eq_ignore_ascii_case("tsv")
+    {
+        // Whitespace can carry Markdown syntax or delimited field data.
+        // The page template supplies the final line ending.
+        let mut text = extracted.replace("\r\n", "\n").replace('\r', "\n");
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        text
+    } else {
+        normalize_text(&extracted)
+    };
     let sanitized = sanitize_external_text(&normalized);
     if sanitized.trim().is_empty() {
         let hint = if format == DocumentFormat::Pdf {
@@ -1790,6 +1792,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(titled.title, "token=[REDACTED]");
+    }
+
+    #[test]
+    fn markdown_plan_preserves_code_blocks_and_hard_line_breaks() {
+        let temp = TempDir::new().unwrap();
+        let content = "    # Indented code\n\nfirst line  \nsecond line\n\n```text\nA\n\n\nB\n```";
+        for name in ["guide.md", "guide.MARKDOWN"] {
+            let file = temp.path().join(name);
+            fs::write(&file, format!("{content}\n").replace('\n', "\r\n")).unwrap();
+            let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+            assert!(
+                plan.body
+                    .contains(&format!("## Extracted content\n\n{content}\n\n")),
+                "{name}: {:?}",
+                plan.body
+            );
+            assert_eq!(plan.extracted_bytes, content.len());
+        }
     }
 
     #[test]

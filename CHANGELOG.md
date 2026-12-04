@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Markdown document imports preserve indented code blocks, two-space hard
+  line breaks, and blank lines inside fenced code blocks.
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
