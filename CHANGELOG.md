@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the secret scrubber in `ai-memory-core` letting AWS and Azure
+  credentials reach storage verbatim when their field name joins an auth word
+  to `key` or `token` without a hyphen. The `auth_header` rule matched
+  `Session-Token: …` but not the AWS CLI's `SecretAccessKey`/`SessionToken`
+  JSON (`sts assume-role`, `configure export-credentials`, and
+  `sso get-role-credentials` in camelCase), `SharedAccessKey=` in Service Bus
+  and Event Hubs connection strings, SignalR's `AccessKey=`, or
+  `accessToken`/`refreshToken` JSON. Each is now redacted as `auth_header`,
+  while `nextToken`, `PartitionKey` and `SharedAccessKeyName=` stay as
+  written. (#2674)
+
 - The external-conversation importer now reports each event's terminal
   server outcome. A delivery the server acknowledged but then dropped by
   capture policy was counted as imported; the manifest gains an `outcomes`
