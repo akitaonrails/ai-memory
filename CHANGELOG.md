@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- The external-conversation importer now reports each event's terminal
+  server outcome. A delivery the server acknowledged but then dropped by
+  capture policy was counted as imported; the manifest gains an `outcomes`
+  breakdown and the receipt warns when any delivery was dropped rather
+  than stored. (#2659)
+
 - `doctor` no longer reports a Hermes hook as not allowlisted when its
   `command:` is unquoted and a `timeout:` key follows on the next line.
   The config parser folded the timeout into the command, so the exact
