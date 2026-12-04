@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Clarified hook capture diagnostics and offline `status --json` output in the
-  deployment guide.
+  deployment guide. (#2691)
 
 ## [3.7.2] - 2026-12-04
 
