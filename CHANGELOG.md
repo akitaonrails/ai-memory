@@ -19,6 +19,15 @@ version in [`docs/changelog/`](docs/changelog/):
   breakdown and the receipt warns when any delivery was dropped rather
   than stored. (#2659)
 
+- Fixed `move-session`, `move-project` and `merge-project` leaving a session's
+  map-reduce consolidation checkpoints behind (`chunk_input_tokens` above 0).
+  A consolidation that stopped before publishing and resumed in the new scope
+  sent every completed map and reduce stage to the provider again. A move also
+  left the old rows under the previous project or workspace, where no publish
+  pruned them, and a merge deleted them with the source project. The
+  checkpoints now move with the session in the same transaction; a stage the
+  destination already holds under the same fingerprint is kept. (#2676)
+
 - `doctor` no longer reports a Hermes hook as not allowlisted when its
   `command:` is unquoted and a `timeout:` key follows on the next line.
   The config parser folded the timeout into the command, so the exact
