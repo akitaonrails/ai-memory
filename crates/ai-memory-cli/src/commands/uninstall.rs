@@ -1024,10 +1024,7 @@ pub fn run(config: &Config, args: UninstallArgs) -> anyhow::Result<()> {
         std::io::stderr().flush().ok();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok();
-        if !matches!(
-            line.trim().to_lowercase().as_str(),
-            "y" | "yes" | "s" | "sim"
-        ) {
+        if !crate::localization::is_affirmative(&line) {
             println!("{}", i18n.text("cli-uninstall-aborted"));
             return Ok(());
         }
