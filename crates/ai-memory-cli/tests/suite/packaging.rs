@@ -1087,7 +1087,10 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
 
     // Previewing an archive in a yet-to-be-created directory can still list assets.
     let preview_path = "./new/snapshot.tar.gz";
-    let (out, recorded) = run_case(&["backup-agents", "--dry-run", "--to", preview_path], true);
+    let (out, recorded) = run_case(
+        &["backup-agents", "--dry-run", "--to", preview_path],
+        "empty",
+    );
     assert!(
         out.status.success(),
         "backup-agents preview rejected a missing output parent: {}",
@@ -1367,7 +1370,10 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     let preview_parent = ext_tmp.path().join("new");
     let preview = preview_parent.join("snapshot.tar.gz");
     let preview_path = preview.to_string_lossy();
-    let (out, recorded) = run_ps1(&["backup-agents", "--dry-run", "--to", &preview_path]);
+    let (out, recorded) = run_ps1(
+        &["backup-agents", "--dry-run", "--to", &preview_path],
+        "empty",
+    );
     assert!(
         out.status.success(),
         "PowerShell backup-agents preview rejected a missing output parent: {}",
@@ -1377,7 +1383,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(!recorded.contains(":/host-archive"));
     assert!(!preview_parent.exists());
 
-    let (out, recorded) = run_ps1(&["backup-agents", "--to", &preview_path]);
+    let (out, recorded) = run_ps1(&["backup-agents", "--to", &preview_path], "empty");
     assert!(!out.status.success());
     assert!(recorded.is_empty());
 }
