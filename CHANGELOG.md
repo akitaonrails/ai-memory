@@ -175,10 +175,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved existing OKF path field targets when exporting legacy bundles
   as v0.3 by making bundle-root fallbacks explicit in the archive. (#2625)
 
-- Documented the 30-day deduplication window for `external-conversation`
-  imports, including the risk of duplicate observations when rerunning a
-  timer over older conversations (#2626).
-
 - Made `setup-agent` reject a bundle with no hook scripts before staging files
   or printing a config that refers to missing scripts. (#2612)
 
