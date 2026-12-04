@@ -9958,6 +9958,20 @@ pub fn move_project_workspace(
             params![&to[..], &pid[..], &from[..]],
         )?;
     }
+    // Map-reduce consolidation checkpoints carry the workspace too, and a
+    // resumed consolidation reads them under the project's new one. Rows an
+    // earlier move left in any other workspace come along. A stage the
+    // destination already holds for the same session and fingerprint was
+    // computed from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1 \
+         WHERE project_id = ?2 AND workspace_id != ?1",
+        params![&to[..], &pid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1 AND workspace_id != ?2",
+        params![&pid[..], &to[..]],
+    )?;
     // A message names the project on both ends: pending mail addressed to the
     // moved project and mail it sent, which it can still cancel.
     tx.execute(
@@ -10231,6 +10245,20 @@ pub fn merge_project(
             params![dst, src],
         )?;
     }
+    // Map-reduce consolidation checkpoints follow their sessions. Left on the
+    // source, the project delete below would cascade them away and the
+    // resumed consolidation would repeat every completed stage. A stage the
+    // target already holds for the same session and fingerprint was computed
+    // from the same input, so it wins and the duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE project_id = ?3",
+        params![ws, dst, src],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress WHERE project_id = ?1",
+        params![src],
+    )?;
 
     // Coalesce singleton/project-keyed state instead of discarding either
     // side. A later watermark wins; the earliest initialization remains the
@@ -10794,6 +10822,22 @@ pub fn move_session(
         "DELETE FROM ingest_keys \
          WHERE session_id = ?1 AND project_id != ?2",
         params![&sid[..], &to_proj[..]],
+    )?;
+
+    // Map-reduce consolidation checkpoints. A resumed consolidation reads
+    // them under the session's new scope, and its publish prunes them there.
+    // A stage the target already holds under the same fingerprint (left by
+    // an earlier move) was computed from the same input, so it wins and the
+    // duplicate goes.
+    tx.execute(
+        "UPDATE OR IGNORE consolidation_chunk_progress SET workspace_id = ?1, project_id = ?2 \
+         WHERE session_id = ?3 AND NOT (workspace_id = ?1 AND project_id = ?2)",
+        params![&to_ws[..], &to_proj[..], &sid[..]],
+    )?;
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
+        params![&sid[..], &to_ws[..], &to_proj[..]],
     )?;
 
     // Page rows to handle: the source scope's in a real move; in a re-home,
@@ -24026,5 +24070,139 @@ pub(crate) mod tests {
                 .len(),
             1
         );
+    }
+
+    /// The `fingerprint=stage` pairs a resume in this scope would load.
+    fn chunk_stages(
+        conn: &Connection,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        session: SessionId,
+    ) -> Vec<String> {
+        load_consolidation_chunks(conn, &ws, &proj, &session)
+            .unwrap()
+            .into_iter()
+            .map(|c| format!("{}={}", c.chunk_fingerprint, c.extraction_json))
+            .collect()
+    }
+
+    /// A moved session's map-reduce checkpoints follow it, so a resumed
+    /// consolidation in the target scope finds its completed stages and the
+    /// publish there prunes them. A stage the target already holds for the
+    /// same fingerprint (left by a move before the fix) wins over the
+    /// incoming duplicate, and another session's stages stay where they are.
+    #[test]
+    fn move_session_carries_its_consolidation_chunk_progress() {
+        let (_tmp, mut conn, src_ws, src_proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let dst_proj = get_or_create_project(&mut conn, &dst_ws, "target", None).unwrap();
+        let sid = seed_movable_session(&mut conn, src_ws, src_proj);
+        let sibling = SessionId::new();
+        begin_session(&mut conn, &hook_session(sibling, src_ws, src_proj, None)).unwrap();
+        for (ws, project, session, fp, stage) in [
+            (src_ws, src_proj, sid, "fp-a", "stage a"),
+            (src_ws, src_proj, sid, "fp-b", "stage b"),
+            (dst_ws, dst_proj, sid, "fp-b", "kept b"),
+            (src_ws, src_proj, sibling, "fp-a", "sibling"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        move_session(
+            &mut conn,
+            sid,
+            dst_ws,
+            dst_proj,
+            PagesMode::Move,
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, dst_ws, dst_proj, sid),
+            ["fp-a=stage a", "fp-b=kept b"]
+        );
+        assert!(chunk_stages(&conn, src_ws, src_proj, sid).is_empty());
+        assert_eq!(
+            chunk_stages(&conn, src_ws, src_proj, sibling),
+            ["fp-a=sibling"]
+        );
+    }
+
+    /// Moving a project to another workspace takes its sessions' map-reduce
+    /// checkpoints along, including a row that a move before the fix left in
+    /// a third workspace. A stage the destination already holds for the same
+    /// session and fingerprint wins, and another project's stages stay put.
+    #[test]
+    fn move_project_workspace_carries_consolidation_chunk_progress() {
+        let (_tmp, mut conn, src_ws, proj) = fresh_db();
+        let dst_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let third_ws = get_or_create_workspace(&mut conn, "third").unwrap();
+        let other_proj = get_or_create_project(&mut conn, &src_ws, "other", None).unwrap();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, src_ws, proj, None)).unwrap();
+        end_session(&mut conn, &sid, None).unwrap();
+        let other = SessionId::new();
+        begin_session(&mut conn, &hook_session(other, src_ws, other_proj, None)).unwrap();
+        for (ws, project, session, fp, stage) in [
+            (src_ws, proj, sid, "fp-a", "stage a"),
+            (src_ws, proj, sid, "fp-b", "stage b"),
+            (dst_ws, proj, sid, "fp-b", "kept b"),
+            (third_ws, proj, sid, "fp-c", "stage c"),
+            (src_ws, other_proj, other, "fp-a", "other"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, dst_ws, proj, sid),
+            ["fp-a=stage a", "fp-b=kept b", "fp-c=stage c"]
+        );
+        assert!(chunk_stages(&conn, src_ws, proj, sid).is_empty());
+        assert!(chunk_stages(&conn, third_ws, proj, sid).is_empty());
+        assert_eq!(
+            chunk_stages(&conn, src_ws, other_proj, other),
+            ["fp-a=other"]
+        );
+    }
+
+    /// Merging a project moves its sessions' map-reduce checkpoints into the
+    /// target instead of letting the source's delete cascade them away. A
+    /// stage the target already holds for the same session and fingerprint
+    /// wins, and the stages of the target's own sessions and of another
+    /// project stay put.
+    #[test]
+    fn merge_project_carries_consolidation_chunk_progress() {
+        let (_tmp, mut conn, ws, source) = fresh_db();
+        let target = get_or_create_project(&mut conn, &ws, "target", None).unwrap();
+        let other_proj = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, ws, source, None)).unwrap();
+        end_session(&mut conn, &sid, None).unwrap();
+        let resident = SessionId::new();
+        begin_session(&mut conn, &hook_session(resident, ws, target, None)).unwrap();
+        let other = SessionId::new();
+        begin_session(&mut conn, &hook_session(other, ws, other_proj, None)).unwrap();
+        for (project, session, fp, stage) in [
+            (source, sid, "fp-a", "stage a"),
+            (source, sid, "fp-b", "stage b"),
+            (target, sid, "fp-b", "kept b"),
+            (target, resident, "fp-a", "resident"),
+            (other_proj, other, "fp-a", "other"),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
+        }
+
+        merge_project(&mut conn, ws, source, target, &[], true).unwrap();
+
+        assert_eq!(
+            chunk_stages(&conn, ws, target, sid),
+            ["fp-a=stage a", "fp-b=kept b"]
+        );
+        assert_eq!(chunk_stages(&conn, ws, target, resident), ["fp-a=resident"]);
+        assert_eq!(chunk_stages(&conn, ws, other_proj, other), ["fp-a=other"]);
     }
 }

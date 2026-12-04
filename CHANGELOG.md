@@ -63,11 +63,35 @@ version in [`docs/changelog/`](docs/changelog/):
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
 
+## [3.7.2] - 2026-12-04
+
+### Fixed
+
+- Fixed the secret scrubber in `ai-memory-core` letting AWS and Azure
+  credentials reach storage verbatim when their field name joins an auth word
+  to `key` or `token` without a hyphen. The `auth_header` rule matched
+  `Session-Token: …` but not the AWS CLI's `SecretAccessKey`/`SessionToken`
+  JSON (`sts assume-role`, `configure export-credentials`, and
+  `sso get-role-credentials` in camelCase), `SharedAccessKey=` in Service Bus
+  and Event Hubs connection strings, SignalR's `AccessKey=`, or
+  `accessToken`/`refreshToken` JSON. Each is now redacted as `auth_header`,
+  while `nextToken`, `PartitionKey` and `SharedAccessKeyName=` stay as
+  written. (#2674)
+
 - The external-conversation importer now reports each event's terminal
   server outcome. A delivery the server acknowledged but then dropped by
   capture policy was counted as imported; the manifest gains an `outcomes`
   breakdown and the receipt warns when any delivery was dropped rather
   than stored. (#2659)
+
+- Fixed `move-session`, `move-project` and `merge-project` leaving a session's
+  map-reduce consolidation checkpoints behind (`chunk_input_tokens` above 0).
+  A consolidation that stopped before publishing and resumed in the new scope
+  sent every completed map and reduce stage to the provider again. A move also
+  left the old rows under the previous project or workspace, where no publish
+  pruned them, and a merge deleted them with the source project. The
+  checkpoints now move with the session in the same transaction; a stage the
+  destination already holds under the same fingerprint is kept. (#2676)
 
 - `doctor` no longer reports a Hermes hook as not allowlisted when its
   `command:` is unquoted and a `timeout:` key follows on the next line.
@@ -174,6 +198,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved existing OKF path field targets when exporting legacy bundles
   as v0.3 by making bundle-root fallbacks explicit in the archive. (#2625)
+
+- Documented the 30-day deduplication window for `external-conversation`
+  imports, including the risk of duplicate observations when rerunning a
+  timer over older conversations (#2626).
 
 - Made `setup-agent` reject a bundle with no hook scripts before staging files
   or printing a config that refers to missing scripts. (#2612)
@@ -7374,7 +7402,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...HEAD
+[3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
 [3.6.7]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.6.7

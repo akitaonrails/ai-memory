@@ -17,7 +17,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `/admin/delete-workspace` | ✅ sim | o espaço de trabalho e cada projeto filho, **além de** qualquer observação carimbada em um espaço de trabalho diferente por uma das sessões deste espaço de trabalho (em cascata, independentemente do `workspace_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um espaço de trabalho diferente que as sessões deste espaço de trabalho tenham criado ou aceitado | não | Executa a admissão `purge_workspace` primeiro, exclui linhas do SQLite em uma única cascata, remove o diretório do espaço de trabalho com chave UUID e segmentos brutos do workstream gerenciado, relata falhas parciais do sistema de arquivos e despacha notificação de espelho após o trabalho durável. Exclusão lógica por padrão; `"compact": true` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). `"dry_run": true` pré-visualiza as mesmas contagens, incluindo as entre espaços de trabalho, sem excluir nada (veja abaixo). |
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
-| `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão, suas linhas de `retrieval_history` e sua página `sessions/<id>.md` (junto com feedback de página, sinais de consulta e links de entidades sob `--pages move`), uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
+| `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação e checkpoints de map-reduce, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão, suas linhas de `retrieval_history` e sua página `sessions/<id>.md` (junto com feedback de página, sinais de consulta e links de entidades sob `--pages move`), uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ sim | grava páginas `sessions/<id>.md` determinísticas, os ponteiros de resumo das sessões e os watermarks de observações | não (uma consolidação ou término posterior substitui o ponteiro; a captura bruta só sai na varredura de esquecimento) | Prévia por padrão: seleção limitada e somente leitura. Só `--confirm` grava, com um CAS por sessão; sessões cuja captura, página ou elegibilidade mudou após a seleção são ignoradas. Exclusiva para root com múltiplos usuários. |
 | `repair-backfill-timestamps --project --confirm` | ✅ sim | não | sim, se o operador manteve a linha de auditoria ou o relatório de antes/depois da CLI (nada mais) | Corrige `sessions.started_at`/`ended_at` para sessões que um `backfill` mais antigo importou antes de carregar o horário do próprio evento da transcrição. A CLI lê as transcrições locais do operador em modo somente leitura e envia tuplas candidatas `(session_id, started_at, ended_at)` para `POST /admin/repair-session-times`, que valida cada uma contra `(workspace, project)` (um candidato fora desse escopo é `not_found` e não é tocado), só reescreve uma linha cujo `started_at` seja posterior ao próprio término do candidato (`not_flattened` caso contrário, portanto, uma sessão capturada corretamente por hook ou uma reexecução é uma não-operação), recusa horários negativos/invertidos/com datas futuras e nunca atribui um horário de término a uma sessão ainda aberta. Sem `--confirm`, o servidor valida e relata dentro de uma transação revertida (rollback), portanto é uma simulação real; uma execução confirmada grava uma linha em `audit_log` por solicitação com os horários de antes/depois. Toca apenas nas duas colunas de timestamp de linhas já no escopo; `observations` e páginas (incluindo o frontmatter da própria página da sessão) não são tocadas. |
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
@@ -580,7 +580,8 @@ origem permanece sob o caminho de destino e fica disponível para histórico e
 ferramentas de restauração.
 
 O SQLite confirma os históricos de página, sessões, observações, handoffs,
-embeddings, workstreams e índices auxiliares de projeto em uma única transação
+embeddings, workstreams, checkpoints de map-reduce e índices auxiliares de
+projeto em uma única transação
 do escritor. A trava de mutação da wiki tira um snapshot da árvore de destino antes de instalar
 os arquivos mesclados e a restaura se a transação for recusada; após uma confirmação, ela
 remove a árvore de origem agora vazia, atualiza manifestos de escopo e cria ponto de verificação
@@ -625,7 +626,8 @@ uma recarimbagem de baixo nível:
 6. Recarimba `workspace_id` em todas as tabelas de domínio para o projeto em
    **uma transação**, mantendo o mesmo `project_id`
    (`projects`, `pages`, `sessions`, `observations`, `handoffs`, `audit_log`,
-   estado de auto-aprimoramento, tarefas de consolidação de SessionEnd, `workstreams`
+   estado de auto-aprimoramento, tarefas de consolidação de SessionEnd, checkpoints
+   de map-reduce (`consolidation_chunk_progress`), `workstreams`
    gerenciados, mensagens entre projetos pendentes em ambas as extremidades, entidades, feedback
    de página, observações de origem registradas nas páginas (`page_sources`), histórico
    de recuperação (`retrieval_history`), registros de descarte de expurgo e as evidências de perfil). Sessões, execuções e
@@ -787,7 +789,8 @@ escopo), os `handoffs` que ela produziu (`from_session_id`), suas
 `session_consolidation_jobs`, `auto_improve_runs` e
 `auto_improve_scheduler_claims`, suas `profile_candidates` de prompt de perfil
 (`source_kind = 'prompt' AND source_ref = 'session:<id>'`), suas
-`ingest_keys`, seu `retrieval_history` e sua página `sessions/<id>.md`:
+`ingest_keys`, seu `retrieval_history`, seus checkpoints de map-reduce
+(`consolidation_chunk_progress`) e sua página `sessions/<id>.md`:
 
 - `--pages move` (padrão): cada versão da página é recarimbada no
   destino e o arquivo é renomeado para o diretório do projeto de destino,
@@ -1667,9 +1670,13 @@ linhas são removidas após a publicação. Pais que falharam não gravam
 checkpoint, metades concluídas gravam o seu, e uma retomada consulta
 checkpoints de sub-blocos e sub-grupos já concluídos antes de chamar o pai, de
 modo que estágios já divididos não custam nova chamada ao LLM. Um checkpoint de
-outro escopo é invisível para uma retomada. A chave não pode ultrapassar
-`max_input_tokens`, e um valor positivo precisa deixar espaço para uma parte
-mínima do map mais os prompts fixos, com a margem de segurança configurada.
+outro escopo é invisível para uma retomada, por isso `move-session`,
+`move-project` e `merge-project` levam os checkpoints de uma sessão para o novo
+escopo na mesma transação. Se o destino já tem um estágio com a mesma
+fingerprint, a cópia do destino é mantida e a que chega é descartada. A chave
+não pode ultrapassar `max_input_tokens`, e um valor positivo precisa deixar
+espaço para uma parte mínima do map mais os prompts fixos, com a margem de
+segurança configurada.
 
 ## Fluxos de trabalho do operador
 
