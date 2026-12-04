@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- `doctor` no longer reports a Hermes hook as not allowlisted when its
+  `command:` is unquoted and a `timeout:` key follows on the next line.
+  The config parser folded the timeout into the command, so the exact
+  allowlist match failed. (#2669)
+
 - Stopped the macOS menu-bar app from following an HTTP redirect on its
   `/admin/status` poll, which could carry the bearer token to another origin.
   The client now refuses redirects, matching the TypeScript SDK. (#1930)
