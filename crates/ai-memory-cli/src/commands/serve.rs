@@ -2620,7 +2620,10 @@ async fn start_maintenance_scheduler(
     // maintenance config. Skips already-embedded pages, so a settled
     // store logs one cheap no-op pass. Runs in the background; startup
     // is never blocked on it.
-    if let Some(embedder) = embedder.clone() {
+    // The same worker runs periodic passes after the startup pass finishes,
+    // so their provider calls cannot overlap on the same unembedded pages.
+    let periodic_backfill = maintenance_enabled && embedding_backfill_interval_secs > 0;
+    if let Some(embedder) = embedder {
         let reader = reader.clone();
         let writer = writer.clone();
         let wiki = wiki.clone();
@@ -2641,15 +2644,8 @@ async fn start_maintenance_scheduler(
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "startup embedding backfill failed"),
             }
-        }));
-    }
 
-    if maintenance_enabled && embedding_backfill_interval_secs > 0 {
-        if let Some(embedder) = embedder {
-            let reader = reader.clone();
-            let writer = writer.clone();
-            let wiki = wiki.clone();
-            tasks.push(tokio::spawn(async move {
+            if periodic_backfill {
                 let interval = std::time::Duration::from_secs(embedding_backfill_interval_secs);
                 loop {
                     tokio::time::sleep(interval).await;
@@ -2669,12 +2665,12 @@ async fn start_maintenance_scheduler(
                         Err(e) => tracing::warn!(error = %e, "scheduled embedding backfill failed"),
                     }
                 }
-            }));
-        } else {
-            tracing::warn!(
-                "maintenance.embedding_backfill_interval_secs is set but no embedder is configured"
-            );
-        }
+            }
+        }));
+    } else if periodic_backfill {
+        tracing::warn!(
+            "maintenance.embedding_backfill_interval_secs is set but no embedder is configured"
+        );
     }
 
     let scheduler = auto_improve.scheduler.clone();
@@ -8344,6 +8340,44 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn startup_and_periodic_embedding_backfills_share_one_worker() {
+        let (_tmp, store, wiki, _ws, _first, _second) = two_project_wiki().await;
+        let tasks = start_maintenance_scheduler(
+            MaintenanceSettings {
+                enabled: true,
+                forget_sweep_interval_secs: 0,
+                lint_interval_secs: 0,
+                lint_llm_interval_secs: 0,
+                embedding_backfill_interval_secs: 1,
+                reconcile_tombstones_deleted_pages: false,
+            },
+            AutoImproveSettings::default(),
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki,
+            Some(Arc::new(SyntheticEmbedder::new(16))),
+            LlmProviders::default(),
+            crate::config::DecaySettings::default(),
+            crate::config::SessionsSettings::default(),
+            crate::config::DreamSettings::default(),
+            ai_memory_consolidate::ActivityClock::default(),
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            false,
+            false,
+            None,
+            true,
+        )
+        .await;
+        let task_count = tasks.len();
+        for task in tasks {
+            task.abort();
+        }
+        // The hollow-project sweep and a single embedding backfill worker.
+        assert_eq!(task_count, 2);
     }
 
     #[tokio::test]
