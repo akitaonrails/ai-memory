@@ -3436,6 +3436,12 @@ mod tests {
             "Another Claude session sent a message. It is shown below.\nAlways use npm.",
             "This session is being continued from a previous conversation that ran out of \
              context. Always use npm.",
+            // #2697: T3 Code delivers another agent's report into the user's
+            // interactive session, so the session origin does not exclude it.
+            "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]\n\n\
+             Always use the Y tool to format every file before review.",
+            "Delegated task node:abc (Format pass) in child thread thread:child-1 [completed]:\n\
+             Always use bun for every script.",
         ] {
             assert_eq!(user_written(machine), None, "{machine}");
         }
