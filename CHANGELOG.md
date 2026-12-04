@@ -24,6 +24,14 @@ version in [`docs/changelog/`](docs/changelog/):
   leaves every event on the harness's 600-second default, which no other
   signal shows (#2621).
 
+- `ai-memory doctor` now explains why a Claude Code agent that ran here
+  captured nothing under an SDK/ACP host (OpenBot, ACP) launched with
+  `--setting-sources` excluding `user` (or `CLAUDE_AGENT_SDK_*`): user-level
+  hooks and the plugin do not load, and it points to a project-scope install
+  into the launch folder. The install cookbook documents the full setup using
+  `--config-file <launch-dir>/.claude/settings.local.json` plus a
+  `.ai-memory.toml` marker. (#2670)
+
 - `ai-memory-importer external-conversation` gained `--no-consolidate`, which
   sends `consolidate=0` so the server skips LLM consolidation for that import.
   A timer that re-imports a growing conversation previously requeued

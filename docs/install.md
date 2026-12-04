@@ -534,6 +534,30 @@ up hook-command changes. `setup-agent` and `backup-agents` only know the
 user-level file. Claude Code only; other agents keep their user-level hook
 files.
 
+**SDK/ACP hosts (OpenBot, ACP launchers).** A desktop host that starts Claude
+Code as a child process with `--setting-sources=project,local` (or any value
+that excludes `user`), or through the `CLAUDE_AGENT_SDK_*` environment,
+deliberately does not load the user-level `~/.claude/settings.json` or the
+plugin, so a user-scope `install-hooks --apply` and the `ai-memory@ai-memory`
+plugin never fire for those sessions — `ai-memory doctor` shows the harness
+running here with zero captured sessions. Hooks declared at project scope do
+fire under those flags. Install them into the folder the host launches the
+agent from, which may not be your current directory, by naming the settings
+file directly:
+
+```bash
+ai-memory install-hooks --agent claude-code --apply \
+    --config-file <launch-dir>/.claude/settings.local.json
+```
+
+`--config-file` merges the ai-memory hooks into that file, preserving other
+keys and foreign hooks, idempotently, and `uninstall --only hooks --apply
+--config-file <same-path>` removes them again. Add a `.ai-memory.toml` marker
+next to it (`workspace = "<ws>"`, `project = "<proj>"`) so the session
+attributes to the right project. The SessionStart briefing and handoff are then
+injected and the session is captured. `doctor` prints this same guidance under
+an uncaptured Claude Code row.
+
 Common client-side errors:
 
 | Symptom | Cause | Fix |

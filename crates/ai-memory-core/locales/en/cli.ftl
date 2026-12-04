@@ -698,6 +698,7 @@ cli-presentation-agent-coverage = Agent coverage
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } local ({ $value3 } recent) → { $value4 } captured
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }No captured session: check the external producer and repository policy.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ ran here but nothing was captured — install its hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  if launched by an SDK/ACP host (--setting-sources without `user`, or CLAUDE_AGENT_SDK_*), user-level hooks and plugins do not load; install into the launch folder:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <launch-dir>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } session(s) contain events from multiple capture sources.{ "\u000A" }      Backfill can also mix source metadata; this does not prove duplicate capture.
 cli-presentation-native-memory-file = { "      " }native memory: { $value0 } ({ $value1 } { $value2 ->
         [one] file

@@ -698,6 +698,7 @@ cli-presentation-agent-coverage = Cobertura dos agentes
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } locais ({ $value3 } recentes) → { $value4 } capturadas
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }Nenhuma sessão capturada: verifique o produtor externo e a política do repositório.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ executado aqui, mas nada foi capturado — instale seu hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  se iniciado por um host SDK/ACP (--setting-sources sem `user`, ou CLAUDE_AGENT_SDK_*), hooks e plugins de nível de usuário não são carregados; instale na pasta de execução:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <pasta-de-execução>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } sessão(ões) contêm eventos de várias fontes de captura.{ "\u000A" }      A importação do histórico também pode misturar metadados de origem; isso não comprova captura duplicada.
 cli-presentation-native-memory-file = { "      " }memória nativa: { $value0 } ({ $value1 } { $value2 ->
         [one] arquivo

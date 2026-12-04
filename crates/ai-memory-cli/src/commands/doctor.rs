@@ -1992,6 +1992,25 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_uncaptured_hint_points_sdk_hosts_at_a_project_scope_install() {
+        // #2670: when a Claude Code agent ran here but captured nothing, the
+        // doctor hint names the SDK/ACP-host cause (`--setting-sources` without
+        // `user`) and the project-scope install that fixes it.
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        let hint = i18n.text(
+            "cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources",
+        );
+        assert!(
+            hint.contains("--setting-sources"),
+            "hint must name the launch-flag cause: {hint}"
+        );
+        assert!(
+            hint.contains("--config-file") && hint.contains("settings.local.json"),
+            "hint must name the project-scope install: {hint}"
+        );
+    }
+
+    #[test]
     fn uncaptured_rows_sort_first() {
         let local = vec![
             scan(AgentKind::ClaudeCode, 3, 1),
