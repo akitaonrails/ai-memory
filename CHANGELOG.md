@@ -24,6 +24,13 @@ version in [`docs/changelog/`](docs/changelog/):
   leaves every event on the harness's 600-second default, which no other
   signal shows (#2621).
 
+- `ai-memory-importer external-conversation` gained `--no-consolidate`, which
+  sends `consolidate=0` so the server skips LLM consolidation for that import.
+  A timer that re-imports a growing conversation previously requeued
+  consolidation of the whole session on every run; run the timer with
+  `--no-consolidate` and consolidate once by running without it. The flag is
+  additive and off by default. (#2672)
+
 - Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
   to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
   `x86_64`), each with a `.sha256` checksum, so a cron/timer host no longer

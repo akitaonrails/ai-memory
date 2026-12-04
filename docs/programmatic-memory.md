@@ -266,3 +266,8 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
   refreshes the session summary and supersedes the prior unclaimed auto-handoff.
   Pass `--no-handoff` (`auto_handoff=0`) when importing historical archives that
   should not leave an open baton.
+- Each `ReEnd` on a session with LLM consolidation enabled requeues
+  consolidation of the whole session, so a timer that re-imports a growing
+  conversation pays for consolidation on every run. Pass `--no-consolidate`
+  (`consolidate=0`) on the timer to capture content without consolidating, then
+  run once without the flag to consolidate the final transcript.

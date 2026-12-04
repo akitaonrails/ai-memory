@@ -210,6 +210,12 @@ struct ConversationArgs {
     /// Skip automatic SessionEnd handoff creation (`auto_handoff=0`).
     #[arg(long)]
     no_handoff: bool,
+    /// Skip LLM consolidation for this import (`consolidate=0`). Use on a
+    /// timer that re-imports a growing conversation so it does not requeue
+    /// consolidation of the whole session on every run; run once without the
+    /// flag to consolidate the final transcript (#2672).
+    #[arg(long)]
+    no_consolidate: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -485,6 +491,7 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
         &workspace,
         &args.server_url,
         args.no_handoff,
+        args.no_consolidate,
         stdin,
     )?;
     let mut manifest = conversation_manifest(&plan);
@@ -729,7 +736,7 @@ fn plan_external_conversation(
     workspace: &str,
     server_url: &str,
 ) -> Result<ConversationPlan> {
-    plan_external_conversation_with_options(file, workspace, server_url, false, io::empty())
+    plan_external_conversation_with_options(file, workspace, server_url, false, false, io::empty())
 }
 
 fn plan_external_conversation_with_options<R: io::Read>(
@@ -737,6 +744,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
     workspace: &str,
     server_url: &str,
     no_handoff: bool,
+    no_consolidate: bool,
     stdin: R,
 ) -> Result<ConversationPlan> {
     validate_label(workspace, "workspace", 128)?;
@@ -870,6 +878,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
         None,
         start_body,
         no_handoff,
+        no_consolidate,
     )?);
 
     for (message_index, message) in envelope.messages.iter().enumerate() {
@@ -919,6 +928,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
             source_event.as_deref(),
             body,
             no_handoff,
+            no_consolidate,
         )?);
     }
 
@@ -943,6 +953,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
         None,
         end_body,
         no_handoff,
+        no_consolidate,
     )?);
 
     Ok(ConversationPlan {
@@ -982,6 +993,7 @@ fn planned_hook_event(
         source_event,
         body,
         false,
+        false,
     )
 }
 
@@ -997,6 +1009,7 @@ fn planned_hook_event_with_options(
     source_event: Option<&str>,
     mut body: serde_json::Value,
     no_handoff: bool,
+    no_consolidate: bool,
 ) -> Result<PlannedHookEvent> {
     ai_memory_client::reject_sensitive(
         &serde_json::json!({"session_id": stable_session_id, "event": event, "source_event": source_event}),
@@ -1028,6 +1041,7 @@ fn planned_hook_event_with_options(
         &ingest_key,
         source_event,
         no_handoff,
+        no_consolidate,
     )?;
     ai_memory_client::reject_sensitive(&serde_json::json!(url))?;
     Ok(PlannedHookEvent {
@@ -1050,6 +1064,7 @@ fn build_hook_url(
     ingest_key: &str,
     source_event: Option<&str>,
     no_handoff: bool,
+    no_consolidate: bool,
 ) -> Result<String> {
     let mut url = Url::parse(server_url).context("invalid --server-url")?;
     let base = url.path().trim_end_matches('/');
@@ -1073,6 +1088,9 @@ fn build_hook_url(
         }
         if no_handoff {
             query.append_pair("auto_handoff", "0");
+        }
+        if no_consolidate {
+            query.append_pair("consolidate", "0");
         }
         // External conversations are a deterministic corpus replayed by a
         // timer. Ask the server to retain these ingest keys for the session's
@@ -1961,6 +1979,7 @@ mod tests {
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap_err();
@@ -2404,6 +2423,7 @@ mod tests {
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap_err();
@@ -2477,6 +2497,7 @@ mod tests {
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2526,6 +2547,7 @@ mod tests {
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2809,6 +2831,7 @@ mod tests {
                 create_destination: false,
                 show_body: true,
                 no_handoff: false,
+                no_consolidate: false,
             })
             .await;
             assert!(error.is_err(), "sensitive source identity must be refused");
@@ -2841,6 +2864,7 @@ mod tests {
             create_destination: false,
             show_body: true,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2877,6 +2901,7 @@ mod tests {
             create_destination: false,
             show_body: true,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -3086,6 +3111,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(raw_bytes.clone()),
         )
         .unwrap();
@@ -3111,6 +3137,7 @@ mod tests {
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(raw_bytes.clone()),
         )
@@ -3155,6 +3182,7 @@ mod tests {
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(raw_bytes),
         )
@@ -3174,6 +3202,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             &mut cursor,
         )
@@ -3203,6 +3232,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&base_conv).unwrap()),
         )
         .unwrap();
@@ -3211,6 +3241,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
         )
         .unwrap();
@@ -3218,6 +3249,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&stamped_v2).unwrap()),
         )
@@ -3282,6 +3314,7 @@ mod tests {
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
         )
@@ -3330,6 +3363,7 @@ mod tests {
                         create_destination: false,
                         show_body: false,
                         no_handoff: false,
+                        no_consolidate: false,
                     },
                     io::Cursor::new(serde_json::to_vec(&invalid).unwrap()),
                 )
@@ -3384,6 +3418,7 @@ mod tests {
                     create_destination: false,
                     show_body: false,
                     no_handoff,
+                    no_consolidate: false,
                 },
                 io::Cursor::new(payload.clone()),
             )
@@ -3391,6 +3426,44 @@ mod tests {
             .unwrap();
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn no_consolidate_flag_sets_consolidate_zero_and_default_omits_it() {
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        for no_consolidate in [false, true] {
+            let plan = plan_external_conversation_with_options(
+                &file,
+                "default",
+                DEFAULT_SERVER_URL,
+                false,
+                no_consolidate,
+                io::empty(),
+            )
+            .unwrap();
+            for event in &plan.events {
+                let query: HashMap<_, _> = Url::parse(&event.url)
+                    .unwrap()
+                    .query_pairs()
+                    .into_owned()
+                    .collect();
+                if no_consolidate {
+                    assert_eq!(
+                        query.get("consolidate").map(String::as_str),
+                        Some("0"),
+                        "{} event must carry consolidate=0 under --no-consolidate",
+                        event.event
+                    );
+                } else {
+                    assert!(
+                        !query.contains_key("consolidate"),
+                        "{} event must omit consolidate by default",
+                        event.event
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3423,6 +3496,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&max_chat).unwrap()),
         )
         .unwrap();
@@ -3434,6 +3508,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )
@@ -3511,6 +3586,7 @@ mod tests {
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )
@@ -3532,6 +3608,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&chat_320).unwrap()),
         )
@@ -3583,6 +3660,7 @@ mod tests {
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )

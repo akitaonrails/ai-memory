@@ -6555,7 +6555,19 @@ async fn enqueue_session_end_consolidation(
     session_id: SessionId,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
+    suppressed: bool,
 ) -> anyhow::Result<bool> {
+    // The importer's `--no-consolidate` (`consolidate=0`) opts a replayed
+    // external conversation out of re-consolidating the whole session on every
+    // periodic import (#2672). The content is still captured; only the LLM
+    // consolidation enqueue is skipped for this event.
+    if suppressed {
+        debug!(
+            session = %session_id,
+            "SessionEnd LLM consolidation suppressed by consolidate=0"
+        );
+        return Ok(false);
+    }
     if !state.consolidate_on_session_end || state.consolidator.is_none() {
         return Ok(false);
     }
@@ -7242,6 +7254,7 @@ async fn process_authorized(
                     session_id,
                     session.workspace_id(),
                     session.project_id(),
+                    env.consolidate_off,
                 )
                 .await?;
             }
@@ -7841,7 +7854,8 @@ async fn process_authorized(
         if turn_checkpoint {
             info!(session = %session_id, page = %new_page.path, "turn checkpoint written; native session remains open");
         } else {
-            enqueue_session_end_consolidation(state, session_id, ws, proj).await?;
+            enqueue_session_end_consolidation(state, session_id, ws, proj, env.consolidate_off)
+                .await?;
             if let Some(notify) = state.profile_notify.as_ref() {
                 notify.notify_one();
             }
@@ -26806,6 +26820,95 @@ pub(crate) mod tests {
             ai_memory_store::SessionEndDisposition::AlreadyEnded,
             "after the re-end, the generation watermark must cover resumed work"
         );
+    }
+
+    #[tokio::test]
+    async fn consolidate_zero_suppresses_session_end_llm_consolidation() {
+        // #2672: the importer's --no-consolidate (consolidate=0) keeps a
+        // replayed external conversation from requeueing LLM consolidation of
+        // the whole session on every periodic import. The content is still
+        // captured; only the session-end enqueue is skipped. The control
+        // (no flag) still enqueues a job for the same substantive session.
+        for (consolidate_flag, sid, expected_jobs) in [
+            (Some("0"), "d1d1d1d1-d1d1-d1d1-d1d1-d1d1d1d12672", 0u64),
+            (None, "d2d2d2d2-d2d2-d2d2-d2d2-d2d2d2d22672", 1u64),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let mut state = make_state(&tmp).await;
+            with_hook_consolidator(&mut state);
+            state.consolidate_on_session_end = true;
+            let session_id = SessionId::from_native(sid);
+
+            let fire = |event: &str, prompt: Option<&str>, tool: Option<&str>| {
+                let mut body = serde_json::json!({ "session_id": sid });
+                if let Some(prompt) = prompt {
+                    body["prompt"] = serde_json::Value::String(prompt.into());
+                }
+                if let Some(tool) = tool {
+                    body["tool_name"] = serde_json::Value::String(tool.into());
+                }
+                HookEnvelope::from_query_and_body(
+                    HookQuery {
+                        event: event.into(),
+                        agent: Some("external-import".into()),
+                        consolidate: consolidate_flag.map(str::to_string),
+                        ..Default::default()
+                    },
+                    body,
+                )
+            };
+
+            process(&state, fire("session-start", None, None), None, Vec::new())
+                .await
+                .unwrap();
+            process(
+                &state,
+                fire("user-prompt-submit", Some("implement fix"), None),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            process(
+                &state,
+                fire("post-tool-use", None, Some("Bash")),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            process(&state, fire("session-end", None, None), None, Vec::new())
+                .await
+                .unwrap();
+
+            // The session page is written regardless: only LLM consolidation
+            // is gated by the flag.
+            assert!(
+                state
+                    .reader
+                    .recent_pages_for_project(state.workspace_id, state.project_id, 20)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .any(|p| p.path.as_str().starts_with("sessions/")),
+                "consolidate={consolidate_flag:?}: the session page must still be written"
+            );
+
+            let db =
+                rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            let job_count: u64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM session_consolidation_jobs WHERE session_id = ?1",
+                    rusqlite::params![session_id.as_bytes()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                job_count, expected_jobs,
+                "consolidate={consolidate_flag:?}: unexpected consolidation job count"
+            );
+        }
     }
 
     #[tokio::test]

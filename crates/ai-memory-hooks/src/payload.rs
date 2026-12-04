@@ -119,6 +119,14 @@ pub struct HookQuery {
     /// baton; absent or anything else keeps `[handoff]
     /// create_on_session_end` in charge.
     pub auto_handoff: Option<String>,
+    /// Invocation-scoped opt-out of LLM consolidation on this event's session
+    /// end (`consolidate=0`), set by the importer's `--no-consolidate` so a
+    /// timer replaying a growing external conversation does not requeue
+    /// consolidation of the whole session on every import (#2672). An explicit
+    /// falsy value suppresses the session-end consolidation enqueue; absent or
+    /// anything else keeps `[consolidation] consolidate_on_session_end` in
+    /// charge.
+    pub consolidate: Option<String>,
     /// Client-side opt-in for assistant/Stop capture, baked onto the native
     /// `stop` hook command by `install-hooks --capture-assistant`. A truthy
     /// value tells the server the client deliberately attached a sanitized
@@ -237,6 +245,10 @@ pub struct HookEnvelope {
     /// Whether this execution opted out of the automatic handoff (the
     /// `auto_handoff=0` query flag, from `AI_MEMORY_AUTO_HANDOFF`, #1951).
     pub auto_handoff_off: bool,
+    /// Whether this execution opted out of session-end LLM consolidation (the
+    /// `consolidate=0` query flag, from the importer's `--no-consolidate`,
+    /// #2672).
+    pub consolidate_off: bool,
     /// Optional third-party extension namespace.
     pub extension: Option<String>,
     /// Optional source event name from the extension vocabulary.
@@ -306,6 +318,7 @@ impl std::fmt::Debug for HookEnvelope {
             .field("attach", &self.attach)
             .field("session_origin", &self.session_origin)
             .field("auto_handoff_off", &self.auto_handoff_off)
+            .field("consolidate_off", &self.consolidate_off)
             .field("ingest_retain", &self.ingest_retain)
             .field(
                 "capture_assistant_requested",
@@ -964,6 +977,7 @@ impl HookEnvelope {
             .as_deref()
             .and_then(ai_memory_core::SessionOrigin::parse_wire);
         let auto_handoff_off = query_flag_falsy(query.auto_handoff.as_deref());
+        let consolidate_off = query_flag_falsy(query.consolidate.as_deref());
         let capture_assistant_requested = query_flag_truthy(query.capture_assistant.as_deref());
         let extension = normalize_extension_name(query.extension.as_deref());
         let source_event = extension.as_ref().and_then(|_| {
@@ -1062,6 +1076,7 @@ impl HookEnvelope {
             attach,
             session_origin,
             auto_handoff_off,
+            consolidate_off,
             capture_assistant_requested,
             ingest_key,
             ingest_retain,
@@ -2785,6 +2800,27 @@ mod tests {
         assert!(fire(Some("1")));
         assert!(fire(Some("true")));
         assert!(!fire(Some("0")));
+        assert!(!fire(None));
+    }
+
+    /// `consolidate=0` opts this event's session end out of LLM consolidation
+    /// (#2672); absent or truthy keeps the server default in charge.
+    #[test]
+    fn consolidate_flag_parses_into_the_envelope() {
+        let fire = |consolidate: Option<&str>| {
+            HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: "session-end".into(),
+                    consolidate: consolidate.map(str::to_string),
+                    ..Default::default()
+                },
+                serde_json::json!({ "session_id": "c-1" }),
+            )
+            .consolidate_off
+        };
+        assert!(fire(Some("0")));
+        assert!(fire(Some("false")));
+        assert!(!fire(Some("1")));
         assert!(!fire(None));
     }
 

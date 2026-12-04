@@ -482,7 +482,10 @@ The envelope's `project` and the CLI's `--workspace` are both explicit, and
 `--manifest-out <path>` remains required with `--apply` even when reading JSON
 from `--file -`. The destination must already exist unless `--create-destination`
 is passed. Pass `--no-handoff` to suppress automatic SessionEnd handoff creation
-for historical backfills.
+for historical backfills. Pass `--no-consolidate` (`consolidate=0`) on a timer
+that re-imports a growing conversation so the server does not requeue LLM
+consolidation of the whole session on every run; run once without it to
+consolidate the final transcript.
 
 ## agentmemory usage
 
