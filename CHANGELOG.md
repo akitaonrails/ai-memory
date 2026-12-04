@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
+  page it is importing, including in a dry run.
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
