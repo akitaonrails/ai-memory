@@ -261,7 +261,9 @@ docs/wiki/**/*.md -text
 
 The rule disables Git's line-ending conversion for those pages during both
 staging and checkout. It also preserves CRLF already present in a server
-page's body.
+page's body. For an existing wiki, commit the rule and run `sync --check`
+in a fresh clone. If the original commit already converted a page's line
+endings, compare the tracked page with a fresh export before updating it.
 
 ### Install the post-merge hook
 
