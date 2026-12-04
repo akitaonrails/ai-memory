@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Scheduled embedding backfills wait for the startup backfill to finish,
-  avoiding duplicate provider calls for the same pages on startup.
+  avoiding duplicate provider calls for the same pages on startup. (#2695)
 
 ## [3.7.2] - 2026-12-04
 
