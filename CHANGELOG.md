@@ -11,6 +11,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused the credential placeholders the shipped templates carry, including
+  the root bearer `docker/.env.production.example` sets to
+  `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
+  fails with the exact remediation command instead of authenticating with a
+  string anyone can read, and a placeholder that reaches the auth layer is
+  treated as no credential, so a non-loopback bind goes through the usual
+  exposure refusal.
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
