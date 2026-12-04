@@ -2920,6 +2920,61 @@ mod tests {
         }
     }
 
+    /// JSON keys and connection strings run the auth word into its `key` or
+    /// `token` suffix. The rule needed a hyphen between the two, so the AWS
+    /// CLI's credential JSON and Azure connection strings were stored
+    /// verbatim.
+    #[test]
+    fn scrubs_auth_word_names_written_without_a_hyphen() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEfake0123456789abcdef";
+        for input in [
+            // `sts assume-role` and `iam create-access-key`, pretty-printed.
+            format!(r#"        "SecretAccessKey": "{secret}","#),
+            format!(r#"        "SessionToken": "{secret}","#),
+            // The `credential_process` JSON `configure export-credentials`
+            // prints, and `sso get-role-credentials` in camelCase.
+            format!(r#"{{"Version":1,"SecretAccessKey":"{secret}","SessionToken":"{secret}"}}"#),
+            format!(r#"{{"secretAccessKey":"{secret}","sessionToken":"{secret}"}}"#),
+            // Service Bus / Event Hubs and SignalR connection strings.
+            format!(
+                "Endpoint=sb://example.servicebus.windows.net/;SharedAccessKeyName=send;\
+                 SharedAccessKey={secret}="
+            ),
+            format!(
+                "Endpoint=https://example.service.signalr.net;AccessKey={secret}=;Version=1.0;"
+            ),
+            // OAuth tokens in a JavaScript client's JSON.
+            format!(r#"{{"accessToken":"{secret}","refreshToken":"{secret}"}}"#),
+            // Inside a Bash `tool_response` string.
+            format!(r#"{{"stdout":"{{\n  \"SecretAccessKey\": \"{secret}\"\n}}\n"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:auth_header]"), "{input} -> {out}");
+        }
+    }
+
+    /// The control: a name with no auth word before the suffix is not a
+    /// credential, `SharedAccessKeyName` names the policy rather than the key,
+    /// and short values stay under the floor: HTML's keyboard shortcut
+    /// attribute, a type annotation, an `await`.
+    #[test]
+    fn names_without_an_auth_word_before_the_suffix_survive() {
+        for keep in [
+            // AWS pagination and storage partitioning.
+            r#"{"nextToken":"FAKEfake0123456789abcdef"}"#,
+            r#""PartitionKey": "tenant-a","#,
+            "IdempotencyKey: FAKEfake0123456789abcdef",
+            "SharedAccessKeyName=ListenOnly;EntityPath=orders",
+            r#"<a href="/" accesskey="s">Home</a>"#,
+            "accessToken: string;",
+            "const accessToken = await auth.getAccessToken();",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
     /// Page bodies and observations are replayed to a terminal by
     /// `ai-memory read-page` / `search`, and a NUL makes the markdown file
     /// binary, so `grep` skips it and git stops diffing it.
