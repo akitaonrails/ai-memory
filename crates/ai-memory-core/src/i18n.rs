@@ -56,17 +56,17 @@ const FIXED_ERRORS: &[(&str, &str)] = &[
 ];
 
 /// Supported human interface languages, serialized as BCP 47 tags.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub enum Language {
     /// English is the compatibility fallback.
     #[default]
-    #[serde(rename = "en", alias = "en-US", alias = "en-GB")]
+    #[serde(rename = "en")]
     English,
     /// Brazilian Portuguese.
-    #[serde(rename = "pt-BR", alias = "pt", alias = "pt_BR")]
+    #[serde(rename = "pt-BR")]
     PortugueseBrazil,
     /// Argentine Spanish, also served to every other Spanish locale.
-    #[serde(rename = "es-AR", alias = "es", alias = "es_AR")]
+    #[serde(rename = "es-AR")]
     SpanishArgentina,
 }
 
@@ -148,6 +148,17 @@ impl FromStr for Language {
             tag if tag == "es" || tag.starts_with("es-") => Ok(Self::SpanishArgentina),
             _ => Err("supported languages: en, pt-BR, es-AR"),
         }
+    }
+}
+
+/// Config and environment values take the same locale spellings as `--language`
+/// and Accept-Language (`es-MX`, `es_ES.UTF-8`, `pt-br`), not only the
+/// canonical tags.
+impl<'de> Deserialize<'de> for Language {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -733,6 +744,25 @@ mod tests {
         for value in ["fr", "est", "eo", "pt-PT"] {
             assert!(value.parse::<Language>().is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn deserialize_accepts_every_from_str_spelling() {
+        for (value, expected) in [
+            ("es-MX", Language::SpanishArgentina),
+            ("es-419", Language::SpanishArgentina),
+            ("es_ES.UTF-8", Language::SpanishArgentina),
+            ("pt-br", Language::PortugueseBrazil),
+            ("en-US", Language::English),
+        ] {
+            let parsed: Language = serde_json::from_value(value.into()).unwrap();
+            assert_eq!(parsed, expected, "{value}");
+        }
+        assert!(serde_json::from_value::<Language>("fr".into()).is_err());
+        assert_eq!(
+            serde_json::to_value(Language::SpanishArgentina).unwrap(),
+            "es-AR"
+        );
     }
 
     #[test]
