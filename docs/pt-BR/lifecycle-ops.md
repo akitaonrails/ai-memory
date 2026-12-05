@@ -1567,9 +1567,7 @@ campos continuam válidos e reconstroem projetos sem identidade. O manifesto é 
 com a primeira página do escopo, de modo que um projeto que apareça pela primeira vez enquanto o servidor está
 em execução é reconstruível a partir desse momento, sem necessidade de reinicialização. O backfill
 de inicialização ainda é executado a cada boot e repara uma árvore gravada por uma versão anterior,
-ou uma cujos manifestos tenham sido removidos manualmente. Se o `reindex` relatar um manifesto ausente,
-inicie o servidor uma vez contra esse diretório de dados e deixe o backfill gravá-lo,
-depois pare o servidor e reindexe novamente.
+ou uma cujos manifestos tenham sido removidos manualmente.
 
 ### Consolidação map-reduce (opcional)
 

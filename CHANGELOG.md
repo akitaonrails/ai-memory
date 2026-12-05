@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified that startup restores missing reindex scope manifests from the
+  original SQLite scope records.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
