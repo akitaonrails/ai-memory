@@ -48,6 +48,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Opening a store now refreshes SQLite planner statistics for tables that grew
+  substantially since they were last analyzed. Stale counts from a nearly
+  empty store could make the observation search scan the table for every
+  matching observation after a restart. (#2706)
+
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
   that then block the retry after the input is fixed. The rebuild is now staged
