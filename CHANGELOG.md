@@ -21,6 +21,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Scheduled embedding backfills wait for the startup backfill to finish,
   avoiding duplicate provider calls for the same pages on startup. (#2695)
 
+### Fixed
+
+- Fixed Markdown document imports losing indented code blocks, two-space
+  hard line breaks, and blank lines inside fenced code blocks. (#2687)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
