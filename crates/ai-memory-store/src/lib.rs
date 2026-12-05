@@ -294,7 +294,9 @@ impl Store {
         migrations::run(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "analysis_limit", 400)?;
-        conn.execute_batch("PRAGMA optimize;")?;
+        // A fresh connection has no query history. Include tables that grew
+        // since their last analysis when SQLite checks which statistics to refresh.
+        conn.execute_batch("PRAGMA optimize=0x10002;")?;
 
         // One-shot, idempotent entity-index backfill (docs/temporal.md).
         // Populates entities/entity_page_links from existing frontmatter
@@ -448,6 +450,43 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_refreshes_observation_statistics_after_growth() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "planner-stats").await;
+        aged_open_session(&store, ws, proj, 1, 1).await;
+        store.close().await;
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute_batch(
+            "ANALYZE observations;
+             WITH RECURSIVE copies(n) AS (
+                 VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 256
+             )
+             INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+             SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+             FROM observations CROSS JOIN copies;",
+        )
+        .unwrap();
+        let stale: i64 = conn.query_row(estimate_sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(stale, 1);
+        drop(conn);
+
+        let reopened = Store::open(tmp.path()).unwrap();
+        let estimate: i64 = reopened
+            .reader
+            .with_conn(|conn| Ok(conn.query_row(estimate_sql, [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(
+            estimate > stale,
+            "observation count still estimated at {estimate}"
         );
     }
 

@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Opening a store now refreshes SQLite planner statistics for tables that grew
+  substantially since they were last analyzed. Stale counts from a nearly
+  empty store could make the observation search scan the table for every
+  matching observation after a restart. (#2706)
+
 - Preserved valid peer `_meta.md` scope manifests in a shared wiki when a peer
   still tracks the project under its pre-promotion legacy folder name or a
   different host-local `repo_path`, preventing restart and first-write manifest
