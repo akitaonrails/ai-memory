@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Re-resolved workspace-qualified links that name a moved project, so after
+  `project move` a `[[<old-workspace>/<project>:path]]` link no longer resolves
+  to the moved page and `[[<new-workspace>/<project>:path]]` does, matching a
+  clean reindex, whichever workspace the linking page lives in. Run `reindex`
+  to reconcile links from moves made before this fix. (#2692)
+
 - Refused the credential placeholders the shipped templates carry, including
   the root bearer `docker/.env.production.example` sets to
   `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
