@@ -38,6 +38,13 @@
     <span class="ml-1">{{ i18n.text("web-updated") }} <time datetime="{{ updated_at }}" title="{{ updated_at }}">{{ updated_relative }}</time></span>
     <span>·</span>
     <a href="{{ history_href }}" class="text-green underline">{{ i18n.text("web-history-page") }}</a>
+    <!-- Shown by the script below, so a browser without it has no dead buttons. -->
+    <span data-page-export hidden>·
+      <button type="button" data-copy-markdown data-done="{{ i18n.text("web-copied") }}" class="text-green underline cursor-pointer">{{ i18n.text("web-copy-markdown") }}</button>
+    </span>
+    <span data-page-export hidden>·
+      <button type="button" data-download-markdown data-filename="{{ path }}" class="text-green underline cursor-pointer">{{ i18n.text("web-download-markdown") }}</button>
+    </span>
     <span>·</span>
     <span>{{ i18n.text("web-created") }} <time datetime="{{ created_at }}" title="{{ created_at }}">{{ created_relative }}</time></span>
     {% if supersedes_path != "" %}
@@ -60,6 +67,7 @@
   <div class="markdown-body">
     {{ body_html|safe }}
   </div>
+  <textarea id="page-markdown" hidden readonly>{{ markdown }}</textarea>
 </article>
 
 <aside aria-label="{{ i18n.text("web-page-navigation") }}" class="mt-8 space-y-6 text-sm lg:mt-0 lg:w-64 lg:shrink-0 lg:sticky lg:top-20 lg:max-h-[calc(100vh-6rem)] lg:overflow-y-auto">
@@ -104,4 +112,25 @@
   {% endif %}
 </aside>
 </div>
+<script>
+(function(){
+  var source=document.getElementById("page-markdown"),copy=document.querySelector("[data-copy-markdown]"),download=document.querySelector("[data-download-markdown]");
+  // The clipboard API exists only in a secure context (HTTPS or loopback).
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    copy.parentElement.hidden=false;
+    copy.addEventListener("click",function(){
+      navigator.clipboard.writeText(source.value).then(function(){
+        var label=copy.textContent;copy.textContent=copy.dataset.done;
+        setTimeout(function(){copy.textContent=label;},1500);
+      }).catch(function(){});
+    });
+  }
+  download.parentElement.hidden=false;
+  download.addEventListener("click",function(){
+    var link=document.createElement("a"),url=URL.createObjectURL(new Blob([source.value],{type:"text/markdown;charset=utf-8"}));
+    link.href=url;link.download=download.dataset.filename.split("/").pop();
+    document.body.appendChild(link);link.click();link.remove();URL.revokeObjectURL(url);
+  });
+})();
+</script>
 {% endblock %}
