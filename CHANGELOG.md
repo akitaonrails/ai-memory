@@ -26,6 +26,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed Markdown document imports losing indented code blocks, two-space
   hard line breaks, and blank lines inside fenced code blocks. (#2687)
 
+### Fixed
+
+- The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
+  page it is importing, including in a dry run. (#2686)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
