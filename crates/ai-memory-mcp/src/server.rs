@@ -23405,13 +23405,14 @@ mod tests {
             serde_json::json!({ "session_id": orphan.to_string(), "consolidated": true }),
         )
         .await;
-        let orphan_section =
-            crate::page_patch::section_hashes(&wiki.read_page(ws, proj, &orphan_path).unwrap().body)
-                .0
-                .into_iter()
-                .find(|section| section.anchor == "Log")
-                .unwrap()
-                .sha256;
+        let orphan_section = crate::page_patch::section_hashes(
+            &wiki.read_page(ws, proj, &orphan_path).unwrap().body,
+        )
+        .0
+        .into_iter()
+        .find(|section| section.anchor == "Log")
+        .unwrap()
+        .sha256;
         server
             .memory_patch_page(
                 Parameters(PatchPageArgs {

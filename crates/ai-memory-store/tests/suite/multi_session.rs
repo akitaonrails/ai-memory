@@ -1000,7 +1000,13 @@ async fn an_unscoped_write_cwd_matching_two_scopes_fails_closed() {
         }
     };
     // Same checkout path, two workspaces: a genuinely ambiguous cwd.
-    let in_default = mk(default_ws, "github.com/acme/shared", "shared", "/work/shared").await;
+    let in_default = mk(
+        default_ws,
+        "github.com/acme/shared",
+        "shared",
+        "/work/shared",
+    )
+    .await;
     let in_other = mk(other_ws, "github.com/beta/shared", "shared", "/work/shared").await;
     assert_ne!(in_default, in_other);
 
