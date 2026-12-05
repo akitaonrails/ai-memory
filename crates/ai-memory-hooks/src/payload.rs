@@ -371,8 +371,12 @@ pub(crate) fn body_is_subagent(agent: AgentKind, raw: &serde_json::Value) -> boo
 ///   Kimi Code sends `error_type` and `error_message`
 ///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L424-L435>,
 ///   delivered in snake case).
-/// - `Interrupt` runs instead of `Stop` when the user cuts the turn short. Kimi
-///   Code adds a `reason`
+/// - `Interrupt` runs instead of `Stop` when the turn is cut short. Claude
+///   Code sends `source` (`user`, `session` or `system`: who stopped it) and
+///   `reason` (`stop`, `permission_denied`, `rewind` or `other`: what ended
+///   it), with an optional `via`
+///   (<https://code.claude.com/docs/en/changelog>, v2.1.335); Kimi Code sends
+///   a `reason`
 ///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L419-L421>);
 ///   Codex sends only the common fields
 ///   (<https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/hooks/src/schema.rs#L628-L639>).
@@ -387,8 +391,12 @@ pub(crate) enum AbnormalTurnEnd {
         error: Option<String>,
         details: Option<String>,
     },
-    /// The user interrupted the turn, with the harness's reason when sent.
-    Interrupted { reason: Option<String> },
+    /// The turn was interrupted, with the harness's reason and who stopped it,
+    /// when sent.
+    Interrupted {
+        reason: Option<String>,
+        source: Option<String>,
+    },
 }
 
 /// The abnormal end a `Stop`-shaped payload reports, `None` for a normal turn
@@ -407,10 +415,14 @@ pub(crate) fn abnormal_turn_end(
         }),
         Some("Interrupt") => Some(AbnormalTurnEnd::Interrupted {
             reason: extract_string(raw, &["reason"]).and_then(first_line),
+            source: extract_string(raw, &["source"]).and_then(first_line),
         }),
         _ if agent == AgentKind::Cursor => {
             match raw.get("status").and_then(serde_json::Value::as_str) {
-                Some("aborted") => Some(AbnormalTurnEnd::Interrupted { reason: None }),
+                Some("aborted") => Some(AbnormalTurnEnd::Interrupted {
+                    reason: None,
+                    source: None,
+                }),
                 Some("error") => Some(AbnormalTurnEnd::Failed {
                     error: None,
                     details: None,
@@ -1891,8 +1903,15 @@ fn best_body_excerpt(
                 .collect();
                 (!lines.is_empty()).then(|| lines.join("\n"))
             }
-            AbnormalTurnEnd::Interrupted { reason } => {
-                reason.map(|reason| format!("reason: {reason}"))
+            AbnormalTurnEnd::Interrupted { reason, source } => {
+                let lines: Vec<String> = [
+                    reason.map(|reason| format!("reason: {reason}")),
+                    source.map(|source| format!("source: {source}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!lines.is_empty()).then(|| lines.join("\n"))
             }
         }),
         _ => None,
@@ -2529,8 +2548,8 @@ mod tests {
     }
 
     /// `StopFailure` (Claude Code 2.1.78, Qwen Code, Kimi Code) and
-    /// `Interrupt` (Kimi Code, Codex) fire instead of `Stop`, so they end the
-    /// turn like it.
+    /// `Interrupt` (Claude Code 2.1.335, Kimi Code, Codex) fire instead of
+    /// `Stop`, so they end the turn like it.
     #[test]
     fn parses_abnormal_turn_ends_as_stop() {
         for name in [
@@ -2605,6 +2624,18 @@ mod tests {
                 }),
                 Some("interrupt"),
                 Some("reason: cancelled"),
+            ),
+            (
+                "claude-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "Interrupt",
+                    "source": "session",
+                    "reason": "stop",
+                    "via": "terminal",
+                }),
+                Some("interrupt"),
+                Some("reason: stop\nsource: session"),
             ),
             (
                 "codex",
