@@ -2168,6 +2168,18 @@ where
     W: std::io::Write,
     S: FnOnce(&Path, Option<&str>) -> std::io::Result<()>,
 {
+    let agent_kind = AgentKind::from_wire(&args.agent);
+    let mut hook_event = HookEvent::parse(&args.event);
+    // Even an offer-only handoff lookup can create a project for the
+    // provider's temporary workspace. Its child has no interactive recipient.
+    if !args.check_capture
+        && runtime_env
+            .var_os("AI_MEMORY_INTERNAL_PROVIDER")
+            .is_some_and(|provider| provider == "cursor")
+    {
+        write_success_response(stdout, agent_kind, hook_event)?;
+        return Ok(());
+    }
     let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
     let spool_policy =
         Config::load_with_runtime_env(Some(&dd.join("config.toml")), Some(dd), runtime_env.clone())
@@ -2179,8 +2191,6 @@ where
     if args.server_url.trim().is_empty() {
         args.server_url.clone_from(&spool_policy.server_url);
     }
-    let agent_kind = AgentKind::from_wire(&args.agent);
-    let mut hook_event = HookEvent::parse(&args.event);
     // As in the script hooks, an execution's explicit id bypasses the shared
     // fallback slot; a native payload id remains authoritative.
     let session_id_pin = runtime_env
