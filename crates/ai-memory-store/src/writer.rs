@@ -465,6 +465,13 @@ pub(crate) enum WriteCmd {
         specific_id: Option<MessageId>,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
+    /// Delete (or preview) claimed and cancelled messages finished before a cutoff.
+    PurgeFinishedMessages {
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+        reply: oneshot::Sender<StoreResult<crate::ops::MessagePurgeSummary>>,
+    },
     /// Retro-fit sessions + observations to per-cwd projects and graveyard
     /// mash-up pages. Executed in one transaction for atomicity.
     Reorg {
@@ -2522,6 +2529,29 @@ impl WriterHandle {
             from_workspace_id,
             from_project_id,
             specific_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete claimed and cancelled messages that finished before
+    /// `cutoff_us`, or with [`crate::ops::PurgeMode::Preview`] only report what
+    /// would go. Pending and editing messages are never touched (#2694).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn purge_finished_messages(
+        &self,
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+    ) -> StoreResult<crate::ops::MessagePurgeSummary> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeFinishedMessages {
+            scope,
+            cutoff_us,
+            mode,
             reply: tx,
         })
         .await?;
@@ -5489,6 +5519,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     specific_id,
                 );
                 send_or_warn(reply, result, "cancel_messages");
+            }
+            WriteCmd::PurgeFinishedMessages {
+                scope,
+                cutoff_us,
+                mode,
+                reply,
+            } => {
+                let result = ops::purge_finished_messages(&mut conn, scope, cutoff_us, mode);
+                send_or_warn(reply, result, "purge_finished_messages");
             }
             WriteCmd::Reorg {
                 workspace_id,

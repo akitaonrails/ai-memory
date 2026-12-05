@@ -25,9 +25,10 @@ outbox).
 - **Claim-once queue.** A message is `pending` until a session in the recipient
   project pops it (→ `claimed`, exactly once) or the sender cancels it
   (→ `cancelled`). A second pop of the same message returns nothing.
-  Claimed and cancelled messages remain for audit. Scheduled empty-project
-  cleanup preserves both the sender and recipient while any message remains;
-  an explicit project or workspace purge still removes its messages.
+  Claimed and cancelled messages remain for audit until an operator removes
+  them with `ai-memory message purge` (below). Scheduled empty-project cleanup
+  preserves both the sender and recipient while any message remains; an
+  explicit project or workspace purge still removes its messages.
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
@@ -150,7 +151,23 @@ ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
+
+ai-memory message purge --older-than-days 30            # preview, every project
+ai-memory message purge --older-than-days 30 --confirm  # delete
+ai-memory message purge --older-than-days 30 --workspace default --project project-b
 ```
+
+`message purge` deletes claimed and cancelled messages that finished at least
+`--older-than-days` days ago, on the whole server or, with `--workspace` (and
+`--project`), only mail sent from or to that scope. Pending messages and
+messages being edited are never removed. A claimed message finished when it was
+claimed, a cancelled one when it was cancelled; a message cancelled before
+3.8 recorded no cancellation time, so its creation time is used instead.
+Without `--confirm` the command deletes nothing and lists, per project, how many
+messages it would remove and how many stay. A project marked "last message"
+has no mail left after the purge, so its mail no longer keeps it out of the
+scheduled empty-project cleanup. The command uses the root-only
+`POST /admin/messages/purge` route.
 
 The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
