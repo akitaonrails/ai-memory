@@ -36,6 +36,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed Codex truncating this repository's `AGENTS.md` by setting the trusted
   project's instruction budget to 64 KiB in `.codex/config.toml`. (#2684)
 
+### Fixed
+
+- Clarified hook capture diagnostics and offline `status --json` output in the
+  deployment guide. (#2691)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
