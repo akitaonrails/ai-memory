@@ -1738,6 +1738,10 @@ mod tests {
                 "Another Claude session sent a message. It is shown below.",
             ),
             obs(ObservationKind::UserPrompt, "<task-notification>\ndone"),
+            obs(
+                ObservationKind::UserPrompt,
+                "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]",
+            ),
         ];
         let tally = tally_session(&obs);
         assert_eq!(tally.title, "fix the auth bug");

@@ -41,6 +41,21 @@ version in [`docs/changelog/`](docs/changelog/):
 - Clarified hook capture diagnostics and offline `status --json` output in the
   deployment guide. (#2691)
 
+### Fixed
+
+- Profile harvest no longer takes a message T3 Code delivers into an
+  interactive session for another sender as the user's words. T3 Code puts a
+  one-line sender note in front of a message from another agent's thread, a
+  scheduled task or its own tools, and reports a delegated task's end with a
+  fixed `Delegated task <id> ...` label. The session origin that
+  `[profile] harvest_prompts = "interactive"` checks belongs to the receiving
+  session, so these prompts were harvested. Both openings now mark the whole
+  prompt as a machine turn, like Claude Code's cross-session envelope: it is
+  still captured and searchable, but it no longer yields profile candidates,
+  titles a session page or appears in its `## Prompts` list. Profile
+  candidates already harvested from such prompts stay until they are reviewed
+  or the profile is rebuilt. (#2697)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
