@@ -392,7 +392,7 @@ Keys that `ai-memory init` writes or generates are marked in the Purpose column.
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
-| `bearer_token` | unset | `AI_MEMORY_AUTH_TOKEN` | Shared bearer token required on HTTP routes. Generate one with `ai-memory generate-auth-token`. |
+| `bearer_token` | unset | `AI_MEMORY_AUTH_TOKEN` | Shared bearer token required on HTTP routes. Generate one with `ai-memory generate-auth-token`. A template placeholder (for example `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`) is refused at startup. |
 | `bearer_token_file` | unset | `AI_MEMORY_AUTH__BEARER_TOKEN_FILE` | Owner-only file holding the shared bearer token. Managed by `ai-memory init` and `ai-memory auth enable`, which set `auth-tokens/default`. |
 | `new_projects_restricted` | `false` | `AI_MEMORY_AUTH__NEW_PROJECTS_RESTRICTED` | Create new projects as `restricted` instead of `open`. |
 | `secure_cookie` | `false` | `AI_MEMORY_AUTH__SECURE_COOKIE` | Mark the browser session cookie `Secure`, for `/web` behind an HTTPS-terminating proxy. |
