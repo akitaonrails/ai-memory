@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The managed-run exit menu now discovers alternate harnesses on the launch
+  search path, including overrides from run profiles, `--env-file`, and `--env`.
+  (#2710)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
