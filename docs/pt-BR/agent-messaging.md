@@ -25,7 +25,8 @@ caixa de saída).
 - **Fila de reivindicação única.** Uma mensagem fica `pending` até que uma sessão no projeto de destino
   a retire da fila (→ `claimed`, exatamente uma vez) ou o remetente a cancele
   (→ `cancelled`). Uma segunda retirada da mesma mensagem não retorna nada.
-  Mensagens reivindicadas e canceladas permanecem para auditoria. A limpeza agendada de projetos vazios
+  Mensagens reivindicadas e canceladas permanecem para auditoria até que um operador as remova
+  com `ai-memory message purge` (abaixo). A limpeza agendada de projetos vazios
   preserva tanto o remetente quanto o destinatário enquanto restar qualquer mensagem;
   uma limpeza explícita de projeto ou de espaço de trabalho ainda remove suas mensagens.
 - **Falha fechada em caso de destinatário desconhecido.** O projeto de destino já deve
@@ -150,7 +151,23 @@ ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
+
+ai-memory message purge --older-than-days 30            # preview, every project
+ai-memory message purge --older-than-days 30 --confirm  # delete
+ai-memory message purge --older-than-days 30 --workspace default --project project-b
 ```
+
+`message purge` apaga mensagens reivindicadas e canceladas que terminaram há pelo menos
+`--older-than-days` dias, no servidor inteiro ou, com `--workspace` (e
+`--project`), só as mensagens enviadas de ou para esse escopo. Mensagens pendentes e
+mensagens em edição nunca são removidas. Uma mensagem reivindicada terminou quando foi
+reivindicada, uma cancelada quando foi cancelada; uma mensagem cancelada antes da
+3.8 não registrou a hora do cancelamento, então a hora de criação é usada no lugar.
+Sem `--confirm` o comando não apaga nada e lista, por projeto, quantas
+mensagens removeria e quantas ficam. Um projeto marcado com "última mensagem"
+fica sem mensagens após a limpeza, então suas mensagens deixam de impedir que a
+limpeza agendada de projetos vazios o remova. O comando usa a rota
+`POST /admin/messages/purge`, restrita a root.
 
 A CLI resolve o projeto atual como o escopo do remetente/leitor, da mesma forma
 que o `ai-memory handoffs` faz. Seus limites de texto contam caracteres Unicode

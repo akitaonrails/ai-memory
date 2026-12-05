@@ -197,8 +197,9 @@ pub enum Command {
     Resume(ResumeArgs),
     /// List open cross-agent handoffs so a stale one can be cancelled by id.
     Handoffs(HandoffsArgs),
-    /// Send, list, pop, or cancel cross-project agent messages (a directed,
-    /// claim-once mailbox between two projects — see `docs/agent-messaging.md`).
+    /// Send, list, pop, cancel, or purge cross-project agent messages (a
+    /// directed, claim-once mailbox between two projects — see
+    /// `docs/agent-messaging.md`).
     Message(MessageArgs),
     /// List recent managed workstreams selectable from the current checkout.
     Workstreams(WorkstreamsArgs),
@@ -857,6 +858,8 @@ pub enum MessageCommand {
     Pop(MessagePopArgs),
     /// Retract still-pending messages this project has sent.
     Cancel(MessageCancelArgs),
+    /// Delete claimed and cancelled messages older than a number of days (a preview unless `--confirm`).
+    Purge(MessagePurgeArgs),
 }
 
 /// Arguments for `message send`.
@@ -947,6 +950,26 @@ pub struct MessageCancelArgs {
     #[arg(long, conflicts_with = "id")]
     pub all: bool,
     /// Emit JSON instead of a human confirmation.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `message purge`.
+#[derive(Debug, Args)]
+pub struct MessagePurgeArgs {
+    /// Purge messages claimed or cancelled at least this many days ago.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub older_than_days: u32,
+    /// Only purge messages sent from or to this workspace (default: every workspace).
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// With `--workspace`, only purge messages sent from or to this project.
+    #[arg(long, requires = "workspace")]
+    pub project: Option<String>,
+    /// Delete the messages. Without it the command only reports what it would delete.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Emit JSON instead of the human report.
     #[arg(long)]
     pub json: bool,
 }

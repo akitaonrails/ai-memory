@@ -12,7 +12,7 @@ use ai_memory_core::{
     AgentKind, MessageBox, MessageClaim, MessageNature, MessageState, NewAgentMessage, ProjectId,
     WorkspaceId,
 };
-use ai_memory_store::{MAX_PENDING_INBOX_MESSAGES, Store};
+use ai_memory_store::{MAX_PENDING_INBOX_MESSAGES, MessagePurgeScope, PurgeMode, Store};
 
 async fn project(store: &Store, workspace: &str, project: &str) -> (WorkspaceId, ProjectId) {
     let ws = store
@@ -1065,5 +1065,221 @@ async fn list_messages_after_keeps_its_place_once_the_cursor_is_consumed() {
     assert!(
         page.is_empty(),
         "a consumed foreign cursor must not page B's inbox"
+    );
+}
+
+fn now_us() -> i64 {
+    jiff::Timestamp::now().as_microsecond()
+}
+
+/// Wait until the clock has moved past `at`, so timestamps taken before and
+/// after this call can never collide.
+async fn after(at: i64) {
+    while now_us() <= at {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+async fn exists(
+    store: &Store,
+    to: (WorkspaceId, ProjectId),
+    id: ai_memory_core::MessageId,
+) -> bool {
+    store
+        .reader
+        .message_in_mailbox(to.0, to.1, id)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// `message purge` deletes only finished mail (#2694): claimed and cancelled
+/// messages go, pending and editing ones stay whatever their age.
+#[tokio::test]
+async fn purge_removes_only_claimed_and_cancelled_messages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let insert = |body: &'static str| store.writer.insert_message(message(a, b, body));
+
+    let claimed = insert("claimed").await.unwrap();
+    store
+        .writer
+        .pop_message(claim(b), Some(claimed))
+        .await
+        .unwrap()
+        .unwrap();
+    let cancelled = insert("cancelled").await.unwrap();
+    store
+        .writer
+        .cancel_messages(a.0, a.1, Some(cancelled))
+        .await
+        .unwrap();
+    let editing = insert("editing").await.unwrap();
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, editing)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = insert("pending").await.unwrap();
+
+    let cutoff = now_us();
+    after(cutoff).await;
+    let summary = store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff + 1, PurgeMode::Commit)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.removed, 2);
+    assert!(!exists(&store, b, claimed).await);
+    assert!(!exists(&store, b, cancelled).await);
+    assert!(
+        exists(&store, b, editing).await,
+        "an edit in progress stays"
+    );
+    assert!(exists(&store, b, pending).await, "undelivered mail stays");
+}
+
+/// A cancelled message ages from its cancellation, not its creation: mail sent
+/// long ago but cancelled a moment ago is not old enough to purge.
+#[tokio::test]
+async fn purge_ages_a_cancelled_message_from_its_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let id = store
+        .writer
+        .insert_message(message(a, b, "sent early, cancelled late"))
+        .await
+        .unwrap();
+    let cutoff = now_us();
+    after(cutoff).await;
+    store
+        .writer
+        .cancel_messages(a.0, a.1, Some(id))
+        .await
+        .unwrap();
+
+    let summary = store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff, PurgeMode::Commit)
+        .await
+        .unwrap();
+
+    assert_eq!(summary.removed, 0);
+    assert!(exists(&store, b, id).await);
+}
+
+/// A preview deletes nothing and names every project the purge would touch,
+/// with how many messages each keeps: zero means the purge takes the project's
+/// last message.
+#[tokio::test]
+async fn purge_preview_reports_each_project_and_deletes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let c = project(&store, "team", "other").await;
+    let finished = store
+        .writer
+        .insert_message(message(a, b, "done"))
+        .await
+        .unwrap();
+    store
+        .writer
+        .pop_message(claim(b), Some(finished))
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .writer
+        .insert_message(message(a, c, "still waiting"))
+        .await
+        .unwrap();
+    let cutoff = now_us();
+    after(cutoff).await;
+
+    let preview = store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff + 1, PurgeMode::Preview)
+        .await
+        .unwrap();
+
+    assert_eq!(preview.removed, 1);
+    assert_eq!(
+        preview
+            .projects
+            .iter()
+            .map(|p| (p.project.as_str(), p.removed, p.remaining))
+            .collect::<Vec<_>>(),
+        [("receiver", 1, 0), ("sender", 1, 1)]
+    );
+    assert!(
+        exists(&store, b, finished).await,
+        "a preview deletes nothing"
+    );
+}
+
+/// A project-scoped purge only takes mail sent from or to that project.
+#[tokio::test]
+async fn purge_scoped_to_a_project_leaves_other_projects_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "a").await;
+    let b = project(&store, "team", "b").await;
+    let c = project(&store, "team", "c").await;
+    let d = project(&store, "other", "d").await;
+    let mut ids = Vec::new();
+    for (from, to) in [(a, b), (c, a), (c, d)] {
+        let id = store
+            .writer
+            .insert_message(message(from, to, "done"))
+            .await
+            .unwrap();
+        store
+            .writer
+            .pop_message(claim(to), Some(id))
+            .await
+            .unwrap()
+            .unwrap();
+        ids.push((to, id));
+    }
+    let cutoff = now_us();
+    after(cutoff).await;
+
+    let summary = store
+        .writer
+        .purge_finished_messages(
+            MessagePurgeScope::Project(a.0, a.1),
+            cutoff + 1,
+            PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(summary.removed, 2);
+    assert!(!exists(&store, ids[0].0, ids[0].1).await, "sent by a");
+    assert!(!exists(&store, ids[1].0, ids[1].1).await, "sent to a");
+    assert!(
+        exists(&store, ids[2].0, ids[2].1).await,
+        "c to d is not a's mail"
+    );
+
+    let workspace = store
+        .writer
+        .purge_finished_messages(
+            MessagePurgeScope::Workspace(a.0),
+            cutoff + 1,
+            PurgeMode::Preview,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        workspace.removed, 1,
+        "c to d crosses into the team workspace"
     );
 }

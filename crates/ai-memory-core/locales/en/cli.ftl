@@ -90,6 +90,28 @@ cli-message-cancelled-message-in-workspace-project = Cancelled { $value0 } { $va
         [one] message
        *[other] messages
     } in { $value2 }/{ $value3 }.
+cli-message-purge-none = No finished messages were claimed or cancelled at least { $value0 } { $value0 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-would-remove = Would remove { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago (dry run).
+cli-message-purge-removed = Removed { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removed, { $value3 } kept
+cli-message-purge-last-message = { " " }(last message)
+cli-message-purge-last-message-note = A project marked "last message" holds no mail after this purge, so mail no longer keeps it out of the scheduled empty-project cleanup.
+cli-message-purge-confirm-hint = Nothing was deleted. Run again with --confirm to delete these messages.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: scope { $value0 }/{ $value1 } ({ $value2 } from { $value3 })
 cli-mod-project-candidate-does-not-exist = project candidate does not exist: { $value0 }
 cli-mod-could-not-derive-project-name-from = could not derive project name from { $value0 }
