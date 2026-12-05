@@ -11,6 +11,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- An interrupted Claude Code turn now leaves a turn end. Claude Code fires
+  `Interrupt` instead of `Stop` when a turn is interrupted (since v2.1.335),
+  and `Stop` does not run then, so such a turn never reached the stop handler:
+  no turn-end row and no turn-end drain. `install-hooks --agent claude-code`
+  and the Claude Code marketplace plugin now wire `Interrupt` to the stop
+  handler, and the turn end is stored as `interrupt` with what ended it
+  (`reason`) and who stopped it (`source`: `user`, `session` or `system`). A
+  Claude Code older than v2.1.335 ignores the event with a settings warning.
+  Re-run `install-hooks` (or `ai-memory upgrade`) to add the entry. (#2717)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
