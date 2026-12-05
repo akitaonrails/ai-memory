@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept XLSX values under their headers when an imported row starts with cells
+  that omit their addresses and later supplies an explicit column reference
+  (follow-up to #2463).
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

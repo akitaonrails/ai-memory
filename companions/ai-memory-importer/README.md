@@ -225,8 +225,10 @@ XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
-It accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml` part
-alongside numbered worksheet parts.
+Cells without an explicit address occupy the next column, starting at A in
+each row.
+The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
+part alongside numbered worksheet parts.
 
 XLSX worksheet and PPTX slide relationship IDs accept any prefix bound to the
 Office relationship namespace, including the Transitional and Strict variants.
