@@ -1003,6 +1003,12 @@
       "create_only": {
         "type": "boolean"
       },
+      "cwd": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "enforced_by": {
         "type": [
           "null",
@@ -1122,6 +1128,12 @@
   },
   "memory_write_pages_batch": {
     "properties": {
+      "cwd": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "pages": {
         "items": {
           "properties": {
@@ -1246,12 +1258,14 @@
         ]
       },
       "workspace": {
-        "type": "string"
+        "type": [
+          "null",
+          "string"
+        ]
       }
     },
     "required": [
-      "pages",
-      "workspace"
+      "pages"
     ]
   }
 }

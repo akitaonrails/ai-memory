@@ -36,6 +36,7 @@ struct Harness {
     router: Router,
     store: Store,
     workspace: WorkspaceId,
+    active: ActiveProject,
     api: ProjectId,
     web: ProjectId,
     ingest: Arc<tokio::sync::Semaphore>,
@@ -143,7 +144,7 @@ async fn harness() -> Harness {
         consolidator: None,
         sanitizer: ai_memory_core::Sanitizer::default(),
         project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
-        active_project,
+        active_project: active_project.clone(),
         ingest_semaphore: ingest.clone(),
         ingest_gates: ai_memory_hooks::IngestGates::default(),
         session_agents: ai_memory_hooks::SessionAgents::default(),
@@ -193,6 +194,7 @@ async fn harness() -> Harness {
         router,
         store,
         workspace: ws,
+        active: active_project,
         api,
         web,
         ingest,
@@ -240,8 +242,10 @@ impl Harness {
             .uri("/mcp")
             .header("host", "localhost")
             .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("x-memory-actor-session-id", session);
+            .header("accept", "application/json, text/event-stream");
+        if !session.is_empty() {
+            request = request.header("x-memory-actor-session-id", session);
+        }
         if let Some((workspace, project)) = fallback {
             request = request
                 .header(FALLBACK_WORKSPACE_HEADER, encode_header_value(workspace))
@@ -434,4 +438,126 @@ async fn the_launch_scope_never_reaches_a_project_the_caller_cannot_read() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A static client sends no lifecycle session ID. Two sessions of that client
+/// have published different projects, so the actor's latest pointer names the
+/// remote checkout while the page arguments name the locally known one (#2705).
+#[tokio::test]
+async fn page_writes_use_the_callers_checkout_before_the_active_project() {
+    let h = harness().await;
+    let checkout = "/work/alpha";
+    let alpha = h
+        .store
+        .writer
+        .get_or_create_project(h.workspace, "alpha", Some(checkout.into()))
+        .await
+        .unwrap();
+    let other_ws = h
+        .store
+        .writer
+        .get_or_create_workspace("remote")
+        .await
+        .unwrap();
+    let remote = h
+        .store
+        .writer
+        .get_or_create_project(other_ws, "remote", None)
+        .await
+        .unwrap();
+    for (session, ws, project) in [
+        ("session-a", h.workspace, alpha),
+        ("session-b", other_ws, remote),
+    ] {
+        let actor = ai_memory_core::ActorKey {
+            user: Some("user:alice".into()),
+            session_id: Some(session.into()),
+        };
+        h.active.set_for(&actor, ws, project, false);
+    }
+    let write = |tool: &'static str, mut target: Value, path: String| {
+        let h = &h;
+        async move {
+            let page = json!({"path": path, "body": "# Hello", "create_only": true});
+            if tool == "memory_write_pages_batch" {
+                target["pages"] = json!([page]);
+            } else {
+                target
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(page.as_object().unwrap().clone());
+            }
+            h.call("", None, tool, target).await
+        }
+    };
+
+    for tool in ["memory_write_page", "memory_write_pages_batch"] {
+        for (case, target, ws, project) in [
+            (
+                "checkout",
+                json!({"cwd": "/work/alpha/src"}),
+                h.workspace,
+                alpha,
+            ),
+            ("remote", json!({"cwd": "/client/remote"}), other_ws, remote),
+            (
+                "explicit",
+                json!({"cwd": checkout, "workspace": "default", "project": "acme-api"}),
+                h.workspace,
+                h.api,
+            ),
+        ] {
+            let path = format!("notes/{case}-{tool}.md");
+            let (text, failed) = write(tool, target, path.clone()).await;
+            assert!(!failed, "{text}");
+            assert!(
+                h.store
+                    .reader
+                    .latest_page_id_by_ids(ws, project, path)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{case}: {tool}"
+            );
+        }
+    }
+    for target in [
+        json!({}),
+        json!({"cwd": " "}),
+        json!({"cwd": checkout, "workspace": "default"}),
+        json!({"cwd": checkout, "project": "acme-api"}),
+        json!({"cwd": checkout, "project_id": h.api.to_string()}),
+    ] {
+        let (text, failed) = write(
+            "memory_write_pages_batch",
+            target,
+            "notes/incomplete.md".into(),
+        )
+        .await;
+        assert!(failed, "{text}");
+    }
+    let other = h
+        .store
+        .writer
+        .get_or_create_project(other_ws, "shared", Some(checkout.into()))
+        .await
+        .unwrap();
+    for tool in ["memory_write_page", "memory_write_pages_batch"] {
+        let path = format!("notes/ambiguous-{tool}.md");
+        let (text, failed) = write(tool, json!({"cwd": checkout}), path.clone()).await;
+        assert!(
+            failed && text.contains("Pass an explicit workspace and project"),
+            "{text}"
+        );
+        for (ws, project) in [(h.workspace, alpha), (other_ws, other), (other_ws, remote)] {
+            assert!(
+                h.store
+                    .reader
+                    .latest_page_id_by_ids(ws, project, path.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
 }

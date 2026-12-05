@@ -128,6 +128,15 @@ Exact `memory_read_page` and `memory_write_page` calls can select an existing
 destination by stable id with `workspace` + `project_id`. This is mutually
 exclusive with `project` and `scope`; it never creates a name-only project.
 
+On a 3.8 server, both page-write tools accept a top-level `cwd` in place of
+the workspace and project. A static MCP client can pass a directory inside a
+checkout registered with the server. A unique matching project receives the
+write. If the directory matches different project scopes, the call fails
+before writing. If it matches none (for example, a remote checkout with no
+stored `repo_path`), the server uses its usual active-project resolution.
+Send explicit coordinates for a guaranteed destination or when using an
+older server. An explicit destination takes precedence over `cwd`.
+
 Bulk importers can use `memory_write_pages_batch` for 1-100 page versions in
 one existing destination. Every entry must set exactly one of `create_only`
 or `expected_page_id`. The server refuses duplicate paths, bodies over 1 MiB,

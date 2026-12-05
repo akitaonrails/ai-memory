@@ -40,8 +40,8 @@ for cross-session continuity.
   the user names a different project.
 - **Static MCP clients** (including clients with lifecycle hooks but no bridge
   connecting that hook session id to MCP requests) must pass `workspace` and
-  `project` together on every project-scoped call, including requests about "this
-  project", "here", or "our work". Read the exact names from the nearest
+  `project` together on every project-scoped call that needs an exact destination,
+  including requests about "this project". Read the exact names from the nearest
   `.ai-memory.toml` when it declares both. Without a marker override, derive the
   project from the normalized `upstream` remote, then `origin`, using the full
   repository path without its host (`github.com/acme/api` → `acme-api`); use the
