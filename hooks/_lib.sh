@@ -1232,6 +1232,8 @@ ai_memory_post_hook() {
 # consume another repository's handoff. Fetch nothing then; the handoff stays
 # open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
+    # Even an offer-only lookup can register the provider's temporary project.
+    [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] && return 0
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
         *'&cwd='*) ;;
