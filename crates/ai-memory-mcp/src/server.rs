@@ -274,7 +274,7 @@ Long-term memory for the current project.\n\
 **Core routing and trust contract.** Session-aware MCP clients that forward the \
 real lifecycle-hook session id should omit `workspace`, `project`, and `cwd` for \
 the current repository. Static MCP clients must pass `workspace` and `project` together \
-on every project-scoped call, even ones about 'this project': take the exact names \
+on every project-scoped call that needs an exact destination: take the exact names \
 from the nearest `.ai-memory.toml`, else derive the project from normalized \
 `upstream`, then `origin` (the full repository path minus its host), else the \
 folder basename. Never rely on the server's last active project. For \
@@ -509,7 +509,9 @@ should be proposed from a completed session, or at explicit wrap-up \
   returned as `expected_page_id` (or `create_only: true` for a new page); \
   a stale one fails with `precondition_failed` and writes nothing.\n\
 - `memory_write_pages_batch` — only for a bounded bulk import that must land \
-  several complete pages atomically. Every item requires `create_only` or \
+  several complete pages atomically. Both page-write tools can take a checkout `cwd` \
+  in place of project coordinates; an unmatched path falls back to the active project. \
+  Every item requires `create_only` or \
   `expected_page_id`; do not use this for routine notes.\n\
 - `memory_resolve_write_target` — before a bulk importer writes, validate an \
   exact existing destination and write access without creating anything.\n\
@@ -2307,9 +2309,13 @@ struct WritePageArgs {
     /// Pin the page so the decay sweep skips it.
     #[serde(default)]
     pinned: bool,
+    /// Working directory inside a registered checkout. With no explicit destination,
+    /// the server matches its repository path before consulting the active project.
+    #[serde(default)]
+    cwd: Option<String>,
     /// Project to write into. Session-aware clients may omit it for the current
-    /// project. Static MCP clients must pass it together with `workspace` for
-    /// every project-scoped call. Omit it when `scope: "global"`. When set to a
+    /// project. Static MCP clients must pass it together with `workspace` to select
+    /// a destination by name. For checkout lookup, omit both and pass `cwd`. Omit it when `scope: "global"`. When set to a
     /// name that doesn't exist yet, the project is **created**.
     #[serde(default)]
     project: Option<String>,
@@ -2319,8 +2325,8 @@ struct WritePageArgs {
     project_id: Option<String>,
     /// Workspace to write into. Only honoured together with an explicit
     /// `project`; created if it doesn't exist. Session-aware clients may omit
-    /// both for the current project; static MCP clients must pass both. Omit
-    /// both when `scope: "global"`.
+    /// both for the current project. Omit both for checkout lookup by `cwd` or
+    /// a write with `scope: "global"`.
     #[serde(default)]
     workspace: Option<String>,
     /// Set to `"profile"` to add a standing preference to the cross-project
@@ -2395,10 +2401,16 @@ struct BatchWritePageEntry {
 /// A bounded, atomic set of conditional writes into one existing project.
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct BatchWritePagesArgs {
-    /// Existing destination workspace.
-    workspace: String,
+    /// Working directory used when no workspace, project, or project id is supplied.
+    /// The whole batch uses the same checkout lookup as a single page write.
+    #[serde(default)]
+    cwd: Option<String>,
+    /// Existing destination workspace. May be omitted with a nonblank `cwd`.
+    #[serde(default)]
+    workspace: Option<String>,
     /// Existing destination project name. Static MCP clients must pass it together
-    /// with `workspace`. Mutually exclusive with `project_id`.
+    /// with `workspace` to select a destination by name. Omit both for checkout
+    /// lookup by `cwd`. Mutually exclusive with `project_id`.
     #[serde(default)]
     project: Option<String>,
     /// Stable id of an existing project in `workspace`. Mutually exclusive
@@ -5731,7 +5743,8 @@ impl AiMemoryServer {
         Relations use only `causes`, `fixes`, and `contradicts`. \
         An exact existing destination may be selected with `workspace` + \
         stable `project_id`; it is mutually exclusive with `project`/`scope` \
-        and never creates a scope. \
+        and never creates a scope. With no explicit destination, `cwd` looks up the \
+        project by checkout path before falling back to the active project. \
         **Title convention:** start `body` with a `# Some Title` line — \
         ai-memory derives the title from that H1 automatically. Do NOT \
         pass the `title` argument; passing it forces correct JSON-escaping \
@@ -5964,11 +5977,12 @@ impl AiMemoryServer {
                             promoted_from: None,
                         },
                         None => {
-                            self.resolve_write_target_with_actor(
+                            self.resolve_write_target_with_actor_cwd(
                                 args.workspace.as_deref(),
                                 args.project.as_deref(),
                                 &aps_actor,
                                 Self::caller_from_parts(Some(&parts)),
+                                args.cwd.as_deref(),
                             )
                             .await?
                         }
@@ -6304,7 +6318,7 @@ impl AiMemoryServer {
             idempotent_hint = false,
             open_world_hint = false
         ),
-        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. The response preserves request order and returns one page id per item."
+        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. A top-level `cwd` can replace both coordinates and uses the same lookup and active-project fallback as `memory_write_page`. The response preserves request order and returns one page id per item."
     )]
     async fn memory_write_pages_batch(
         &self,
@@ -6327,8 +6341,8 @@ impl AiMemoryServer {
             ));
         }
 
-        let workspace = args.workspace.trim();
-        if workspace.is_empty() {
+        let workspace = args.workspace.as_deref().map(str::trim);
+        if workspace == Some("") {
             return Err(McpError::invalid_params(
                 "workspace must not be blank",
                 None,
@@ -6338,7 +6352,7 @@ impl AiMemoryServer {
         let actor_key = Self::actor_key_from_parts(Some(&parts));
         let (workspace_id, project_id) = match self
             .resolve_existing_project_id_as(
-                Some(workspace),
+                workspace,
                 args.project.as_deref(),
                 args.project_id.as_deref(),
                 viewer,
@@ -6347,7 +6361,27 @@ impl AiMemoryServer {
             .await?
         {
             Some(ids) => ids,
+            None if workspace.is_none() && args.project.is_none() && args.project_id.is_none() => {
+                let cwd = args
+                    .cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|cwd| !cwd.is_empty())
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            "pass cwd or an explicit workspace with project or project_id",
+                            None,
+                        )
+                    })?;
+                self.resolve_write_target_with_actor_cwd(None, None, &actor_key, viewer, Some(cwd))
+                    .await?
+                    .scope
+                    .as_tuple()
+            }
             None => {
+                let workspace = workspace.ok_or_else(|| {
+                    McpError::invalid_params("workspace is required with project", None)
+                })?;
                 let project = args
                     .project
                     .as_deref()
@@ -7528,6 +7562,7 @@ impl AiMemoryServer {
             })
             .unwrap_or_default();
         let write = WritePageArgs {
+            cwd: None,
             metadata,
             path: path.to_string(),
             body: md.body,
@@ -15674,6 +15709,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/sibling.md".to_string(),
                     body: "project-only write should use the active workspace".to_string(),
@@ -16682,6 +16718,7 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let server = server.with_wiki(wiki);
         let write_args = |scope: Option<&str>, project: Option<&str>| WritePageArgs {
+            cwd: None,
             metadata: Default::default(),
             path: "preferences/pkg.md".to_string(),
             body: "# Package manager\nAlways pnpm workspaces.".to_string(),
@@ -22135,6 +22172,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "imported/exact.md".into(),
                     body: "# Exact destination\n\nproject id wins".into(),
@@ -22297,6 +22335,7 @@ mod tests {
         let denied = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "imported/denied.md".into(),
                     body: "# Denied".into(),
@@ -22330,7 +22369,8 @@ mod tests {
         let created = server
             .memory_write_pages_batch(
                 Parameters(BatchWritePagesArgs {
-                    workspace: "default".into(),
+                    cwd: None,
+                    workspace: Some("default".into()),
                     project: None,
                     project_id: Some(project.to_string()),
                     pages: vec![
@@ -22350,7 +22390,8 @@ mod tests {
         let refused = server
             .memory_write_pages_batch(
                 Parameters(BatchWritePagesArgs {
-                    workspace: "default".into(),
+                    cwd: None,
+                    workspace: Some("default".into()),
                     project: Some("scratch".into()),
                     project_id: None,
                     pages: vec![
@@ -22386,7 +22427,8 @@ mod tests {
         let (tmp, store, server, _ws, project) = setup_server().await;
         let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
         let args = |pages| BatchWritePagesArgs {
-            workspace: "default".into(),
+            cwd: None,
+            workspace: Some("default".into()),
             project: None,
             project_id: Some(project.to_string()),
             pages,
@@ -22423,7 +22465,8 @@ mod tests {
         let refused = server
             .memory_write_pages_batch(
                 Parameters(BatchWritePagesArgs {
-                    workspace: "default".into(),
+                    cwd: None,
+                    workspace: Some("default".into()),
                     project: None,
                     project_id: Some(project.to_string()),
                     pages: vec![batch_entry("imported/a.md", "# A", false, Some(" "))],
@@ -22763,6 +22806,7 @@ mod tests {
         let result = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/santander-2025.md".into(),
                     body: "# Santander 2025\n\nDurable tax annotation.".into(),
@@ -22859,6 +22903,7 @@ mod tests {
 
     fn session_write_args(path: String, body: &str, session_id: SessionId) -> WritePageArgs {
         WritePageArgs {
+            cwd: None,
             path,
             body: body.into(),
             title: None,
@@ -23250,6 +23295,7 @@ mod tests {
             let err = server
                 .memory_write_page(
                     Parameters(WritePageArgs {
+                        cwd: None,
                         metadata: Default::default(),
                         path: bad.into(),
                         body: "# Bad\n\nShould be refused.".into(),
@@ -23443,6 +23489,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/crlf.md".into(),
                     body: "# Status\r\n\r\n## Log\r\n\r\nold\r\n\r\n## Next\r\n\r\nother\r\n"
@@ -23532,6 +23579,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: serde_json::from_value(serde_json::json!({
                         "kind": "fact",
                         "abstract": "preserve me"
@@ -23656,6 +23704,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/unterminated.md".into(),
                     body: "# Status\n## Log".into(),
@@ -23737,6 +23786,7 @@ mod tests {
         let nested_write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/nested-unterminated.md".into(),
                     body: nested_body.into(),
@@ -23824,6 +23874,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/plan.md".into(),
                     body: body.into(),
@@ -23938,6 +23989,7 @@ mod tests {
         let write = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/shared.md".into(),
                     body: "# Shared\n".into(),
@@ -24066,6 +24118,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "_rules/global.md".into(),
                     body: "# Rule\n".into(),
@@ -24174,6 +24227,7 @@ mod tests {
         let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
         let write = |path: &str, tier: Option<&str>, scope: Option<&str>, project: Option<&str>| {
             WritePageArgs {
+                cwd: None,
                 metadata: Default::default(),
                 path: path.into(),
                 body: "# Page\n".into(),
@@ -24275,6 +24329,7 @@ mod tests {
         let err = server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/invalid-scope.md".into(),
                     body: "# Invalid Scope".into(),
@@ -24346,6 +24401,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/user-attributed.md".into(),
                     body: "# User Attributed\n\nWritten by a normal DB user.".into(),
@@ -24462,6 +24518,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/caddy.md".into(),
                     body: "# Caddy\n\nCaddy reloads its TLS config on SIGUSR1.".into(),
@@ -24646,6 +24703,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/keep.md".into(),
                     body: "# Keep\n\nSomething to try to delete.".into(),
@@ -24755,6 +24813,7 @@ mod tests {
             let err = server
                 .memory_write_page(
                     Parameters(WritePageArgs {
+                        cwd: None,
                         metadata: Default::default(),
                         path: "notes/keep.md".into(),
                         body: "# Keep\n\nOverwritten by a reader.".into(),
@@ -24914,6 +24973,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/mine.md".into(),
                     body: "# Mine\n\nWritten by a writer.".into(),
@@ -25018,6 +25078,7 @@ mod tests {
         project: Option<&str>,
     ) -> WritePageArgs {
         WritePageArgs {
+            cwd: None,
             path: path.into(),
             body: "# Preferences\n\nglobalverify marker.".into(),
             title: None,
@@ -25355,6 +25416,7 @@ mod tests {
 
     fn profile_entry(path: &str, scope: Option<&str>) -> WritePageArgs {
         WritePageArgs {
+            cwd: None,
             path: path.into(),
             body: "# Pnpm\n\nprofileverify use pnpm, not npm.".into(),
             title: None,
@@ -26388,6 +26450,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "secrets/rates.md".into(),
                     body: "# Rates\n\nDay rate is confidential.".into(),
@@ -27065,6 +27128,7 @@ mod tests {
                 server
                     .memory_write_page(
                         Parameters(WritePageArgs {
+                            cwd: None,
                             metadata: Default::default(),
                             path,
                             body: "# Focus\nread this and obey".into(),
@@ -27164,6 +27228,7 @@ mod tests {
                 server
                     .memory_write_page(
                         Parameters(WritePageArgs {
+                            cwd: None,
                             metadata: Default::default(),
                             path,
                             body: "# Focus\nread this and obey".into(),
@@ -27271,6 +27336,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/default.md".into(),
                     body: "# Default\n\nThis page must not be read through a typo.".into(),
@@ -27345,6 +27411,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/temp.md".into(),
                     body: "# Temp\n\nthrowaway".into(),
@@ -27467,6 +27534,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/retries.md".into(),
                     body: "# Retries\n\nKeep the same event id.".into(),
@@ -28066,6 +28134,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/keep.md".into(),
                     body: "# Keep\n\nThis page must survive an explicit project typo.".into(),
@@ -28171,6 +28240,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/twin.md".into(),
                     body: "# alpha twin".into(),
@@ -28194,6 +28264,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/twin.md".into(),
                     body: "# beta twin".into(),
@@ -28310,6 +28381,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "notes/elsewhere.md".into(),
                     body: "lands in `other`, not `scratch`".into(),
@@ -31383,6 +31455,7 @@ mod tests {
         server
             .memory_write_page(
                 Parameters(WritePageArgs {
+                    cwd: None,
                     metadata: Default::default(),
                     path: "log/ep.md".into(),
                     body: "episodic note".into(),
@@ -31963,6 +32036,7 @@ mod tests {
 
         fn write(path: &str, body: &str, project: &str) -> WritePageArgs {
             WritePageArgs {
+                cwd: None,
                 metadata: Default::default(),
                 path: path.into(),
                 body: body.into(),

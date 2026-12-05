@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- `memory_write_page` and `memory_write_pages_batch` now accept a checkout
+  directory (`cwd`) in place of explicit project coordinates. The server
+  uses the same project lookup as manual handoffs and rejects ambiguous
+  matches before writing. (#2705)
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
