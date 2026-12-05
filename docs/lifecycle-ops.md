@@ -1546,9 +1546,11 @@ volume.
 ai-memory reindex --data-dir <path>
 ```
 
-If reindex reports a missing scope `_meta.md`, the error includes its exact
-path. Restore the original DB, start and stop the current server once so its
-startup backfill writes missing manifests, then retry against a clean DB.
+If reindex reports a missing scope `_meta.md`, recover it before retrying.
+Start the current server on the wiki's original SQLite database or a backup
+that contains the affected scopes. Startup writes manifests from the workspace
+and project rows in that database. Once the manifest at the reported path
+exists, stop the server and retry reindex against a clean database.
 
 Direct-disk lifecycle operation. Refuses if any sibling `ai-memory` process is
 alive, and also refuses if SQLite already contains rows. `reindex` is a
@@ -1587,10 +1589,8 @@ optional typed `identity`, `identity_source`, `canonical_name`, and
 fields remain valid and rebuild identity-less projects. The manifest is written
 with the scope's first page, so a project that first appears while the server is
 running is rebuildable from that moment on, with no restart required. The startup
-backfill still runs on every boot and repairs a tree written by an older release,
-or one whose manifests were removed by hand. If `reindex` reports a missing manifest,
-start the server once against that data directory and let the backfill write
-it, then stop the server and reindex again.
+backfill still runs on every boot and repairs manifests for scopes already in
+SQLite, including scopes created by older releases.
 
 ### Map-reduce consolidation (opt-in)
 
