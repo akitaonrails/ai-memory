@@ -103,9 +103,15 @@ impl AuthState {
     pub fn new(expected: Option<String>) -> Self {
         Self {
             // A blank configured value must never turn an absent credential
-            // into root authentication (`"" == ""`). Treat placeholders and
-            // whitespace-only environment values as auth-disabled instead.
-            expected: expected.filter(|token| !token.trim().is_empty()),
+            // into root authentication (`"" == ""`). Whitespace-only values and
+            // the placeholder credentials the shipped templates carry are
+            // auth-disabled instead: `Config::load` refuses the placeholder
+            // outright, and a value that reaches here anyway leaves `serve` to
+            // apply its normal non-loopback exposure rules.
+            expected: expected.filter(|token| {
+                let token = token.trim();
+                !token.is_empty() && !ai_memory_core::user::is_placeholder_secret(token)
+            }),
             ..Self::default()
         }
     }
@@ -542,6 +548,25 @@ mod tests {
         Router::new()
             .route("/probe", get(|| async { "ok" }))
             .layer(axum::middleware::from_fn_with_state(state, require_bearer))
+    }
+
+    /// The shipped templates carry a placeholder root bearer
+    /// (`REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`). Accepting it would make
+    /// a repository-published string the root credential, so a placeholder is
+    /// treated exactly like no token at all — `serve` then applies its normal
+    /// exposure rules to an unauthenticated server.
+    #[test]
+    fn a_placeholder_root_bearer_is_not_a_credential() {
+        let state = AuthState::new(Some("REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN".into()));
+        assert!(state.expected.is_none());
+    }
+
+    /// Control: a generated token stays a credential.
+    #[test]
+    fn a_generated_root_bearer_is_a_credential() {
+        let token = "9f".repeat(32);
+        let state = AuthState::new(Some(token.clone()));
+        assert_eq!(state.expected.as_deref(), Some(token.as_str()));
     }
 
     #[tokio::test]

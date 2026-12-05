@@ -3303,10 +3303,11 @@ fn latest_page_id_for_link(
 /// project's outgoing edges follow it to `to_workspace`, and edges in either
 /// workspace that name the moved project gain or lose their target. Edges in
 /// any other workspace are unaffected, which is why the scan is bounded to
-/// these two. Explicit workspace-qualified edges (`to_workspace` set, which
-/// includes `_global`) and bare same-project edges (`to_project` NULL, repointed
-/// by page id as versions change) resolve the same before and after the move and
-/// are left untouched. An edge whose destination is absent in the resolved
+/// these two. Bare same-project edges (`to_project` NULL, repointed by page id as
+/// versions change) resolve the same before and after the move and are left
+/// untouched, as are workspace-qualified edges that do not name the moved
+/// project; those that do are handled by
+/// [`reresolve_workspace_qualified_links_to_moved_project_in_tx`]. An edge whose destination is absent in the resolved
 /// workspace becomes unresolved (`to_page_id` NULL), as a clean reindex would
 /// leave it.
 fn reresolve_project_only_links_after_move_in_tx(
@@ -3343,6 +3344,75 @@ fn reresolve_project_only_links_after_move_in_tx(
         let link = LinkTarget {
             workspace: None,
             project: Some(to_project),
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Re-resolve every workspace-qualified link whose literal target names the
+/// moved project, under either its old or its new workspace name (#2692).
+///
+/// A move keeps the project's pages' stable `PageId`s, so a
+/// `[[<old-workspace>/<project>:path]]` edge keeps pointing at the moved page
+/// although its literal coordinates no longer name it, and a
+/// `[[<new-workspace>/<project>:path]]` edge written before the move stays
+/// unresolved. A clean reindex resolves by literal coordinates, so do the same
+/// here. Rows are selected by the link's target coordinates, never by the
+/// source page's workspace: an observer in any third workspace can name the
+/// moved project.
+fn reresolve_workspace_qualified_links_to_moved_project_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project_id: &ProjectId,
+    from_workspace: &WorkspaceId,
+    to_workspace: &WorkspaceId,
+) -> StoreResult<()> {
+    let workspace_name = |id: &WorkspaceId| -> StoreResult<String> {
+        Ok(tx.query_row(
+            "SELECT name FROM workspaces WHERE id = ?1",
+            params![id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    };
+    let from_name = workspace_name(from_workspace)?;
+    let to_name = workspace_name(to_workspace)?;
+    let project_name: String = tx.query_row(
+        "SELECT name FROM projects WHERE id = ?1",
+        params![project_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE l.to_project = ?1 AND l.to_workspace IN (?2, ?3)",
+    )?;
+    let rows = stmt
+        .query_map(params![project_name, from_name, to_name], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace_name, to_path) in rows {
+        let source_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let source_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: Some(to_workspace_name),
+            project: Some(project_name.clone()),
             path: PagePath::new(to_path)?,
             relation: None,
         };
@@ -10000,6 +10070,12 @@ pub fn move_project_workspace(
     // against the source page's own workspace, so re-resolve them now to match
     // a clean reindex (#2264).
     reresolve_project_only_links_after_move_in_tx(&tx, from_workspace, to_workspace)?;
+    reresolve_workspace_qualified_links_to_moved_project_in_tx(
+        &tx,
+        project_id,
+        from_workspace,
+        to_workspace,
+    )?;
 
     tx.commit()?;
     Ok(MoveSummary {
@@ -18576,6 +18652,60 @@ pub(crate) mod tests {
             edge(&conn, &source_id, bare),
             Some(local_id),
             "bare same-project edge follows its page by id"
+        );
+    }
+
+    /// A workspace-qualified link naming the moved project follows literal
+    /// coordinates after a move, as a clean reindex would (#2692), including
+    /// when the observer page lives in a third workspace.
+    #[test]
+    fn move_project_workspace_rebinds_workspace_qualified_links_naming_moved_project() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let movable =
+            get_or_create_project(&mut conn, &default_ws, "movable-fixture", None).unwrap();
+        let moved_ws = get_or_create_workspace(&mut conn, "moved").unwrap();
+        let third_ws = get_or_create_workspace(&mut conn, "third").unwrap();
+        let observer_project =
+            get_or_create_project(&mut conn, &third_ws, "observer", None).unwrap();
+        let target_id = upsert_page(
+            &mut conn,
+            &page(default_ws, movable, "notes/target.md", "t"),
+        )
+        .unwrap();
+
+        let link = |ws: &str| LinkTarget {
+            workspace: Some(ws.into()),
+            project: Some("movable-fixture".into()),
+            path: PagePath::new("notes/target.md").unwrap(),
+            relation: None,
+        };
+        let mut observer = page(third_ws, observer_project, "notes/observer.md", "o");
+        observer.links = vec![link("default"), link("moved")];
+        let observer_id = upsert_page(&mut conn, &observer).unwrap();
+
+        let edge = |conn: &Connection, ws: &str| -> Option<PageId> {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1 AND to_workspace = ?2",
+                params![observer_id.as_bytes(), ws],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, "default"), Some(target_id));
+        assert_eq!(edge(&conn, "moved"), None);
+
+        move_project_workspace(&mut conn, &movable, &default_ws, &moved_ws).unwrap();
+
+        assert_eq!(
+            edge(&conn, "default"),
+            None,
+            "old-coordinate link must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, "moved"),
+            Some(target_id),
+            "new-coordinate link must resolve to the moved page"
         );
     }
 

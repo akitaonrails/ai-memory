@@ -663,6 +663,18 @@ that session is linked instead. The launcher never picks it on its own, and
 it cannot tell whether that session is open in another terminal or linked to
 another workstream; adoption stays a bootstrap operation.
 
+If you fork a Codex session and the original is still linked to the
+workstream, `ai-memory run codex` still resumes the original. To switch the
+same workstream to the fork, run this from the same checkout:
+
+```bash
+ai-memory run codex resume <fork-session-id>
+```
+
+When the managed run finishes successfully, the fork becomes the workstream's
+current Codex session. Later runs without a session ID resume the fork. The
+workstream keeps the history it already imported from the original.
+
 ## What happens on each run
 
 1. The host client resolves the normal workspace/project scope and a stable

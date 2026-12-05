@@ -270,9 +270,9 @@ character references retain their original spelling.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
 - Manifests use randomized private temporary files in the destination directory,
-  sync their contents, and atomically replace the previous manifest. For
-  file-based imports, choose a manifest path separate from the source and
-  any mapping file.
+  sync their contents, and atomically replace the previous manifest. Choose a
+  manifest path separate from every imported source page, source file, and
+  mapping file.
 - The bearer token resolves, first non-empty winning: `AI_MEMORY_AUTH_TOKEN`,
   then `--auth-token-file <PATH>`, then `<--data-dir>/auth-tokens/default` (the
   CLI's stored root credential). A timer host that already ran `ai-memory init`

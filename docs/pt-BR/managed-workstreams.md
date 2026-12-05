@@ -657,6 +657,18 @@ essa sessão é vinculada. O inicializador nunca a escolhe por conta própria e
 não pode dizer se essa sessão está aberta em outro terminal ou vinculada a
 outro workstream; a adoção continua sendo uma operação de bootstrap.
 
+Se você criar um fork de uma sessão do Codex e a original ainda estiver
+vinculada ao workstream, `ai-memory run codex` continua retomando a original.
+Para vincular o fork ao mesmo workstream, execute no mesmo checkout:
+
+```bash
+ai-memory run codex resume <id-da-sessão-do-fork>
+```
+
+Quando a execução gerenciada termina com sucesso, o fork passa a ser a sessão
+atual do Codex no workstream. As próximas execuções sem ID de sessão retomam o
+fork. O workstream conserva o histórico que já importou da sessão original.
+
 ## O que acontece em cada execução
 
 1. O cliente do host resolve o escopo normal de espaço de trabalho/projeto e um fingerprint

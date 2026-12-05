@@ -63,6 +63,81 @@ version in [`docs/changelog/`](docs/changelog/):
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
 
+## [3.7.3] - 2026-12-05
+
+### Fixed
+
+- An unscoped `memory_handoff_begin` from a static client (one that forwards no
+  lifecycle session id, such as Claude Code after a `/clear`) now files the
+  baton in the project its `cwd` belongs to, resolved by `repo_path` prefix,
+  before falling back to the active-project pointer. It previously landed in
+  whatever project the pointer last resolved to, often a stale one, so the
+  repo's own SessionStart, which lists handoffs per project, delivered the
+  automatic SessionEnd handoff instead of the manual one. A `cwd` that resolves
+  to two projects fails closed, and a remote checkout with no `repo_path` keeps
+  the pointer behaviour. (#2680)
+
+- Re-resolved workspace-qualified links that name a moved project, so after
+  `project move` a `[[<old-workspace>/<project>:path]]` link no longer resolves
+  to the moved page and `[[<new-workspace>/<project>:path]]` does, matching a
+  clean reindex, whichever workspace the linking page lives in. Run `reindex`
+  to reconcile links from moves made before this fix. (#2692)
+
+- `memory_patch_page` on a session page (`sessions/<id>.md`) now marks it
+  `consolidated_by: agent`, so SessionEnd, compaction and queued
+  consolidation keep a manual correction instead of regenerating the page
+  from observations. A patched session page stops tracking new session
+  activity, and patch still cannot edit the frontmatter summary or
+  description. (#2700)
+
+- Refused the credential placeholders the shipped templates carry, including
+  the root bearer `docker/.env.production.example` sets to
+  `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
+  fails with the exact remediation command instead of authenticating with a
+  string anyone can read, and a placeholder that reaches the auth layer is
+  treated as no credential, so a non-loopback bind goes through the usual
+  exposure refusal. (#2698)
+
+- Profile harvest no longer takes a message T3 Code delivers into an
+  interactive session for another sender as the user's words. T3 Code puts a
+  one-line sender note in front of a message from another agent's thread, a
+  scheduled task or its own tools, and reports a delegated task's end with a
+  fixed `Delegated task <id> ...` label. The session origin that
+  `[profile] harvest_prompts = "interactive"` checks belongs to the receiving
+  session, so these prompts were harvested. Both openings now mark the whole
+  prompt as a machine turn, like Claude Code's cross-session envelope: it is
+  still captured and searchable, but it no longer yields profile candidates,
+  titles a session page or appears in its `## Prompts` list. Profile
+  candidates already harvested from such prompts stay until they are reviewed
+  or the profile is rebuilt. (#2697)
+
+- Scheduled embedding backfills wait for the startup backfill to finish,
+  avoiding duplicate provider calls for the same pages on startup. (#2695)
+
+- The retrieval history dashboard links to the page version returned at query
+  time so readers can inspect it after an edit. (#2693)
+
+- Fixed Markdown document imports losing indented code blocks, two-space
+  hard line breaks, and blank lines inside fenced code blocks. (#2687)
+
+- The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
+  page it is importing, including in a dry run. (#2686)
+
+- Fixed Codex truncating this repository's `AGENTS.md` by setting the trusted
+  project's instruction budget to 64 KiB in `.codex/config.toml`. (#2684)
+
+- Clarified hook capture diagnostics and offline `status --json` output in the
+  deployment guide. (#2691)
+
+- Documented the `.gitattributes` setting that keeps wiki page line endings
+  intact in wikisync Git checkouts. (#2690)
+
+- Documented how to resume a managed workstream in a Codex fork, in English
+  and Brazilian Portuguese. (#2683)
+
+- Recorded the desktop installer trust boundary in the security-boundaries
+  inventory. (#2699)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
@@ -7402,7 +7477,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0

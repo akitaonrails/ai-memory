@@ -638,6 +638,7 @@ async fn run_omc(args: OmcArgs) -> Result<()> {
         &project,
         args.include_session_logs,
         args.pinned,
+        args.manifest_out.as_deref(),
     )?;
     let mut entries: Vec<_> = planned.iter().map(planned_entry).collect();
 
@@ -1346,14 +1347,19 @@ fn write_manifest(path: &Path, entries: &[ManifestEntry]) -> Result<()> {
 fn validate_manifest_destination(manifest: Option<&Path>, inputs: &[&Path]) -> Result<()> {
     // A fresh output has no resolved file to compare. The atomic writer
     // validates the output directory and reports write errors.
-    let Some(destination) = manifest.and_then(|path| path.canonicalize().ok()) else {
-        return Ok(());
-    };
-    if inputs.iter().any(|input| {
-        input
+    let destination = manifest.and_then(|path| path.canonicalize().ok());
+    for input in inputs {
+        reject_manifest_input(destination.as_deref(), input)?;
+    }
+    Ok(())
+}
+
+fn reject_manifest_input(destination: Option<&Path>, input: &Path) -> Result<()> {
+    if let Some(destination) = destination
+        && input
             .canonicalize()
             .is_ok_and(|source| source == destination)
-    }) {
+    {
         bail!("--manifest-out must be different from the import input files");
     }
     Ok(())
@@ -1395,12 +1401,14 @@ fn plan_omc_wiki(
     project: &str,
     include_session_logs: bool,
     pinned: bool,
+    manifest_out: Option<&Path>,
 ) -> Result<Vec<PlannedPage>> {
     let root =
         fs::canonicalize(dir).with_context(|| format!("read source dir {}", dir.display()))?;
     if !root.is_dir() {
         bail!("--dir must be a directory");
     }
+    let manifest = manifest_out.and_then(|path| path.canonicalize().ok());
     let mut planned = Vec::new();
     let mut destinations: HashMap<String, String> = HashMap::new();
     for entry in WalkDir::new(&root)
@@ -1428,6 +1436,7 @@ fn plan_omc_wiki(
         if name == "index.md" || (!include_session_logs && name.starts_with("session-log-")) {
             continue;
         }
+        reject_manifest_input(manifest.as_deref(), path)?;
         let content =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let source_sha256 = sha256_hex(content.as_bytes());
@@ -1987,6 +1996,52 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), original);
     }
 
+    #[tokio::test]
+    async fn omc_manifest_cannot_replace_a_wiki_page() {
+        let temp = tempdir().unwrap();
+        let wiki = temp.path().join("wiki");
+        fs::create_dir(&wiki).unwrap();
+        let original = "# Decision\n\nKeep this Markdown.\n";
+        let page = wiki.join("decision.md");
+        fs::write(&page, original).unwrap();
+        let args = |manifest: PathBuf, apply| OmcArgs {
+            dir: wiki.clone(),
+            workspace: Some("w".into()),
+            project: Some("p".into()),
+            server_url: "http://127.0.0.1:0".into(),
+            apply,
+            overwrite: false,
+            create_destination: false,
+            pinned: false,
+            include_session_logs: false,
+            show_body: false,
+            manifest_out: Some(manifest),
+        };
+
+        for apply in [false, true] {
+            let error = run_omc(args(page.clone(), apply)).await.unwrap_err();
+            assert!(error.to_string().contains("--manifest-out"), "{error:#}");
+            assert_eq!(fs::read_to_string(&page).unwrap(), original);
+        }
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&wiki, &alias).unwrap();
+            let error = run_omc(args(alias.join("decision.md"), false))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("--manifest-out"), "{error:#}");
+            assert_eq!(fs::read_to_string(&page).unwrap(), original);
+        }
+
+        let manifest = temp.path().join("manifest.json");
+        run_omc(args(manifest.clone(), false)).await.unwrap();
+        assert_eq!(fs::read_to_string(&page).unwrap(), original);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        assert_eq!(manifest["entries"][0]["source_path"], "decision.md");
+    }
+
     #[test]
     fn atomic_manifest_write_replaces_existing_file() {
         let temp = tempdir().unwrap();
@@ -2109,7 +2164,7 @@ mod tests {
         let td = tempdir().unwrap();
         write(td.path(), "note.md", "---\ntier: legendary\n---\n# Note");
         assert!(
-            plan_omc_wiki(td.path(), "w", "p", false, false)
+            plan_omc_wiki(td.path(), "w", "p", false, false, None)
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported tier")
@@ -2122,7 +2177,7 @@ mod tests {
         write(td.path(), "index.md", "# Index");
         write(td.path(), "session-log-1.md", "# Log");
         write(td.path(), "note.md", "# Note");
-        let pages = plan_omc_wiki(td.path(), "w", "p", false, false).unwrap();
+        let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].destination_path, "omc/note.md");
     }
@@ -2140,7 +2195,7 @@ mod tests {
         write(td.path(), "A B.md", "# A");
         write(td.path(), "a-b.md", "# B");
         assert!(
-            plan_omc_wiki(td.path(), "w", "p", false, false)
+            plan_omc_wiki(td.path(), "w", "p", false, false, None)
                 .unwrap_err()
                 .to_string()
                 .contains("collision")
@@ -2151,7 +2206,7 @@ mod tests {
     fn dry_run_planning_has_no_http_client() {
         let td = tempdir().unwrap();
         write(td.path(), "note.md", "# Note");
-        let pages = plan_omc_wiki(td.path(), "w", "p", false, false).unwrap();
+        let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].request.workspace, "w");
     }

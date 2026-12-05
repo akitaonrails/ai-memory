@@ -12,6 +12,7 @@ diag-writing = gravando { $value0 }
 diag-existing-file-is-json-but-not-an = o arquivo existente é JSON, mas a raiz não é um objeto (array, string ou número no nível superior). Recusando sobrescrever.
 diag-serialising-merged-json = serializando o JSON mesclado
 diag-workspace-and-project-must-be-provided-together = --workspace e --project precisam ser informados juntos
+diag-placeholder-credential = { $key } ainda contém o valor de exemplo do template; rode `ai-memory generate-auth-token` e defina o valor real, ou remova a linha
 diag-oidc-device-authorization-denied = autorização oidc-device negada
 diag-oidc-device-code-expired-before-authorization = o código oidc-device expirou antes da autorização
 diag-oidc-device-authorization-failed = a autorização oidc-device falhou: { $error }

@@ -246,6 +246,27 @@ committed) compares the repository with the server directly, so a page that
 differs is drift (3), not a conflict. `--check` cannot be combined with
 `--apply`. See [the cookbook](../../docs/cookbook.md) for a GitHub Actions job.
 
+### Preserve page line endings in Git
+
+Wikisync compares the exported Markdown files byte for byte. With
+`core.autocrlf=true`, Git can check out an LF page with CRLF line endings.
+In a fresh clone, `git status` is clean but `sync --check` reports drift
+(exit 3). To keep the original bytes on every platform, add this rule to the
+repository's root `.gitattributes` before committing the first export.
+Adjust `docs/wiki` to match your export directory.
+
+```gitattributes
+docs/wiki/**/*.md -text
+```
+
+The rule disables Git's line-ending conversion for those pages during both
+staging and checkout. It also preserves CRLF already present in a server
+page's body. For an existing wiki, commit the rule and run `sync --check`
+in a fresh clone. If the original commit already converted a page's line
+endings, compare the tracked page with a fresh export before updating it.
+
+### Install the post-merge hook
+
 `install-hook` writes a git `post-merge` hook so a pull or merge reports
 (or, opt-in, applies) a sync:
 

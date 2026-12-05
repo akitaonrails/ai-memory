@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use ai_memory_core::SessionId;
+use ai_memory_core::{PageId, SessionId};
 use askama::Template;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -24,8 +24,8 @@ use serde::Deserialize;
 use super::api::session_owner_filter_for;
 use crate::state::WebState;
 use crate::templates::{
-    RetrievalHistoryHitRow, RetrievalHistoryView, RetrievalRecordRow, page_href, project_href,
-    retrievals_href, session_href,
+    RetrievalHistoryHitRow, RetrievalHistoryView, RetrievalRecordRow, history_href, page_href,
+    project_href, retrievals_href, session_href,
 };
 
 /// Records per page when the request names no `limit`.
@@ -148,15 +148,26 @@ pub(crate) async fn handler(
             hits: record
                 .hits
                 .into_iter()
-                .map(|hit| RetrievalHistoryHitRow {
-                    position: hit.position,
-                    page_href: page_href(&workspace, &project, &hit.page_path),
-                    page_path: hit.page_path,
-                    page_version: hit.page_version.unwrap_or_default(),
-                    relevance: hit
-                        .relevance
-                        .map_or_else(|| "—".to_string(), |v| format!("{v:.3}")),
-                    explanation: hit.explanation.unwrap_or_default(),
+                .map(|hit| {
+                    let version_href = hit
+                        .page_version
+                        .as_deref()
+                        .and_then(|version| version.parse::<PageId>().ok())
+                        .map(|version| {
+                            let history = history_href(&workspace, &project, &hit.page_path);
+                            format!("{history}?to={version}")
+                        });
+                    RetrievalHistoryHitRow {
+                        position: hit.position,
+                        page_href: page_href(&workspace, &project, &hit.page_path),
+                        page_path: hit.page_path,
+                        page_version: hit.page_version.unwrap_or_default(),
+                        version_href,
+                        relevance: hit
+                            .relevance
+                            .map_or_else(|| "—".to_string(), |v| format!("{v:.3}")),
+                        explanation: hit.explanation.unwrap_or_default(),
+                    }
                 })
                 .collect(),
         })

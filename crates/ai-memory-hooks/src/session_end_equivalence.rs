@@ -1630,14 +1630,21 @@ async fn machine_turns_are_dropped_from_the_prompt_list_and_count() {
             "",
             4,
         ),
+        // #2697: a T3 Code sender note, as the 80-character prompt title.
+        row(
+            ObservationKind::UserPrompt,
+            "[T3 Code: the agent in T3 thread \"841f2d25-531c-4af5-bcf5-83ee73b783a8\" sent th\u{2026}",
+            "",
+            5,
+        ),
         // Ordinary scaffolding is still real session history and stays listed.
         row(
             ObservationKind::UserPrompt,
             "<ide_opened_file>src/main.rs",
             "",
-            5,
+            6,
         ),
-        end(6),
+        end(7),
     ];
     let sid = fx.seed(&rows).await;
 
@@ -1665,6 +1672,7 @@ async fn machine_turns_are_dropped_from_the_prompt_list_and_count() {
         "teammate-message",
         "Another Claude session sent a message",
         "task-notification",
+        "[T3 Code:",
     ] {
         assert!(
             titles.first.iter().all(|t| !t.contains(dropped)),
