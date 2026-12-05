@@ -3094,6 +3094,22 @@ impl AiMemoryServer {
             .map_err(Self::scope_error)
     }
 
+    /// Resolve a write target, letting a fully unscoped write resolve its `cwd`
+    /// to an existing project before the active-project pointer (#2680).
+    async fn resolve_write_target_with_actor_cwd(
+        &self,
+        explicit_workspace: Option<&str>,
+        explicit_project: Option<&str>,
+        actor: &ai_memory_core::ActorKey,
+        caller: ai_memory_store::ScopeCaller,
+        cwd: Option<&str>,
+    ) -> Result<ai_memory_store::ResolvedWriteScope, McpError> {
+        self.scope_resolver_as(caller)
+            .resolve_write_args_with_cwd(explicit_workspace, explicit_project, actor, cwd)
+            .await
+            .map_err(Self::scope_error)
+    }
+
     fn with_manifest_warning(
         mut error: McpError,
         warning: Option<&ai_memory_core::repository_identity::ManifestWarning>,
@@ -7744,12 +7760,17 @@ impl AiMemoryServer {
         // the project-only `effective_ids_with_actor` here dropped the
         // workspace arg, so a cross-workspace handoff landed in whatever project
         // the contaminable active-project slot pointed at (the scope-bleed bug).
+        // #2680: when the caller passes no workspace/project (a static client
+        // after a /clear), resolve `cwd` to the project it belongs to before the
+        // active-project pointer, so the baton lands where the repo's own
+        // SessionStart will look for it instead of a stale pointer's project.
         let resolved_scope = self
-            .resolve_write_target_with_actor(
+            .resolve_write_target_with_actor_cwd(
                 args.workspace.as_deref(),
                 args.project.as_deref(),
                 &aps_actor,
                 Self::caller_from_parts(Some(&parts)),
+                args.cwd.as_deref(),
             )
             .await?;
         let (ws, proj) = resolved_scope.scope.as_tuple();

@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- An unscoped `memory_handoff_begin` from a static client (one that forwards no
+  lifecycle session id, such as Claude Code after a `/clear`) now files the
+  baton in the project its `cwd` belongs to, resolved by `repo_path` prefix,
+  before falling back to the active-project pointer. It previously landed in
+  whatever project the pointer last resolved to, often a stale one, so the
+  repo's own SessionStart, which lists handoffs per project, delivered the
+  automatic SessionEnd handoff instead of the manual one. A `cwd` that resolves
+  to two projects fails closed, and a remote checkout with no `repo_path` keeps
+  the pointer behaviour. (#2680)
+
 - Refused the credential placeholders the shipped templates carry, including
   the root bearer `docker/.env.production.example` sets to
   `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
