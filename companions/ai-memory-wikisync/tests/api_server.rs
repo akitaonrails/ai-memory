@@ -1309,6 +1309,28 @@ async fn sync_exports_metadata_and_round_trips_without_writes() {
 }
 
 #[tokio::test]
+async fn sync_imports_body_edits_without_losing_an_exported_multiline_title() {
+    const TITLE: &str = "Database choice\nAn evaluation";
+    let mut page = decision();
+    page.title = TITLE.to_string();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("export");
+    let file = dest.join("decisions/db.md");
+    let exported = fs::read_to_string(&file).unwrap();
+    assert!(exported.contains("title: \"Database choice\\nAn evaluation\"\n"));
+    let edited = exported.replace("Use Postgres.", "Use SQLite.");
+    fs::write(&file, &edited).unwrap();
+
+    sync(addr, &dest).await.expect("import");
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert_eq!(page.title, TITLE);
+    assert_eq!(page.body, "# DB\nUse SQLite.\n");
+    assert_eq!(fs::read_to_string(file).unwrap(), edited);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn sync_imports_a_repo_edit_with_its_metadata() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();

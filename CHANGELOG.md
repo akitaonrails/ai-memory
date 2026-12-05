@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Wikisync preserves multiline page titles when importing repository edits
+  to previously exported pages.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
