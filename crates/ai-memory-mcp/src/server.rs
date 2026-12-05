@@ -6674,12 +6674,21 @@ impl AiMemoryServer {
             .unwrap_or(false);
         // A patched session page is a manual correction: stamp it agent-owned
         // so SessionEnd, compaction and queued consolidation keep it (#2700).
+        // Only when the session still exists — an orphan session page (its
+        // session row gone) is never regenerated, so skip the stamp rather than
+        // refuse an otherwise valid patch.
         let mut frontmatter = page.frontmatter;
         if let Some(session_id) = path
             .as_str()
             .strip_prefix("sessions/")
             .and_then(|rest| rest.strip_suffix(".md"))
             .and_then(|id| id.parse::<SessionId>().ok())
+            && self
+                .reader
+                .session_agent_kind(session_id)
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .is_some()
             && let Some(fm) = frontmatter.as_object_mut()
         {
             self.stamp_session_page(fm, session_id).await?;
@@ -23385,6 +23394,45 @@ mod tests {
             wiki.read_page(ws, proj, &session_path).unwrap().body,
             "# Summary\n## Log\ncorrected\n"
         );
+
+        // #2700 control: patching an orphan session page (its session row gone)
+        // must still succeed, unstamped — it is never regenerated, so the stamp
+        // is skipped rather than refusing an otherwise valid patch.
+        let orphan = ai_memory_core::SessionId::from_native("orphan-no-session-row");
+        let orphan_path = PagePath::new(format!("sessions/{orphan}.md")).unwrap();
+        let orphan_page_id = write(
+            orphan_path.clone(),
+            serde_json::json!({ "session_id": orphan.to_string(), "consolidated": true }),
+        )
+        .await;
+        let orphan_section =
+            crate::page_patch::section_hashes(&wiki.read_page(ws, proj, &orphan_path).unwrap().body)
+                .0
+                .into_iter()
+                .find(|section| section.anchor == "Log")
+                .unwrap()
+                .sha256;
+        server
+            .memory_patch_page(
+                Parameters(PatchPageArgs {
+                    path: orphan_path.to_string(),
+                    expected_page_id: orphan_page_id.to_string(),
+                    edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                        anchor: "Log".into(),
+                        section_sha256: orphan_section,
+                        content: "corrected".into(),
+                    }],
+                    project: None,
+                    workspace: None,
+                    scope: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("patching an orphan session page must not be refused");
+        let orphan_stored = wiki.read_page(ws, proj, &orphan_path).unwrap();
+        assert_eq!(orphan_stored.body, "# Summary\n## Log\ncorrected\n");
+        assert_eq!(orphan_stored.frontmatter.get("consolidated_by"), None);
     }
 
     #[tokio::test]
