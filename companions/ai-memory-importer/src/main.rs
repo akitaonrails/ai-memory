@@ -2009,6 +2009,7 @@ mod tests {
             workspace: Some("w".into()),
             project: Some("p".into()),
             server_url: "http://127.0.0.1:0".into(),
+            auth: Default::default(),
             apply,
             overwrite: false,
             create_destination: false,
