@@ -21,7 +21,7 @@ version in [`docs/changelog/`](docs/changelog/):
   handler, and the turn end is stored as `interrupt` with what ended it
   (`reason`) and who stopped it (`source`: `user`, `session` or `system`). A
   Claude Code older than v2.1.335 ignores the event with a settings warning.
-  Re-run `install-hooks` (or `ai-memory upgrade`) to add the entry.
+  Re-run `install-hooks` (or `ai-memory upgrade`) to add the entry. (#2717)
 
 ## [3.7.3] - 2026-12-05
 
