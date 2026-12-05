@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.3] - 2026-12-05
+
 ### Fixed
 
 - An unscoped `memory_handoff_begin` from a static client (one that forwards no
@@ -7423,7 +7425,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
 [3.7.0]: https://github.com/akitaonrails/ai-memory/compare/v3.6.7...v3.7.0
