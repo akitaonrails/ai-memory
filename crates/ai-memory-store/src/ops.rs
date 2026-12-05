@@ -7781,6 +7781,31 @@ fn rename_project_in_tx(
              (race with concurrent purge or delete)"
         ))),
         Ok(_) => {
+            // Scoped links resolve by the literal name, which changes here
+            // without changing any page IDs. Use the same scope for legacy
+            // NULL-workspace global links as for newly written global links.
+            tx.execute(
+                "UPDATE links SET to_page_id = ( \
+                    SELECT target.id FROM pages target \
+                    WHERE target.workspace_id = ?1 AND target.project_id = ?2 \
+                      AND target.path = links.to_path AND target.is_latest = 1 \
+                      AND links.to_project = ?4 \
+                 ) \
+                 WHERE to_project IN (?3, ?4) \
+                   AND COALESCE(to_workspace, CASE WHEN to_project = ?5 THEN ?6 ELSE ( \
+                       SELECT source_ws.name FROM pages source_page \
+                       JOIN workspaces source_ws ON source_ws.id = source_page.workspace_id \
+                       WHERE source_page.id = links.from_page_id \
+                   ) END) = (SELECT name FROM workspaces WHERE id = ?1)",
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    current,
+                    trimmed,
+                    ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                    ai_memory_core::DEFAULT_WORKSPACE_NAME,
+                ],
+            )?;
             let detail = serde_json::json!({ "from": current, "to": trimmed }).to_string();
             audit_with_detail(
                 tx,
@@ -7805,10 +7830,9 @@ fn rename_project_in_tx(
 
 /// Rename a project within its workspace.
 ///
-/// Only the `name` column is updated — all pages, sessions, observations,
-/// and handoffs remain associated with the same `project_id`. No files
-/// move on disk (the wiki is flat: every page from every project lives
-/// under `wiki/`; only the `project_id` foreign key distinguishes them).
+/// Pages, sessions, observations, and handoffs remain associated with the
+/// same `project_id`. Re-resolve links that name either coordinate so the
+/// derived graph matches the unchanged Markdown after a clean reindex.
 ///
 /// # Errors
 /// - [`StoreError::InvalidProjectName`] when `new_name` is empty,
@@ -21394,6 +21418,128 @@ pub(crate) mod tests {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         rename_project(&mut conn, &ws, &proj, "renamed-live", None)
             .expect("rename of live project must succeed");
+    }
+
+    #[test]
+    fn rename_project_reresolves_links_to_old_and_new_names() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let sibling = get_or_create_project(&mut conn, &other, "scratch", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_page =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let sibling_page =
+            upsert_page(&mut conn, &page(other, sibling, target_path, "sibling")).unwrap();
+
+        let link = |workspace: Option<&str>, project: Option<&str>| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        let mut local = page(default, target, "notes/local.md", "local");
+        local.links = vec![
+            link(None, None),
+            link(None, Some("scratch")),
+            link(None, Some("renamed")),
+        ];
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+        let mut remote = page(other, sibling, "notes/remote.md", "remote");
+        remote.links = vec![
+            link(None, Some("scratch")),
+            link(Some("default"), Some("scratch")),
+            link(Some("default"), Some("renamed")),
+        ];
+        let remote_id = upsert_page(&mut conn, &remote).unwrap();
+        let resolved = |conn: &Connection, source: PageId, ws, proj| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links \
+                     WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                    params![source.as_bytes(), ws, proj],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        let cases = [
+            (local_id, None, None, Some(target_page), Some(target_page)),
+            (local_id, None, Some("scratch"), Some(target_page), None),
+            (local_id, None, Some("renamed"), None, Some(target_page)),
+            (
+                remote_id,
+                None,
+                Some("scratch"),
+                Some(sibling_page),
+                Some(sibling_page),
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("scratch"),
+                Some(target_page),
+                None,
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("renamed"),
+                None,
+                Some(target_page),
+            ),
+        ];
+        for (source, ws, proj, before, _) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), before);
+        }
+        rename_project(&mut conn, &default, &target, "renamed", None).unwrap();
+        for (source, ws, proj, _, after) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), after, "{ws:?}/{proj:?}");
+        }
+    }
+
+    #[test]
+    fn rename_project_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_id =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            [source_id.as_bytes()],
+        )
+        .unwrap();
+        let resolved = |conn: &Connection| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                    [source_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        assert_eq!(resolved(&conn), None);
+        rename_project(
+            &mut conn,
+            &default,
+            &target,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved(&conn), Some(target_id));
+        rename_project(&mut conn, &default, &target, "scratch", None).unwrap();
+        assert_eq!(resolved(&conn), None);
     }
 
     /// A profile project is found by name and a private one's owner is in its

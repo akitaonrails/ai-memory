@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Renaming a project now re-resolves links that name its old or new
+  coordinate, so the live link graph matches a clean reindex of the same Wiki.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
