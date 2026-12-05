@@ -16,6 +16,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - The retrieval history dashboard links to the page version returned at query
   time so readers can inspect it after an edit. (#2693)
 
+### Fixed
+
+- Scheduled embedding backfills wait for the startup backfill to finish,
+  avoiding duplicate provider calls for the same pages on startup. (#2695)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
