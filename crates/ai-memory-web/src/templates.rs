@@ -803,6 +803,8 @@ pub(crate) struct RetrievalHistoryHitRow {
     pub page_href: String,
     /// The recorded page version id, or empty.
     pub page_version: String,
+    /// Link to the recorded version in the page's history, when the id is valid.
+    pub version_href: Option<String>,
     /// Calibrated relevance, pre-formatted, or `—`.
     pub relevance: String,
     /// Ranking explanation JSON, or empty.

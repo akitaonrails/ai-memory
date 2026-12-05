@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The retrieval history dashboard links to the page version returned at query
+  time so readers can inspect it after an edit. (#2693)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
