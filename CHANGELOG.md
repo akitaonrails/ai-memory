@@ -13,35 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- The retrieval history dashboard links to the page version returned at query
-  time so readers can inspect it after an edit. (#2693)
-
-### Fixed
-
-- Scheduled embedding backfills wait for the startup backfill to finish,
-  avoiding duplicate provider calls for the same pages on startup. (#2695)
-
-### Fixed
-
-- Fixed Markdown document imports losing indented code blocks, two-space
-  hard line breaks, and blank lines inside fenced code blocks. (#2687)
-
-### Fixed
-
-- The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
-  page it is importing, including in a dry run. (#2686)
-
-### Fixed
-
-- Fixed Codex truncating this repository's `AGENTS.md` by setting the trusted
-  project's instruction budget to 64 KiB in `.codex/config.toml`. (#2684)
-
-### Fixed
-
-- Clarified hook capture diagnostics and offline `status --json` output in the
-  deployment guide. (#2691)
-
-### Fixed
+- Refused the credential placeholders the shipped templates carry, including
+  the root bearer `docker/.env.production.example` sets to
+  `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
+  fails with the exact remediation command instead of authenticating with a
+  string anyone can read, and a placeholder that reaches the auth layer is
+  treated as no credential, so a non-loopback bind goes through the usual
+  exposure refusal. (#2698)
 
 - Profile harvest no longer takes a message T3 Code delivers into an
   interactive session for another sender as the user's words. T3 Code puts a
@@ -56,15 +34,32 @@ version in [`docs/changelog/`](docs/changelog/):
   candidates already harvested from such prompts stay until they are reviewed
   or the profile is rebuilt. (#2697)
 
-### Fixed
+- Scheduled embedding backfills wait for the startup backfill to finish,
+  avoiding duplicate provider calls for the same pages on startup. (#2695)
 
-- Refused the credential placeholders the shipped templates carry, including
-  the root bearer `docker/.env.production.example` sets to
-  `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now
-  fails with the exact remediation command instead of authenticating with a
-  string anyone can read, and a placeholder that reaches the auth layer is
-  treated as no credential, so a non-loopback bind goes through the usual
-  exposure refusal.
+- The retrieval history dashboard links to the page version returned at query
+  time so readers can inspect it after an edit. (#2693)
+
+- Fixed Markdown document imports losing indented code blocks, two-space
+  hard line breaks, and blank lines inside fenced code blocks. (#2687)
+
+- The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
+  page it is importing, including in a dry run. (#2686)
+
+- Fixed Codex truncating this repository's `AGENTS.md` by setting the trusted
+  project's instruction budget to 64 KiB in `.codex/config.toml`. (#2684)
+
+- Clarified hook capture diagnostics and offline `status --json` output in the
+  deployment guide. (#2691)
+
+- Documented the `.gitattributes` setting that keeps wiki page line endings
+  intact in wikisync Git checkouts. (#2690)
+
+- Documented how to resume a managed workstream in a Codex fork, in English
+  and Brazilian Portuguese. (#2683)
+
+- Recorded the desktop installer trust boundary in the security-boundaries
+  inventory. (#2699)
 
 ## [3.7.2] - 2026-12-04
 
