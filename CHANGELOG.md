@@ -29,6 +29,13 @@ version in [`docs/changelog/`](docs/changelog/):
   clean reindex, whichever workspace the linking page lives in. Run `reindex`
   to reconcile links from moves made before this fix. (#2692)
 
+- `memory_patch_page` on a session page (`sessions/<id>.md`) now marks it
+  `consolidated_by: agent`, so SessionEnd, compaction and queued
+  consolidation keep a manual correction instead of regenerating the page
+  from observations. A patched session page stops tracking new session
+  activity, and patch still cannot edit the frontmatter summary or
+  description. (#2700)
+
 - Refused the credential placeholders the shipped templates carry, including
   the root bearer `docker/.env.production.example` sets to
   `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. Configuration validation now

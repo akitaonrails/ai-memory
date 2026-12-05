@@ -6672,6 +6672,18 @@ impl AiMemoryServer {
             .get("pinned")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        // A patched session page is a manual correction: stamp it agent-owned
+        // so SessionEnd, compaction and queued consolidation keep it (#2700).
+        let mut frontmatter = page.frontmatter;
+        if let Some(session_id) = path
+            .as_str()
+            .strip_prefix("sessions/")
+            .and_then(|rest| rest.strip_suffix(".md"))
+            .and_then(|id| id.parse::<SessionId>().ok())
+            && let Some(fm) = frontmatter.as_object_mut()
+        {
+            self.stamp_session_page(fm, session_id).await?;
+        }
         let actor = crate::actor::actor_from_parts(&parts);
         let author_id = crate::actor::author_id_from_parts(&parts);
         let skip_webhooks = crate::actor::skip_webhooks_from_parts(&parts);
@@ -6690,7 +6702,7 @@ impl AiMemoryServer {
                     workspace_id,
                     project_id,
                     path: path.clone(),
-                    frontmatter: page.frontmatter,
+                    frontmatter,
                     body,
                     tier,
                     pinned,
@@ -23254,6 +23266,125 @@ mod tests {
                 "expected invalid path error for {bad:?}, got: {err}"
             );
         }
+    }
+
+    /// #2700: a patched rule-based session page must read as agent-owned, so
+    /// the SessionEnd/compaction checkpoint and queued consolidation keep the
+    /// correction. A patched non-session page is the control.
+    #[tokio::test]
+    async fn memory_patch_page_stamps_session_page_agent_owned() {
+        let (tmp, store, _server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let llm: Arc<dyn LlmProvider> = Arc::new(PreflightMustNotCallLlm);
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            llm.clone(),
+            ws,
+            proj,
+        ));
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_consolidator_arc(wiki.clone(), llm, consolidator.clone());
+        let session = seed_session_observations(
+            &store,
+            ws,
+            proj,
+            true,
+            &[(ObservationKind::UserPrompt, "work", "did things")],
+        )
+        .await;
+        let write = |path: PagePath, frontmatter: serde_json::Value| {
+            let wiki = wiki.clone();
+            async move {
+                wiki.write_page(WritePageRequest {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path,
+                    frontmatter,
+                    body: "# Summary\n## Log\nwrong\n".into(),
+                    tier: Tier::Episodic,
+                    pinned: false,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let session_path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let note_path = PagePath::new("notes/plain.md").unwrap();
+        let session_page_id = write(
+            session_path.clone(),
+            serde_json::json!({ "session_id": session.to_string(), "consolidated": true }),
+        )
+        .await;
+        let note_page_id = write(note_path.clone(), serde_json::json!({ "kind": "fact" })).await;
+        assert!(
+            !wiki
+                .session_page_written_by_agent(ws, proj, session)
+                .unwrap()
+        );
+
+        for (path, page_id) in [(&session_path, session_page_id), (&note_path, note_page_id)] {
+            let page = wiki.read_page(ws, proj, path).unwrap();
+            let section_sha256 = crate::page_patch::section_hashes(&page.body)
+                .0
+                .into_iter()
+                .find(|section| section.anchor == "Log")
+                .unwrap()
+                .sha256;
+            server
+                .memory_patch_page(
+                    Parameters(PatchPageArgs {
+                        path: path.to_string(),
+                        expected_page_id: page_id.to_string(),
+                        edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                            anchor: "Log".into(),
+                            section_sha256,
+                            content: "corrected".into(),
+                        }],
+                        project: None,
+                        workspace: None,
+                        scope: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let stored = wiki.read_page(ws, proj, &session_path).unwrap();
+        assert_eq!(stored.body, "# Summary\n## Log\ncorrected\n");
+        assert_eq!(stored.frontmatter["consolidated_by"], "agent");
+        assert!(
+            wiki.session_page_written_by_agent(ws, proj, session)
+                .unwrap()
+        );
+        let note = wiki.read_page(ws, proj, &note_path).unwrap();
+        assert_eq!(note.body, "# Summary\n## Log\ncorrected\n");
+        assert!(note.frontmatter.get("consolidated_by").is_none());
+        assert!(note.frontmatter.get("session_id").is_none());
+
+        // The queued LLM path must back off; the stub LLM panics if called.
+        let outcome = consolidator
+            .consolidate_session_keeping_agent_page(session, ActorContext::anonymous())
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ai_memory_consolidate::SessionPageConsolidation::AgentPageKept
+        ));
+        assert_eq!(
+            wiki.read_page(ws, proj, &session_path).unwrap().body,
+            "# Summary\n## Log\ncorrected\n"
+        );
     }
 
     #[tokio::test]
