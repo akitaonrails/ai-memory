@@ -31,6 +31,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - The `omc-wiki` importer refuses to put a manifest at the path of a Markdown
   page it is importing, including in a dry run. (#2686)
 
+### Fixed
+
+- Fixed Codex truncating this repository's `AGENTS.md` by setting the trusted
+  project's instruction budget to 64 KiB in `.codex/config.toml`. (#2684)
+
 ## [3.7.2] - 2026-12-04
 
 ### Fixed
