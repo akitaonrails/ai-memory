@@ -239,7 +239,7 @@ without `extension` intentionally collapse to `other` with no source
 metadata.
 
 > **One-shot tip:** every snippet below is also reachable from the
-> CLI (add `--tool-profile core` to register the compact 8-tool `/mcp?profile=core` surface):
+> CLI (add `--tool-profile core` to register the compact 12-tool `/mcp?profile=core` surface):
 > ```bash
 > ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
 > ```
@@ -2052,10 +2052,10 @@ curl -s 'http://127.0.0.1:49374/mcp?flavor=gemini' \
 
 ---
 
-## Compact 8-tool MCP profile (`core`)
+## Compact 12-tool MCP profile (`core`)
 
 Clients that load every MCP tool schema into the prompt up front (without
-deferred tool search) can opt into an 8-tool daily coding surface while leaving
+deferred tool search) can opt into an 12-tool daily coding surface while leaving
 default `/mcp` at all 27 tools:
 
 - **Per client at install time:** `ai-memory install-mcp --client <client> --tool-profile core --apply` (appends `?profile=core` on HTTP URLs, composes after `?flavor=`, and passes `--profile core` on `mcp-bridge` entries; `ai-memory uninstall` removes every combination).
@@ -2065,7 +2065,9 @@ default `/mcp` at all 27 tools:
 
 `core` enables `memory_query`, `memory_read_page`, `memory_recent`,
 `memory_write_page`, `memory_patch_page`, `memory_handoff_list`,
-`memory_handoff_accept`, and `memory_feedback`. Non-core `tools/call` requests
+`memory_handoff_accept`, `memory_feedback`, `memory_message_list`,
+`memory_message_pop`, `memory_message_send`, and `memory_message_cancel`.
+Non-core `tools/call` requests
 and unknown or blank `?profile=` values fail closed with JSON-RPC `-32602`
 (`invalid_params`).
 

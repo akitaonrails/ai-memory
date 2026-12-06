@@ -2654,15 +2654,16 @@ unions to `"type": "integer"` plus `nullable: true` for every client, or append
 either way. Gemini CLI and Antigravity CLI normalize schemas client-side and
 need neither.
 
-**For tight context budgets, select the compact 8-tool `core` MCP profile.**
+**For tight context budgets, select the compact 12-tool `core` MCP profile.**
 Default `/mcp` exposes all 27 tools. Pass `--tool-profile core` to
 `ai-memory install-mcp` (which appends `?profile=core` on HTTP URLs, composes
 with `?flavor=`, and passes `--profile core` on `mcp-bridge` entries), run
 `ai-memory mcp-bridge --profile core`, or set a server-wide floor with
 `ai-memory serve --mcp-tool-profile core`. The `core` profile lists and permits
 only `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
-`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
-`memory_feedback`; calling any other tool or passing an unknown `?profile=`
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, `memory_feedback`, `memory_message_list`,
+`memory_message_pop`, `memory_message_send`, and `memory_message_cancel`;
+calling any other tool or passing an unknown `?profile=`
 value fails closed with JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
