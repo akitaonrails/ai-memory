@@ -2989,6 +2989,49 @@ mod tests {
         }
     }
 
+    /// OAuth client configuration names its secret in camelCase, PascalCase or
+    /// kebab-case. The rule took `secret` only before `key` or `token`, and the
+    /// env rules need an underscore, so only `client_secret` was redacted.
+    #[test]
+    fn scrubs_auth_word_secret_names() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEfake0123456789abcdef";
+        let id = "00000000-0000-0000-0000-000000000000";
+        for input in [
+            // The `AZURE_CREDENTIALS` JSON `azure/login` reads.
+            format!(r#"{{"clientId":"{id}","clientSecret":"{secret}","tenantId":"{id}"}}"#),
+            // Microsoft.Identity.Web's `appsettings.json`, pretty-printed.
+            format!(r#"    "ClientSecret": "{secret}","#),
+            // A Spring Boot client registration in YAML and in properties.
+            format!("            client-secret: {secret}"),
+            format!("spring.security.oauth2.client.registration.github.client-secret={secret}"),
+            // The other auth words, in a JavaScript client's JSON.
+            format!(r#"{{"consumerSecret":"{secret}","appSecret":"{secret}"}}"#),
+            format!(r#"{{"apiSecret":"{secret}"}}"#),
+            // Inside a Bash `tool_response` string.
+            format!(r#"{{"stdout":"{{\n  \"clientSecret\": \"{secret}\"\n}}\n"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:auth_header]"), "{input} -> {out}");
+        }
+    }
+
+    /// The control: alone, `secret` names a Kubernetes Secret rather than
+    /// holding one, a Helm chart's `existingSecret` takes a Secret's name, and
+    /// a type annotation or an unexpanded placeholder carries no value.
+    #[test]
+    fn secret_names_without_an_auth_word_survive() {
+        for keep in [
+            "      secret:\n        secretName: tls-certificates",
+            "  existingSecret: my-release-postgresql",
+            "  clientSecret: string;",
+            r#"  "clientSecret": "${CLIENT_SECRET}","#,
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
     /// Page bodies and observations are replayed to a terminal by
     /// `ai-memory read-page` / `search`, and a NUL makes the markdown file
     /// binary, so `grep` skips it and git stops diffing it.
