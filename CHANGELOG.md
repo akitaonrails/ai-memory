@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Included `memory_message_list`, `memory_message_pop`, `memory_message_send`,
+  and `memory_message_cancel` in the `core` MCP tool profile, so inbox notices
+  no longer direct sessions to a tool that profile refuses. (#2722)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

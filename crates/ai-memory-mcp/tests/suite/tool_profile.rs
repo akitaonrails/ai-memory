@@ -2,14 +2,15 @@
 //!
 //! Verifies over real Axum `/mcp` Streamable HTTP requests that:
 //! 1. Default `/mcp` keeps all 27 tools untouched, while `/mcp?profile=core`
-//!    (and `/mcp?flavor=gemini&profile=core`) serves strictly the 8 core daily
+//!    (and `/mcp?flavor=gemini&profile=core`) serves strictly the 12 core daily
 //!    tools (with schema dialect transforms composed cleanly).
 //! 2. Calling non-core tools (`memory_delete_page`, `memory_write_pages_batch`,
-//!    `memory_forget_sweep`, `memory_message_send`) on `/mcp?profile=core` is
-//!    refused at the `ServerHandler::call_tool` choke point with JSON-RPC
-//!    `invalid_params` (`-32602`) and mutates zero state, while core tools
-//!    (`memory_write_page`, `memory_query`) succeed on `/mcp?profile=core` and
-//!    `memory_delete_page` succeeds on `/mcp` and `/mcp?profile=full`.
+//!    `memory_forget_sweep`) on `/mcp?profile=core` is refused at the
+//!    `ServerHandler::call_tool` choke point with JSON-RPC `invalid_params`
+//!    (`-32602`) and mutates zero state, while core tools
+//!    (`memory_write_page`, `memory_query`, `memory_message_send`) succeed on
+//!    `/mcp?profile=core` and `memory_delete_page` succeeds on `/mcp` and
+//!    `/mcp?profile=full`.
 //! 3. Unknown or blank `?profile=` values fail closed with `-32602` instead of
 //!    falling back to `Full`, and an operator-configured
 //!    `AiMemoryServer::with_tool_profile(McpToolProfile::Core)` floor cannot be
@@ -108,7 +109,7 @@ fn call_tool_request(name: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
-async fn tools_list_serves_all_27_by_default_and_strictly_8_core_tools_under_profile_core() {
+async fn tools_list_serves_all_27_by_default_and_strictly_12_core_tools_under_profile_core() {
     let tmp = TempDir::new().unwrap();
     let (router, _store, _ws, _api, _web) = make_router(&tmp, McpToolProfile::Full).await;
 
@@ -131,10 +132,18 @@ async fn tools_list_serves_all_27_by_default_and_strictly_8_core_tools_under_pro
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     let expected_core: BTreeSet<&str> = CORE_MCP_TOOL_NAMES.into_iter().collect();
-    assert_eq!(core_tools.len(), 8);
+    assert_eq!(core_tools.len(), 12);
     assert_eq!(core_names, expected_core);
+    for message_tool in [
+        "memory_message_list",
+        "memory_message_pop",
+        "memory_message_send",
+        "memory_message_cancel",
+    ] {
+        assert!(core_names.contains(message_tool), "{message_tool}");
+    }
 
-    // Combining ?flavor=gemini&profile=core filters to the 8 core tools AND
+    // Combining ?flavor=gemini&profile=core filters to the 12 core tools AND
     // applies Gemini-safe schema normalization (root combinators stripped,
     // nullable union types collapsed to single type + nullable: true).
     let gemini_core_resp = post_jsonrpc(
@@ -255,17 +264,6 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
                 "dry_run": false,
             }),
         ),
-        (
-            "memory_message_send",
-            json!({
-                "from_workspace": "default",
-                "from_project": "acme-api",
-                "to_workspace": "default",
-                "to_project": "acme-web",
-                "subject": "bypass",
-                "body": "Should never be queued",
-            }),
-        ),
     ] {
         let refused = post_jsonrpc(
             &router,
@@ -313,10 +311,38 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
     let pending_messages = store.reader.pending_message_count(ws, web).await.unwrap();
     assert_eq!(
         pending_messages, 0,
-        "refused memory_message_send must queue nothing"
+        "refused non-core tools must queue no messages"
     );
 
-    // Legitimate control 3: memory_delete_page succeeds on /mcp?profile=full (and default /mcp).
+    // Legitimate control 3: messaging is part of the core profile and queues mail.
+    let send_resp = post_jsonrpc(
+        &router,
+        "/mcp?profile=core",
+        call_tool_request(
+            "memory_message_send",
+            json!({
+                "from_workspace": "default",
+                "from_project": "acme-api",
+                "to_workspace": "default",
+                "to_project": "acme-web",
+                "subject": "core profile message",
+                "body": "The core profile can use the messaging workflow.",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        send_resp.get("error").is_none(),
+        "memory_message_send must succeed on /mcp?profile=core: {send_resp}"
+    );
+    assert_ne!(send_resp["result"]["isError"], json!(true), "{send_resp}");
+    assert_eq!(
+        store.reader.pending_message_count(ws, web).await.unwrap(),
+        1,
+        "core memory_message_send must queue one message"
+    );
+
+    // Legitimate control 4: memory_delete_page succeeds on /mcp?profile=full (and default /mcp).
     let delete_full = post_jsonrpc(
         &router,
         "/mcp?profile=full",
@@ -397,8 +423,8 @@ async fn unknown_profile_fails_closed_and_server_core_floor_cannot_be_widened() 
             .unwrap_or_else(|| panic!("expected tools array on {uri}: {list_resp}"));
         assert_eq!(
             tools.len(),
-            8,
-            "{uri} must stay pinned to the 8 core tools when server floor is Core"
+            12,
+            "{uri} must stay pinned to the 12 core tools when server floor is Core"
         );
 
         let refused = post_jsonrpc(
