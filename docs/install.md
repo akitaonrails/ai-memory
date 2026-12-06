@@ -3754,6 +3754,27 @@ lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
 for details. This example configures the LLM only; configure embeddings
 separately.
 
+[AssetFeed](https://assetfeed.com/models/embeddings?utm_source=akitaonrails-ai-memory&utm_medium=integration)
+serves an OpenAI-format embeddings endpoint and works with the
+`openai-compat` embedder. Create a key at
+https://assetfeed.com/api-keys?utm_source=akitaonrails-ai-memory&utm_medium=integration
+and pass it through `EMBEDDING_API_KEY`. The base URL is the full endpoint,
+since `normalize_openai_base` keeps URLs that already end in `/embeddings`:
+
+```bash
+-e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
+-e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
+-e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
+-e AI_MEMORY_EMBEDDING_DIM=768
+-e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
+```
+
+The default is 768 dimensions; 512 or 256 on request, with
+`AI_MEMORY_EMBEDDING_DIM` set to match. See the
+[AssetFeed docs](https://assetfeed.com/models/embeddings/api?utm_source=akitaonrails-ai-memory&utm_medium=integration)
+for details. This example configures embeddings only; configure the LLM
+separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash

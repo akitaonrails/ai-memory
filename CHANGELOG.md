@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Changed
+
+- Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
