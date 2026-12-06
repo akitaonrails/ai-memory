@@ -11726,6 +11726,127 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rename_workspace_reresolves_links_naming_either_name() {
+        let (_tmp, mut conn, default_ws, scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+        let api = get_or_create_project(&mut conn, &team, "api", None).unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_api = get_or_create_project(&mut conn, &other, "api", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(team, api, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let other_page = page(other, other_api, target_path, "other");
+        let other_id = upsert_page(&mut conn, &other_page).unwrap();
+
+        let link = |ws: &str| LinkTarget {
+            workspace: Some(ws.into()),
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        // An observer in a third workspace names the renamed workspace by its
+        // old and its new name, and names an unrelated workspace as a control.
+        let mut observer = page(default_ws, scratch, "notes/observer.md", "observer");
+        observer.links = vec![link("team"), link("crew"), link("other")];
+        let observer_id = upsert_page(&mut conn, &observer).unwrap();
+        // A project-only edge inside the renamed workspace resolves through
+        // the page's workspace id, which the rename leaves alone.
+        let mut local = page(team, api, "notes/local.md", "local");
+        local.links.push(LinkTarget {
+            workspace: None,
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1 AND to_workspace IS ?2",
+                params![from.as_bytes(), ws],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, observer_id, Some("team")), Some(target_id));
+        assert_eq!(edge(&conn, observer_id, Some("crew")), None);
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+
+        rename_workspace(&mut conn, &team, "crew").unwrap();
+
+        assert_eq!(
+            edge(&conn, observer_id, Some("team")),
+            None,
+            "old-name link must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, Some("crew")),
+            Some(target_id),
+            "new-name link must resolve to the renamed workspace's page"
+        );
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+    }
+
+    /// Before #1042 a `[[_global:path]]` row stored no workspace, and the
+    /// reserved project resolves in the workspace named `default`.
+    #[test]
+    fn rename_workspace_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let global = get_or_create_project(
+            &mut conn,
+            &default_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(default_ws, global, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        let edge = |conn: &Connection| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                params![source_id.as_bytes()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn), Some(target_id));
+
+        rename_workspace(&mut conn, &default_ws, "home").unwrap();
+        assert_eq!(
+            edge(&conn),
+            None,
+            "a legacy _global link must go unresolved once default is renamed"
+        );
+
+        rename_workspace(&mut conn, &default_ws, "default").unwrap();
+        assert_eq!(
+            edge(&conn),
+            Some(target_id),
+            "a legacy _global link must resolve again once default is back"
+        );
+    }
+
+    #[test]
     fn token_retention_preserves_scope_boundary_tools_and_totals() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
