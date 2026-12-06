@@ -11,6 +11,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows wrapper (`bin/ai-memory.ps1`) now copies the volume's root bearer
+  to a host file only the current account can read, matching the POSIX
+  wrapper's `0600` copy and the native writers' `restrict_to_owner`. A read
+  grant inherited from a folder above `%LOCALAPPDATA%` (a sandbox group, say)
+  no longer reaches a bearer that spooled hook entries then carry, and the
+  copy is written only after the restriction succeeds. (#2723)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

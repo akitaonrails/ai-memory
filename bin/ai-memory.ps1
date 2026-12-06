@@ -133,6 +133,47 @@ $VolumeTokenFile = if ($env:LOCALAPPDATA) {
     Join-Path $HOME ".local\share\ai-memory\server-token"
 }
 
+function Test-AiMemoryWindows {
+    return ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+}
+
+# Windows has no mode bits for 0600, so a new file takes the access list of the
+# folder it is created in. A read grant above %LOCALAPPDATA% (a sandbox group,
+# say) would then reach the bearer this wrapper copies there, and a spooled or
+# configured hook entry carries that bearer. The POSIX wrapper writes the same
+# copy under `umask 077`; mirror the native writer
+# (`path_util::restrict_to_owner`) and the hook bundle's
+# `New-AiMemoryPrivateDirectory` here, so the copy is owner-only on both
+# platforms (docs/security-boundaries.md row 10m). The account is named by SID,
+# so the grant does not depend on the display language. Fail closed: the caller
+# removes a token it cannot restrict rather than leave it readable.
+function Set-AiMemoryOwnerOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$Directory
+    )
+    if (-not (Test-AiMemoryWindows)) {
+        if (Get-Command chmod -ErrorAction SilentlyContinue) {
+            & chmod 600 $Path 2>$null
+        }
+        return
+    }
+    $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($Sid -notmatch '^S-1-\d+(-\d+)+$') { throw "unexpected account SID" }
+    $Grant = if ($Directory) { "*${Sid}:(OI)(CI)F" } else { "*${Sid}:F" }
+    # System32 explicitly, so a Git for Windows or MSYS2 tool earlier on PATH
+    # cannot shadow icacls.
+    $Icacls = if ($env:SystemRoot) {
+        Join-Path $env:SystemRoot "System32\icacls.exe"
+    } else {
+        "icacls.exe"
+    }
+    & $Icacls $Path /inheritance:r /grant:r $Grant /q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "ai-memory: could not restrict $Path to the current account"
+    }
+}
+
 function Test-VolumeTokenApplies {
     if (-not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable("AI_MEMORY_AUTH_TOKEN")) -or
         -not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable("AI_MEMORY_AUTH__BEARER_TOKEN_FILE"))) {
@@ -178,10 +219,25 @@ function Update-VolumeToken {
         return
     }
     $TokenDir = Split-Path -Parent $VolumeTokenFile
-    New-Item -ItemType Directory -Force -Path $TokenDir | Out-Null
+    if (-not (Test-Path -LiteralPath $TokenDir -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path $TokenDir | Out-Null
+        Set-AiMemoryOwnerOnlyAcl -Path $TokenDir -Directory $true
+    }
     $Temporary = "$VolumeTokenFile.tmp.$PID"
-    [IO.File]::WriteAllText($Temporary, "$Token`n", [Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $Temporary -Destination $VolumeTokenFile -Force
+    # Create, restrict, then write: the bearer never sits in a file that still
+    # carries the list it inherited, not even between two statements. An
+    # existing copy is replaced by the move, so one written before this fix
+    # loses its inherited grant too. A restriction failure is a failed write:
+    # the staging file goes and the caller sees the error.
+    ([IO.File]::Create($Temporary)).Dispose()
+    try {
+        Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false
+        [IO.File]::WriteAllText($Temporary, "$Token`n", [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $Temporary -Destination $VolumeTokenFile -Force
+    } catch {
+        Remove-Item -LiteralPath $Temporary -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Use-VolumeToken
 }
 
