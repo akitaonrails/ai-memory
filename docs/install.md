@@ -3769,9 +3769,11 @@ since `normalize_openai_base` keeps URLs that already end in `/embeddings`:
 -e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
 ```
 
-The default is 768 dimensions; 512 and 256 also work if you set
-`AI_MEMORY_EMBEDDING_DIM` to match. 1024 is rejected with a 400. This example
-configures embeddings only; configure the LLM separately.
+The default is 768 dimensions; 512 or 256 on request, with
+`AI_MEMORY_EMBEDDING_DIM` set to match. See the
+[AssetFeed docs](https://assetfeed.com/models/embeddings/api?utm_source=akitaonrails-ai-memory&utm_medium=integration)
+for details. This example configures embeddings only; configure the LLM
+separately.
 
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
