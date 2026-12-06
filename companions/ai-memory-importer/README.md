@@ -57,6 +57,19 @@ other SQLite/export adapters intentionally stay outside this repository; they
 only need to emit the generic envelope (for example, piping `sqlite3` / `jq`
 output into `--file -` on a periodic timer for hookless desktop harnesses).
 
+A message may also carry an optional `author`, the participant who wrote it
+(for example `"author": "Ana Souza"` on a `user` message in a group chat). It
+is a single line of at most 128 bytes with no control characters or Unicode
+line/paragraph separators, and it goes through the same local scrub as the
+content. The importer writes it as an `<author>: ` prefix on the message text,
+so the stored observation and its title read
+`Ana Souza: What evidence supports this claim?`. The author is display text
+only: it is not an ai-memory user, not an auth principal, and not a page's
+`author_id`. The prefix counts toward the message's size cap. A message
+without `author` is sent exactly as before, so its ingest key is unchanged;
+adding, changing or removing an author on an existing message gives that
+message a new key, and a re-import stores it again.
+
 The importer replays the conversation through ai-memory's public hook pipeline:
 one `session-start`, the ordered messages, and one `session-end`. User messages
 use the canonical `user-prompt` event. Assistant/system messages use the

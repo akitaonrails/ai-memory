@@ -131,6 +131,7 @@ const MAX_RFC3339_TIMESTAMP_BYTES: usize = 64;
 const MAX_USER_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_EXTENSION_MESSAGE_BYTES: usize = 2_000;
 const MAX_CONVERSATION_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_MESSAGE_AUTHOR_BYTES: usize = 128;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Optional ai-memory import companion")]
@@ -238,6 +239,10 @@ struct ConversationMessage {
     content: String,
     #[serde(default)]
     occurred_at: Option<String>,
+    /// Display-only speaker label (#2681). It is untrusted text rendered into
+    /// the message, never an auth principal or `pages.author_id`.
+    #[serde(default)]
+    author: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -831,6 +836,18 @@ fn plan_external_conversation_with_options<R: io::Read>(
             );
         }
         message.content = sanitize_external_text(&message.content);
+        // Checked before the author prefix too, so a label never stands in
+        // for missing content.
+        if message.content.trim().is_empty() {
+            bail!("message {index} is empty after sanitization");
+        }
+        // The server keeps only an observation's title and body, so the author
+        // travels in the message text. Without one the text, its ingest key and
+        // the transcript fingerprint stay byte-identical to earlier imports.
+        if let Some(author) = message.author.as_deref() {
+            let author = validate_message_author(author, index)?;
+            message.content = format!("{author}: {}", message.content);
+        }
         let per_event_cap = if message.role == ConversationRole::User {
             MAX_USER_MESSAGE_BYTES
         } else {
@@ -1198,6 +1215,36 @@ fn validate_label<'a>(value: &'a str, name: &str, max_bytes: usize) -> Result<&'
         bail!("{name} contains a control character or path separator");
     }
     Ok(trimmed)
+}
+
+/// Validate an importer-supplied message author and pass it through the
+/// local sanitizer (#2681). It is a single bounded line because it is rendered
+/// as a `<author>: ` prefix on the message text.
+fn validate_message_author(value: &str, index: usize) -> Result<String> {
+    let name = format!("messages[{index}].author");
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("{name} must not be empty");
+    }
+    if trimmed.len() > MAX_MESSAGE_AUTHOR_BYTES {
+        bail!(
+            "{name} is {} bytes; maximum is {MAX_MESSAGE_AUTHOR_BYTES}",
+            trimmed.len()
+        );
+    }
+    // U+2028/U+2029 are not `is_control` but still break the line, and the
+    // scrub keeps them, so they would split the `<author>: ` prefix.
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!("{name} must be a single line without control characters");
+    }
+    let sanitized = sanitize_external_text(trimmed);
+    if sanitized.trim().is_empty() {
+        bail!("{name} is empty after sanitization");
+    }
+    Ok(sanitized)
 }
 
 fn validate_source_name(value: &str) -> Result<&str> {
@@ -2392,6 +2439,139 @@ mod tests {
             assistant_query.get("source_event").map(String::as_str),
             Some("assistant-message")
         );
+    }
+
+    #[test]
+    fn message_author_is_kept_in_the_imported_text_for_every_role() {
+        // #2681: a per-message author must survive into what the server
+        // stores (title and body), not collapse to the importing identity.
+        let td = tempdir().unwrap();
+        let mut source = sample_conversation();
+        for (message, author) in source["messages"].as_array_mut().unwrap().iter_mut().zip([
+            "moderator",
+            "Ana Souza",
+            "research-bot",
+        ]) {
+            message["author"] = author.into();
+        }
+        let file = write_conversation(td.path(), source);
+        let plan = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+
+        assert_eq!(
+            plan.events[1].body["message"],
+            "moderator: Answer concisely."
+        );
+        assert_eq!(
+            plan.events[2].body["prompt"],
+            "Ana Souza: Why is the queue bounded?"
+        );
+        assert_eq!(
+            plan.events[3].body["message"],
+            "research-bot: To make backpressure explicit."
+        );
+        assert_eq!(
+            plan.events[3].body["title"],
+            "research-bot: To make backpressure explicit."
+        );
+        for event in &plan.events {
+            ai_memory_client::check_body(&event.body).unwrap();
+            assert!(event.body.get("author").is_none());
+            assert!(event.body.get("author_id").is_none());
+        }
+
+        let plain = write_conversation(td.path(), sample_conversation());
+        let unattributed =
+            plan_external_conversation(&plain, "default", DEFAULT_SERVER_URL).unwrap();
+        assert_ne!(plan.transcript_sha256, unattributed.transcript_sha256);
+        assert_ne!(plan.events[2].ingest_key, unattributed.events[2].ingest_key);
+    }
+
+    #[test]
+    fn absent_or_null_author_keeps_existing_import_identities() {
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        let omitted = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+        let mut source = sample_conversation();
+        for message in source["messages"].as_array_mut().unwrap() {
+            message["author"] = serde_json::Value::Null;
+        }
+        let file = write_conversation(td.path(), source);
+        let null = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+
+        assert_eq!(
+            omitted.events[2].body["prompt"],
+            "Why is the queue bounded?"
+        );
+        // Identities an importer without author support produced for this
+        // envelope. A timer re-import after upgrading must reuse them, or the
+        // server would store the whole transcript a second time.
+        assert_eq!(
+            omitted.transcript_sha256,
+            "d1c1b99e01a8b95c4c63bffc9b474f200951a79f828be223a1c4c61b95980459"
+        );
+        let keys: Vec<_> = omitted
+            .events
+            .iter()
+            .map(|e| e.ingest_key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "7788e334f61026b03320571eab63422f774da19aaeefd03430b887900fbe1a5b",
+                "7585c7bd6fed70d481b186af4ffe5e022a389dcc0629a924e666fd91aa677a35",
+                "fe3937c16fad50eab4df3437d3fe1d755a2d43df64da545208c3bd5132efaa11",
+                "ccfd85b64f72159d94ff4e442d702f3adbae6d44261b40537a40adc526c2d0f5",
+                "fbf58839831b380771d86ada8d2557af697dc58d4f41e7f8d479d2a99a5dfa0a",
+            ]
+        );
+        assert_eq!(omitted.transcript_sha256, null.transcript_sha256);
+        for (a, b) in omitted.events.iter().zip(&null.events) {
+            assert_eq!(a.ingest_key, b.ingest_key);
+            assert_eq!(a.body, b.body);
+        }
+    }
+
+    #[test]
+    fn message_author_is_bounded_single_line_and_sanitized() {
+        let td = tempdir().unwrap();
+        let plan_with_author = |author: &str| {
+            let mut source = sample_conversation();
+            source["messages"][1]["author"] = author.into();
+            let file = write_conversation(td.path(), source);
+            plan_external_conversation(&file, "default", DEFAULT_SERVER_URL)
+        };
+        for bad in [
+            "   ",
+            "Ana\nSouza",
+            "Ana\u{1b}[31m",
+            "Ana\u{2028}Souza",
+            "Ana\u{2029}Souza",
+            &"a".repeat(MAX_MESSAGE_AUTHOR_BYTES + 1),
+        ] {
+            let error = plan_with_author(bad).unwrap_err().to_string();
+            assert!(error.contains("messages[1].author"), "{bad:?}: {error}");
+        }
+        assert!(plan_with_author(&"a".repeat(MAX_MESSAGE_AUTHOR_BYTES)).is_ok());
+
+        let plan = plan_with_author("  token=abcdefghijklmnop \u{202e}Ana  ").unwrap();
+        let prompt = plan.events[2].body["prompt"].as_str().unwrap();
+        assert!(!prompt.contains("abcdefghijklmnop"), "{prompt}");
+        assert!(!prompt.contains('\u{202e}'), "{prompt}");
+        assert!(
+            prompt.ends_with("Ana: Why is the queue bounded?"),
+            "{prompt}"
+        );
+
+        // The prefix counts toward the per-event cap, never past it.
+        let mut source = sample_conversation();
+        source["messages"][2]["author"] = "research-bot".into();
+        source["messages"][2]["content"] = "x".repeat(MAX_EXTENSION_MESSAGE_BYTES).into();
+        let file = write_conversation(td.path(), source);
+        let plan = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+        let message = plan.events[3].body["message"].as_str().unwrap();
+        assert!(message.starts_with("research-bot: "));
+        assert_eq!(message.len(), MAX_EXTENSION_MESSAGE_BYTES);
+        assert_eq!(plan.truncated_messages, 1);
     }
 
     #[test]
