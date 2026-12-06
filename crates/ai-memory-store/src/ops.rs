@@ -3425,6 +3425,90 @@ fn reresolve_workspace_qualified_links_to_moved_project_in_tx(
     Ok(())
 }
 
+/// Re-resolve every link whose literal target a project merge changes, so the
+/// live graph matches a clean reindex of the merged Markdown (#2727).
+///
+/// The merge re-stamps the source's pages into the target and keeps their
+/// `PageId`s, so no edge is rewritten on its own. A bare edge on a page now in
+/// the target resolves against both halves, so a link from one half to a path
+/// only the other held starts resolving. An edge naming the target reaches the
+/// paths the source brought, and one naming the source reaches nothing: the
+/// source has no pages left and is deleted next. Rows naming either project are
+/// selected by the link's target coordinates, never by the linking page's
+/// project, since any project can name them. A NULL-workspace edge resolves in
+/// the linking page's own workspace (the default one for a legacy
+/// `[[_global:path]]`), so those are re-resolved wherever they live; one in
+/// another workspace gets its unchanged target back.
+fn reresolve_links_after_merge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    source_project: &ProjectId,
+    target_project: &ProjectId,
+) -> StoreResult<()> {
+    let workspace_name: String = tx.query_row(
+        "SELECT name FROM workspaces WHERE id = ?1",
+        params![workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    let project_name = |id: &ProjectId| -> StoreResult<String> {
+        Ok(tx.query_row(
+            "SELECT name FROM projects WHERE id = ?1",
+            params![id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    };
+    let source_name = project_name(source_project)?;
+    let target_name = project_name(target_project)?;
+
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.to_project IS NULL AND p.workspace_id = ?1 AND p.project_id = ?2) \
+            OR (l.to_project IN (?3, ?4) \
+                AND (l.to_workspace IS NULL OR l.to_workspace = ?5))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                workspace_id.as_bytes(),
+                target_project.as_bytes(),
+                source_name,
+                target_name,
+                workspace_name,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
 fn refresh_incoming_links_for_path(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
@@ -10060,6 +10144,10 @@ pub fn move_project_workspace(
 /// name keys move to a target that carries no identity, so identity-based
 /// resolution reaches the merged project; a target that already has one keeps
 /// it.
+///
+/// Edges keep their rows, but a target named by path or project name can now
+/// reach a different page, so those are re-resolved as a clean reindex would
+/// resolve them (#2727).
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -10494,6 +10582,10 @@ pub fn merge_project(
             page_conflicts += 1;
         }
     }
+
+    // No link row moved with the pages, but their literal coordinates now
+    // reach different pages: re-resolve them as a clean reindex would.
+    reresolve_links_after_merge_in_tx(&tx, &workspace_id, &source_project, &target_project)?;
 
     audit_with_detail(
         &tx,
