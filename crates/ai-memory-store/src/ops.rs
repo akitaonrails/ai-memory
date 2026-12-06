@@ -18583,6 +18583,117 @@ pub(crate) mod tests {
         );
     }
 
+    /// A merge re-resolves the links whose literal target it changes, as a
+    /// clean reindex of the merged wiki would (#2727): bare links between the
+    /// two halves resolve, a link naming the target reaches the page the source
+    /// brought, and one naming the removed source, directly or qualified from
+    /// another workspace, goes unresolved. A same-named project in another
+    /// workspace keeps the links that resolve to it.
+    #[test]
+    fn merge_project_reresolves_links_naming_either_project() {
+        let (_tmp, mut conn, default_ws, observer) = fresh_db();
+        let source = get_or_create_project(&mut conn, &default_ws, "source", None).unwrap();
+        let target = get_or_create_project(&mut conn, &default_ws, "target", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_source = get_or_create_project(&mut conn, &other_ws, "source", None).unwrap();
+        let foreign = get_or_create_project(&mut conn, &other_ws, "observer", None).unwrap();
+        let link = |workspace: Option<&str>, project: Option<&str>, path: &str| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(path).unwrap(),
+            relation: None,
+        };
+
+        let mut source_page = page(default_ws, source, "notes/source-only.md", "s");
+        source_page.links = vec![link(None, None, "notes/target-only.md")];
+        let source_id = upsert_page(&mut conn, &source_page).unwrap();
+        let mut target_page = page(default_ws, target, "notes/target-only.md", "t");
+        target_page.links = vec![link(None, None, "notes/source-only.md")];
+        let target_id = upsert_page(&mut conn, &target_page).unwrap();
+        let elsewhere_id = upsert_page(
+            &mut conn,
+            &page(other_ws, other_source, "notes/source-only.md", "e"),
+        )
+        .unwrap();
+        let mut observer_page = page(default_ws, observer, "notes/observer.md", "o");
+        observer_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(None, Some("target"), "notes/source-only.md"),
+        ];
+        let observer_id = upsert_page(&mut conn, &observer_page).unwrap();
+        let mut foreign_page = page(other_ws, foreign, "notes/foreign.md", "f");
+        foreign_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(Some("default"), Some("source"), "notes/source-only.md"),
+        ];
+        let foreign_id = upsert_page(&mut conn, &foreign_page).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>, proj: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links \
+                 WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                params![from.as_bytes(), ws, proj],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, source_id, None, None), None);
+        assert_eq!(edge(&conn, target_id, None, None), None);
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            Some(source_id)
+        );
+        assert_eq!(edge(&conn, observer_id, None, Some("target")), None);
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id)
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            Some(source_id)
+        );
+
+        let plan = vec![MergeProjectPage {
+            path: PagePath::new("notes/source-only.md").unwrap(),
+            source_page_id: source_id,
+            target_page_id: None,
+            merged_page: None,
+        }];
+        merge_project(&mut conn, default_ws, source, target, &plan, true).unwrap();
+
+        assert_eq!(
+            edge(&conn, source_id, None, None),
+            Some(target_id),
+            "a bare link from the source half must reach the target's page"
+        );
+        assert_eq!(
+            edge(&conn, target_id, None, None),
+            Some(source_id),
+            "a bare link from the target half must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            None,
+            "a link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("target")),
+            Some(source_id),
+            "a link naming the target must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            None,
+            "a qualified link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id),
+            "a link to the same-named project in another workspace must keep its page"
+        );
+    }
+
     #[test]
     fn merge_project_preserves_both_page_histories_and_dependent_rows() {
         let (_tmp, mut conn, ws, source) = fresh_db();
