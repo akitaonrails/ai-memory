@@ -11,6 +11,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the secret scrubber in `ai-memory-core` letting OAuth client secrets
+  reach storage verbatim when their key is written in camelCase, PascalCase or
+  kebab-case. The env rules caught `client_secret`, but the `auth_header` rule
+  took `secret` only before `key` or `token`, so `clientSecret` (the
+  `AZURE_CREDENTIALS` JSON of `azure/login`), `ClientSecret` (a .NET
+  `appsettings.json`) and `client-secret` (a Spring Boot client registration)
+  were stored as written. `secret` is now a third suffix after the same auth
+  words, so these, `consumerSecret`, `appSecret` and `apiSecret` are redacted
+  as `auth_header`, while a bare `secret:` and `existingSecret` stay as
+  written. (#2729)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
