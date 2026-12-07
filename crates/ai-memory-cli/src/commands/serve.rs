@@ -3409,6 +3409,18 @@ async fn configure_embedder(
     let model = cfg.model.clone();
     let dim = cfg.dim;
     let defaulted = cfg.defaulted;
+    // The unset-provider default degrades to no embedder on any failure,
+    // which would swallow reserve keys the operator listed (they can never
+    // apply to the keyless local default). Refuse before the best-effort
+    // paths below, including the background model fetch, can hide it.
+    if defaulted && !config.embedding_fallback_api_key_envs.is_empty() {
+        anyhow::bail!(
+            "embedding_fallback_api_key_envs is set, but embedding_provider is unset, so \
+             the keyless local default would run and ignore those keys; set \
+             embedding_provider to the provider the keys belong to, or remove \
+             embedding_fallback_api_key_envs"
+        );
+    }
     // Local embeddings: fetch the model once, checksum-pinned, before
     // the loader runs (docs/local-embeddings.md). Offline installs drop
     // the files into models/ by hand and never hit the network.
@@ -9769,6 +9781,28 @@ mod tests {
             err.to_string()
                 .contains("AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_embedding_keys_with_the_unset_provider_default_stop_startup() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            embedding_fallback_api_key_envs: vec!["GEMINI_KEY_B".into()],
+            ..Config::default()
+        };
+        assert!(cfg.embedder_config().unwrap().unwrap().defaulted);
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let err = match configure_embedder(&cfg, &store, wiki, &ProviderHealth::default()).await {
+            Ok(_) => panic!("reserve keys must not be silently dropped by the local default"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("embedding_fallback_api_key_envs"),
+            "{err:#}"
         );
     }
 

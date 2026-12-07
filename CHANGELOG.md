@@ -49,7 +49,8 @@ version in [`docs/changelog/`](docs/changelog/):
   credit, quota or a rate limit, the next key embeds with the same provider,
   model and dimension, so stored vectors stay valid and a depleted key no
   longer leaves new pages without a vector. A set-aside key is probed again
-  after `llm_quota_cooldown_secs`. The list is empty by default. (#2746)
+  after `llm_quota_cooldown_secs`, or after the provider's reset hint when that
+  is longer. The list is empty by default. (#2746)
 
 - `ai-memory-importer external-conversation` accepts an optional per-message
   `author`, so an imported group chat keeps who said what instead of
@@ -58,6 +59,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `<author>: ` prefix on the message text. It is display text only, never an
   ai-memory user or a page's `author_id`. Messages without it import exactly
   as before, with unchanged ingest keys. (#2681)
+
 - Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
   to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
   `x86_64`), each with a `.sha256` checksum, so a cron/timer host no longer

@@ -398,8 +398,9 @@ log_level = "info"
 # Reserve API keys for the embedding provider above, by environment-variable
 # name. When a key reports exhausted credit, quota or a rate limit, the next one
 # embeds with the same provider, model and dimension, so stored vectors stay
-# valid. A listed variable that is unset stops `serve`. Not for `local` or
-# `copilot`. See docs/llm-provider-fallback.md#embedding-api-key-fallback.
+# valid. A listed variable that is unset stops `serve`. Not for `local`,
+# `copilot` or an unset embedding_provider (the keyless local default). See
+# docs/llm-provider-fallback.md#embedding-api-key-fallback.
 #   embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
 
 # --- Session lifecycle (server-side) --------------------------------------

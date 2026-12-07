@@ -763,12 +763,18 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
-    /// Names of environment variables holding reserve API keys for the
-    /// configured embedding provider, tried in order after its own key
-    /// when that key reports exhausted credit or quota, a rate limit, or a
-    /// rejected credential. Every key embeds with the same provider, model
-    /// and dimension, so stored vectors stay valid. Empty (the default)
-    /// keeps the single-key embedder. See
+    /// `embedding_fallback_api_key_envs`: names of environment variables
+    /// holding reserve API keys for the configured embedding provider, tried
+    /// in order after its own key when that key reports exhausted credit or
+    /// quota, or a rate limit. A rejected credential (`401`) or any other
+    /// failure never fails over: another key cannot fix it, and failing over
+    /// would hide a key the operator has to replace. Every key embeds with
+    /// the same provider, model and dimension, so stored vectors stay valid.
+    /// Each name is read once from the environment snapshot `Config::load`
+    /// takes; a missing or empty one stops `serve`, and so does a non-empty
+    /// list for a keyless provider (`local`, `copilot`, or the unset-provider
+    /// local default). Empty (the default) keeps the single-key embedder.
+    /// TOML only, no `AI_MEMORY_*` equivalent. See
     /// `docs/llm-provider-fallback.md#embedding-api-key-fallback`.
     pub embedding_fallback_api_key_envs: Vec<String>,
     /// M8 retention-sweep parameters. The defaults give an ~80-day
@@ -8580,6 +8586,47 @@ input_token_safety_margin = {margin}
                 .embedding_fallback_api_keys(EmbedderChoice::Google)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_parse_from_toml_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "embedding_provider = \"google\"\n\
+             embedding_fallback_api_key_envs = [\"GEMINI_KEY_C\", \"GEMINI_KEY_B\"]\n",
+        )
+        .unwrap();
+        let runtime_env = RuntimeEnv {
+            gemini_api_key: Some(SecretString::from("primary-key")),
+            ..RuntimeEnv::with_process_env_for_tests(&[
+                ("GEMINI_KEY_B", "key-b"),
+                ("GEMINI_KEY_C", "key-c"),
+            ])
+        };
+        let cfg = Config::load_with_runtime_env(Some(&config_path), Some(dd), runtime_env).unwrap();
+        assert_eq!(
+            cfg.embedding_fallback_api_key_envs,
+            ["GEMINI_KEY_C", "GEMINI_KEY_B"]
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-c", "key-b"]);
+
+        let unset = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().join("other")),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(unset.embedding_fallback_api_key_envs.is_empty());
     }
 
     #[test]

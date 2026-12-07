@@ -351,7 +351,7 @@ pub fn build_embedder_with_key_fallbacks(
     Ok(Arc::new(EmbeddingKeyFallback::new(
         embedders,
         quota_cooldown,
-    )))
+    )?))
 }
 
 /// Default dim for known embedding models. Used when the operator omits

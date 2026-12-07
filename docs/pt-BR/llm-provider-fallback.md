@@ -339,7 +339,7 @@ Uma chave só é posta de lado quando a falha é daquela chave:
 
 | Falha | Próxima chave? |
 | --- | --- |
-| crédito ou cota esgotados, qualquer status (`LlmError::is_quota_exhausted`, mesmos marcadores acima) | Sim, por `llm_quota_cooldown_secs` |
+| crédito ou cota esgotados, qualquer status (`LlmError::is_quota_exhausted`, mesmos marcadores acima) | Sim, por `llm_quota_cooldown_secs`, ou pelo prazo de reset do provedor quando ele for maior, limitado a uma hora, a menos que a própria pausa seja mais longa |
 | limite de taxa `429` | Sim, pelo prazo sugerido ou 30 segundos, no máximo uma hora |
 | `400`, `401` ou `403` simples, `5xx`, erros de transporte | Não, o erro volta na hora |
 
@@ -351,8 +351,9 @@ ficam em memória; reiniciar as limpa.
 
 Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
 variável ausente ou vazia interrompe o `ai-memory serve` ao montar o embedder,
-nomeando a variável, e a chave é recusada para `local` e `copilot`, que não
-usam chave de API. A lista fica no `config.toml`, como as outras listas de
+nomeando a variável. Uma lista não vazia é recusada para `local` e `copilot`,
+que não usam chave de API, e também quando `embedding_provider` não está
+definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A lista fica no `config.toml`, como as outras listas de
 fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
 valor.
 

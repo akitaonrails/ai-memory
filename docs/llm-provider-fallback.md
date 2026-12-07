@@ -333,7 +333,7 @@ A key is set aside only when the failure is about that key:
 
 | Failure | Next key? |
 | --- | --- |
-| exhausted credit or quota, any status (`LlmError::is_quota_exhausted`, same markers as above) | Yes, for `llm_quota_cooldown_secs` |
+| exhausted credit or quota, any status (`LlmError::is_quota_exhausted`, same markers as above) | Yes, for `llm_quota_cooldown_secs`, or the provider's reset hint when that is longer, capped at one hour unless the cooldown itself is longer |
 | `429` rate limit | Yes, for the retry hint or 30 seconds, at most one hour |
 | `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
 
@@ -345,8 +345,9 @@ memory; a restart clears them.
 
 Each name is read once from the environment snapshot `Config::load` takes. A
 missing or empty variable stops `ai-memory serve` when it builds the embedder,
-naming the variable, and the key is refused for `local` and `copilot`, which
-use no API key. The list lives in `config.toml`, like the other fallback lists.
+naming the variable. A non-empty list is refused for `local` and `copilot`,
+which use no API key, and also when `embedding_provider` is unset, because the
+keyless local default would otherwise run and ignore the keys. The list lives in `config.toml`, like the other fallback lists.
 The server log names a key only by its position, never by its value.
 
 ## Health reporting

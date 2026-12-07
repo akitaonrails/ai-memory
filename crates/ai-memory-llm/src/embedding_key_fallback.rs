@@ -60,14 +60,24 @@ impl EmbeddingKeyFallback {
     /// Wrap one embedder per key, primary first.
     ///
     /// `quota_cooldown` is how long a key that reported exhausted credit or
-    /// quota is skipped; a rate-limited key is skipped for the provider's
-    /// retry hint or [`CIRCUIT_COOLDOWN`].
+    /// quota is skipped, stretched to the provider's reset hint when that is
+    /// longer; a rate-limited key is skipped for the provider's retry hint or
+    /// [`CIRCUIT_COOLDOWN`].
     ///
     /// ```ignore
-    /// let fallback = EmbeddingKeyFallback::new(vec![primary, reserve], DEFAULT_QUOTA_COOLDOWN);
+    /// let fallback = EmbeddingKeyFallback::new(vec![primary, reserve], DEFAULT_QUOTA_COOLDOWN)?;
     /// ```
-    #[must_use]
-    pub fn new(embedders: Vec<Arc<dyn Embedder>>, quota_cooldown: Duration) -> Self {
+    ///
+    /// # Errors
+    /// [`LlmError::NotConfigured`] when `embedders` is empty: every identity
+    /// method answers from the primary, so a keyless chain has nothing to
+    /// answer with.
+    pub fn new(embedders: Vec<Arc<dyn Embedder>>, quota_cooldown: Duration) -> LlmResult<Self> {
+        if embedders.is_empty() {
+            return Err(LlmError::NotConfigured(
+                "embedding key fallback needs at least the primary key".into(),
+            ));
+        }
         let entries = embedders
             .into_iter()
             .map(|embedder| EmbeddingKeyEntry {
@@ -75,11 +85,11 @@ impl EmbeddingKeyFallback {
                 cooling_until: Mutex::new(None),
             })
             .collect();
-        Self {
+        Ok(Self {
             entries,
             quota_cooldown,
             last_answering: Mutex::new(0),
-        }
+        })
     }
 
     fn primary(&self) -> &Arc<dyn Embedder> {
@@ -109,7 +119,15 @@ impl EmbeddingKeyFallback {
     /// The cooldown a failure earns, or `None` when another key cannot help.
     fn cooldown_for(&self, err: &LlmError) -> Option<Duration> {
         if err.is_quota_exhausted() {
-            return Some(self.quota_cooldown);
+            // Same rule as the LLM chain's quota circuit: a reset hint
+            // stretches the cooldown, never shortens it, so a key whose
+            // provider says "back in two hours" is not re-probed every
+            // `quota_cooldown` until then.
+            let hint = err.retry_after().unwrap_or(self.quota_cooldown);
+            return Some(
+                hint.max(self.quota_cooldown)
+                    .min(MAX_RATE_LIMIT_COOLDOWN.max(self.quota_cooldown)),
+            );
         }
         if err.http_status() == Some(429) {
             let hint = err.retry_after().unwrap_or(CIRCUIT_COOLDOWN);
@@ -293,7 +311,63 @@ mod tests {
             .iter()
             .map(|key| Arc::clone(*key) as Arc<dyn Embedder>)
             .collect();
-        EmbeddingKeyFallback::new(embedders, Duration::from_secs(900))
+        EmbeddingKeyFallback::new(embedders, Duration::from_secs(900)).unwrap()
+    }
+
+    fn quota_error(retry_after: Option<Duration>) -> LlmError {
+        LlmError::Provider {
+            status: 402,
+            body: DEPLETED.into(),
+            retry_after,
+        }
+    }
+
+    #[test]
+    fn an_empty_key_list_is_refused_instead_of_panicking_later() {
+        let result = EmbeddingKeyFallback::new(Vec::new(), Duration::from_secs(900));
+        assert!(matches!(result, Err(LlmError::NotConfigured(_))));
+    }
+
+    #[test]
+    fn a_quota_reset_hint_stretches_the_cooldown_but_never_shortens_it() {
+        let chain = fallback(&[
+            &ScriptedKeyEmbedder::answering(),
+            &ScriptedKeyEmbedder::answering(),
+        ]);
+        let secs = |hint: Option<u64>| {
+            chain
+                .cooldown_for(&quota_error(hint.map(Duration::from_secs)))
+                .map(|cooldown| cooldown.as_secs())
+        };
+        assert_eq!(secs(None), Some(900));
+        assert_eq!(secs(Some(60)), Some(900), "a short hint never shortens it");
+        assert_eq!(secs(Some(2 * 60 * 60)), Some(60 * 60), "capped at one hour");
+        assert_eq!(secs(Some(1_800)), Some(1_800), "a longer hint stretches it");
+    }
+
+    #[tokio::test]
+    async fn a_key_out_of_quota_until_its_reset_hint_is_not_probed_before_it() {
+        let primary = Arc::new(ScriptedKeyEmbedder {
+            status: Some(402),
+            body: DEPLETED,
+            retry_after: Some(Duration::from_secs(1_800)),
+            calls: AtomicUsize::new(0),
+            last_call: Mutex::new(None),
+        });
+        let reserve = ScriptedKeyEmbedder::answering();
+        let chain = fallback(&[&primary, &reserve]);
+
+        chain.embed("one").await.unwrap();
+        let until = chain.entries[0]
+            .cooling_until
+            .lock()
+            .unwrap()
+            .expect("the primary is set aside");
+        let remaining = until.saturating_duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_secs(900),
+            "cooldown {remaining:?} ignored the 1800s reset hint"
+        );
     }
 
     #[tokio::test]

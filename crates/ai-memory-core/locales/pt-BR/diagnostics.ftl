@@ -605,6 +605,7 @@ diag-scheduled-forget-sweep-had-scope-errors = a limpeza agendada de esqueciment
 diag-scheduled-rule-based-lint-had-scope-errors = o lint agendado baseado em regras teve { $value0 } erro(s) de escopo
 diag-scheduled-llm-lint-had-scope-errors = o lint agendado com LLM teve { $value0 } erro(s) de escopo
 diag-building-embedder-from-config = criando o embedder a partir da configuração
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs está definido, mas embedding_provider não está, então o padrão local sem chave rodaria e ignoraria essas chaves; defina embedding_provider como o provedor dessas chaves ou remova embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm exige AI_MEMORY_LLM_PROVIDER: o reranker avalia candidatos com o provedor LLM configurado. Defina um provedor ou remova AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = montando a cadeia de provedores LLM a partir da configuração
 diag-llm-provider-configured-but-chain-construction-returned = há um provedor LLM configurado, mas a montagem da cadeia não retornou nenhum
