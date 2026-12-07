@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
