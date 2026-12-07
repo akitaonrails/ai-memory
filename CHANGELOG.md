@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Corrected the cookbook's `check-diff` example to pass the Git range as
   `--base` and documented the API setting needed to report source-file
-  drift.
+  drift. (#2750)
 
 ## [3.7.3] - 2026-12-05
 
