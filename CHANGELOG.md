@@ -23,6 +23,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved multiline page titles in Wikisync when importing repository edits
   to previously exported pages. (#2708)
 
+- Fixed relative tarball and log paths in the scheduled backup example so it
+  writes and rotates files in the directories selected by the operator. (#2738)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
