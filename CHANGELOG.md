@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
