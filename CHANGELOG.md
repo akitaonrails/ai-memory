@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- `memory_write_page` and `memory_write_pages_batch` now accept a checkout
+  directory (`cwd`). A write that names no destination goes to the project
+  that checkout belongs to instead of the active project, using the same
+  lookup as manual handoffs: the match is authorized like a named project and
+  an ambiguous match is refused before writing. Static MCP clients still pass
+  `workspace` and `project` on every project-scoped call. (#2705)
+
 - Added `disconnect-profile` for confirmed, digest-bound removal of standalone
   wiring from one exclusive relocated Claude profile on macOS and Linux, with
   private recovery files and no service, credential, or memory-data cleanup. (#2736)

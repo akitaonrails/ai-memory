@@ -124,6 +124,22 @@ Chamadas exatas a `memory_read_page` e `memory_write_page` podem selecionar um d
 por ID estável com `workspace` + `project_id`. Isso é mutuamente
 exclusivo com `project` e `scope`; nunca cria um projeto apenas por nome.
 
+Em um servidor 3.8, as duas ferramentas de escrita de página também aceitam um
+`cwd` no nível superior, a mesma busca por checkout que `memory_handoff_begin`
+usa. Ele só vale quando a chamada não indica destino: um diretório dentro de um
+checkout registrado no servidor manda a escrita para esse projeto em vez do
+projeto ativo. O projeto encontrado é autorizado como um projeto nomeado, então
+um chamador sem acesso de escrita a ele é recusado e nada cai em outro projeto.
+Se o diretório corresponder a escopos de projeto diferentes, a chamada falha
+antes de gravar. Se não corresponder a nenhum (por exemplo, um checkout remoto
+sem `repo_path` gravado), o servidor usa a resolução usual do projeto ativo. Um
+destino explícito sempre tem precedência sobre `cwd`.
+
+`cwd` é uma rede de segurança, não um jeito de nomear o projeto. Clientes MCP
+estáticos continuam passando `workspace` e `project` em toda chamada com escopo
+de projeto, como as regras de roteamento exigem; um servidor mais antigo ignora
+um `cwd` desconhecido e grava no projeto ativo.
+
 Importadores em lote podem usar `memory_write_pages_batch` para 1-100 versões de página em
 um único destino existente. Cada entrada deve definir exatamente um entre `create_only`
 ou `expected_page_id`. O servidor recusa caminhos duplicados, corpos com mais de 1 MiB,

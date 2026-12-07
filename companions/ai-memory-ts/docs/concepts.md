@@ -22,8 +22,14 @@ await memory.status({ scope: { workspace: "acme", project: "infra" } }); // acme
 ```
 
 A call with no scope, half a scope or an empty name fails with `ScopeError`
-before any request. The SDK never sends `cwd`, never reads `.ai-memory.toml`,
-and never relies on the server's notion of a current project.
+before any request. The typed methods never send `cwd`, read `.ai-memory.toml`,
+or rely on the server's notion of a current project.
+
+A 3.8 server also accepts `cwd` on `memory_write_page` and
+`memory_write_pages_batch`, but only as a fallback for a write that names no
+destination. It does not replace a scope: the SDK is a static client, so a raw
+`callTool` page write should still send `workspace` and `project`. An older
+server ignores an unrecognized `cwd` and writes to its active project.
 
 Writes and `handoffs.begin` create a missing workspace or project. Reads never
 do: reading a project that does not exist yet fails with `InvalidParamsError`.
