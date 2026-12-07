@@ -380,6 +380,9 @@ struct RunOutcome {
     interactive_session: bool,
     mode: LaunchMode,
     workstream_name: String,
+    // Keep the launch search settings without retaining unrelated environment values.
+    executable_path: Option<OsString>,
+    executable_extensions: Option<OsString>,
     /// A degraded launch made without the server: it has no workstream, so
     /// the post-run switch/rerun menu (which reuses the workstream name)
     /// must not be offered.
@@ -417,8 +420,7 @@ async fn run_with_exit_prompt_loop(config: &Config, args: RunArgs, cwd: &Path) -
             return Ok(outcome.exit_code);
         }
 
-        let switch_env = EffectiveChildEnv::from_runtime(&config.runtime_env);
-        let available = available_switch_harnesses(outcome.harness, &switch_env);
+        let available = available_switch_harnesses(&outcome);
         let action = {
             let stdin = io::stdin();
             let stderr = io::stderr();
@@ -479,16 +481,16 @@ fn preserve_trailing_run_options(args: &mut RunArgs) {
     args.no_jail |= trailing_jail.no_jail;
 }
 
-fn available_switch_harnesses(
-    current: ManagedHarness,
-    env: &EffectiveChildEnv,
-) -> Vec<RunHarnessChoice> {
-    let search = env.executable_search();
+fn available_switch_harnesses(outcome: &RunOutcome) -> Vec<RunHarnessChoice> {
+    let search = ExecutableSearch::new(
+        outcome.executable_path.as_deref(),
+        outcome.executable_extensions.as_deref(),
+    );
     RunHarnessChoice::value_variants()
         .iter()
         .copied()
         .filter(|choice| {
-            managed_harness(*choice).agent_kind() != current.agent_kind()
+            managed_harness(*choice).agent_kind() != outcome.harness.agent_kind()
                 && harness_available(*choice, search)
         })
         .collect()
@@ -1860,6 +1862,16 @@ async fn run_once_with_wiring(
         .await
         .map(|imported| preliminary_imported + imported),
     };
+    let outcome = RunOutcome {
+        exit_code,
+        harness,
+        interactive_session,
+        mode: plan.mode,
+        workstream_name: prepared.workstream_name,
+        executable_path: executable_search.path.map(OsStr::to_os_string),
+        executable_extensions: executable_search.extensions.map(OsStr::to_os_string),
+        degraded: false,
+    };
     let imported = match import_result {
         Ok(imported) => imported,
         // The child has already exited; an unreachable server must not turn
@@ -1912,14 +1924,7 @@ async fn run_once_with_wiring(
                 &privacy,
             );
             interrupt_task.abort();
-            return Ok(RunOutcome {
-                exit_code,
-                harness,
-                interactive_session,
-                mode: plan.mode,
-                workstream_name: prepared.workstream_name,
-                degraded: false,
-            });
+            return Ok(outcome);
         }
         Err(error) => acquired_try!(Err(error)),
     };
@@ -1948,7 +1953,7 @@ async fn run_once_with_wiring(
             &config.i18n,
             format!(
                 "ai-memory: workstream '{}' saved {imported} new event(s)",
-                prepared.workstream_name
+                outcome.workstream_name
             )
         )
     );
@@ -1993,14 +1998,7 @@ async fn run_once_with_wiring(
             }
         }
     }
-    Ok(RunOutcome {
-        exit_code,
-        harness,
-        interactive_session,
-        mode: plan.mode,
-        workstream_name: prepared.workstream_name,
-        degraded: false,
-    })
+    Ok(outcome)
 }
 
 /// How long finalizing may hold up the harness's exit code.
@@ -2217,6 +2215,8 @@ async fn degraded_launch(
         interactive_session: is_interactive_session_invocation(launch.harness, launch.native_args),
         mode: plan.mode,
         workstream_name: "(offline)".to_string(),
+        executable_path: None,
+        executable_extensions: None,
         degraded: true,
     })
 }
@@ -7855,6 +7855,8 @@ mod tests {
             interactive_session: true,
             mode: LaunchMode::Session,
             workstream_name: "research".into(),
+            executable_path: None,
+            executable_extensions: None,
             degraded: false,
         };
 
@@ -7887,6 +7889,8 @@ mod tests {
             interactive_session: true,
             mode: LaunchMode::Session,
             workstream_name: "research".into(),
+            executable_path: None,
+            executable_extensions: None,
             degraded: false,
         };
 
@@ -7908,6 +7912,8 @@ mod tests {
             interactive_session: true,
             mode: LaunchMode::Session,
             workstream_name: "research".into(),
+            executable_path: None,
+            executable_extensions: None,
             degraded: false,
         };
         let config = Config::default();
@@ -7936,6 +7942,8 @@ mod tests {
             interactive_session: true,
             mode: LaunchMode::Session,
             workstream_name: "research".into(),
+            executable_path: None,
+            executable_extensions: None,
             degraded: false,
         };
         for (file, env, enabled) in [
@@ -8211,6 +8219,8 @@ mod tests {
             interactive_session: true,
             mode: LaunchMode::Session,
             workstream_name: "ws".into(),
+            executable_path: None,
+            executable_extensions: None,
             degraded: false,
         };
         let mut args = run_args_for_after_run_test();
@@ -10500,7 +10510,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn run_env_reaches_the_spawned_child_and_overrides_env_file() {
+    async fn run_env_reaches_the_spawned_child_and_switch_menu() {
         use std::os::unix::fs::PermissionsExt as _;
 
         use crate::commands::run_autowire::WireOverrides;
@@ -10562,7 +10572,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut config = Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let (_parent_bin, parent_env) = path_with_fake_executables(&["grok"]);
+        let parent_path = parent_env.get("PATH").unwrap().to_str().unwrap();
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[
+            ("PATH", parent_path),
+            ("HOME", home.path().to_str().unwrap()),
+        ]);
+        let mut config =
+            Config::load_with_runtime_env(None, Some(home.path().to_path_buf()), runtime_env)
+                .unwrap();
         config.data_dir = data.path().to_path_buf();
         config.home_dir = Some(home.path().to_string_lossy().into_owned());
         config.server_url = format!("http://{address}");
@@ -10579,6 +10597,7 @@ mod tests {
             },
         );
 
+        let (_bin, switch_env) = path_with_fake_executables(&["codex"]);
         let args = RunArgs {
             project_id: None,
             workspace: Some("ws".into()),
@@ -10599,7 +10618,13 @@ mod tests {
             no_exit_prompt: false,
             require_server: false,
             profile: Some("work".into()),
-            env: vec![("CLAUDE_CONFIG_DIR".to_string(), "/from/cli".to_string())],
+            env: vec![
+                ("CLAUDE_CONFIG_DIR".into(), "/from/cli".into()),
+                (
+                    "PATH".into(),
+                    switch_env.get("PATH").unwrap().to_str().unwrap().into(),
+                ),
+            ],
             env_file: Some(env_file.clone()),
             harness: Some(RunHarnessChoice::Claude),
             claude_wrapper: None,
@@ -10607,10 +10632,14 @@ mod tests {
         };
 
         let overrides = WireOverrides::default();
-        let exit = run_from_with_wiring(&config, args, repo.path(), &overrides)
+        let outcome = run_once_repairing_split(&config, args, repo.path(), &overrides)
             .await
             .expect("managed passthrough run completes");
-        assert_eq!(exit, 0, "the harmless child exits 0");
+        assert_eq!(outcome.exit_code, 0, "the harmless child exits 0");
+        assert_eq!(
+            available_switch_harnesses(&outcome),
+            [RunHarnessChoice::Codex]
+        );
 
         let captured_env = std::fs::read_to_string(&captured).unwrap();
         assert!(

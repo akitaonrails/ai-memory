@@ -159,6 +159,10 @@ impl CursorAgentProvider {
                     .iter()
                     .map(|(name, value)| (name, value)),
             )
+            // Older installed hooks already honor capture ownership. Updated hooks
+            // also skip context delivery, which could register the temporary project.
+            .env("AI_MEMORY_CAPTURE_OWNER", "ai-memory-cursor-provider")
+            .env("AI_MEMORY_INTERNAL_PROVIDER", "cursor")
             .arg("--print")
             .arg("--mode")
             .arg("ask")
