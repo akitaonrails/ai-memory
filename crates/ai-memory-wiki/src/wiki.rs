@@ -1396,13 +1396,19 @@ impl Wiki {
                 return;
             }
         };
-        let written = self
-            .write_scope_manifest(&ws_dir, serde_json::json!({ "workspace": workspace_name }))
-            .and_then(|_| {
-                let project_dir =
-                    self.confined_project_root(workspace_id, project_id, Prepare::Directory)?;
-                self.write_scope_manifest(&project_dir, project_fm)
-            });
+        let written = async {
+            self.write_scope_manifest(
+                &ws_dir,
+                serde_json::json!({ "workspace": workspace_name }),
+                None,
+            )
+            .await?;
+            let project_dir =
+                self.confined_project_root(workspace_id, project_id, Prepare::Directory)?;
+            self.write_scope_manifest(&project_dir, project_fm, Some(key))
+                .await
+        }
+        .await;
         match written {
             Ok(_) => {
                 self.manifested_scopes
@@ -3351,13 +3357,48 @@ impl Wiki {
         Ok(summary)
     }
 
+    // A peer may already have promoted this UUID from its old folder name.
+    // Only trust a complete assertion that agrees with the remote in both directions.
+    fn peer_promotion(
+        local: &serde_json::Value,
+        existing: &str,
+    ) -> Option<(
+        String,
+        ai_memory_core::repository_identity::RepositoryIdentity,
+    )> {
+        use ai_memory_core::repository_identity::{
+            ProjectManifest, accept_wire_identity, legacy_basename_name, path_style_name,
+        };
+
+        if local.get("identity").is_some() {
+            return None;
+        }
+        let legacy = local.get("project")?.as_str()?;
+        let meta = parse(existing).ok()?.frontmatter;
+        if meta.get("type")?.as_str()? != "Scope Manifest" {
+            return None;
+        }
+        let peer: ProjectManifest = serde_json::from_value(meta).ok()?;
+        let identity =
+            accept_wire_identity(peer.identity.as_deref()?, peer.identity_source?.as_str())?;
+        if peer.legacy_name.as_deref()? != legacy
+            || peer.canonical_name.as_deref()? != peer.project
+            || legacy_basename_name(&identity).as_deref()? != legacy
+            || path_style_name(&identity)? != peer.project
+        {
+            return None;
+        }
+        Some((peer.project, identity))
+    }
+
     /// Write a `_meta.md` scope manifest under `dir` from `frontmatter`,
     /// idempotently — unchanged content is left untouched so a startup
     /// backfill never churns the wiki git history. Returns `true` if written.
-    fn write_scope_manifest(
+    async fn write_scope_manifest(
         &self,
         dir: &Path,
         mut frontmatter: serde_json::Value,
+        peer_scope: Option<(WorkspaceId, ProjectId)>,
     ) -> WikiResult<bool> {
         let relative = dir
             .strip_prefix(&self.root)
@@ -3377,10 +3418,11 @@ impl Wiki {
             map.entry("type".to_string())
                 .or_insert(serde_json::Value::String("Scope Manifest".into()));
         }
-        let content = emit(&Markdown {
+        let manifest = Markdown {
             frontmatter,
             body: String::new(),
-        })?;
+        };
+        let content = emit(&manifest)?;
         let path = dir.join("_meta.md");
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if crate::confinement::is_link_like(&meta) => {
@@ -3390,8 +3432,21 @@ impl Wiki {
                 ))));
             }
             Ok(meta) if meta.is_file() => {
-                if std::fs::read_to_string(&path).is_ok_and(|existing| existing == content) {
-                    return Ok(false);
+                if let Ok(existing) = std::fs::read_to_string(&path) {
+                    if existing == content {
+                        return Ok(false);
+                    }
+                    // After adopt-project-identity another UUID owns the promoted
+                    // name. A stale manifest must then be repaired even on restart.
+                    if let (Some((ws, project)), Some(reader)) = (peer_scope, &self.store_reader)
+                        && let Some((name, identity)) =
+                            Self::peer_promotion(&manifest.frontmatter, &existing)
+                        && !reader
+                            .project_manifest_conflicts(ws, project, name, identity)
+                            .await?
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             Ok(_) | Err(_) => {}
@@ -3429,9 +3484,12 @@ impl Wiki {
         self.write_scope_manifest(
             &ws_dir,
             serde_json::json!({ "workspace": scope.workspace_name }),
-        )?;
+            None,
+        )
+        .await?;
         let project_fm = Self::project_scope_frontmatter(scope)?;
-        self.write_scope_manifest(&ws_dir.join(project_id.to_string()), project_fm)?;
+        self.write_scope_manifest(&ws_dir.join(project_id.to_string()), project_fm, None)
+            .await?;
         let checkpoint = self
             .commit_all(&format!("rename-project {workspace_id}/{project_id}"))?
             .map(|oid| oid.to_string());
@@ -3459,18 +3517,26 @@ impl Wiki {
         let mut written = 0;
         for ws in workspaces {
             let ws_dir = workspace_path(&self.root, ws.workspace_id, Prepare::Directory)?;
-            if self.write_scope_manifest(
-                &ws_dir,
-                serde_json::json!({ "workspace": ws.workspace_name }),
-            )? {
+            if self
+                .write_scope_manifest(
+                    &ws_dir,
+                    serde_json::json!({ "workspace": ws.workspace_name }),
+                    None,
+                )
+                .await?
+            {
                 written += 1;
             }
         }
         for s in scopes {
             let project_dir =
                 self.confined_project_root(s.workspace_id, s.project_id, Prepare::Directory)?;
+            let scope = (s.workspace_id, s.project_id);
             let fm = Self::project_scope_frontmatter(s)?;
-            if self.write_scope_manifest(&project_dir, fm)? {
+            if self
+                .write_scope_manifest(&project_dir, fm, Some(scope))
+                .await?
+            {
                 written += 1;
             }
         }
@@ -10036,6 +10102,113 @@ mod tests {
         );
         assert_eq!(entity_hits[0].path.as_str(), "notes/a.md");
         drop(s2);
+    }
+
+    #[tokio::test]
+    async fn legacy_peer_keeps_a_promoted_manifest_on_start_and_first_write() {
+        let shared = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let legacy = Store::open(local.path()).unwrap();
+        let ws = legacy
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = legacy
+            .writer
+            .get_or_create_project(ws, "api", None)
+            .await
+            .unwrap();
+        let peer = Store::open(shared.path()).unwrap();
+        peer.writer
+            .ensure_workspace_with_id(ws, "default")
+            .await
+            .unwrap();
+        let remote = ai_memory_core::repository_identity::accept_wire_identity(
+            "github.com/example/api",
+            "git_remote",
+        )
+        .unwrap();
+        peer.writer
+            .ensure_project_with_id(
+                proj,
+                ws,
+                "example-api",
+                Some("/src/api".into()),
+                Some(remote),
+            )
+            .await
+            .unwrap();
+        let promoted_wiki = Wiki::new(shared.path(), peer.writer.clone())
+            .unwrap()
+            .with_store_reader(peer.reader.clone());
+        let legacy_wiki = Wiki::new(shared.path(), legacy.writer.clone())
+            .unwrap()
+            .with_store_reader(legacy.reader.clone());
+        assert_eq!(promoted_wiki.backfill_scope_manifests().await.unwrap(), 2);
+        let path = promoted_wiki.project_root(ws, proj).join("_meta.md");
+        let original = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(legacy_wiki.backfill_scope_manifests().await.unwrap(), 0);
+        legacy_wiki
+            .write_page(req(
+                ws,
+                proj,
+                "notes/legacy.md",
+                "legacy text",
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(promoted_wiki.backfill_scope_manifests().await.unwrap(), 0);
+        let row = legacy
+            .reader
+            .scope_row_by_ids(ws, proj)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.project_name, "api");
+        assert!(row.identity.is_none());
+
+        // The claimed names must be derived from the actual remote.
+        std::fs::write(&path, original.replace("example/api", "other/api")).unwrap();
+        assert_eq!(legacy_wiki.backfill_scope_manifests().await.unwrap(), 1);
+        assert_eq!(promoted_wiki.backfill_scope_manifests().await.unwrap(), 1);
+
+        // A deliberate rename remains authoritative even when it happens to
+        // land on the old basename again.
+        legacy
+            .writer
+            .rename_project(ws, proj, "old", None)
+            .await
+            .unwrap();
+        legacy
+            .writer
+            .rename_project(ws, proj, "api", None)
+            .await
+            .unwrap();
+        legacy_wiki.refresh_renamed_scope(ws, proj).await.unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("identity:")
+        );
+        assert_eq!(promoted_wiki.backfill_scope_manifests().await.unwrap(), 1);
+
+        // A stale manifest after an explicit identity transfer must be repaired.
+        let into = peer
+            .writer
+            .get_or_create_project(ws, "old", None)
+            .await
+            .unwrap();
+        peer.writer
+            .adopt_project_identity(ws, into, proj, Some("api".into()), None)
+            .await
+            .unwrap();
+        assert_eq!(promoted_wiki.backfill_scope_manifests().await.unwrap(), 2);
+        let archived = std::fs::read_to_string(&path).unwrap();
+        assert!(archived.contains("project: api"), "{archived}");
+        assert!(!archived.contains("identity:"), "{archived}");
     }
 
     #[tokio::test]

@@ -14941,6 +14941,23 @@ impl ReaderPool {
         .await
     }
 
+    /// A peer's promoted manifest must not duplicate another local project's
+    /// name or repository identity when the wiki is reindexed.
+    pub async fn project_manifest_conflicts(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        name: String,
+        repository: ai_memory_core::repository_identity::RepositoryIdentity,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            let matches =
+                crate::project_coordinates::matches(conn, workspace, &name, Some(&repository))?;
+            Ok(matches.iter().any(|candidate| candidate.id != project))
+        })
+        .await
+    }
+
     /// Bounded coordinate candidates for an explicitly authorized picker.
     /// These are internal rows: callers must authorize each before disclosure.
     pub async fn project_coordinate_candidates(

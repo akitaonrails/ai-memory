@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved the promoted repository identity in a shared wiki's `_meta.md`
+  when a peer still knows the project by its old folder name. Starting that
+  peer or writing its first page no longer undoes the promotion. (#2724)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
