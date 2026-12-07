@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 118);
+        assert_eq!(version, 119);
         run(&mut conn).unwrap();
     }
 
@@ -385,6 +385,38 @@ mod tests {
         );
         let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
         assert_eq!(id, [0; 16]);
+    }
+
+    /// V119 adds `cancelled_at` without touching existing mail: a message
+    /// cancelled before the upgrade keeps no cancellation time, so `message
+    /// purge` falls back to its `created_at` (#2694).
+    #[test]
+    fn v119_adds_cancelled_at_and_leaves_existing_messages_unstamped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','cancelled',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, created_at, cancelled_at): (String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT state, created_at, cancelled_at FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), created_at, cancelled_at),
+            ("cancelled", 5, None)
+        );
     }
 
     #[test]

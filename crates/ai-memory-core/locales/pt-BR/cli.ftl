@@ -90,6 +90,28 @@ cli-message-cancelled-message-in-workspace-project = { $value0 } { $value1 ->
         [one] mensagem cancelada
        *[other] mensagens canceladas
     } em { $value2 }/{ $value3 }.
+cli-message-purge-none = Nenhuma mensagem foi coletada ou cancelada há pelo menos { $value0 } { $value0 ->
+        [one] dia
+       *[other] dias
+    }.
+cli-message-purge-would-remove = Removeria { $value0 } { $value0 ->
+        [one] mensagem finalizada
+       *[other] mensagens finalizadas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }) (simulação).
+cli-message-purge-removed = { $value0 } { $value0 ->
+        [one] mensagem finalizada removida
+       *[other] mensagens finalizadas removidas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }).
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removidas, { $value3 } mantidas
+cli-message-purge-last-message = { " " }(última mensagem)
+cli-message-purge-last-message-note = Um projeto marcado com "última mensagem" fica sem mensagens após esta limpeza, então as mensagens deixam de impedir que a limpeza agendada de projetos vazios o remova.
+cli-message-purge-confirm-hint = Nada foi apagado. Execute de novo com --confirm para apagar estas mensagens.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: escopo { $value0 }/{ $value1 } ({ $value2 } de { $value3 })
 cli-mod-project-candidate-does-not-exist = o projeto candidato não existe: { $value0 }
 cli-mod-could-not-derive-project-name-from = não foi possível derivar o nome do projeto de { $value0 }
