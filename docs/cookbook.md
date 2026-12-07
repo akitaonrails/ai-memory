@@ -84,16 +84,25 @@ into a hook or a test.
 Your agent can pass `source_files` to `memory_write_page`: the repository
 files the page describes, each with the commit it was checked against
 (`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). Before opening
-a PR or after a refactor, run `ai-memory check-diff` (for example `ai-memory
-check-diff origin/main...HEAD`) to intersect changed git files against
-`GET /api/v1/source-files` (`_rules/`, `decisions/`, and `gotchas/` matches sort
-first), or run `ai-memory lint` to surface `code_stale` findings when any
-`source_files` entry is missing or modified since its recorded commit. Against
-a remote server with no checkout access, you can also check an entry manually:
+a PR or after a refactor, run these commands from your local Git checkout.
+The server must expose the [source-file API](programmatic-memory.md#read-source-file-links)
+through `serve --enable-api` or `serve --enable-web`. The server can run
+remotely because the CLI checks the Git history locally.
 
 ```bash
-ai-memory check-diff origin/main...HEAD
+ai-memory check-diff --base origin/main...HEAD
 ai-memory lint
+```
+
+`check-diff` lists pages linked to files changed on your branch since it
+diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
+`gotchas/` sort first. `lint` reports `code_stale` when a linked file is
+missing or has changed since its recorded commit.
+
+For a manual check from the checkout, substitute the page's recorded commit
+and source-file path.
+
+```bash
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 
