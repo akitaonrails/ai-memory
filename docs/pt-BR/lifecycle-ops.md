@@ -21,6 +21,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ sim | grava páginas `sessions/<id>.md` determinísticas, os ponteiros de resumo das sessões e os watermarks de observações | não (uma consolidação ou término posterior substitui o ponteiro; a captura bruta só sai na varredura de esquecimento) | Prévia por padrão: seleção limitada e somente leitura. Só `--confirm` grava, com um CAS por sessão; sessões cuja captura, página ou elegibilidade mudou após a seleção são ignoradas. Exclusiva para root com múltiplos usuários. |
 | `repair-backfill-timestamps --project --confirm` | ✅ sim | não | sim, se o operador manteve a linha de auditoria ou o relatório de antes/depois da CLI (nada mais) | Corrige `sessions.started_at`/`ended_at` para sessões que um `backfill` mais antigo importou antes de carregar o horário do próprio evento da transcrição. A CLI lê as transcrições locais do operador em modo somente leitura e envia tuplas candidatas `(session_id, started_at, ended_at)` para `POST /admin/repair-session-times`, que valida cada uma contra `(workspace, project)` (um candidato fora desse escopo é `not_found` e não é tocado), só reescreve uma linha cujo `started_at` seja posterior ao próprio término do candidato (`not_flattened` caso contrário, portanto, uma sessão capturada corretamente por hook ou uma reexecução é uma não-operação), recusa horários negativos/invertidos/com datas futuras e nunca atribui um horário de término a uma sessão ainda aberta. Sem `--confirm`, o servidor valida e relata dentro de uma transação revertida (rollback), portanto é uma simulação real; uma execução confirmada grava uma linha em `audit_log` por solicitação com os horários de antes/depois. Toca apenas nas duas colunas de timestamp de linhas já no escopo; `observations` e páginas (incluindo o frontmatter da própria página da sessão) não são tocadas. |
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
+| [passagem de observações brutas no `forget-sweep`](#backfill-session-summaries) | ✅ sim | observações antigas de sessões com um resumo ativo neste projeto | apenas a partir de um backup prévio | Desativada por padrão. `--dry-run` relata `observations_prunable`. |
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
 | passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
@@ -1049,6 +1050,38 @@ ai-memory backfill-session-summaries --ended-before-days 30 --after '<next_curso
 ```
 
 `--ended-before-days` é obrigatório e positivo; `--limit` aceita de 1 a 2000 (padrão 200); `--workspace` e `--project` devem vir juntos ou ambos ausentes para selecionar todos os escopos. Sem `--confirm`, o servidor apenas seleciona e relata contagens, uma amostra de ids de sessão e `next_cursor`: nenhuma página, ponteiro ou watermark é gravado. Um lote completo retorna um cursor; reenvie-o para ignorar as linhas já examinadas, inclusive as sessões apenas de ciclo de vida. O CAS de cada sessão confirmada revalida término, contagem de observações, versão da página, jobs pendentes e túmulos de expurgo vistos na seleção; captura chegada durante o lote faz aquela sessão ser ignorada, em vez de marcada como resumida.
+
+**Pré-visualizando a retenção de observações brutas**
+
+O `forget-sweep` pode podar observações brutas assim que sua sessão tiver uma
+página de resumo ativa no mesmo projeto. Ele mantém a captura que ainda precisa
+de consolidação, incluindo novas observações de uma sessão retomada. Após a
+poda, o resumo permanece, mas os eventos excluídos não podem mais ser
+pesquisados nem usados para reconstruí-lo. Faça um [backup online](#backup)
+primeiro se precisar reter esses eventos.
+
+Para pré-visualizar uma janela de 30 dias antes que uma varredura agendada
+possa aplicá-la, defina o seguinte no `config.toml` do **servidor** e
+reinicie-o:
+
+```toml
+[decay]
+observation_retention_days = 30  # default: 0 (keep raw observations)
+
+[maintenance]
+forget_sweep_interval_secs = 0   # pause scheduled sweeps while previewing
+```
+
+```bash
+ai-memory forget-sweep --workspace default --project my-project --dry-run
+```
+
+`observations_prunable` contabiliza as linhas elegíveis e `observations_pruned`
+permanece zero durante uma pré-visualização. Para aplicar a varredura a este
+projeto, omita `--dry-run` após revisar o relatório completo. Para retomar as
+varreduras agendadas entre os projetos, restaure o intervalo anterior e
+reinicie o servidor. O SQLite pode reutilizar o espaço liberado mesmo que o
+arquivo do banco de dados mantenha o mesmo tamanho.
 
 ### `repair-backfill-timestamps`
 
