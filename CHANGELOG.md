@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest. (#2751)
+
+## [3.7.4] - 2026-12-07
+
+### Fixed
+
 - Kept fenced code blocks and inline code spans literal when `agentmemory-vault`
   rewrites Obsidian wikilinks, and let a rerun conditionally upgrade untouched
   pages written by the earlier rewriter without overwriting edited pages.
@@ -91,10 +99,6 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed relative tarball and log paths in the scheduled backup example so it
   writes and rotates files in the directories selected by the operator. (#2738)
 
-- `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
-  Markdown page selected for import. Even a dry run could replace that
-  source page with a JSON manifest. (#2751)
-
 - Kept XLSX values under their headers when an imported row starts with cells
   that omit their addresses and later supplies an explicit column reference
   (follow-up to #2463). (#2711)
@@ -139,6 +143,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Corrected the cookbook's `check-diff` example to pass the Git range as
   `--base` and documented the API setting needed to report source-file
   drift. (#2750)
+
+- Kept raw observations when their session's summary has expired, even if the
+  forget sweep has yet to remove the summary. The dry run now excludes those
+  observations from the prune count. (#2752)
+
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose. (#2754)
 
 ## [3.7.3] - 2026-12-05
 
@@ -7554,7 +7565,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
