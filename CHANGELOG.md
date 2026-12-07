@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
+  exit quietly when a pipe reader such as `head` closes early, in both text
+  and `--json` output. They previously panicked and exited with code 101.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
