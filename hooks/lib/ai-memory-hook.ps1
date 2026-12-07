@@ -1262,6 +1262,12 @@ function Invoke-AiMemoryHook {
 
     $Server = if ($env:AI_MEMORY_HOOK_URL) { $env:AI_MEMORY_HOOK_URL } else { "http://127.0.0.1:49374" }
     $Payload = Read-AiMemoryStdin
+    if ($env:AI_MEMORY_INTERNAL_PROVIDER -ceq "cursor") {
+        if ($AntigravityStartOutput -or $GrokPostTool -or $CopilotCliSessionStartOutput -or $SessionStartEnvelope) {
+            Write-AiMemoryStdout "{}"
+        }
+        return
+    }
     if ($AntigravityStartOutput -and -not (Test-AiMemoryAntigravityStartBoundary -Payload $Payload -PreInvocation:$AntigravityPreInvocation)) {
         Write-AiMemoryStdout "{}"
         return
