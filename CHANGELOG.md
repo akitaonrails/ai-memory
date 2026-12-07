@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Re-resolved workspace-qualified links that name a renamed workspace, so after
+  `/admin/rename-workspace` a `[[<old-name>/<project>:path]]` link no longer
+  resolves to the workspace's page and `[[<new-name>/<project>:path]]` does,
+  matching a clean reindex. A rename that involves the name `default` treats
+  `[[_global:path]]` links the same way. Run `reindex` to reconcile links from
+  renames made before this fix. (#2731)
+
 - Fixed the secret scrubber in `ai-memory-core` letting OAuth client secrets
   reach storage verbatim when their key is written in camelCase, PascalCase or
   kebab-case. The env rules caught `client_secret`, but the `auth_header` rule

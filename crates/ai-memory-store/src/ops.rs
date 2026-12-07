@@ -9763,8 +9763,73 @@ pub fn delete_workspace(
     })
 }
 
-/// Rename a workspace: a `workspaces.name` UPDATE only — the on-disk dir is
-/// keyed by UUID, so nothing moves. Mirrors [`rename_project`].
+/// Re-resolve every link whose literal target names a renamed workspace, under
+/// either its old or its new name (#2731).
+///
+/// A rename keeps every `PageId`, so a `[[<old-name>/<project>:path]]` edge
+/// keeps pointing at its page although no workspace carries that name any
+/// more, and a `[[<new-name>/<project>:path]]` edge written before the rename
+/// stays unresolved. A clean reindex resolves by literal coordinates, so do the
+/// same here. A project-only `[[_global:path]]` edge names the default
+/// workspace, including a legacy row that stores no workspace (#1042). Bare and
+/// other project-only edges resolve through the source page's `workspace_id`,
+/// which the rename leaves alone.
+fn reresolve_links_naming_renamed_workspace_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old_name: &str,
+    new_name: &str,
+) -> StoreResult<()> {
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE l.to_project IS NOT NULL \
+           AND (l.to_workspace IN (?1, ?2) \
+                OR (l.to_workspace IS NULL AND l.to_project = ?3 AND ?4 IN (?1, ?2)))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                old_name,
+                new_name,
+                ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                ai_memory_core::DEFAULT_WORKSPACE_NAME,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let source_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let source_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: Some(to_project),
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &source_workspace, &source_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Rename a workspace: a `workspaces.name` UPDATE, plus re-resolving the links
+/// that name the workspace in the same transaction. The on-disk dir is keyed by
+/// UUID, so nothing moves. Mirrors [`rename_project`].
 ///
 /// # Errors
 /// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name;
@@ -9786,7 +9851,20 @@ pub fn rename_workspace(
             "workspace name must not contain '/'".into(),
         ));
     }
-    let rows = conn.execute(
+    let tx = conn.transaction()?;
+    let current: String = tx
+        .query_row(
+            "SELECT name FROM workspaces WHERE id = ?1",
+            params![workspace_id.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::NotFound(format!(
+                "workspace id {workspace_id} no longer exists (race with delete)"
+            ))
+        })?;
+    let rows = tx.execute(
         "UPDATE workspaces SET name = ?1 WHERE id = ?2",
         params![trimmed, workspace_id.as_bytes()],
     );
@@ -9794,7 +9872,13 @@ pub fn rename_workspace(
         Ok(0) => Err(StoreError::NotFound(format!(
             "workspace id {workspace_id} no longer exists (race with delete)"
         ))),
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            // A workspace-qualified link resolves by the workspace's name,
+            // which changes here without changing any page id.
+            reresolve_links_naming_renamed_workspace_in_tx(&tx, &current, trimmed)?;
+            tx.commit()?;
+            Ok(())
+        }
         Err(rusqlite::Error::SqliteFailure(err, _))
             if err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                 || err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -11639,6 +11723,127 @@ pub(crate) mod tests {
             rename_workspace(&mut conn, &ws, "   ").unwrap_err(),
             StoreError::InvalidWorkspaceName(_)
         ));
+    }
+
+    #[test]
+    fn rename_workspace_reresolves_links_naming_either_name() {
+        let (_tmp, mut conn, default_ws, scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+        let api = get_or_create_project(&mut conn, &team, "api", None).unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_api = get_or_create_project(&mut conn, &other, "api", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(team, api, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let other_page = page(other, other_api, target_path, "other");
+        let other_id = upsert_page(&mut conn, &other_page).unwrap();
+
+        let link = |ws: &str| LinkTarget {
+            workspace: Some(ws.into()),
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        // An observer in a third workspace names the renamed workspace by its
+        // old and its new name, and names an unrelated workspace as a control.
+        let mut observer = page(default_ws, scratch, "notes/observer.md", "observer");
+        observer.links = vec![link("team"), link("crew"), link("other")];
+        let observer_id = upsert_page(&mut conn, &observer).unwrap();
+        // A project-only edge inside the renamed workspace resolves through
+        // the page's workspace id, which the rename leaves alone.
+        let mut local = page(team, api, "notes/local.md", "local");
+        local.links.push(LinkTarget {
+            workspace: None,
+            project: Some("api".into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1 AND to_workspace IS ?2",
+                params![from.as_bytes(), ws],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, observer_id, Some("team")), Some(target_id));
+        assert_eq!(edge(&conn, observer_id, Some("crew")), None);
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+
+        rename_workspace(&mut conn, &team, "crew").unwrap();
+
+        assert_eq!(
+            edge(&conn, observer_id, Some("team")),
+            None,
+            "old-name link must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, Some("crew")),
+            Some(target_id),
+            "new-name link must resolve to the renamed workspace's page"
+        );
+        assert_eq!(edge(&conn, observer_id, Some("other")), Some(other_id));
+        assert_eq!(edge(&conn, local_id, None), Some(target_id));
+    }
+
+    /// Before #1042 a `[[_global:path]]` row stored no workspace, and the
+    /// reserved project resolves in the workspace named `default`.
+    #[test]
+    fn rename_workspace_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let global = get_or_create_project(
+            &mut conn,
+            &default_ws,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target = page(default_ws, global, target_path, "target");
+        let target_id = upsert_page(&mut conn, &target).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        let edge = |conn: &Connection| {
+            conn.query_row(
+                "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                params![source_id.as_bytes()],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn), Some(target_id));
+
+        rename_workspace(&mut conn, &default_ws, "home").unwrap();
+        assert_eq!(
+            edge(&conn),
+            None,
+            "a legacy _global link must go unresolved once default is renamed"
+        );
+
+        rename_workspace(&mut conn, &default_ws, "default").unwrap();
+        assert_eq!(
+            edge(&conn),
+            Some(target_id),
+            "a legacy _global link must resolve again once default is back"
+        );
     }
 
     #[test]
