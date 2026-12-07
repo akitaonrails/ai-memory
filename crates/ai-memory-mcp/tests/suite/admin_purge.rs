@@ -2495,3 +2495,109 @@ async fn purge_messages_refuses_an_unscoped_or_unknown_target() {
         assert_eq!(resp.status(), status, "{body}");
     }
 }
+
+/// Mirrors `purge_project_confirm_true_and_dry_run_true_still_only_previews`:
+/// a direct HTTP caller posting `{"confirm": true, "dry_run": true}` to
+/// `POST /admin/messages/purge` must run the preview branch and never delete
+/// rows; `{"confirm": true, "dry_run": false}` deletes them as the control.
+#[tokio::test]
+async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let old = store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            subject: None,
+            body: "old finished".into(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+        })
+        .await
+        .unwrap();
+    store
+        .writer
+        .cancel_messages(ws, sender, Some(old))
+        .await
+        .unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET created_at = 0, cancelled_at = 0 WHERE id = ?1",
+            [old.as_bytes().to_vec()],
+        )
+        .unwrap();
+
+    let preview = post(
+        state.clone(),
+        "/admin/messages/purge",
+        json!({
+            "older_than_days": 30,
+            "confirm": true,
+            "dry_run": true,
+        }),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = body_json(preview).await;
+    assert_eq!(
+        preview["dry_run"], true,
+        "confirm: true must not defeat dry_run: true: {preview}"
+    );
+    assert_eq!(preview["removed"], 1, "{preview}");
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_some(),
+        "{{confirm: true, dry_run: true}} must not delete finished messages"
+    );
+
+    let committed = post(
+        state,
+        "/admin/messages/purge",
+        json!({
+            "older_than_days": 30,
+            "confirm": true,
+            "dry_run": false,
+        }),
+    )
+    .await;
+    assert_eq!(committed.status(), StatusCode::OK);
+    let committed = body_json(committed).await;
+    assert_eq!(committed["dry_run"], false, "{committed}");
+    assert_eq!(committed["removed"], 1, "{committed}");
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_none(),
+        "{{confirm: true, dry_run: false}} control must delete the eligible finished message"
+    );
+}

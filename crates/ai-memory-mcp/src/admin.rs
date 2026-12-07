@@ -3829,16 +3829,20 @@ struct PurgeMessagesRequest {
     /// Without `confirm: true` the server only reports what would go.
     #[serde(default)]
     confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
 }
 
 /// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
 /// that finished at least `older_than_days` ago (#2694).
 ///
-/// Pending and editing messages are never touched. Without `confirm` this is a
-/// preview that deletes nothing. Either way the reply names every project the
-/// messages were sent from or to, with how many each would keep: a project
-/// left with none no longer has mail holding it back from the scheduled
-/// empty-project cleanup.
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
 async fn handle_purge_messages(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<PurgeMessagesRequest>,
@@ -3873,10 +3877,11 @@ async fn handle_purge_messages(
     let cutoff_us = jiff::Timestamp::now()
         .as_microsecond()
         .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
-    let mode = if req.confirm {
-        ai_memory_store::PurgeMode::Commit
-    } else {
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
         ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
     };
     match state
         .writer
@@ -3886,7 +3891,7 @@ async fn handle_purge_messages(
         Ok(summary) => (
             StatusCode::OK,
             Json(serde_json::json!({
-                "dry_run": !req.confirm,
+                "dry_run": dry_run,
                 "older_than_days": req.older_than_days,
                 "removed": summary.removed,
                 "projects": summary.projects,
