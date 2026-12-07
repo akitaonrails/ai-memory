@@ -76,12 +76,35 @@ cli-message-sent-message-from-from-workspace-from-project-to = Se envió el mens
 cli-message-no-pending-mailbox-messages-for-workspace-project = No hay mensajes { $value0 } pendientes para { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensajes { $value0 } pendientes para { $value1 }/{ $value2 } (los más antiguos primero):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }solo la sesión { $value0 } puede tomarlo
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No hay mensajes pendientes en la bandeja de entrada de { $value0 }/{ $value1 }.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requiere exactamente uno de --id <ID_MENSAJE> o --all
 cli-message-cancelled-message-in-workspace-project = { $value1 ->
         [one] Se canceló { $value0 } mensaje
        *[other] Se cancelaron { $value0 } mensajes
     } en { $value2 }/{ $value3 }.
+cli-message-purge-none = Ningún mensaje finalizado se tomó ni se canceló hace al menos { $value0 } { $value0 ->
+        [one] día
+       *[other] días
+    }.
+cli-message-purge-would-remove = { $value0 ->
+        [one] Se eliminaría { $value0 } mensaje finalizado tomado o cancelado
+       *[other] Se eliminarían { $value0 } mensajes finalizados tomados o cancelados
+    } hace al menos { $value1 } { $value1 ->
+        [one] día
+       *[other] días
+    } (simulación).
+cli-message-purge-removed = { $value0 ->
+        [one] Se eliminó { $value0 } mensaje finalizado tomado o cancelado
+       *[other] Se eliminaron { $value0 } mensajes finalizados tomados o cancelados
+    } hace al menos { $value1 } { $value1 ->
+        [one] día
+       *[other] días
+    }.
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } eliminados, { $value3 } conservados
+cli-message-purge-last-message = { " " }(último mensaje)
+cli-message-purge-last-message-note = Un proyecto marcado como "último mensaje" se queda sin mensajes después de esta purga, así que los mensajes ya no lo excluyen de la limpieza programada de proyectos vacíos.
+cli-message-purge-confirm-hint = No se borró nada. Ejecutalo de nuevo con --confirm para borrar estos mensajes.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: alcance { $value0 }/{ $value1 } ({ $value2 } desde { $value3 })
 cli-mod-project-candidate-does-not-exist = el proyecto candidato no existe: { $value0 }
 cli-mod-could-not-derive-project-name-from = no se pudo derivar el nombre del proyecto a partir de { $value0 }
@@ -199,6 +222,7 @@ cli-setup-agent-opencode-dialect-is-valid-only-with-agent-opencode-not = --openc
 cli-setup-agent-cline-discovers-generated-hook-files-in-the-host-user-s-hook-directory-run-a = Cline detecta los archivos de hooks generados en el directorio de hooks del usuario del host; ejecutá `ai-memory install-hooks --agent cline --apply` en ese host
 cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks = interno: la integración generada debería haber terminado antes de preparar los hooks
 cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes = [ai-memory] setup-agent genera paquetes de hooks shell/PowerShell para { $value0 }; estos paquetes remotos/de compatibilidad no aplican la capacidad de política de captura v1. Si necesitás aplicar la política, instalá hooks nativos locales.
+cli-setup-agent-empty-hook-bundle = No se encontraron scripts de hooks en { $value0 }. Revisá el paquete o pasá --source <dir>.
 cli-setup-agent-extracted-copied-hook-script-s-from-to = ✓ Se extrajeron { $value0 } script(s) de hooks de { $value1 } a { $value2 }
 cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h = interno: la integración generada debería haber terminado antes de emitir los hooks preparados
 cli-setup-agent-label-uses-a-typescript-extension-plugin-not-extracted-shell-scripts = # { $value0 } usa una extensión/plugin de TypeScript, no scripts de shell extraídos.
@@ -684,6 +708,7 @@ cli-presentation-agent-coverage = Cobertura de agentes
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } locales ({ $value3 } recientes) → { $value4 } capturadas
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }Ninguna sesión capturada: revisá el productor externo y la política del repositorio.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ se ejecutó acá, pero no se capturó nada — instalá su hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  si lo lanzó un host SDK/ACP (--setting-sources sin `user`, o CLAUDE_AGENT_SDK_*), los hooks y plugins de nivel de usuario no se cargan; instalalo en la carpeta de lanzamiento:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <launch-dir>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } sesión(es) contienen eventos de varias fuentes de captura.{ "\u000A" }      La importación del historial también puede mezclar metadatos de origen; esto no prueba que haya captura duplicada.
 cli-presentation-native-memory-file = { "      " }memoria nativa: { $value0 } ({ $value1 } { $value2 ->
         [one] archivo

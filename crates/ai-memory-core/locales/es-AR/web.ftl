@@ -358,6 +358,9 @@ web-pinned = fijada
 web-expired = vencida
 web-updated = Actualizada
 web-history-page = Historial
+web-copy-markdown = Copiar markdown
+web-download-markdown = Descargar .md
+web-copied = Copiado
 web-created = Creada
 web-supersedes = Reemplaza a
 web-last-edited-by = Última edición de
@@ -672,6 +675,7 @@ web-health-detail-none-fts5-entity-graph-only = ninguno (solo FTS5 + entidades +
 
 web-untitled-message = Mensaje sin título
 web-any-project-agent = Cualquier agente del proyecto
+web-for-session-only = Solo la sesión { $value0 } puede tomarlo
 web-saving = Guardando…
 web-approved-prefix = { "Aprobada: " }
 web-rejected-prefix = { "Rechazada: " }
