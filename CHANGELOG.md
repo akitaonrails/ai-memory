@@ -58,6 +58,19 @@ version in [`docs/changelog/`](docs/changelog/):
   `from_session_id`, `accepted_by_session` and `accepted_by_agent`, and the
   TypeScript SDK adds `handoffs.history`. The tool count stays 27 (#2733).
 
+- `AI_MEMORY_LINEAGE` keeps an automatic handoff inside the conversation that
+  left it when one folder hosts several at once. A launcher sets it per
+  conversation; the session keeps the first key its hooks send, its automatic
+  handoff carries it, and session start delivers an automatic handoff, names a
+  cut-off session or shows a recovery snapshot only within the same lineage.
+  Older automatic batons in the same directory are also expired only within
+  it. Sessions without the variable see each other's handoffs exactly as
+  before, so existing installs are unchanged, and manual handoffs stay
+  project-wide. A key is 1 to 128 characters of `A-Za-z0-9._:-`; an invalid
+  one is ignored with one stderr line. The native hook, the shell and
+  PowerShell bundles and the generated TypeScript plugins all forward it;
+  migration V121 adds the nullable column (#2702).
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

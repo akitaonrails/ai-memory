@@ -244,6 +244,7 @@ async fn dashboard_metric_links_sort_filter_and_reject_unknown_views() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2070,6 +2071,7 @@ async fn seed_session(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3292,6 +3294,7 @@ async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synth
                 cwd: None,
                 actor_user: Some(user_key("alice").storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4584,6 +4587,7 @@ async fn project_view_shows_agent_attribution() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4658,6 +4662,7 @@ async fn project_view_shows_session_token_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4731,6 +4736,7 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4812,6 +4818,7 @@ async fn project_view_session_without_usage_shows_dash_not_zero() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

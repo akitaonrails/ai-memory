@@ -16,7 +16,7 @@ use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
     Handoff, HandoffContent, HandoffId, HandoffLifecycle, HandoffOrigin, HandoffScope,
     HandoffState, IdentityKey, ManagedRunId, MessageBox, MessageId, Observation, ObservationId,
-    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId,
+    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId, SessionLineage,
     TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TrustClass, User, UserId, WorkspaceId,
     WorkstreamEvent, WorkstreamId,
 };
@@ -6708,10 +6708,54 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         receiving_session_id: Option<SessionId>,
     ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::latest_interrupted_session_candidate`] confined to the
+    /// receiving session's conversation lineage (#2702), so the session-start
+    /// recovery packet never carries a concurrent conversation's transcript.
+    /// `None` matches only sessions without a lineage.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_interrupted_session_candidate_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn interrupted_session_candidate_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
         self.with_conn(move |conn| {
             let sql = latest_interrupted_session_candidate_sql(
                 &owner_filter,
                 receiving_session_id.is_some(),
+                lineage.is_some(),
             );
             let ws_bytes = workspace_id.as_bytes();
             let proj_bytes = project_id.as_bytes();
@@ -6725,6 +6769,9 @@ impl ReaderPool {
             }
             if let Some(receiver) = &receiver_bytes {
                 named.push((":receiver", receiver));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let row = conn
                 .query_row(&sql, named.as_slice(), |row| {
@@ -6967,11 +7014,63 @@ impl ReaderPool {
         since: jiff::Timestamp,
         limit: usize,
     ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::recent_session_activity`] confined to one conversation lineage
+    /// (#2702), for the session-start cut-off notice: a concurrent
+    /// conversation in the same folder is not "the newest work" of this one.
+    /// `None` matches only sessions without a lineage, as `IS NULL`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_session_activity_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn recent_session_activity_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Vec<SessionActivity>> {
         self.with_conn(move |conn| {
             let owner_clause = match &owner_filter {
                 OwnerFilter::Any => "",
                 OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
                 OwnerFilter::Unattributed => " AND s.actor_user IS NULL",
+            };
+            let lineage_clause = if lineage.is_some() {
+                " AND s.lineage IS :lineage"
+            } else {
+                ""
             };
             // The project/time index bounds the scan to the window; the
             // grouping is per session, so the row count is the number of
@@ -6988,7 +7087,7 @@ impl ReaderPool {
                        JOIN sessions s ON s.id = o.session_id \
                        WHERE o.workspace_id = :ws AND o.project_id = :proj \
                          AND o.created_at >= :since \
-                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause} \
+                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause}{lineage_clause} \
                        GROUP BY o.session_id \
                        ORDER BY last_us DESC, o.session_id DESC \
                        LIMIT :limit) w \
@@ -7007,6 +7106,9 @@ impl ReaderPool {
             ];
             if let OwnerFilter::User(user) = &owner_filter {
                 named.push((":actor", user));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let rows = stmt.query_map(named.as_slice(), |row| {
                 Ok((
@@ -10541,8 +10643,15 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(workspace_id, project_id, cwd_filter, owner_filter, None)
-            .await
+        self.open_handoff_for(
+            workspace_id,
+            project_id,
+            cwd_filter,
+            owner_filter,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::latest_open_handoff`] for automatic delivery to a starting
@@ -10557,6 +10666,11 @@ impl ReaderPool {
     /// `busy_since`, its baton is deliverable again; ended sessions and
     /// manual handoffs are unaffected.
     ///
+    /// `lineage` is the starting session's conversation lineage (#2702): only
+    /// automatic batons of the same lineage (NULL matching NULL) are
+    /// candidates, so a concurrent conversation in the same folder never
+    /// receives another's baton. Manual handoffs stay project-wide.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn startup_handoff(
@@ -10566,6 +10680,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Timestamp,
+        lineage: Option<SessionLineage>,
     ) -> StoreResult<Option<Handoff>> {
         self.open_handoff_for(
             workspace_id,
@@ -10573,6 +10688,7 @@ impl ReaderPool {
             cwd_filter,
             owner_filter,
             Some(busy_since.as_microsecond()),
+            Some(lineage.map(String::from)),
         )
         .await
     }
@@ -10584,6 +10700,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Option<i64>,
+        lineage: Option<Option<String>>,
     ) -> StoreResult<Option<Handoff>> {
         self.with_conn(move |conn| {
             // Ownership belongs in the query, not just in
@@ -10591,6 +10708,16 @@ impl ReaderPool {
             // operator must never be loaded or deserialized for this caller.
             let (owner_clause, owner_param) = handoff_owner_sql(&owner_filter, 3);
             let busy_index = if owner_param.is_some() { 4 } else { 3 };
+            // A session start receives only its own conversation's automatic
+            // baton (#2702): `IS` makes NULL match NULL, so a receiver without
+            // a lineage sees exactly the batons it saw before lineages
+            // existed. Manual handoffs stay project-wide.
+            let lineage_index = busy_index + usize::from(busy_since.is_some());
+            let lineage_clause = if lineage.is_some() {
+                format!(" AND (manual = 1 OR lineage IS ?{lineage_index})")
+            } else {
+                String::new()
+            };
             let busy_clause = if busy_since.is_some() {
                 format!(
                     " AND (manual = 1 OR NOT EXISTS (SELECT 1 FROM sessions s \
@@ -10607,7 +10734,7 @@ impl ReaderPool {
                         created_at, accepted_by, accepted_at, accepted_by_session, \
                         owner_user, accepted_by_user, manual \
                  FROM handoffs \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause}{lineage_clause} \
                  ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10618,6 +10745,9 @@ impl ReaderPool {
             }
             if let Some(since) = busy_since.as_ref() {
                 binds.push(since);
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                binds.push(lineage);
             }
             let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
             let mut selected: Option<Handoff> = None;
@@ -16643,7 +16773,13 @@ fn session_counts_by_agent_sql(has_since: bool, owner_filter: &OwnerFilter) -> S
 fn latest_interrupted_session_candidate_sql(
     owner_filter: &OwnerFilter,
     has_receiver: bool,
+    has_lineage: bool,
 ) -> String {
+    let lineage_clause = if has_lineage {
+        " AND s.lineage IS :lineage"
+    } else {
+        ""
+    };
     let owner_clause = match owner_filter {
         OwnerFilter::Any => "",
         OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
@@ -16667,7 +16803,7 @@ fn latest_interrupted_session_candidate_sql(
                      AND work.workspace_id = :ws AND work.project_id = :proj \
                      AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work \
            FROM sessions s \
-           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause} \
+           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause}{lineage_clause} \
          ), covered AS ( \
            SELECT from_session_id, MAX(created_at) AS last_handoff \
            FROM handoffs \
@@ -18817,6 +18953,7 @@ mod tests {
         let sql = crate::reader::latest_interrupted_session_candidate_sql(
             &ai_memory_core::OwnerFilter::Any,
             false,
+            false,
         );
         let plan: (Vec<String>, Vec<String>) = store
             .reader
@@ -19462,7 +19599,8 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         for owner in &owners {
-            for has_receiver in [false, true] {
+            for (has_receiver, has_lineage) in [(false, false), (true, false), (true, true)] {
+                let lineage = "conversation-a".to_owned();
                 let mut named: Vec<(&str, &dyn rusqlite::ToSql)> =
                     vec![(":ws", &ws_bytes), (":proj", &proj_bytes)];
                 if matches!(owner, OwnerFilter::User(_)) {
@@ -19471,7 +19609,14 @@ mod tests {
                 if has_receiver {
                     named.push((":receiver", &receiver_bytes));
                 }
-                let sql = super::latest_interrupted_session_candidate_sql(owner, has_receiver);
+                if has_lineage {
+                    named.push((":lineage", &lineage));
+                }
+                let sql = super::latest_interrupted_session_candidate_sql(
+                    owner,
+                    has_receiver,
+                    has_lineage,
+                );
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 // (id, parent, detail) so a step's enclosing subqueries are known.
                 let plan = stmt
@@ -19485,7 +19630,8 @@ mod tests {
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
-                let label = format!("owner={owner:?} receiver={has_receiver}");
+                let label =
+                    format!("owner={owner:?} receiver={has_receiver} lineage={has_lineage}");
                 let observation_reads: Vec<&str> = plan
                     .iter()
                     .map(|(_, _, detail)| detail.as_str())
@@ -19946,6 +20092,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -20484,6 +20631,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -20499,6 +20647,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

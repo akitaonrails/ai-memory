@@ -23,6 +23,7 @@ async fn session(
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -310,6 +311,7 @@ async fn token_call_queries_search_and_order_before_pagination_with_scope_and_ow
             actor_user: Some(ai_memory_core::IdentityKey::User("bob".into()).storage_key()),
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

@@ -436,7 +436,12 @@ e um checkpoint de turno do OpenCode ou Antigravity atualiza a página
 sem nenhum bastão (#1043). Um cliente de hook cujo ambiente defina
 `AI_MEMORY_AUTO_HANDOFF=off` encaminha `auto_handoff=0`, o que ignora o bastão automático
 daquela sessão da mesma forma, mantendo todas as outras sessões no padrão do
-servidor (#1951). Handoffs manuais têm precedência;
+servidor (#1951). `AI_MEMORY_LINEAGE` encaminha uma chave `lineage` validada
+(V121, #2702): a linha da sessão guarda a primeira, um handoff automático copia
+a da sua sessão de origem, e a seleção no início da sessão, o aviso de sessão
+interrompida, o snapshot de recuperação, a expiração na inserção e a varredura
+da reivindicação comparam-na com `IS`, então NULL corresponde a NULL e instalações
+sem a variável não mudam. Handoffs manuais têm precedência;
 caso contrário, o handoff automático elegível pelo diretório atual mais recente é entregue, e essa
 mesma transação expira handoffs automáticos elegíveis mais antigos enquanto preserva trabalhos
 manuais e de diretórios irmãos. A inserção também expira handoffs automáticos abertos anteriores

@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 118);
+        assert_eq!(version, 121);
         run(&mut conn).unwrap();
     }
 
@@ -385,6 +385,44 @@ mod tests {
         );
         let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
         assert_eq!(id, [0; 16]);
+    }
+
+    /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An
+    /// install upgraded with an open automatic handoff keeps the row as it
+    /// was, with a NULL lineage: the lineage of every session that never set
+    /// `AI_MEMORY_LINEAGE`, so its delivery is unchanged.
+    #[test]
+    fn v121_adds_null_lineage_to_existing_sessions_and_handoffs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,cwd,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'claude-code','/repo',1,2);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_session_id,from_agent,cwd,
+                                  summary,open_questions,next_steps,files_touched,state,
+                                  created_at,manual)
+                 VALUES(x'00000000000000000000000000000001',zeroblob(16),zeroblob(16),
+                        zeroblob(16),'claude-code','/repo','before the upgrade','[]','[]','[]',
+                        'open',3,0);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (session_lineage, handoff): (Option<String>, (Option<String>, String, String)) = (
+            conn.query_row("SELECT lineage FROM sessions", [], |row| row.get(0))
+                .unwrap(),
+            conn.query_row("SELECT lineage, summary, state FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap(),
+        );
+        assert_eq!(session_lineage, None);
+        assert_eq!(
+            handoff,
+            (None, "before the upgrade".to_owned(), "open".to_owned())
+        );
     }
 
     #[test]
@@ -1158,6 +1196,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1218,6 +1257,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1292,6 +1332,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1366,6 +1407,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1435,6 +1477,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1537,6 +1580,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1611,6 +1655,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1701,6 +1746,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1824,6 +1870,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1947,6 +1994,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2055,6 +2103,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2165,6 +2214,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2257,6 +2307,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2409,6 +2460,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2450,6 +2502,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2874,6 +2927,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2972,6 +3026,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3143,6 +3198,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3228,6 +3284,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3407,6 +3464,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3536,6 +3594,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();

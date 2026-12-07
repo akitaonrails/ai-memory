@@ -11577,6 +11577,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11593,6 +11594,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11819,6 +11821,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11836,6 +11839,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12036,6 +12040,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -13926,6 +13931,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14088,6 +14094,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14234,6 +14241,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14358,6 +14366,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14464,6 +14473,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14623,6 +14633,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14718,6 +14729,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -17042,6 +17054,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17357,6 +17370,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

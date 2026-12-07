@@ -447,7 +447,12 @@ baton, and an OpenCode or Antigravity turn checkpoint refreshes the page
 without one (#1043). A hook client whose environment sets
 `AI_MEMORY_AUTO_HANDOFF=off` forwards `auto_handoff=0`, which skips that one
 session's automatic baton the same way while leaving every other session on
-the server default (#1951). Manual handoffs take precedence;
+the server default (#1951). `AI_MEMORY_LINEAGE` forwards a validated
+`lineage` key (V121, #2702): the session row keeps the first one, an
+automatic handoff copies its source session's, and session-start selection,
+the cut-off-session notice, the recovery snapshot, insert-time expiry and the
+claim's sweep all match it with `IS`, so NULL matches NULL and installs
+without the variable are unchanged. Manual handoffs take precedence;
 otherwise the newest cwd-eligible automatic handoff is delivered, and that
 same transaction expires older eligible automatic handoffs while preserving
 manual and sibling-directory work. Insertion also expires prior open automatic

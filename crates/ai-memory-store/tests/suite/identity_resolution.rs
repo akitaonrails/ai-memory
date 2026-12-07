@@ -1210,6 +1210,7 @@ async fn authorized_write_promotes_in_place_and_preserves_dependents_and_legacy_
             cwd: Some("/clone/api".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1488,6 +1489,7 @@ async fn audit_failure_rolls_back_promotion_and_keeps_the_writer_alive() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2105,6 +2107,7 @@ async fn a_twin_with_data_or_a_restricted_candidate_stays_ambiguous_with_a_way_f
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

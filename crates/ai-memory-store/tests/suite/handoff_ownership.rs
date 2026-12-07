@@ -194,6 +194,7 @@ async fn ownership_writes_reject_malformed_identity_keys() {
                 cwd: None,
                 actor_user: Some("alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .is_err()
@@ -435,6 +436,7 @@ async fn another_operators_refused_claim_keeps_the_receivers_sweep_marker() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1050,6 +1052,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
                 cwd: Some("/repo".into()),
                 actor_user: stamp.clone(),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1181,6 +1184,7 @@ async fn open_session_lookup_is_owner_scoped() {
                 cwd: None,
                 actor_user: owner,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1267,6 +1271,7 @@ async fn a_session_start_claim_is_confirmed_only_to_its_own_live_session() {
         cwd: None,
         actor_user: Some(operator("alice")),
         origin: None,
+        lineage: None,
     };
     let receiver = SessionId::from_native("alice-claude-session");
     let sibling = SessionId::from_native("alice-other-session");
@@ -1403,6 +1408,7 @@ async fn startup_claim_snapshots_only_the_handoff_its_scope_owner_and_receiver_c
                 actor_user: Some(operator(owner)),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

@@ -12898,6 +12898,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13458,6 +13459,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13762,6 +13764,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13847,6 +13850,7 @@ mod tests {
                         actor_user,
                         occurred_at: None,
                         origin: None,
+                        lineage: None,
                     })
                     .await
                     .unwrap();
@@ -13945,6 +13949,7 @@ mod tests {
                     actor_user: None,
                     occurred_at: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -16930,6 +16935,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -17068,6 +17074,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -17513,6 +17520,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(owner.clone()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17667,6 +17675,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -19632,6 +19641,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -19899,6 +19909,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -20303,6 +20314,7 @@ mod tests {
                 actor_user: actor_user
                     .map(|user| ai_memory_core::IdentityKey::User(user.into()).storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -21753,6 +21765,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -27036,6 +27049,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some(ai_memory_core::IdentityKey::User("alice".into()).storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -27982,6 +27996,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -28705,6 +28720,7 @@ mod tests {
                 cwd: Some("/tmp/aim".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -29666,6 +29682,7 @@ mod tests {
                     cwd: Some("/repo".into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -29850,6 +29867,7 @@ mod tests {
                     cwd: Some("/repo".into()),
                     actor_user: Some(alice_key.clone()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -29978,6 +29996,7 @@ mod tests {
                 cwd: Some("/secret/checkout/path".into()),
                 actor_user: Some(alice_key.clone()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -30129,6 +30148,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(bob_key.clone()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -30389,6 +30409,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -31422,6 +31443,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -31914,6 +31936,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -32104,6 +32127,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -32691,6 +32715,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

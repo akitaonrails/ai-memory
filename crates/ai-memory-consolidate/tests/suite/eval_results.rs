@@ -74,6 +74,7 @@ async fn eval_reason_is_sanitized_before_pending_storage_with_legitimate_control
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

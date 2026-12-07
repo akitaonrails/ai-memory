@@ -132,6 +132,18 @@ AI_MEMORY_AUTO_HANDOFF=off claude -p "Review the parser change"
 
 O hook o encaminha como `auto_handoff=0` nos eventos dessa sessão, de modo que seu encerramento (ou ponto de verificação de turno do OpenCode/Antigravity) grava a página de resumo e enfileira a consolidação sem deixar um bastão. Outras sessões, incluindo aquelas em execução simultânea no mesmo projeto, mantêm o comportamento de `create_on_session_end` do servidor. `off`, `0`, `false` e `no` desativam; qualquer outro valor, ou deixá-lo indefinido, não altera nada. Ele pode apenas remover o bastão automático desta sessão, nunca criar um que o servidor não criaria. O binário nativo `ai-memory hook`, os pacotes de hooks shell e PowerShell e os plugins TypeScript gerados leem-no (#1951).
 
+### Várias conversas na mesma pasta
+
+O handoff automático vai para a próxima sessão que iniciar na pasta. Quando uma pasta hospeda várias conversas independentes ao mesmo tempo, como um launcher que mantém chats paralelos para um bot, essa próxima sessão pode ser uma conversa sem relação, que então recebe e consome o bastão da outra. Um launcher que sabe qual conversa uma sessão continua pode definir `AI_MEMORY_LINEAGE` com uma chave própria (o id da conversa, por exemplo) no ambiente em que o harness e seus hooks são executados:
+
+```bash
+AI_MEMORY_LINEAGE=orca:bot-7:chat-42 claude --resume
+```
+
+A sessão guarda a primeira linhagem que seus hooks enviam. Seu handoff automático carrega essa linhagem, e uma sessão que inicia só recebe handoff automático da própria linhagem. O mesmo limite vale para o aviso que aponta uma sessão que nunca terminou, para o snapshot de recuperação de sessão inacabada e para a expiração de bastões automáticos mais antigos no mesmo diretório, de modo que uma conversa nunca aposenta o bastão de outra. Sessões sem a variável formam um grupo próprio: veem os handoffs umas das outras exatamente como antes e nunca os de outra linhagem, então uma instalação em que ninguém a define se comporta como sempre. Handoffs escritos com `memory_handoff_begin` ignoram a linhagem e continuam valendo para o projeto inteiro, e um `memory_handoff_accept` explícito ainda pode reivindicar qualquer handoff pelo id.
+
+Uma chave tem de 1 a 128 caracteres de `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` e `-`, depois de remover espaços nas pontas. Indefinida ou em branco não envia nada. Qualquer outro valor é descartado com uma linha no stderr (o tamanho, nunca o texto), e o evento ainda é entregue sem linhagem. O binário nativo `ai-memory hook`, os pacotes de hooks shell e PowerShell e os plugins TypeScript gerados leem-na. É apenas uma variável de ambiente, sem chave em `config.toml` (#2702).
+
 ## Recuperação pós-compactação
 
 Quando o Claude Code ou o Codex compactam seu contexto de trabalho, o

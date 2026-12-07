@@ -108,6 +108,7 @@ async fn observation_fts_rows_report_index_drift() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
