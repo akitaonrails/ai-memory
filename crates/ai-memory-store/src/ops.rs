@@ -6213,19 +6213,20 @@ pub struct ObservationPruneOutcome {
 /// Eligibility shared, byte for byte, by the observation prune and its dry-run
 /// count (`ReaderPool::prunable_observation_count`), applied once per distinct
 /// candidate session as alias `s`, with `?1` and `?2` naming the project being
-/// pruned. `summary_page_id` names the heuristic page; a consolidation rewrite
-/// supersedes that row, so only the live head at its path says whether the
-/// distillation survives (decay eviction clears `is_latest`). That head has to
-/// be in the project being pruned: a session that crossed repositories holds
-/// rows in more than one, each project's page is built only from its own rows,
-/// and a page elsewhere says nothing about these. A queued job still needs its
-/// raw capture, and an ended session whose observation count advanced has
-/// resumed but not yet reached the next consolidation enqueue.
+/// pruned and `?4` carrying the current time. A consolidation rewrite can
+/// supersede the heuristic page named by `summary_page_id`, so eligibility
+/// depends on the current head at its path. TTL expiry hides the head before
+/// the sweep can remove it. For sessions that crossed repositories, each
+/// project's summary distills only that project's rows, so the head must live
+/// in the project being pruned. A queued job still needs its raw capture, and
+/// an ended session whose observation count advanced has resumed but not yet
+/// reached the next consolidation enqueue.
 pub(crate) const OBSERVATION_PRUNE_SESSION_GUARD_SQL: &str = "EXISTS ( \
     SELECT 1 FROM pages pointer \
     JOIN pages head ON head.path = pointer.path \
     WHERE pointer.id = s.summary_page_id \
       AND head.workspace_id = ?1 AND head.project_id = ?2 AND head.is_latest = 1 \
+      AND (head.expires_at IS NULL OR head.expires_at > ?4) \
 ) AND NOT EXISTS ( \
     SELECT 1 FROM session_consolidation_jobs j \
     WHERE j.session_id = s.id \
@@ -6265,8 +6266,8 @@ pub fn prune_token_call_tools(
 /// predicate requires a live head, in this project, at the path
 /// `sessions.summary_page_id` — the marker [`end_session_row`] writes — names
 /// ([`OBSERVATION_PRUNE_SESSION_GUARD_SQL`] says why the pointer's own row is
-/// not enough, and why another project's page does not count). An evicted
-/// head means its session's raw capture is the last copy and must stay; a
+/// not enough, and why another project's page does not count). An expired or
+/// evicted head leaves the session's raw capture as its fallback. A
 /// page hard-deleted by the same sweep is excluded for free, because the
 /// `ON DELETE SET NULL` foreign key has already cleared the pointer. A session
 /// with no `sessions` row, or one that never ended, matches nothing and can
@@ -6331,7 +6332,7 @@ pub fn prune_consolidated_observations(
                    AND o.project_id = ?2 \
                    AND o.created_at < ?3 \
                  ORDER BY o.created_at \
-                 LIMIT ?4 \
+                 LIMIT ?5 \
              ) \
              RETURNING session_id",
         ))?;
@@ -6340,6 +6341,7 @@ pub fn prune_consolidated_observations(
                 workspace_id.as_bytes(),
                 project_id.as_bytes(),
                 cutoff_us,
+                crate::reader::now_us(),
                 u64::try_from(batch).unwrap_or(u64::MAX),
             ],
             |row| row.get::<_, Vec<u8>>(0),

@@ -136,6 +136,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `--base` and documented the API setting needed to report source-file
   drift. (#2750)
 
+- Kept raw observations when their session's summary has expired, even if the
+  forget sweep has yet to remove the summary. The dry run now excludes those
+  observations from the prune count. (#2752)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

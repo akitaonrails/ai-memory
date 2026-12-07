@@ -8541,7 +8541,12 @@ impl ReaderPool {
             );
             let n: i64 = conn.query_row(
                 &sql,
-                params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us],
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    cutoff_us,
+                    now_us(),
+                ],
                 |row| row.get(0),
             )?;
             Ok(usize::try_from(n).unwrap_or(0))
