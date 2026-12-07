@@ -89,8 +89,7 @@ test "$(wc -l < "$SNAPSHOT_CALLS")" -eq 4
 test -f "$REPO_DIR/config/current.toml"
 
 # The server's configured data directory is also the snapshot source when
-# DATA_SRC is unset. A relative source must still resolve after the script
-# changes to the mirror directory.
+# DATA_SRC is unset. Resolve relative source paths from the starting directory.
 configured_data_src="$fixture/native data"
 mkdir -p "$configured_data_src/wiki"
 printf 'A page in the configured data directory\n' > "$configured_data_src/wiki/configured.md"
@@ -102,3 +101,22 @@ printf 'A page in the configured data directory\n' > "$configured_data_src/wiki/
 test "$(wc -l < "$SNAPSHOT_CALLS")" -eq 5
 cmp "$configured_data_src/wiki/configured.md" "$REPO_DIR/data/wiki/configured.md"
 git --git-dir="$fixture/remote" cat-file -e 'refs/heads/main:data/wiki/configured.md'
+
+# The snapshot and log paths share the invocation directory even though Git
+# runs in the mirror checkout. Rotation should also use those same paths.
+mkdir -p "$fixture/relative tarballs" "$fixture/relative logs"
+old_tarball="$fixture/relative tarballs/ai-memory-2000-01-01.tar.gz"
+old_log="$fixture/relative logs/ai-memory-snapshot_20000101-000000.log"
+touch -t 200001010000 "$old_tarball" "$old_log"
+(
+    cd "$fixture"
+    TARBALL_DIR='relative tarballs' LOG_DIR='relative logs' \
+        TARBALL_RETENTION_DAYS=1 LOG_RETENTION_DAYS=1 \
+        bash "$root/docs/examples/backup/ai-memory-snapshot.sh"
+)
+test "$(wc -l < "$SNAPSHOT_CALLS")" -eq 6
+test "$(find "$fixture/relative tarballs" -maxdepth 1 -name 'ai-memory-*.tar.gz' -type f | wc -l)" -eq 1
+test ! -e "$old_tarball"
+test ! -e "$old_log"
+test ! -e "$REPO_DIR/relative tarballs"
+test ! -e "$REPO_DIR/relative logs"

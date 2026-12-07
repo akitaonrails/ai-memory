@@ -77,6 +77,50 @@ fn external_capture_owner_suppresses_only_the_opted_in_process() {
     }
 }
 
+/// The provider's temporary checkout is never a user session. Even a read-only
+/// handoff lookup can register its project on the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn cursor_provider_invocations_do_not_deliver_or_request_hook_context() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ai_memory_llm::{ChatRequest, CursorAgentProvider, CursorAuth, LlmProvider};
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+set -eu
+for event in session-start user-prompt-submit session-end; do
+    printf '{"conversation_id":"provider-test","workspace_roots":["%s"],"prompt":"hello"}' "$PWD" |
+        "$CURSOR_TEST_BIN" --data-dir "$HOME/data" hook --agent cursor --event "$event" --server-url "$CURSOR_TEST_SERVER" >/dev/null
+done
+# Older hook clients recognize capture ownership alone.
+test -n "${AI_MEMORY_CAPTURE_OWNER:-}"
+printf 'OK\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (server, stop, served) = serve_one_request("{}");
+    let env = [
+        ("HOME".into(), root.path().into()),
+        ("CURSOR_TEST_BIN".into(), BIN.into()),
+        ("CURSOR_TEST_SERVER".into(), server.into()),
+    ];
+    let provider = CursorAgentProvider::new(CursorAuth::new(agent, root.path(), &env), "default");
+    let result = provider.complete(ChatRequest::user_prompt("hello")).await;
+    stop.store(true, Ordering::Release);
+    let request = served.join().unwrap();
+    assert_eq!(result.unwrap().text, "OK");
+    assert!(
+        request.is_none(),
+        "provider hook contacted the server: {request:?}"
+    );
+    assert!(!root.path().join("data/hook-spool").exists());
+}
+
 #[test]
 fn external_devin_end_still_clears_native_identity() {
     let guard = tempfile::tempdir().unwrap();

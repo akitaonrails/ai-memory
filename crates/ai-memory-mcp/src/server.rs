@@ -775,7 +775,7 @@ pub struct AiMemoryServer {
     /// every dialect.
     schema_dialect: SchemaDialect,
     /// Operator-configured floor for the exposed MCP tool surface (`full` by
-    /// default, `core` for the compact 8-tool daily coding surface). Per-request
+    /// default, `core` for the compact 12-tool daily coding surface). Per-request
     /// `?profile=` markers combine with [`Ord::max`], so a request can narrow
     /// `full` to `core`, never widen a `core` server floor back to `full`.
     tool_profile: McpToolProfile,
@@ -9322,8 +9322,8 @@ impl ServerHandler for AiMemoryServer {
     }
 }
 
-/// Compact 8-tool daily agent surface enabled by [`McpToolProfile::Core`].
-pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
+/// Compact 12-tool daily agent surface enabled by [`McpToolProfile::Core`].
+pub const CORE_MCP_TOOL_NAMES: [&str; 12] = [
     "memory_query",
     "memory_read_page",
     "memory_recent",
@@ -9332,6 +9332,10 @@ pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
     "memory_handoff_list",
     "memory_handoff_accept",
     "memory_feedback",
+    "memory_message_list",
+    "memory_message_pop",
+    "memory_message_send",
+    "memory_message_cancel",
 ];
 
 /// Exposed MCP tool surface profile.
@@ -9344,7 +9348,7 @@ pub enum McpToolProfile {
     /// Default 27-tool surface.
     #[default]
     Full,
-    /// Compact 8-tool daily agent surface (~70%+ lower tool-schema context).
+    /// Compact 12-tool daily agent surface (recall, page writes, handoffs, feedback, and messaging).
     Core,
 }
 
@@ -18737,8 +18741,17 @@ mod tests {
             assert!(McpToolProfile::Core.allows_tool(name));
             assert!(McpToolProfile::Full.allows_tool(name));
         }
-        assert_eq!(unique_core.len(), 8);
+        assert_eq!(unique_core.len(), 12);
+        for msg_tool in [
+            "memory_message_list",
+            "memory_message_pop",
+            "memory_message_send",
+            "memory_message_cancel",
+        ] {
+            assert!(McpToolProfile::Core.allows_tool(msg_tool), "{msg_tool}");
+        }
         assert!(!McpToolProfile::Core.allows_tool("memory_delete_page"));
+        assert!(!McpToolProfile::Core.allows_tool("memory_handoff_begin"));
         assert!(McpToolProfile::Full.allows_tool("memory_delete_page"));
         assert!(McpToolProfile::Full < McpToolProfile::Core);
         assert_eq!(
