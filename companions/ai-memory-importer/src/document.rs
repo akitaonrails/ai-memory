@@ -988,11 +988,7 @@ fn xlsx_cell_meta(
 /// Cells without a reference stay sequential. A backwards or duplicate
 /// reference emits nothing extra. A gap past [`MAX_XLSX_OMITTED_COLUMNS`]
 /// stays a single separator.
-fn xlsx_omitted_columns(previous: Option<u32>, column: Option<u32>) -> u32 {
-    let Some(column) = column else {
-        return 0;
-    };
-    let expected = previous.map_or(0, |seen| seen.saturating_add(1));
+fn xlsx_omitted_columns(expected: u32, column: u32) -> u32 {
     let Some(gap) = column.checked_sub(expected) else {
         return 0;
     };
@@ -1006,13 +1002,16 @@ fn xlsx_omitted_columns(previous: Option<u32>, column: Option<u32>) -> u32 {
 fn push_xlsx_cell(
     output: &mut String,
     row_cells: &mut usize,
-    previous: &mut Option<u32>,
+    next_column: &mut u32,
     column: Option<u32>,
     value: &str,
     max_output_bytes: usize,
 ) -> Result<()> {
+    // An omitted r means the next column, starting at A in each row (MS-OI29500 §2.1.590c).
+    // https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/2fd4e47f-0965-4c60-95bd-cff980b6c325
+    let column = column.unwrap_or(*next_column);
     let mut leading = *row_cells == 0;
-    for _ in 0..xlsx_omitted_columns(*previous, column) {
+    for _ in 0..xlsx_omitted_columns(*next_column, column) {
         push_bounded_with_limit(
             output,
             if leading { "    " } else { "\t" },
@@ -1030,7 +1029,7 @@ fn push_xlsx_cell(
         push_bounded_with_limit(output, value, max_output_bytes)?;
     }
     *row_cells += 1;
-    *previous = column.or_else(|| previous.map(|seen| seen.saturating_add(1)));
+    *next_column = column.saturating_add(1);
     Ok(())
 }
 
@@ -1043,7 +1042,7 @@ fn extract_xlsx_sheet_with_limit(
 ) -> Result<bool> {
     let mut reader = XmlReader::from_str(xml);
     let mut row_cells = None::<usize>;
-    let mut previous_column = None::<u32>;
+    let mut next_column = 0;
     let mut cell = None::<(Option<String>, String, Option<u32>)>;
     let mut capture_value = false;
     let mut has_text = false;
@@ -1056,7 +1055,7 @@ fn extract_xlsx_sheet_with_limit(
                     bail!("nested XLSX row");
                 }
                 row_cells = Some(0);
-                previous_column = None;
+                next_column = 0;
             }
             Event::Start(tag) if tag.local_name().as_ref() == "c" => {
                 if cell.is_some() {
@@ -1085,7 +1084,7 @@ fn extract_xlsx_sheet_with_limit(
                 push_xlsx_cell(
                     output,
                     row_cells,
-                    &mut previous_column,
+                    &mut next_column,
                     column,
                     "",
                     max_output_bytes,
@@ -1145,7 +1144,7 @@ fn extract_xlsx_sheet_with_limit(
                 push_xlsx_cell(
                     output,
                     row_cells,
-                    &mut previous_column,
+                    &mut next_column,
                     column,
                     &value,
                     max_output_bytes,
@@ -2269,6 +2268,22 @@ mod tests {
         assert_eq!(xlsx_column_index("AA10"), Some(26));
         assert_eq!(xlsx_column_index("XFD1048576"), Some(16_383));
         assert_eq!(xlsx_column_index("42"), None);
+    }
+
+    #[test]
+    fn xlsx_keeps_explicit_cells_aligned_after_implicit_columns() {
+        let sheet = r#"<worksheet><sheetData>
+            <row><c><v>1</v></c><c r="C1"><v>3</v></c></row>
+            <row><c/><c><v>2</v></c><c r="C2"><v>3</v></c></row>
+            <row><c r="B3"><v>2</v></c><c/><c r="D3"><v>4</v></c></row>
+            <row><c r="AZ4"><v>1</v></c><c><v>2</v></c><c r="BC4"><v>4</v></c></row>
+        </sheetData></worksheet>"#;
+        let mut output = String::new();
+        extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
+        assert_eq!(
+            output,
+            "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
+        );
     }
 
     #[test]

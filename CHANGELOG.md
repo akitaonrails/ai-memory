@@ -26,6 +26,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed relative tarball and log paths in the scheduled backup example so it
   writes and rotates files in the directories selected by the operator. (#2738)
 
+- Kept XLSX values under their headers when an imported row starts with cells
+  that omit their addresses and later supplies an explicit column reference
+  (follow-up to #2463). (#2711)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
