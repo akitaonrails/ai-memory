@@ -118,6 +118,7 @@ async fn harness_with_two_sessions() -> Harness {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

@@ -2783,6 +2783,12 @@ pub struct HandoffQuery {
     /// left open, whatever the server's `claim_handoff_on_session_start` says.
     /// Absent or anything else claims per the server config, as before.
     pub claim: Option<String>,
+    /// Conversation lineage forwarded from `AI_MEMORY_LINEAGE` (#2702). A
+    /// valid key confines this start's automatic handoff, cut-off-session
+    /// notice and recovery packet to sessions of the same lineage; absent or
+    /// invalid confines them to sessions without one, which is every session
+    /// before lineages existed. Manual handoffs stay project-wide.
+    pub lineage: Option<String>,
     /// Truthy from the mid-session inbox notice clients (the Claude Code
     /// `UserPromptSubmit` notice and `mcp-bridge --channel inbox`, #1942).
     /// The response is then only the count-only inbox notice, whatever the
@@ -3065,6 +3071,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(SessionId::from_native);
+    let lineage = crate::payload::parse_lineage_param(query.lineage.as_deref());
     // A duration never fails here; the fallback keeps every live session's
     // baton, the conservative side.
     let busy_since = now
@@ -3086,6 +3093,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
                 query.cwd.clone(),
                 owner_filter.clone(),
                 busy_since,
+                lineage.clone(),
             )
             .await?
     } else {
@@ -3105,8 +3113,15 @@ async fn fetch_and_accept_handoff_at_for_caller(
     ) {
         None
     } else {
-        render_interrupted_session_context(state, ws, proj, owner_filter.clone(), accepting_session)
-            .await?
+        render_interrupted_session_context(
+            state,
+            ws,
+            proj,
+            owner_filter.clone(),
+            accepting_session,
+            lineage.clone(),
+        )
+        .await?
     };
     // The `[profile]` flags are project-wide settings every operator of the
     // project inherits, so recording them is a write: a viewer granted only
@@ -3185,6 +3200,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
             proj,
             owner_filter.clone(),
             handoff.as_ref().map(|pending| pending.lifecycle.created_at),
+            lineage.clone(),
             now,
         )
         .await
@@ -3251,6 +3267,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
                 cwd: query.cwd.as_deref().map(std::path::PathBuf::from),
                 actor_user: owner_stamp_for_event(state, actor.as_ref()).await,
                 origin: None,
+                lineage: lineage.clone(),
             }),
             None => None,
         }
@@ -3668,6 +3685,7 @@ fn render_handoff_notice(h: &Handoff, now: jiff::Timestamp) -> String {
 /// stored content cannot steer a session through it. A client that re-fetches
 /// on every prompt sends `profile_digest=0` after the first one, which also
 /// stops this notice from repeating.
+#[allow(clippy::too_many_arguments)]
 async fn render_continuity_notice(
     state: &HookState,
     query: &HandoffQuery,
@@ -3675,6 +3693,7 @@ async fn render_continuity_notice(
     proj: ProjectId,
     owner_filter: ai_memory_core::OwnerFilter,
     pending_handoff_at: Option<jiff::Timestamp>,
+    lineage: Option<ai_memory_core::SessionLineage>,
     now: jiff::Timestamp,
 ) -> Option<String> {
     if crate::payload::query_flag_falsy(query.profile_digest.as_deref()) {
@@ -3691,7 +3710,7 @@ async fn render_continuity_notice(
         .unwrap_or(jiff::Timestamp::MIN);
     let sessions = match state
         .reader
-        .recent_session_activity(ws, proj, owner_filter, since, CONTINUITY_SCAN)
+        .recent_session_activity_in_lineage(ws, proj, owner_filter, since, CONTINUITY_SCAN, lineage)
         .await
     {
         Ok(sessions) => sessions,
@@ -3928,14 +3947,16 @@ async fn render_interrupted_session_context(
     project_id: ProjectId,
     owner_filter: ai_memory_core::OwnerFilter,
     receiving_session_id: Option<SessionId>,
+    lineage: Option<ai_memory_core::SessionLineage>,
 ) -> anyhow::Result<Option<String>> {
     let Some(candidate) = state
         .reader
-        .latest_interrupted_session_candidate(
+        .latest_interrupted_session_candidate_in_lineage(
             workspace_id,
             project_id,
             owner_filter,
             receiving_session_id,
+            lineage,
         )
         .await?
     else {
@@ -7320,6 +7341,7 @@ async fn process_authorized(
             actor_user: owner_stamp.clone(),
             occurred_at: env.occurred_at_micros(),
             origin: env.session_origin,
+            lineage: env.lineage.clone(),
         };
         let kind = if subagent_compaction {
             ObservationKind::Other
@@ -9732,6 +9754,205 @@ pub(crate) mod tests {
         assert!(
             open_handoff_exists(&state).await,
             "the refused claim must leave the baton open"
+        );
+    }
+
+    fn lineage_event(event: &str, sid: &str, lineage: Option<&str>, prompt: &str) -> HookEnvelope {
+        HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: event.into(),
+                agent: Some("claude-code".into()),
+                lineage: lineage.map(str::to_owned),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid,
+                "prompt": prompt,
+                "tool_name": "Bash",
+                "tool_input": { "command": "ip -6 route" },
+                "tool_response": { "stdout": "default via fe80::1" },
+            }),
+        )
+    }
+
+    async fn lineage_session(state: &HookState, sid: &str, lineage: Option<&str>, end: bool) {
+        let events: &[&str] = if end {
+            &[
+                "session-start",
+                "user-prompt",
+                "post-tool-use",
+                "session-end",
+            ]
+        } else {
+            &["session-start", "user-prompt", "post-tool-use"]
+        };
+        for event in events {
+            process(
+                state,
+                lineage_event(event, sid, lineage, &format!("work of {sid}")),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    async fn lineage_start(
+        state: &HookState,
+        cwd: &str,
+        receiver: &str,
+        lineage: Option<&str>,
+    ) -> String {
+        let mut query = session_start_query(cwd);
+        query.session_id = Some(receiver.into());
+        query.lineage = lineage.map(str::to_owned);
+        fetch_and_accept_handoff(state, query, None, Vec::new(), None)
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    async fn lineage_baton(state: &HookState, sid: &str) -> ai_memory_core::Handoff {
+        let from = SessionId::from_native(sid);
+        state
+            .reader
+            .list_handoffs(
+                state.workspace_id,
+                state.project_id,
+                None,
+                ai_memory_core::OwnerFilter::Any,
+                50,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|h| h.origin.from_session_id == Some(from) && !h.origin.manual)
+            .expect("the session left an automatic baton")
+    }
+
+    /// Adversarial (#2702): two conversations share one folder and project.
+    /// Conversation A (lineage X) ends and leaves its automatic baton; an
+    /// unrelated conversation (lineage Y) and a session with no lineage start
+    /// next and must neither receive nor consume it, nor be pointed at X's
+    /// cut-off work. A later session of lineage X does receive it. The stored
+    /// lineage is the session's, so the baton carries X.
+    #[tokio::test]
+    async fn an_automatic_handoff_stays_inside_its_conversation_lineage() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        lineage_session(&state, "chat-a", Some("orca:bot:x"), true).await;
+        let baton = lineage_baton(&state, "chat-a").await;
+        assert_eq!(baton.lifecycle.state, ai_memory_core::HandoffState::Open);
+
+        // Another conversation in the same folder, and a session with no
+        // lineage at all: neither receives X's baton.
+        for (receiver, lineage) in [("chat-b", Some("orca:bot:y")), ("plain-c", None)] {
+            let body = lineage_start(&state, &cwd, receiver, lineage).await;
+            assert!(!body.contains("work of chat-a"), "{receiver}: {body}");
+            let still = state
+                .reader
+                .handoff_by_id(baton.scope.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                still.lifecycle.state,
+                ai_memory_core::HandoffState::Open,
+                "{receiver} must not consume lineage X's baton"
+            );
+        }
+
+        // A cut-off conversation X session is named only to lineage X.
+        lineage_session(&state, "chat-x-cut", Some("orca:bot:x"), false).await;
+        let cut = SessionId::from_native("chat-x-cut").to_string();
+        let foreign = lineage_start(&state, &cwd, "chat-b2", Some("orca:bot:y")).await;
+        assert!(
+            !foreign.contains(&cut),
+            "lineage Y pointed at X's work: {foreign}"
+        );
+        assert!(!foreign.contains("work of chat-x-cut"), "{foreign}");
+
+        // Control: the next session of conversation X gets its baton.
+        let own = lineage_start(&state, &cwd, "chat-a-next", Some("orca:bot:x")).await;
+        assert!(
+            own.contains("work of chat-a"),
+            "lineage X receives its baton: {own}"
+        );
+        let claimed = state
+            .reader
+            .handoff_by_id(baton.scope.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed.lifecycle.state,
+            ai_memory_core::HandoffState::Accepted
+        );
+        assert_eq!(
+            claimed.lifecycle.accepted_by_session,
+            Some(SessionId::from_native("chat-a-next"))
+        );
+    }
+
+    /// NULL-lineage control (#2702): with no `AI_MEMORY_LINEAGE` anywhere —
+    /// every existing install — the next session start receives the baton as
+    /// before, and a lineage-tagged start does not take it.
+    #[tokio::test]
+    async fn without_lineages_the_automatic_handoff_is_delivered_as_before() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        lineage_session(&state, "plain-a", None, true).await;
+        let baton = lineage_baton(&state, "plain-a").await;
+        let tagged = lineage_start(&state, &cwd, "tagged-b", Some("conv-1")).await;
+        assert!(!tagged.contains("work of plain-a"), "{tagged}");
+        let body = lineage_start(&state, &cwd, "plain-b", None).await;
+        assert!(body.contains("work of plain-a"), "{body}");
+        let claimed = state
+            .reader
+            .handoff_by_id(baton.scope.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            claimed.lifecycle.state,
+            ai_memory_core::HandoffState::Accepted
+        );
+    }
+
+    /// A manual handoff (#2702) stays project-wide: a session of any lineage
+    /// receives it, even when it was written from a lineage-tagged session.
+    #[tokio::test]
+    async fn a_manual_handoff_ignores_lineage() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        lineage_session(&state, "writer-x", Some("conv-x"), false).await;
+        let id = state
+            .writer
+            .insert_manual_handoff(ai_memory_core::NewHandoff {
+                workspace_id: state.workspace_id,
+                project_id: state.project_id,
+                from_session_id: Some(SessionId::from_native("writer-x")),
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "MANUAL_WRAP_UP".into(),
+                open_questions: vec![],
+                next_steps: vec![],
+                files_touched: vec![],
+                owner_user: None,
+            })
+            .await
+            .unwrap();
+        let body = lineage_start(&state, &cwd, "reader-y", Some("conv-y")).await;
+        assert!(body.contains("MANUAL_WRAP_UP"), "{body}");
+        let claimed = state.reader.handoff_by_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            claimed.lifecycle.state,
+            ai_memory_core::HandoffState::Accepted
         );
     }
 
@@ -24603,6 +24824,7 @@ pub(crate) mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -24705,6 +24927,7 @@ pub(crate) mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -26882,6 +27105,7 @@ pub(crate) mod tests {
                 cwd: Some(std::path::PathBuf::from("/tmp/target")),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -28087,6 +28311,7 @@ pub(crate) mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -29510,6 +29735,7 @@ pub(crate) mod tests {
                     cwd: Some(std::path::PathBuf::from(cwd)),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -36096,6 +36322,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

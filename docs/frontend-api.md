@@ -487,6 +487,7 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -496,11 +497,19 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Each row also carries the session ids (#2733): `from_session_id` is the session
+that wrote the handoff and `accepted_by_session` the session that claimed it,
+each the canonical UUID and `null` when none was recorded (never filled in from
+the agent, operator, cwd or time). `accepted_by_agent` is the harness that
+claimed it; `accepted_by` stays the operator.
 
 Bundles what a frontend usually needs on its home view in one round-trip.
 

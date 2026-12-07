@@ -499,6 +499,25 @@ ai_memory_managed_qs() {
     case "$(printf '%s' "${AI_MEMORY_AUTO_HANDOFF:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
         0|false|no|off) printf '&auto_handoff=0' ;;
     esac
+    ai_memory_lineage_qs
+}
+
+# `&lineage=<key>` from the launcher's AI_MEMORY_LINEAGE (#2702), which keeps
+# an automatic handoff inside the conversation that left it when one folder
+# hosts several. Same rule as the native hook: 1-128 characters of
+# A-Z a-z 0-9 . _ : - after trimming; unset or blank sends nothing; anything
+# else sends nothing and prints one line to stderr without echoing the value.
+ai_memory_lineage_qs() {
+    _ai_lin=$(printf '%s' "${AI_MEMORY_LINEAGE:-}" \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -n "$_ai_lin" ] || return 0
+    _ai_lin_rest=$(printf '%s' "$_ai_lin" | LC_ALL=C tr -d 'A-Za-z0-9._:-')
+    if [ -z "$_ai_lin_rest" ] && [ "${#_ai_lin}" -le 128 ]; then
+        printf '&lineage=%s' "$(ai_memory_url_encode "$_ai_lin")"
+    else
+        printf 'ai-memory hook: ignoring AI_MEMORY_LINEAGE (%s bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -\n' \
+            "$(printf '%s' "$AI_MEMORY_LINEAGE" | LC_ALL=C wc -c | tr -d ' ')" >&2
+    fi
 }
 
 # Resolve cwd for agents whose native hook payload omits it. Payload wins,

@@ -101,6 +101,7 @@ async fn say(
             cwd: None,
             actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2088,6 +2089,7 @@ async fn crossed_session_across_two_projects_waits_for_a_second_session() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

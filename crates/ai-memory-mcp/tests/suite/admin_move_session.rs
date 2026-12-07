@@ -154,6 +154,7 @@ async fn seed_session(
             cwd: Some(cwd.into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -657,6 +658,7 @@ async fn move_session_pending_job_or_open_session_needs_force() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -775,6 +777,7 @@ async fn move_session_batch_stops_at_first_error_and_reports_progress() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1126,6 +1129,7 @@ async fn move_session_rehome_of_open_session_needs_no_force() {
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1179,6 +1183,7 @@ async fn rooted_in_dst_with_stray_page(
             cwd: Some("/repo/dst".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

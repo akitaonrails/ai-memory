@@ -121,6 +121,7 @@ async fn session(store: &Store, ws: WorkspaceId, proj: ProjectId, n: u8, body: &
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .expect("begin session");

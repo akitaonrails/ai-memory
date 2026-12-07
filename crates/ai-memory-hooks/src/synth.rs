@@ -2274,6 +2274,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2344,6 +2345,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

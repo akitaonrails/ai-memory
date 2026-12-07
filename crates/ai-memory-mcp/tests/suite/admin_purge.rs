@@ -126,6 +126,7 @@ async fn seed_ended_session_summary(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -230,6 +231,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -938,6 +940,7 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1729,6 +1732,7 @@ async fn purge_project_dry_run_counts_observations_stamped_from_another_projects
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1874,6 +1878,7 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

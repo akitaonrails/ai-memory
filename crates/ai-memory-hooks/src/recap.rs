@@ -1450,6 +1450,7 @@ mod tests {
                     actor_user: owner
                         .map(|name| ai_memory_core::IdentityKey::User(name.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

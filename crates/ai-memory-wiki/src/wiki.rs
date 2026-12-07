@@ -5051,6 +5051,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -11260,6 +11261,7 @@ mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -11498,6 +11500,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:purge-owner".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -11772,6 +11775,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

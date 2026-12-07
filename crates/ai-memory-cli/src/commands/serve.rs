@@ -5294,6 +5294,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5618,6 +5619,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: Some(last_activity),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6135,6 +6137,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6241,6 +6244,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6324,6 +6328,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6483,6 +6488,7 @@ mod tests {
                         cwd: None,
                         actor_user: None,
                         origin: None,
+                        lineage: None,
                     })
                     .await
                     .unwrap();
@@ -6637,6 +6643,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6748,6 +6755,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6850,6 +6858,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7029,6 +7038,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7672,6 +7682,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -8007,6 +8018,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -8130,6 +8142,7 @@ mod tests {
                     actor_user: None,
                     occurred_at: Some(last_activity),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

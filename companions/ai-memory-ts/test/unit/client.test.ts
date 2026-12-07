@@ -584,6 +584,49 @@ describe("query", () => {
 });
 
 describe("handoffs", () => {
+  it("history sends the state, session, cursor and metadata-only flag and pages", async () => {
+    const { server, memory } = setup();
+    const row = {
+      id: payloads.HANDOFF_ID,
+      from_session_id: "5f0c0000-0000-4000-8000-000000000001",
+      from_agent: "claude-code",
+      to_agent: null,
+      state: "accepted",
+      created_at: "2026-10-13T15:11:00.802246Z",
+      accepted_by: "codex",
+      accepted_at: "2026-10-13T16:00:00Z",
+      accepted_by_session: null,
+      manual: false,
+    };
+    server.tools.set("memory_handoff_list", () => ({
+      handoffs: [row],
+      has_more: true,
+      next_after: "cursor-1",
+    }));
+    const page = await memory.handoffs.history({
+      state: "accepted",
+      acceptedBySession: "native-session",
+      after: "cursor-0",
+      limit: 10,
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      state: "accepted",
+      accepted_by_session: "native-session",
+      after: "cursor-0",
+      limit: 10,
+      metadata_only: true,
+    });
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextAfter, "cursor-1");
+    assert.equal(page.handoffs[0]?.fromSessionId, row.from_session_id);
+    assert.equal(page.handoffs[0]?.acceptedBy, "codex");
+    assert.equal(page.handoffs[0]?.acceptedBySession, null);
+    assert.equal(page.handoffs[0]?.manual, false);
+    assert.ok(!("summary" in (page.handoffs[0] ?? {})));
+  });
+
   it("begin, list, accept and cancel send wire names and decode results", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_handoff_begin", () => ({ handoff_id: payloads.HANDOFF_ID }));
@@ -626,8 +669,12 @@ describe("handoffs", () => {
     const listed = await memory.handoffs.list({ limit: 5 });
     assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app", limit: 5 });
     assert.equal(listed.handoffs[0]?.summary, "Left off here");
+    assert.equal(listed.handoffs[0]?.fromSessionId, null);
+    assert.equal(listed.handoffs[0]?.acceptedBySession, null);
     assert.equal(listed.newerUnendedSession?.agentKind, "open-code");
     assert.equal(listed.newerUnendedSession?.ended, false);
+    assert.equal(listed.hasMore, false);
+    assert.equal(listed.nextAfter, undefined);
 
     const claimed = await memory.handoffs.accept({ handoffId: payloads.HANDOFF_ID });
     assert.equal(claimed.status, "claimed");
@@ -1158,6 +1205,7 @@ describe("wire names", () => {
         shared: true,
       }),
       memory.handoffs.list({ anyOwner: true, limit: 1 }),
+      memory.handoffs.history({ state: "accepted", acceptedBySession: "s", after: "c" }),
       memory.handoffs.accept({ handoffId: "h", anyOwner: true }),
       memory.handoffs.cancel({ handoffId: "h", anyOwner: true }),
       memory.messages.send({

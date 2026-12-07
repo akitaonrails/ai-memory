@@ -134,6 +134,11 @@ pub struct HookQuery {
     /// ordinary interactive session. Stamped on the session row so the profile
     /// harvester can be told to skip automation sessions' prompts.
     pub session_origin: Option<String>,
+    /// Conversation lineage forwarded from `AI_MEMORY_LINEAGE` (#2702). Only a
+    /// value [`ai_memory_core::SessionLineage::parse`] accepts is honored;
+    /// anything else is ignored. Stamped on the session row so its automatic
+    /// handoff is delivered only within the same lineage.
+    pub lineage: Option<String>,
     /// Invocation-scoped opt-out of the automatic handoff, forwarded by the
     /// host hook from `AI_MEMORY_AUTO_HANDOFF` (#1951). An explicit falsy
     /// value keeps this session's end or turn checkpoint from leaving a
@@ -263,6 +268,9 @@ pub struct HookEnvelope {
     /// ordinary interactive session (#2180). Stamped on the session row so the
     /// profile harvester can skip automation sessions' prompts.
     pub session_origin: Option<ai_memory_core::SessionOrigin>,
+    /// Validated conversation lineage (#2702), or `None` when the hook carried
+    /// none or an invalid one.
+    pub lineage: Option<ai_memory_core::SessionLineage>,
     /// Whether this execution opted out of the automatic handoff (the
     /// `auto_handoff=0` query flag, from `AI_MEMORY_AUTO_HANDOFF`, #1951).
     pub auto_handoff_off: bool,
@@ -338,6 +346,7 @@ impl std::fmt::Debug for HookEnvelope {
             .field("managed_run", &self.managed_run)
             .field("attach", &self.attach)
             .field("session_origin", &self.session_origin)
+            .field("lineage", &self.lineage)
             .field("auto_handoff_off", &self.auto_handoff_off)
             .field("consolidate_off", &self.consolidate_off)
             .field("ingest_retain", &self.ingest_retain)
@@ -487,6 +496,19 @@ pub(crate) fn query_flag_truthy(value: Option<&str>) -> bool {
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("1" | "true" | "yes" | "on")
     )
+}
+
+/// Parse the `lineage` query parameter (#2702). An absent value is `None`; a
+/// present but invalid one is also `None` (the session is treated as having
+/// no lineage) and logged at debug level with its length only, never its text.
+#[must_use]
+pub fn parse_lineage_param(value: Option<&str>) -> Option<ai_memory_core::SessionLineage> {
+    let raw = value?;
+    let parsed = ai_memory_core::SessionLineage::parse(raw);
+    if parsed.is_none() {
+        tracing::debug!(len = raw.len(), "ignoring an invalid lineage parameter");
+    }
+    parsed
 }
 
 /// Whether a forwarded flag was explicitly turned off (`0` / `false` / `no` /
@@ -1009,6 +1031,7 @@ impl HookEnvelope {
             .session_origin
             .as_deref()
             .and_then(ai_memory_core::SessionOrigin::parse_wire);
+        let lineage = parse_lineage_param(query.lineage.as_deref());
         let auto_handoff_off = query_flag_falsy(query.auto_handoff.as_deref());
         let consolidate_off = query_flag_falsy(query.consolidate.as_deref());
         let capture_assistant_requested = query_flag_truthy(query.capture_assistant.as_deref());
@@ -1108,6 +1131,7 @@ impl HookEnvelope {
             managed_run,
             attach,
             session_origin,
+            lineage,
             auto_handoff_off,
             consolidate_off,
             capture_assistant_requested,

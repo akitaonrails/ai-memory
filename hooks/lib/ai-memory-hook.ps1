@@ -1338,6 +1338,18 @@ function Invoke-AiMemoryHook {
     if ($env:AI_MEMORY_AUTO_HANDOFF -and $env:AI_MEMORY_AUTO_HANDOFF.Trim().ToLowerInvariant() -in @("0", "false", "no", "off")) {
         $QS += "&auto_handoff=0"
     }
+    # Conversation lineage (#2702), validated like SessionLineage::parse: 1-128
+    # characters of A-Z a-z 0-9 . _ : - after trimming. Unset or blank sends
+    # nothing; an invalid value sends nothing and writes one stderr line that
+    # never echoes it, so the event itself is still delivered.
+    if ($env:AI_MEMORY_LINEAGE -and $env:AI_MEMORY_LINEAGE.Trim()) {
+        $Lineage = $env:AI_MEMORY_LINEAGE.Trim()
+        if ($Lineage.Length -le 128 -and $Lineage -cmatch '^[A-Za-z0-9._:-]+$') {
+            $QS += "&lineage=$([Uri]::EscapeDataString($Lineage))"
+        } else {
+            [Console]::Error.WriteLine("ai-memory hook: ignoring AI_MEMORY_LINEAGE ($([Text.Encoding]::UTF8.GetByteCount($env:AI_MEMORY_LINEAGE)) bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -")
+        }
+    }
     $HookParsedPayload = $null
     $HookNativeSessionId = $null
     try {

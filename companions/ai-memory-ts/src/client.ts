@@ -19,6 +19,7 @@ import {
   bool,
   briefing,
   handoff,
+  handoffMetadata,
   list,
   message,
   nullableStr,
@@ -58,6 +59,8 @@ import type {
   ExploreResult,
   FeedbackArgs,
   FeedbackResult,
+  HandoffHistoryArgs,
+  HandoffHistoryResult,
   ListHandoffsArgs,
   ListHandoffsResult,
   ListMessagesArgs,
@@ -631,9 +634,46 @@ export class HandoffsNamespace {
     };
   }
 
-  /** List open handoffs without claiming any. Calls `memory_handoff_list`. */
+  /**
+   * List handoffs without claiming any: open ones by default, or another
+   * `state` with paging. Calls `memory_handoff_list`.
+   */
   async list(args?: ListHandoffsArgs, options?: CallOptions): Promise<ListHandoffsResult> {
-    const where = "handoffs.list";
+    const o = await this.#listWire("handoffs.list", args, false, options);
+    const newer = o["newer_unended_session"];
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
+      newerUnendedSession:
+        newer === undefined || newer === null
+          ? undefined
+          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  /**
+   * Read handoff lifecycle metadata (who wrote and who claimed each one)
+   * without any summary, path or owner text, and without claiming anything.
+   * Calls `memory_handoff_list` with `metadata_only=true`.
+   */
+  async history(args?: HandoffHistoryArgs, options?: CallOptions): Promise<HandoffHistoryResult> {
+    const o = await this.#listWire("handoffs.history", args, true, options);
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoffMetadata),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  async #listWire(
+    where: string,
+    args: ListHandoffsArgs | undefined,
+    metadataOnly: boolean,
+    options: CallOptions | undefined,
+  ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
     const decoded = await this.#core.invoke(
@@ -642,20 +682,15 @@ export class HandoffsNamespace {
         ...scopeWire(scope),
         any_owner: a.anyOwner === true ? true : undefined,
         limit: a.limit,
+        state: a.state,
+        accepted_by_session: a.acceptedBySession,
+        after: a.after,
+        metadata_only: metadataOnly ? true : undefined,
       }),
       false,
       options,
     );
-    const o = record(decoded, "memory_handoff_list");
-    const newer = o["newer_unended_session"];
-    return {
-      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
-      newerUnendedSession:
-        newer === undefined || newer === null
-          ? undefined
-          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
-      raw: o,
-    };
+    return record(decoded, "memory_handoff_list");
   }
 
   /**

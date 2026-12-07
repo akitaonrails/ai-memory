@@ -5576,6 +5576,17 @@ pub(crate) fn ts_apply_marker_params(
   if (/^(0|false|no|off)$/.test((process.env.AI_MEMORY_AUTO_HANDOFF ?? "").trim().toLowerCase())) {
     url.searchParams.set("auto_handoff", "0");
   }
+  // Conversation lineage (#2702), validated like the native hook: unset or
+  // blank sends nothing; an invalid key sends nothing and is reported without
+  // echoing it.
+  const lineage = (process.env.AI_MEMORY_LINEAGE ?? "").trim();
+  if (lineage) {
+    if (/^[A-Za-z0-9._:-]{1,128}$/.test(lineage)) {
+      url.searchParams.set("lineage", lineage);
+    } else {
+      console.warn(`ai-memory hook: ignoring AI_MEMORY_LINEAGE (${Buffer.byteLength(process.env.AI_MEMORY_LINEAGE ?? "")} bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -`);
+    }
+  }
   if (!cwd) return true;
   url.searchParams.set("cwd", cwd);
   let workspace: string | undefined;
@@ -22027,6 +22038,75 @@ mod identity_parity_tests {
                 expected,
                 "{value:?}"
             );
+        }
+    }
+
+    /// The generated adapters forward a valid `AI_MEMORY_LINEAGE` as
+    /// `lineage` (#2702), like the native hook and the shell bundles: trimmed,
+    /// silent when unset or blank, dropped with a warning that never echoes an
+    /// invalid value.
+    #[test]
+    fn ts_apply_marker_params_forwards_only_a_valid_lineage() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let module = tmp.path().join("lineage.ts");
+        std::fs::write(
+            &module,
+            format!(
+                "{}\nconst url = new URL(\"http://127.0.0.1/hook\");\napplyMarkerParams(url, undefined);\nprocess.stdout.write(url.search);\n",
+                super::ts_apply_marker_params(None, false)
+            ),
+        )
+        .unwrap();
+        let too_long = "a".repeat(129);
+        let max = "a".repeat(128);
+        let max_expected = format!("?lineage={max}");
+        for (value, expected, warns) in [
+            (
+                Some(" orca:bot-7.chat_42 "),
+                "?lineage=orca%3Abot-7.chat_42",
+                false,
+            ),
+            (Some(max.as_str()), max_expected.as_str(), false),
+            (Some("   "), "", false),
+            (None, "", false),
+            (Some("has space"), "", true),
+            (Some("slash/x"), "", true),
+            (Some(too_long.as_str()), "", true),
+        ] {
+            let mut command = Command::new("node");
+            command
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&module)
+                .env_remove("AI_MEMORY_RUN_ID")
+                .env_remove("AI_MEMORY_AUTO_HANDOFF")
+                .env_remove("AI_MEMORY_SESSION_ORIGIN")
+                .env_remove("AI_MEMORY_LINEAGE");
+            if let Some(value) = value {
+                command.env("AI_MEMORY_LINEAGE", value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{value:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("ignoring AI_MEMORY_LINEAGE"),
+                warns,
+                "{value:?}: {stderr}"
+            );
+            if let Some(value) = value.filter(|_| warns) {
+                assert!(!stderr.contains(value), "the value is not echoed: {stderr}");
+            }
         }
     }
 

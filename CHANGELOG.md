@@ -117,6 +117,31 @@ version in [`docs/changelog/`](docs/changelog/):
   server. Both hand over the page's markdown source; Copy appears only where
   the browser allows clipboard access (HTTPS or a loopback address). (#2715)
 
+- `memory_handoff_list` can now read handoff history without claiming
+  anything. `state` picks `open` (the default, so existing callers see no
+  change), `accepted`, `expired` or `all`; accepted rows carry the receiving
+  `accepted_by_session`. `accepted_by_session` also works as a filter applied
+  before the limit, `metadata_only=true` drops the summary, questions, steps,
+  files, cwd and owner fields, and `after` with the returned `next_after` pages
+  through the full history until `has_more` is false. The owner filter applies
+  in every state, so another operator's accepted or expired handoffs stay
+  hidden like their open ones. The `/api/v1` handoff listing now includes
+  `from_session_id`, `accepted_by_session` and `accepted_by_agent`, and the
+  TypeScript SDK adds `handoffs.history`. The tool count stays 27 (#2733).
+
+- `AI_MEMORY_LINEAGE` keeps an automatic handoff inside the conversation that
+  left it when one folder hosts several at once. A launcher sets it per
+  conversation; the session keeps the first key its hooks send, its automatic
+  handoff carries it, and session start delivers an automatic handoff, names a
+  cut-off session or shows a recovery snapshot only within the same lineage.
+  Older automatic batons in the same directory are also expired only within
+  it. Sessions without the variable see each other's handoffs exactly as
+  before, so existing installs are unchanged, and manual handoffs stay
+  project-wide. A key is 1 to 128 characters of `A-Za-z0-9._:-`; an invalid
+  one is ignored with one stderr line. The native hook, the shell and
+  PowerShell bundles and the generated TypeScript plugins all forward it;
+  migration V121 adds the nullable column (#2702).
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

@@ -16,7 +16,7 @@ use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
     Handoff, HandoffContent, HandoffId, HandoffLifecycle, HandoffOrigin, HandoffScope,
     HandoffState, IdentityKey, ManagedRunId, MessageBox, MessageId, Observation, ObservationId,
-    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId,
+    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId, SessionLineage,
     TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TrustClass, User, UserId, WorkspaceId,
     WorkstreamEvent, WorkstreamId,
 };
@@ -6713,10 +6713,54 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         receiving_session_id: Option<SessionId>,
     ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::latest_interrupted_session_candidate`] confined to the
+    /// receiving session's conversation lineage (#2702), so the session-start
+    /// recovery packet never carries a concurrent conversation's transcript.
+    /// `None` matches only sessions without a lineage.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_interrupted_session_candidate_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn interrupted_session_candidate_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
         self.with_conn(move |conn| {
             let sql = latest_interrupted_session_candidate_sql(
                 &owner_filter,
                 receiving_session_id.is_some(),
+                lineage.is_some(),
             );
             let ws_bytes = workspace_id.as_bytes();
             let proj_bytes = project_id.as_bytes();
@@ -6730,6 +6774,9 @@ impl ReaderPool {
             }
             if let Some(receiver) = &receiver_bytes {
                 named.push((":receiver", receiver));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let row = conn
                 .query_row(&sql, named.as_slice(), |row| {
@@ -6972,11 +7019,63 @@ impl ReaderPool {
         since: jiff::Timestamp,
         limit: usize,
     ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::recent_session_activity`] confined to one conversation lineage
+    /// (#2702), for the session-start cut-off notice: a concurrent
+    /// conversation in the same folder is not "the newest work" of this one.
+    /// `None` matches only sessions without a lineage, as `IS NULL`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_session_activity_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn recent_session_activity_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Vec<SessionActivity>> {
         self.with_conn(move |conn| {
             let owner_clause = match &owner_filter {
                 OwnerFilter::Any => "",
                 OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
                 OwnerFilter::Unattributed => " AND s.actor_user IS NULL",
+            };
+            let lineage_clause = if lineage.is_some() {
+                " AND s.lineage IS :lineage"
+            } else {
+                ""
             };
             // The project/time index bounds the scan to the window; the
             // grouping is per session, so the row count is the number of
@@ -6993,7 +7092,7 @@ impl ReaderPool {
                        JOIN sessions s ON s.id = o.session_id \
                        WHERE o.workspace_id = :ws AND o.project_id = :proj \
                          AND o.created_at >= :since \
-                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause} \
+                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause}{lineage_clause} \
                        GROUP BY o.session_id \
                        ORDER BY last_us DESC, o.session_id DESC \
                        LIMIT :limit) w \
@@ -7012,6 +7111,9 @@ impl ReaderPool {
             ];
             if let OwnerFilter::User(user) = &owner_filter {
                 named.push((":actor", user));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let rows = stmt.query_map(named.as_slice(), |row| {
                 Ok((
@@ -10551,8 +10653,15 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(workspace_id, project_id, cwd_filter, owner_filter, None)
-            .await
+        self.open_handoff_for(
+            workspace_id,
+            project_id,
+            cwd_filter,
+            owner_filter,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::latest_open_handoff`] for automatic delivery to a starting
@@ -10567,6 +10676,11 @@ impl ReaderPool {
     /// `busy_since`, its baton is deliverable again; ended sessions and
     /// manual handoffs are unaffected.
     ///
+    /// `lineage` is the starting session's conversation lineage (#2702): only
+    /// automatic batons of the same lineage (NULL matching NULL) are
+    /// candidates, so a concurrent conversation in the same folder never
+    /// receives another's baton. Manual handoffs stay project-wide.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn startup_handoff(
@@ -10576,6 +10690,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Timestamp,
+        lineage: Option<SessionLineage>,
     ) -> StoreResult<Option<Handoff>> {
         self.open_handoff_for(
             workspace_id,
@@ -10583,6 +10698,7 @@ impl ReaderPool {
             cwd_filter,
             owner_filter,
             Some(busy_since.as_microsecond()),
+            Some(lineage.map(String::from)),
         )
         .await
     }
@@ -10594,6 +10710,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Option<i64>,
+        lineage: Option<Option<String>>,
     ) -> StoreResult<Option<Handoff>> {
         self.with_conn(move |conn| {
             // Ownership belongs in the query, not just in
@@ -10601,6 +10718,16 @@ impl ReaderPool {
             // operator must never be loaded or deserialized for this caller.
             let (owner_clause, owner_param) = handoff_owner_sql(&owner_filter, 3);
             let busy_index = if owner_param.is_some() { 4 } else { 3 };
+            // A session start receives only its own conversation's automatic
+            // baton (#2702): `IS` makes NULL match NULL, so a receiver without
+            // a lineage sees exactly the batons it saw before lineages
+            // existed. Manual handoffs stay project-wide.
+            let lineage_index = busy_index + usize::from(busy_since.is_some());
+            let lineage_clause = if lineage.is_some() {
+                format!(" AND (manual = 1 OR lineage IS ?{lineage_index})")
+            } else {
+                String::new()
+            };
             let busy_clause = if busy_since.is_some() {
                 format!(
                     " AND (manual = 1 OR NOT EXISTS (SELECT 1 FROM sessions s \
@@ -10617,7 +10744,7 @@ impl ReaderPool {
                         created_at, accepted_by, accepted_at, accepted_by_session, \
                         owner_user, accepted_by_user, manual \
                  FROM handoffs \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause}{lineage_clause} \
                  ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10628,6 +10755,9 @@ impl ReaderPool {
             }
             if let Some(since) = busy_since.as_ref() {
                 binds.push(since);
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                binds.push(lineage);
             }
             let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
             let mut selected: Option<Handoff> = None;
@@ -10874,6 +11004,68 @@ impl ReaderPool {
         .await
     }
 
+    /// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+    ///
+    /// Ownership, state, accepting-session, and keyset cursor predicates all run
+    /// in SQL before `LIMIT`, so a bounded page cannot skip visible matches due
+    /// to unrelated rows ahead of the limit.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_handoffs_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        state: Option<HandoffState>,
+        owner_filter: OwnerFilter,
+        accepted_by_session: Option<SessionId>,
+        after: Option<(i64, HandoffId)>,
+        limit: usize,
+    ) -> StoreResult<HandoffListPage> {
+        let limit = limit.clamp(1, 500);
+        let fetch_limit = limit.saturating_add(1);
+        let state = state.map(|s| s.as_str().to_string());
+        self.with_conn(move |conn| {
+            let (sql, owner_param) = handoff_listing_sql(
+                state.is_some(),
+                &owner_filter,
+                accepted_by_session.is_some(),
+                after.is_some(),
+                fetch_limit,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> =
+                vec![workspace_id.as_bytes(), project_id.as_bytes()];
+            if let Some(state) = state.as_ref() {
+                binds.push(state);
+            }
+            if let Some(owner) = owner_param.as_ref() {
+                binds.push(owner);
+            }
+            let session_bytes = accepted_by_session.map(|s| *s.as_bytes());
+            if let Some(session) = session_bytes.as_ref() {
+                binds.push(session);
+            }
+            let after_params = after.map(|(ts, id)| (ts, *id.as_bytes()));
+            if let Some((ts, id)) = after_params.as_ref() {
+                binds.push(ts);
+                binds.push(id);
+            }
+            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
+            let mut handoffs = Vec::new();
+            for row in rows {
+                handoffs.push(row??);
+            }
+            let has_more = handoffs.len() > limit;
+            if has_more {
+                handoffs.truncate(limit);
+            }
+            Ok(HandoffListPage { handoffs, has_more })
+        })
+        .await
+    }
+
     /// List a project's handoffs, newest first.
     ///
     /// The system had no handoff listing at all: every reader fetched "the
@@ -10892,31 +11084,17 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         limit: usize,
     ) -> StoreResult<Vec<Handoff>> {
-        let state = state.map(|s| s.as_str().to_string());
-        self.with_conn(move |conn| {
-            // Push the owner predicate and the limit into SQL rather than
-            // filtering a fully materialised result set in Rust: without them
-            // this reads (and sorts) every handoff the project has ever
-            // accumulated, and the caller's limit provides no protection
-            // because it is applied after the rows are already loaded.
-            let (sql, owner_param) = handoff_listing_sql(state.is_some(), &owner_filter, limit);
-            let mut stmt = conn.prepare(&sql)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> =
-                vec![workspace_id.as_bytes(), project_id.as_bytes()];
-            if let Some(state) = state.as_ref() {
-                binds.push(state);
-            }
-            if let Some(owner) = owner_param.as_ref() {
-                binds.push(owner);
-            }
-            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            Ok(out)
-        })
+        self.list_handoffs_page(
+            workspace_id,
+            project_id,
+            state,
+            owner_filter,
+            None,
+            None,
+            limit,
+        )
         .await
+        .map(|page| page.handoffs)
     }
 
     /// Look up a handoff by id.
@@ -16690,7 +16868,13 @@ fn session_counts_by_agent_sql(has_since: bool, owner_filter: &OwnerFilter) -> S
 fn latest_interrupted_session_candidate_sql(
     owner_filter: &OwnerFilter,
     has_receiver: bool,
+    has_lineage: bool,
 ) -> String {
+    let lineage_clause = if has_lineage {
+        " AND s.lineage IS :lineage"
+    } else {
+        ""
+    };
     let owner_clause = match owner_filter {
         OwnerFilter::Any => "",
         OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
@@ -16714,7 +16898,7 @@ fn latest_interrupted_session_candidate_sql(
                      AND work.workspace_id = :ws AND work.project_id = :proj \
                      AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work \
            FROM sessions s \
-           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause} \
+           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause}{lineage_clause} \
          ), covered AS ( \
            SELECT from_session_id, MAX(created_at) AS last_handoff \
            FROM handoffs \
@@ -16824,41 +17008,71 @@ fn sessions_for_scope_sql(
 fn handoff_listing_sql(
     has_state: bool,
     owner_filter: &OwnerFilter,
-    limit: usize,
+    has_accepted_session: bool,
+    has_after: bool,
+    sql_limit: usize,
 ) -> (String, Option<String>) {
     const SELECT: &str = "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
                 cwd, summary, open_questions, next_steps, files_touched, state, \
                 created_at, accepted_by, accepted_at, accepted_by_session, \
                 owner_user, accepted_by_user, manual \
          FROM handoffs";
-    let state_clause = if has_state { " AND state = ?3" } else { "" };
-    let owner_index = if has_state { 4 } else { 3 };
-    let sql_limit = limit.clamp(1, 500);
-    match owner_filter {
-        OwnerFilter::User(owner) => (
+    let mut next_idx = 3usize;
+    let state_clause = if has_state {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND state = ?{idx}")
+    } else {
+        String::new()
+    };
+    let (owner_idx, owner_param) = match owner_filter {
+        OwnerFilter::User(owner) => {
+            let idx = next_idx;
+            next_idx += 1;
+            (Some(idx), Some(owner.clone()))
+        }
+        OwnerFilter::Unattributed | OwnerFilter::Any => (None, None),
+    };
+    let session_clause = if has_accepted_session {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND accepted_by_session = ?{idx}")
+    } else {
+        String::new()
+    };
+    let after_clause = if has_after {
+        let ts_idx = next_idx;
+        let id_idx = next_idx + 1;
+        format!(" AND (created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND id < ?{id_idx}))")
+    } else {
+        String::new()
+    };
+    let sql_limit = sql_limit.clamp(1, 501);
+    match owner_idx {
+        Some(owner_idx) => (
             format!(
                 "{SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user IS NULL \
+                   AND owner_user IS NULL{session_clause}{after_clause} \
                  UNION ALL \
                  {SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user = ?{owner_index} \
-                 ORDER BY created_at DESC \
+                   AND owner_user = ?{owner_idx}{session_clause}{after_clause} \
+                 ORDER BY created_at DESC, id DESC \
                  LIMIT {sql_limit}"
             ),
-            Some(owner.clone()),
+            owner_param,
         ),
-        _ => {
-            let (owner_clause, owner_param) = handoff_owner_sql(owner_filter, owner_index);
+        None => {
+            let (owner_clause, _) = handoff_owner_sql(owner_filter, 0);
             (
                 format!(
                     "{SELECT} \
-                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause} \
-                     ORDER BY created_at DESC \
+                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause}{session_clause}{after_clause} \
+                     ORDER BY created_at DESC, id DESC \
                      LIMIT {sql_limit}"
                 ),
-                owner_param,
+                None,
             )
         }
     }
@@ -18173,6 +18387,15 @@ fn slot_exclusion_sql(
     }
 }
 
+/// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+#[derive(Debug, Clone)]
+pub struct HandoffListPage {
+    /// Matching handoffs on this page (at most `limit`).
+    pub handoffs: Vec<Handoff>,
+    /// True when at least one older matching row exists past this page.
+    pub has_more: bool,
+}
+
 /// SQL fragment restricting a handoff query to what `filter` can actually see,
 /// plus the owner key it expects bound at `?{param_index}` — the first free
 /// positional parameter of the statement it is spliced into.
@@ -18825,6 +19048,7 @@ mod tests {
         let sql = crate::reader::latest_interrupted_session_candidate_sql(
             &ai_memory_core::OwnerFilter::Any,
             false,
+            false,
         );
         let plan: (Vec<String>, Vec<String>) = store
             .reader
@@ -19334,7 +19558,13 @@ mod tests {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         let ws = WorkspaceId::new();
         let proj = ProjectId::new();
-        let (sql, owner) = handoff_listing_sql(false, &OwnerFilter::User("user:alice".into()), 50);
+        let (sql, owner) = handoff_listing_sql(
+            false,
+            &OwnerFilter::User("user:alice".into()),
+            false,
+            false,
+            51,
+        );
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let details = stmt
             .query_map(
@@ -19464,7 +19694,8 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         for owner in &owners {
-            for has_receiver in [false, true] {
+            for (has_receiver, has_lineage) in [(false, false), (true, false), (true, true)] {
+                let lineage = "conversation-a".to_owned();
                 let mut named: Vec<(&str, &dyn rusqlite::ToSql)> =
                     vec![(":ws", &ws_bytes), (":proj", &proj_bytes)];
                 if matches!(owner, OwnerFilter::User(_)) {
@@ -19473,7 +19704,14 @@ mod tests {
                 if has_receiver {
                     named.push((":receiver", &receiver_bytes));
                 }
-                let sql = super::latest_interrupted_session_candidate_sql(owner, has_receiver);
+                if has_lineage {
+                    named.push((":lineage", &lineage));
+                }
+                let sql = super::latest_interrupted_session_candidate_sql(
+                    owner,
+                    has_receiver,
+                    has_lineage,
+                );
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 // (id, parent, detail) so a step's enclosing subqueries are known.
                 let plan = stmt
@@ -19487,7 +19725,8 @@ mod tests {
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
-                let label = format!("owner={owner:?} receiver={has_receiver}");
+                let label =
+                    format!("owner={owner:?} receiver={has_receiver} lineage={has_lineage}");
                 let observation_reads: Vec<&str> = plan
                     .iter()
                     .map(|(_, _, detail)| detail.as_str())
@@ -19948,6 +20187,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -20486,6 +20726,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -20501,6 +20742,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

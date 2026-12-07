@@ -72,6 +72,10 @@ const SESSION_ORIGIN_ENV: &str = "AI_MEMORY_SESSION_ORIGIN";
 /// Per-execution opt-out of the automatic handoff (#1951): a falsy value
 /// (`off`, `0`, `false`, `no`) keeps this session from leaving a baton.
 const AUTO_HANDOFF_ENV: &str = "AI_MEMORY_AUTO_HANDOFF";
+/// Conversation lineage a launcher declares (#2702) when one folder hosts
+/// several concurrent conversations. Inherited execution context, like
+/// `AI_MEMORY_RUN_ID`; only a key `SessionLineage::parse` accepts is forwarded.
+const LINEAGE_ENV: &str = "AI_MEMORY_LINEAGE";
 /// Backlog size at which `post-tool-use` does a mid-session catch-up drain, so a
 /// light session pays only a `read_dir`. Override via the env var above.
 const DEFAULT_INCREMENTAL_THRESHOLD: usize = 32;
@@ -1178,6 +1182,33 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
 
 fn session_origin_query_suffix() -> String {
     session_origin_query_suffix_with(env_lookup)
+}
+
+/// `&lineage=<key>` when the launcher set a valid `AI_MEMORY_LINEAGE` (#2702).
+/// An invalid value is never sent: the hook writes one bounded line to
+/// `diagnostics` (the value itself is not echoed) and carries on, so a typo
+/// costs the lineage, never the event.
+fn lineage_query_suffix_with(
+    mut env_lookup: impl FnMut(&str) -> Option<String>,
+    diagnostics: &mut impl std::io::Write,
+) -> String {
+    // Unset and blank both mean "no lineage", silently.
+    let Some(raw) = env_lookup(LINEAGE_ENV).filter(|raw| !raw.trim().is_empty()) else {
+        return String::new();
+    };
+    match ai_memory_core::SessionLineage::parse(&raw) {
+        Some(lineage) => format!("&lineage={}", url_encode(lineage.as_str())),
+        None => {
+            let _ = writeln!(
+                diagnostics,
+                "ai-memory hook: ignoring {LINEAGE_ENV} ({} bytes): use 1-{} characters of \
+                 A-Z a-z 0-9 . _ : -",
+                raw.len(),
+                ai_memory_core::SessionLineage::MAX_LEN
+            );
+            String::new()
+        }
+    }
 }
 
 /// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
@@ -2735,12 +2766,19 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix_with(|key| {
+    let invocation_env = |key: &str| {
         runtime_env
             .var_os(key)
             .and_then(|value| value.into_string().ok())
             .or_else(|| env_lookup(key))
-    });
+    };
+    // The lineage rides with the managed-run id: every request this
+    // invocation makes (`POST /hook` and each `GET /handoff`) carries both.
+    let managed_qs = format!(
+        "{}{}",
+        managed_run_query_suffix_with(invocation_env),
+        lineage_query_suffix_with(invocation_env, &mut std::io::stderr()),
+    );
     let session_origin_qs = session_origin_query_suffix();
     let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
@@ -4302,6 +4340,54 @@ fn resolve_data_dir_with(data_dir: Option<&Path>, runtime_env: &RuntimeEnv) -> P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lineage_env_forwards_only_a_valid_key() {
+        let lookup = |value: Option<&'static str>| {
+            move |name: &str| {
+                (name == LINEAGE_ENV)
+                    .then_some(value)
+                    .flatten()
+                    .map(str::to_owned)
+            }
+        };
+        for (raw, wire) in [
+            ("orca:bot-7.chat_42", "&lineage=orca%3Abot-7.chat_42"),
+            (" conv-1 ", "&lineage=conv-1"),
+        ] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(raw)), &mut diagnostics),
+                wire,
+                "{raw:?}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+        for unset in [None, Some(""), Some("   ")] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(unset), &mut diagnostics),
+                ""
+            );
+            assert!(
+                diagnostics.is_empty(),
+                "an unset or blank lineage is silent"
+            );
+        }
+        let too_long: &'static str = Box::leak("a".repeat(129).into_boxed_str());
+        for bad in ["has space", "semi;colon", "slash/x", "ünï", too_long] {
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                lineage_query_suffix_with(lookup(Some(bad)), &mut diagnostics),
+                "",
+                "{bad:?}"
+            );
+            let text = String::from_utf8(diagnostics).unwrap();
+            assert_eq!(text.lines().count(), 1, "{bad:?}: {text}");
+            assert!(text.contains(LINEAGE_ENV));
+            assert!(!text.contains(bad), "the value is not echoed: {text}");
+        }
+    }
 
     #[test]
     fn auto_handoff_env_forwards_only_an_explicit_opt_out() {

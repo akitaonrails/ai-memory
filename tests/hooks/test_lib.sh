@@ -23,7 +23,7 @@ export HOME
 CALLER_SPOOL="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/ai-memory}/hook-spool"
 unset AI_MEMORY_DATA_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 unset AI_MEMORY_RUN_ID AI_MEMORY_MANAGED_WORKSTREAM_ID AI_MEMORY_MANAGED_WORKSTREAM_NAME
-unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
+unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_LINEAGE AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
 HTTP_PID=""
 trap '[ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }; rm -rf "$TMP"; HOME=$ORIG_HOME' EXIT
 
@@ -707,6 +707,33 @@ assert_eq "auto handoff off is forwarded" "&auto_handoff=0" \
 assert_eq "auto handoff on sends nothing" "" "$(AI_MEMORY_AUTO_HANDOFF=on ai_memory_managed_qs)"
 assert_eq "auto handoff rides with the managed run" "&managed_run=r1&auto_handoff=0" \
     "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=0 ai_memory_managed_qs)"
+
+# AI_MEMORY_LINEAGE keeps an automatic handoff inside its conversation (#2702):
+# a valid key is forwarded (trimmed, percent-encoded) after every other
+# invocation flag; unset or blank is silent; an invalid key is dropped with one
+# stderr line that never echoes the value, and the hook carries on.
+assert_eq "lineage unset sends nothing" "" "$(ai_memory_managed_qs)"
+assert_eq "a blank lineage sends nothing" "" "$(AI_MEMORY_LINEAGE='  ' ai_memory_managed_qs 2>&1)"
+assert_eq "a valid lineage is forwarded" "&lineage=orca%3Abot-7.chat_42" \
+    "$(AI_MEMORY_LINEAGE=' orca:bot-7.chat_42 ' ai_memory_managed_qs)"
+assert_eq "lineage rides after the managed run and auto-handoff flag" \
+    "&managed_run=r1&auto_handoff=0&lineage=conv-1" \
+    "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=off AI_MEMORY_LINEAGE=conv-1 ai_memory_managed_qs)"
+_ai_long=$(printf '%0129d' 0)
+assert_eq "a 128-character lineage is accepted" "&lineage=$(printf '%0128d' 0)" \
+    "$(AI_MEMORY_LINEAGE="$(printf '%0128d' 0)" ai_memory_managed_qs)"
+for _ai_bad in 'has space' 'semi;colon' 'slash/x' "$_ai_long"; do
+    assert_eq "invalid lineage '$_ai_bad' sends nothing" "" \
+        "$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>/dev/null)"
+    _ai_err=$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>&1 >/dev/null)
+    case "$_ai_err" in
+        *"$_ai_bad"*) _ai_echoed=yes ;;
+        *) _ai_echoed=no ;;
+    esac
+    assert_eq "invalid lineage '$_ai_bad' is diagnosed once without its value" \
+        "1 AI_MEMORY_LINEAGE no" \
+        "$(printf '%s\n' "$_ai_err" | grep -c .) $(printf '%s' "$_ai_err" | grep -o AI_MEMORY_LINEAGE | head -n 1) $_ai_echoed"
+done
 
 # AI_MEMORY_SESSION_ORIGIN=automation marks an orchestrator-launched session so
 # the profile harvester can skip its prompts (#2180); only the recognised token

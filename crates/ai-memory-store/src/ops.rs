@@ -3688,6 +3688,23 @@ fn begin_session_row(conn: &Connection, session: &NewSession) -> StoreResult<()>
             session.actor_user.as_deref(),
         ],
     )?;
+    // The session-start claim creates its receiver here before the hook's own
+    // first event arrives, so it stamps the conversation lineage too (#2702).
+    // First non-NULL value wins, as on the hook ingest path.
+    stamp_session_lineage(conn, session)?;
+    Ok(())
+}
+
+/// Record a session's conversation lineage the first time a hook carries one
+/// (#2702). The `lineage IS NULL` guard keeps the first key, so a later event
+/// can never move a session (and its automatic baton) into another lineage.
+fn stamp_session_lineage(conn: &Connection, session: &NewSession) -> StoreResult<()> {
+    if let Some(lineage) = session.lineage.as_ref() {
+        conn.execute(
+            "UPDATE sessions SET lineage = ?2 WHERE id = ?1 AND lineage IS NULL",
+            params![session.id.as_bytes(), lineage.as_str()],
+        )?;
+    }
     Ok(())
 }
 
@@ -4569,6 +4586,7 @@ pub fn admit_hook_session_event_retained(
                     params![session.id.as_bytes(), origin.as_str()],
                 )?;
             }
+            stamp_session_lineage(&tx, session)?;
             let scope = if session_end {
                 (
                     WorkspaceId::from_slice(&ws)?,
@@ -4600,8 +4618,8 @@ pub fn admit_hook_session_event_retained(
             // back to it when absent (live capture).
             let started_at = session.occurred_at.unwrap_or(now);
             tx.execute(
-                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref(), session.origin.map(|o| o.as_str())],
+                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user, origin, lineage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref(), session.origin.map(|o| o.as_str()), session.lineage.as_ref().map(ai_memory_core::SessionLineage::as_str)],
             )?;
             (
                 session.actor_user.clone(),
@@ -6664,6 +6682,10 @@ fn handoff_fields(h: &NewHandoff) -> StoreResult<HandoffFields> {
 /// Another session that is still open owns its turn-checkpoint baton and
 /// refreshes it itself, so it is spared too: with parallel sessions in one
 /// directory, every completed turn would otherwise retire the others' batons.
+///
+/// Only batons of the same conversation lineage as the source session are
+/// retired (#2702, `IS`, so NULL matches NULL): a concurrent conversation in
+/// the same folder must not lose the baton left for its own continuation.
 fn expire_same_cwd_auto_handoffs(
     conn: &Transaction<'_>,
     h: &NewHandoff,
@@ -6677,6 +6699,7 @@ fn expire_same_cwd_auto_handoffs(
            AND state = 'open' AND from_session_id IS NOT NULL AND manual = 0 \
            AND (cwd = ?3 OR (cwd IS NULL AND ?3 IS NULL)) \
            AND owner_user IS ?4 AND id IS NOT ?5 \
+           AND lineage IS (SELECT src.lineage FROM sessions src WHERE src.id = ?6) \
            AND (from_session_id IS ?6 OR NOT EXISTS ( \
                SELECT 1 FROM sessions s \
                WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL))",
@@ -6761,8 +6784,10 @@ fn insert_handoff_row(
     conn.execute(
         "INSERT INTO handoffs \
          (id, workspace_id, project_id, from_session_id, from_agent, to_agent, cwd, summary, \
-          open_questions, next_steps, files_touched, state, created_at, owner_user, manual) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14)",
+          open_questions, next_steps, files_touched, state, created_at, owner_user, manual, \
+          lineage) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14, \
+                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END)",
         params![
             id.as_bytes(),
             h.workspace_id.as_bytes(),
@@ -6921,7 +6946,8 @@ pub(crate) fn accept_handoff_in_transaction(
                     manual = 0 AND EXISTS (SELECT 1 FROM sessions s \
                             WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                               AND EXISTS (SELECT 1 FROM observations o \
-                                          WHERE o.session_id = s.id AND o.created_at > ?4)) \
+                                          WHERE o.session_id = s.id AND o.created_at > ?4)), \
+                    lineage \
              FROM handoffs \
              WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 AND state = 'open'",
             params![
@@ -6937,11 +6963,12 @@ pub(crate) fn accept_handoff_in_transaction(
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((automatic, cwd, created_at, owner_user, source_busy)) = metadata else {
+    let Some((automatic, cwd, created_at, owner_user, source_busy, lineage)) = metadata else {
         return Ok(false);
     };
     // Startup selection happens on a reader before this claim; the source may
@@ -7026,6 +7053,7 @@ pub(crate) fn accept_handoff_in_transaction(
                 created_at,
                 receiving_cwd.as_deref(),
                 owner_user.as_deref(),
+                lineage.as_deref(),
                 busy_since,
             )?;
             if expired > 0 {
@@ -7066,6 +7094,9 @@ fn validate_identity_storage_key(value: Option<&str>, label: &str) -> StoreResul
 /// after `busy_since`; without a cutoff every open session is spared. A quiet
 /// open session is superseded like an ended one, so abandoned conversations
 /// that never end cannot pile up and surface one by one to later sessions.
+///
+/// The sweep stays inside the claimed baton's conversation lineage (#2702):
+/// claiming one conversation's baton never retires a concurrent one's.
 #[allow(clippy::too_many_arguments)]
 fn expire_superseded_auto_handoffs(
     tx: &Transaction<'_>,
@@ -7076,6 +7107,7 @@ fn expire_superseded_auto_handoffs(
     accepted_created_at: i64,
     receiving_cwd: Option<&str>,
     accepted_owner: Option<&str>,
+    accepted_lineage: Option<&str>,
     busy_since: Option<i64>,
 ) -> StoreResult<usize> {
     let receiving_cwd = receiving_cwd.or(accepted_cwd);
@@ -7089,14 +7121,20 @@ fn expire_superseded_auto_handoffs(
         "SELECT id, cwd, created_at FROM handoffs \
          WHERE workspace_id = ?1 AND project_id = ?2 \
            AND state = 'open' AND from_session_id IS NOT NULL AND manual = 0 \
-           AND owner_user IS ?3 \
+           AND owner_user IS ?3 AND lineage IS ?5 \
            AND NOT EXISTS (SELECT 1 FROM sessions s \
                            WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                              AND (?4 IS NULL OR EXISTS (SELECT 1 FROM observations o \
                                    WHERE o.session_id = s.id AND o.created_at > ?4)))",
     )?;
     let rows = stmt.query_map(
-        params![workspace_id, project_id, accepted_owner, busy_since],
+        params![
+            workspace_id,
+            project_id,
+            accepted_owner,
+            busy_since,
+            accepted_lineage
+        ],
         |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
@@ -11913,6 +11951,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             };
             begin_session(&mut conn, &session).unwrap_or_else(|e| {
                 panic!(
@@ -12456,6 +12495,7 @@ pub(crate) mod tests {
             cwd: None,
             actor_user: owner.map(str::to_owned),
             origin: None,
+            lineage: None,
         }
     }
 
@@ -17221,6 +17261,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17322,6 +17363,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17406,6 +17448,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17456,6 +17499,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17520,6 +17564,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -17572,6 +17617,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17779,6 +17825,7 @@ pub(crate) mod tests {
                     cwd: Some(std::path::PathBuf::from(r"C:\GIT\ai-memory")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -17811,6 +17858,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17856,6 +17904,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17888,6 +17937,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17919,6 +17969,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17954,6 +18005,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17986,6 +18038,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -18034,6 +18087,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -18820,6 +18874,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -19756,6 +19811,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -21029,6 +21085,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -21144,6 +21201,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -21950,6 +22008,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .is_err(),
@@ -21968,6 +22027,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -24842,6 +24902,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -24912,6 +24973,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
