@@ -44,6 +44,13 @@ version in [`docs/changelog/`](docs/changelog/):
   search path, including overrides from run profiles, `--env-file`, and `--env`.
   (#2710)
 
+- Restricted the Windows wrapper (`bin/ai-memory.ps1`) host copy of the volume's
+  root bearer to the current account only, matching the POSIX wrapper's `0600`
+  copy and the native writers' `restrict_to_owner`. A read grant inherited from
+  a folder above `%LOCALAPPDATA%` no longer reaches a bearer that spooled hook
+  entries carry, and the copy is written only after the restriction succeeds.
+  (#2723)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

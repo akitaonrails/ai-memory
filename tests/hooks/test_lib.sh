@@ -1186,6 +1186,32 @@ else
     printf '  skip powershell spool behavioral probe (pwsh unavailable)\n'
 fi
 
+# --- Windows wrapper volume-token hand-off (boundary 10m) --------------
+# The wrapper copies the volume's root bearer to a host file so the native
+# host commands can authenticate. scripts/check-native-packaging.sh asserts
+# the POSIX wrapper's copy is mode 600 and never in argv; this asserts the
+# Windows wrapper's copy is owner-only, so a read grant inherited from above
+# the data dir (a sandbox group on %LOCALAPPDATA%) does not reach a bearer
+# that spooled hook entries then carry. Static first — no pwsh needed — then
+# a behavioral probe where pwsh exists.
+PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
+PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
+    && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
+    && printf ok || printf bad)
+assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
+
+if command -v pwsh >/dev/null 2>&1; then
+    PS_WRAPPER_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_wrapper_token_ps.ps1" "$(host_path "$PS_WRAPPER")" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_WRAPPER_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p' | head -1))) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL windows wrapper token behavioral probe\n%s\n' "$PS_WRAPPER_OUT"; }
+else
+    printf '  skip windows wrapper token behavioral probe (pwsh unavailable)\n'
+fi
+
 # --- external capture ownership (AI_MEMORY_CAPTURE_OWNER) -------------
 # A wrapper, extension or managed launcher that already produces this
 # session's capture events announces itself with AI_MEMORY_CAPTURE_OWNER.
