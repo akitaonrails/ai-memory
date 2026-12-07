@@ -10916,6 +10916,7 @@ pub fn move_session(
         params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let mut moved_page_ids: Vec<Vec<u8>> = Vec::new();
     if candidate_versions > 0 {
         match pages {
             PagesMode::Move => {
@@ -10934,6 +10935,15 @@ pub fn move_session(
                 if taken.is_some() || candidate_latest > 1 {
                     return Err(StoreError::PagePathTaken { path: page_path });
                 }
+                moved_page_ids = tx
+                    .prepare(&format!(
+                        "SELECT id FROM pages WHERE {page_scope_sql} AND path = ?3"
+                    ))?
+                    .query_map(
+                        params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?;
                 // The moved versions' `page_sources` rows repeat the page
                 // coordinate (V112); re-stamp them first, while the pages
                 // can still be found under the scope they are leaving.
@@ -11018,6 +11028,7 @@ pub fn move_session(
     }
     if matches!(pages, PagesMode::Move) {
         migrate_moved_page_metadata(&tx, &page_path, &to_ws[..], &to_proj[..])?;
+        reresolve_links_after_session_page_move_in_tx(&tx, &moved_page_ids, &page_path)?;
     }
     summary.page_versions_in_target = tx.query_row(
         "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
@@ -11143,6 +11154,66 @@ fn migrate_moved_page_metadata(
                 params![&link.entity_id[..]],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Re-resolve outgoing bare/project-only links from moved `sessions/<id>.md`
+/// versions and every incoming bare or scoped link targeting `page_path`, so
+/// `move_session(..., PagesMode::Move)` leaves the live `links` graph identical
+/// to a clean `Wiki::reindex_all`.
+fn reresolve_links_after_session_page_move_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    moved_page_ids: &[Vec<u8>],
+    page_path: &str,
+) -> StoreResult<()> {
+    if moved_page_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; moved_page_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.from_page_id IN ({placeholders}) \
+                AND (l.to_project IS NULL OR l.to_workspace IS NULL)) \
+            OR l.to_path = ?"
+    );
+    let mut bound: Vec<rusqlite::types::Value> = moved_page_ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Blob(id.clone()))
+        .collect();
+    bound.push(rusqlite::types::Value::Text(page_path.to_owned()));
+
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
     }
     Ok(())
 }

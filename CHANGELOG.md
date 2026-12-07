@@ -13,9 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Renaming a project now re-resolves links that name its old or new
-  coordinate, so the live link graph matches a clean reindex of the same Wiki.
-  (#2709)
+- Re-resolved links affected by `rename-project` and `move-session`
+  (`--pages move`), including scoped links naming a renamed project's old or
+  new coordinate and bare or scoped links from and to a moved
+  `sessions/<id>.md` page, so the live link graph matches a clean reindex of
+  the wiki. (#2709)
 
 ## [3.7.3] - 2026-12-05
 
