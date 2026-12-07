@@ -1525,9 +1525,12 @@ volume nomeado.
 ai-memory reindex --data-dir <path>
 ```
 
-Se a reindexação relatar um manifesto de escopo `_meta.md` ausente, o erro inclui seu caminho
-exato. Restaure o banco de dados original, inicie e pare o servidor atual uma vez para que seu
-backfill de inicialização grave os manifestos ausentes e tente novamente contra um banco de dados limpo.
+Se a reindexação relatar um manifesto de escopo `_meta.md` ausente, recupere-o
+antes de tentar novamente. Inicie o servidor atual no banco de dados SQLite
+original da wiki ou em um backup que contenha os escopos afetados. A
+inicialização grava os manifestos a partir das linhas de espaço de trabalho e de
+projeto desse banco de dados. Assim que o manifesto no caminho relatado existir,
+pare o servidor e tente a reindexação novamente contra um banco de dados limpo.
 
 Operação de ciclo de vida direta em disco. Recusa se qualquer processo irmão `ai-memory` estiver
 ativo, e também recusa se o SQLite já contiver linhas. `reindex` é um
@@ -1566,8 +1569,8 @@ campos tipados opcionais `identity`, `identity_source`, `canonical_name` e
 campos continuam válidos e reconstroem projetos sem identidade. O manifesto é gravado
 com a primeira página do escopo, de modo que um projeto que apareça pela primeira vez enquanto o servidor está
 em execução é reconstruível a partir desse momento, sem necessidade de reinicialização. O backfill
-de inicialização ainda é executado a cada boot e repara uma árvore gravada por uma versão anterior,
-ou uma cujos manifestos tenham sido removidos manualmente.
+de inicialização ainda é executado a cada boot e repara manifestos para escopos
+já presentes no SQLite, incluindo escopos criados por versões anteriores.
 
 ### Consolidação map-reduce (opcional)
 
