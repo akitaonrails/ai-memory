@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved wiki page metadata and body text when the opening and closing
+  Markdown frontmatter fences use different line endings.
+
 ## [3.7.4] - 2026-12-07
 
 ### Fixed
