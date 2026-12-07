@@ -128,9 +128,55 @@ function Get-NativeHostBin {
 }
 
 $VolumeTokenFile = if ($env:LOCALAPPDATA) {
-    Join-Path $env:LOCALAPPDATA "ai-memory\server-token"
+    Join-Path (Join-Path $env:LOCALAPPDATA "ai-memory") "server-token"
 } else {
-    Join-Path $HOME ".local\share\ai-memory\server-token"
+    Join-Path (Join-Path (Join-Path $HOME ".local") "share") (Join-Path "ai-memory" "server-token")
+}
+
+function Test-AiMemoryWindows {
+    return ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+}
+
+# Windows has no mode bits for 0600, so a new file takes the access list of the
+# folder it is created in. A read grant above %LOCALAPPDATA% (a sandbox group,
+# say) would then reach the bearer this wrapper copies there, and a spooled or
+# configured hook entry carries that bearer. The POSIX wrapper writes the same
+# copy under `umask 077`; mirror the native writer
+# (`path_util::restrict_to_owner`) and the hook bundle's
+# `New-AiMemoryPrivateDirectory` here, so the copy is owner-only on both
+# platforms (docs/security-boundaries.md row 10m). The account is named by SID,
+# so the grant does not depend on the display language. Fail closed: the caller
+# removes a token it cannot restrict rather than leave it readable.
+function Set-AiMemoryOwnerOnlyAcl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][bool]$Directory
+    )
+    if (-not (Test-AiMemoryWindows)) {
+        $Mode = if ($Directory) { "700" } else { "600" }
+        if (-not (Get-Command chmod -ErrorAction SilentlyContinue)) {
+            throw "ai-memory: chmod not found; could not restrict $Path to the current account"
+        }
+        & chmod $Mode $Path 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "ai-memory: could not restrict $Path to the current account"
+        }
+        return
+    }
+    $Sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($Sid -notmatch '^S-1-\d+(-\d+)+$') { throw "unexpected account SID" }
+    $Grant = if ($Directory) { "*${Sid}:(OI)(CI)F" } else { "*${Sid}:F" }
+    # System32 explicitly, so a Git for Windows or MSYS2 tool earlier on PATH
+    # cannot shadow icacls.
+    $Icacls = if ($env:SystemRoot) {
+        Join-Path $env:SystemRoot "System32\icacls.exe"
+    } else {
+        "icacls.exe"
+    }
+    & $Icacls $Path /inheritance:r /grant:r $Grant /q | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "ai-memory: could not restrict $Path to the current account"
+    }
 }
 
 function Test-VolumeTokenApplies {
@@ -178,10 +224,59 @@ function Update-VolumeToken {
         return
     }
     $TokenDir = Split-Path -Parent $VolumeTokenFile
-    New-Item -ItemType Directory -Force -Path $TokenDir | Out-Null
-    $Temporary = "$VolumeTokenFile.tmp.$PID"
-    [IO.File]::WriteAllText($Temporary, "$Token`n", [Text.UTF8Encoding]::new($false))
-    Move-Item -LiteralPath $Temporary -Destination $VolumeTokenFile -Force
+    if (-not (Test-Path -LiteralPath $TokenDir -PathType Container)) {
+        $TokenParent = Split-Path -Parent $TokenDir
+        if ($TokenParent -and -not (Test-Path -LiteralPath $TokenParent -PathType Container)) {
+            [IO.Directory]::CreateDirectory($TokenParent) | Out-Null
+        }
+        $StageDir = "$TokenDir.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+        [IO.Directory]::CreateDirectory($StageDir) | Out-Null
+        try {
+            Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true
+            try {
+                [IO.Directory]::Move($StageDir, $TokenDir)
+            } catch {
+                if (-not (Test-Path -LiteralPath $TokenDir -PathType Container)) {
+                    throw
+                }
+                [IO.Directory]::Delete($StageDir)
+            }
+        } catch {
+            if (Test-Path -LiteralPath $StageDir) {
+                Remove-Item -LiteralPath $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            throw
+        }
+    }
+    $Temporary = "$VolumeTokenFile.tmp.$PID.$([Guid]::NewGuid().ToString('N'))"
+    # Open exclusively, restrict, then write: FileShare::None blocks concurrent
+    # data readers before inheritance is stripped (icacls uses READ_CONTROL |
+    # WRITE_DAC, which works while the stream is open), and chmod 600 restricts
+    # the open inode on Unix before any token byte is written. An existing copy
+    # is replaced by the move, so one written before this fix loses its
+    # inherited grant too. A restriction failure removes the staging file.
+    $Stream = $null
+    try {
+        $Stream = [IO.FileStream]::new(
+            $Temporary,
+            [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write,
+            [IO.FileShare]::None
+        )
+        Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false
+        $Bytes = [Text.UTF8Encoding]::new($false).GetBytes("$Token`n")
+        $Stream.Write($Bytes, 0, $Bytes.Length)
+        $Stream.Flush($true)
+        $Stream.Dispose()
+        $Stream = $null
+        Move-Item -Force -LiteralPath $Temporary -Destination $VolumeTokenFile
+    } catch {
+        if ($null -ne $Stream) {
+            $Stream.Dispose()
+        }
+        Remove-Item -LiteralPath $Temporary -Force -ErrorAction SilentlyContinue
+        throw
+    }
     Use-VolumeToken
 }
 

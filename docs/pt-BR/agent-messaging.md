@@ -49,7 +49,9 @@ ou deixar uma mensagem para o agente em outro projeto, use
 
 ## Usando a partir de um agente (MCP — o caminho principal)
 
-Quatro ferramentas MCP (documentadas na skill instalada `ai-memory-messaging`):
+Quatro ferramentas MCP (documentadas na skill instalada `ai-memory-messaging` e
+disponíveis tanto no perfil MCP `full` padrão quanto no perfil compacto `core`
+de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|

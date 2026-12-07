@@ -20517,6 +20517,18 @@ command = "AI_MEMORY_HOOK_URL=http://old:1 /old/ai-memory/hooks/kimi-code/sessio
                 .pointer("/hooks/Stop/0/hooks/0/command")
                 .and_then(serde_json::Value::as_str)
         );
+        // An interrupted turn runs Interrupt instead of Stop, through the same
+        // stop handler.
+        let interrupt = parsed
+            .pointer("/hooks/Interrupt/0/hooks/0/command")
+            .and_then(serde_json::Value::as_str)
+            .expect("Interrupt command should be present");
+        assert_eq!(
+            Some(interrupt),
+            parsed
+                .pointer("/hooks/Stop/0/hooks/0/command")
+                .and_then(serde_json::Value::as_str)
+        );
     }
 
     #[test]
