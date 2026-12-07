@@ -115,9 +115,9 @@ fn claude_hook_timeout_secs(event: &str) -> u64 {
     }
 }
 
-/// Kimi Code lifecycle events ai-memory hooks: Claude Code's events
-/// (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure` and `StopFailure` included,
-/// plus `Interrupt`. Kimi Code fires `PostToolUse` on successful calls only
+/// Kimi Code lifecycle events ai-memory hooks: the same twelve events as Claude
+/// Code (`CLAUDE_CODE_EVENTS`), `PostToolUseFailure`, `StopFailure`, and
+/// `Interrupt` included. Kimi Code fires `PostToolUse` on successful calls only
 /// and reports failures separately. The failure entry reuses the
 /// post-tool-use script: the server aliases `PostToolUseFailure` to
 /// `PostToolUse` and reads the outcome from the payload.
@@ -158,7 +158,8 @@ pub(crate) const KIMI_CODE_EVENTS: [(&str, &str); 12] = [
 /// its native camelCase one — this lets it free-ride on the same key-based
 /// payload extraction as Claude Code/Codex/Zcode (see `tool_observation_metadata`
 /// in `capture_policy.rs`) rather than needing a dedicated parser (#1040).
-/// Same vocabulary as `KIMI_CODE_EVENTS` and `CLAUDE_CODE_EVENTS`, including
+/// Same PascalCase vocabulary as `CLAUDE_CODE_EVENTS` (minus `StopFailure` and
+/// `Interrupt`), including
 /// `PostToolUseFailure`, which Copilot (per
 /// <https://docs.github.com/en/copilot/reference/hooks-configuration>) fires
 /// instead of `PostToolUse` when a tool call errors — the server already

@@ -2079,8 +2079,8 @@ Os eventos são configurados com nomes em PascalCase (`SessionStart`,
 `PreToolUse`, …), o que faz o Copilot enviar a carga útil snake_case compatível com
 o VS Code/Claude (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_result`), portanto a extração existente do ai-memory se aplica e comandos nativos
-impõem `[capture] ignore_paths`. Dez eventos estão conectados, os mesmos do
-Claude Code, incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
+impõem `[capture] ignore_paths`. Dez eventos estão conectados (os doze do
+Claude Code menos `StopFailure` e `Interrupt`), incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
 `PostToolUse` quando uma ferramenta falha. As entradas ficam diretamente em cada array de eventos sem `matcher`: o Copilot
 rejeita `matcher` em `SessionStart`, `Stop`, `SessionEnd` e nos eventos de
 subagente, e omiti-lo em outros lugares significa "todas as invocações". A saída da ferramenta é
