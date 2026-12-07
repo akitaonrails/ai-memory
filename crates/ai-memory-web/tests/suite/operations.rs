@@ -1835,6 +1835,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             to_workspace_id: ws,
             to_project_id: dest,
             to_agent: Some(AgentKind::Codex),
+            to_session: None,
             subject: Some("from the source project".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,

@@ -687,6 +687,7 @@ web-health-detail-none-fts5-entity-graph-only = none (FTS5 + entity + graph only
 
 web-untitled-message = Untitled message
 web-any-project-agent = Any project agent
+web-for-session-only = Only session { $value0 } can collect it
 web-saving = Saving…
 web-approved-prefix = { "Approved " }
 web-rejected-prefix = { "Rejected " }

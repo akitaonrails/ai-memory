@@ -521,6 +521,12 @@
           "string"
         ]
       },
+      "session_id": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "workspace": {
         "type": [
           "null",
@@ -582,6 +588,12 @@
       },
       "to_project": {
         "type": "string"
+      },
+      "to_session": {
+        "type": [
+          "null",
+          "string"
+        ]
       },
       "to_workspace": {
         "type": "string"

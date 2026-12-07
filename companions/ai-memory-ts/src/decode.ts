@@ -349,6 +349,7 @@ export function message(value: unknown, where: string): Message {
     claimedAt: nullableStr(o, "claimed_at", where),
     fromAgent: optStr(o, "from_agent", where),
     toAgent: nullableStr(o, "to_agent", where),
+    toSession: nullableStr(o, "to_session", where),
     fromOwner: nullableStr(o, "from_owner_user", where),
     raw: o,
   };

@@ -708,6 +708,7 @@ describe("messages", () => {
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
+      toSession: "codex-session-a",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
@@ -718,6 +719,7 @@ describe("messages", () => {
       to_workspace: "demo",
       to_project: "other",
       to_agent: "codex",
+      to_session: "codex-session-a",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -759,6 +761,7 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
     assert.equal(listed.messages[0]?.toAgent, null);
+    assert.equal(listed.messages[0]?.toSession, null);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -773,12 +776,17 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
-    const popped = await memory.messages.pop({ messageId: payloads.MESSAGE_ID, agent: "codex" });
+    const popped = await memory.messages.pop({
+      messageId: payloads.MESSAGE_ID,
+      agent: "codex",
+      sessionId: "codex-session-a",
+    });
     assert.deepEqual(server.lastArgs(), {
       workspace: "demo",
       project: "app",
       message_id: payloads.MESSAGE_ID,
       agent: "codex",
+      session_id: "codex-session-a",
     });
     assert.equal(popped.message?.state, "claimed");
     assert.equal(popped.securityNotice, "UNTRUSTED");
@@ -1155,6 +1163,7 @@ describe("wire names", () => {
       memory.messages.send({
         to: OTHER,
         toAgent: "codex",
+        toSession: "s",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",
@@ -1163,7 +1172,7 @@ describe("wire names", () => {
         evidence: "test:1",
       }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
-      memory.messages.pop({ messageId: "m", agent: "codex" }),
+      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];
     await Promise.allSettled(calls);

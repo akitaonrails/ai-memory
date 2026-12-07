@@ -1991,6 +1991,7 @@ async fn assert_messages_keep_canonical_twin_nonempty(mailbox: ai_memory_core::M
         to_workspace_id: ws,
         to_project_id: recipient,
         to_agent: None,
+        to_session: None,
         subject: Some("pending work".into()),
         body: "The legacy project still owns this message.".into(),
         nature: MessageNature::Unknown,

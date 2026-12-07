@@ -9,7 +9,7 @@
 //! with a grant, and root carries none.
 
 use ai_memory_core::{ActorContext, AgentKind, AuthLevel, AuthorizedViewer, MessageId};
-use ai_memory_core::{ProjectId, WorkspaceId};
+use ai_memory_core::{OwnerFilter, ProjectId, SessionId, WorkspaceId};
 use ai_memory_store::{
     ProjectAccess, ReaderPool, ResolvedScope, ScopeCaller, StoreError, WriterHandle,
     authorize_scope_for_caller, lookup_existing_scope,
@@ -206,7 +206,44 @@ pub(crate) struct SendBody {
     nature: ai_memory_core::MessageNature,
     #[serde(default)]
     evidence: Option<String>,
+    /// The one session that may claim the message (#2745). It must be a
+    /// session the caller can see in the recipient project.
+    #[serde(default)]
+    to_session: Option<String>,
     body: String,
+}
+
+/// The session a message route names, when it names one: it must be visible in
+/// `(ws, proj)` under the caller's owner filter. An unknown session and one the
+/// caller may not see get the same refusal, so the field cannot probe for
+/// session ids.
+async fn visible_session(
+    state: &MessageState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    raw: Option<&str>,
+    actor: Option<&ActorContext>,
+    field: &str,
+) -> Result<Option<(SessionId, AgentKind)>, Reply> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let session = SessionId::from_native(raw);
+    let owner = actor.map_or(OwnerFilter::Unattributed, OwnerFilter::for_actor_context);
+    match state
+        .reader
+        .session_summary_scoped(ws, proj, session, owner)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+    {
+        Some(summary) => Ok(Some((session, AgentKind::from_wire(&summary.agent_kind)))),
+        None => Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("{field} is not a registered session you can see in this project")
+            })),
+        )),
+    }
 }
 
 /// `POST /messages/send` and `POST /admin/messages/send`.
@@ -263,6 +300,16 @@ pub(crate) async fn send(
     }
 
     let actor = actor.map(|Extension(actor)| actor);
+    let to_session = visible_session(
+        &state,
+        to_ws,
+        to_proj,
+        req.to_session.as_deref(),
+        actor.as_ref(),
+        "to_session",
+    )
+    .await?
+    .map(|(session, _)| session);
     let from_owner_user = owner_stamp(&state, actor.as_ref()).await?;
     let message = ai_memory_core::NewAgentMessage {
         from_workspace_id: from_ws,
@@ -273,6 +320,7 @@ pub(crate) async fn send(
         to_workspace_id: to_ws,
         to_project_id: to_proj,
         to_agent: None,
+        to_session,
         subject,
         body,
         nature: req.nature,
@@ -318,6 +366,9 @@ pub(crate) struct PopBody {
     project: String,
     #[serde(default)]
     message_id: Option<String>,
+    /// The caller's own session, to receive mail addressed to it (#2745).
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 /// `POST /messages/pop` and `POST /admin/messages/pop`: claim one inbox message
@@ -359,8 +410,18 @@ pub(crate) async fn pop(
         .transpose()?;
 
     let actor = actor.map(|Extension(actor)| actor);
+    let session = visible_session(
+        &state,
+        ws,
+        proj,
+        req.session_id.as_deref(),
+        actor.as_ref(),
+        "session_id",
+    )
+    .await?;
     let claiming_user = owner_stamp(&state, actor.as_ref()).await?;
     let claiming_agent = declared_agent
+        .or(session.map(|(_, agent)| agent))
         .or_else(|| {
             actor
                 .as_ref()
@@ -384,7 +445,7 @@ pub(crate) async fn pop(
         workspace_id: ws,
         project_id: proj,
         claiming_agent,
-        claiming_session: None,
+        claiming_session: session.map(|(session, _)| session),
         claiming_user,
     };
     match state.writer.pop_message(claim, specific_id).await {

@@ -7338,6 +7338,10 @@ pub(crate) fn row_to_agent_message(
             to_agent: row
                 .get::<_, Option<String>>(14)?
                 .map(|s| AgentKind::from_wire(&s)),
+            to_session: row
+                .get::<_, Option<Vec<u8>>>(15)?
+                .map(|bytes| SessionId::from_slice(&bytes))
+                .transpose()?,
             origin: MessageOrigin {
                 from_workspace_id: WorkspaceId::from_slice(&from_ws)?,
                 from_project_id: ProjectId::from_slice(&from_pj)?,
@@ -7373,7 +7377,7 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent";
+     nature, evidence, to_agent, to_session_id";
 
 /// Send a message into a recipient project's inbox.
 ///
@@ -7418,8 +7422,8 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14)",
+             nature, evidence, to_agent, to_session_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7435,6 +7439,7 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             m.nature.as_str(),
             evidence,
             m.to_agent.map(|a| a.as_str()),
+            m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7474,6 +7479,10 @@ pub(crate) fn pop_message_in_transaction(
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     validate_identity_storage_key(claim.claiming_user.as_deref(), "message recipient")?;
+    // Session-addressed mail (#2745) is claimable only by its session. A claim
+    // without a session binds NULL, which never equals a stored session, so it
+    // sees unaddressed mail only. Every guard below repeats this predicate.
+    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
     // Choose the target: an explicit id, or the oldest pending in this inbox.
     let target: Option<MessageId> = match specific_id {
         Some(id) => Some(id),
@@ -7482,11 +7491,13 @@ pub(crate) fn pop_message_in_transaction(
                 "SELECT id FROM agent_messages \
                  WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
                    AND (to_agent IS NULL OR to_agent = ?3) \
+                   AND (to_session_id IS NULL OR to_session_id = ?4) \
                  ORDER BY created_at ASC LIMIT 1",
                 params![
                     claim.workspace_id.as_bytes(),
                     claim.project_id.as_bytes(),
-                    claim.claiming_agent.as_str()
+                    claim.claiming_agent.as_str(),
+                    session,
                 ],
                 |row| row.get::<_, Vec<u8>>(0),
             )
@@ -7503,12 +7514,14 @@ pub(crate) fn pop_message_in_transaction(
         .query_row(
             "SELECT 1 FROM agent_messages \
              WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = 'pending' \
-               AND (to_agent IS NULL OR to_agent = ?4)",
+               AND (to_agent IS NULL OR to_agent = ?4) \
+               AND (to_session_id IS NULL OR to_session_id = ?5)",
             params![
                 target.as_bytes(),
                 claim.workspace_id.as_bytes(),
                 claim.project_id.as_bytes(),
                 claim.claiming_agent.as_str(),
+                session,
             ],
             |_| Ok(true),
         )
@@ -7520,12 +7533,12 @@ pub(crate) fn pop_message_in_transaction(
     // Guard 2: atomic compare-and-set. Only one racing session flips
     // 'pending' -> 'claimed'; a loser changes 0 rows and gets nothing.
     let now = Timestamp::now().as_microsecond();
-    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
     let changed = tx.execute(
         "UPDATE agent_messages SET state = 'claimed', claimed_at = ?1, \
              claimed_by_session = ?2, claimed_by_agent = ?3, claimed_by_user = ?4 \
          WHERE id = ?5 AND to_workspace_id = ?6 AND to_project_id = ?7 AND state = 'pending' \
-           AND (to_agent IS NULL OR to_agent = ?3)",
+           AND (to_agent IS NULL OR to_agent = ?3) \
+           AND (to_session_id IS NULL OR to_session_id = ?2)",
         params![
             now,
             session,
@@ -7581,19 +7594,24 @@ pub fn cancel_messages(
     let tx = conn.transaction()?;
     let changed = match specific_id {
         Some(id) => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled' \
+            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?4 \
              WHERE id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3 \
                AND state = 'pending'",
             params![
                 id.as_bytes(),
                 from_workspace_id.as_bytes(),
-                from_project_id.as_bytes()
+                from_project_id.as_bytes(),
+                now
             ],
         )?,
         None => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled' \
+            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?3 \
              WHERE from_workspace_id = ?1 AND from_project_id = ?2 AND state = 'pending'",
-            params![from_workspace_id.as_bytes(), from_project_id.as_bytes()],
+            params![
+                from_workspace_id.as_bytes(),
+                from_project_id.as_bytes(),
+                now
+            ],
         )?,
     };
     if changed > 0 {
@@ -7609,6 +7627,147 @@ pub fn cancel_messages(
     }
     tx.commit()?;
     Ok(changed as u64)
+}
+
+/// Which finished messages [`purge_finished_messages`] considers.
+#[derive(Debug, Clone, Copy)]
+pub enum MessagePurgeScope {
+    /// Every project on the server.
+    All,
+    /// Messages sent from or to any project of this workspace.
+    Workspace(WorkspaceId),
+    /// Messages sent from or to this project.
+    Project(WorkspaceId, ProjectId),
+}
+
+/// One project touched by a message purge.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MessagePurgeProject {
+    /// Workspace name.
+    pub workspace: String,
+    /// Project name.
+    pub project: String,
+    /// Messages sent from or to this project that the purge removes.
+    pub removed: u64,
+    /// Messages sent from or to this project that stay. Zero means the purge
+    /// takes the project's last message, which no longer keeps the project out
+    /// of the scheduled empty-project cleanup.
+    pub remaining: u64,
+}
+
+/// What a message purge removed, or would remove.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MessagePurgeSummary {
+    /// Messages removed (or, in a preview, that would be).
+    pub removed: u64,
+    /// Every project those messages were sent from or to, by name.
+    pub projects: Vec<MessagePurgeProject>,
+}
+
+/// Delete claimed and cancelled messages that finished before `cutoff_us`
+/// (#2694), or with [`PurgeMode::Preview`] only report what would go.
+///
+/// Pending and editing messages are never touched. A message finished when it
+/// was claimed (`claimed_at`) or cancelled (`cancelled_at`); a message cancelled
+/// before V119 recorded no cancellation time, so its `created_at` stands in.
+/// The report and the delete run the same filter inside one transaction, and a
+/// preview issues only `SELECT`s.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn purge_finished_messages(
+    conn: &mut Connection,
+    scope: MessagePurgeScope,
+    cutoff_us: i64,
+    mode: PurgeMode,
+) -> StoreResult<MessagePurgeSummary> {
+    let (scope_clause, ws, proj): (&str, Option<[u8; 16]>, Option<[u8; 16]>) = match scope {
+        MessagePurgeScope::All => ("", None, None),
+        MessagePurgeScope::Workspace(ws) => (
+            " AND (from_workspace_id = :ws OR to_workspace_id = :ws)",
+            Some(*ws.as_bytes()),
+            None,
+        ),
+        MessagePurgeScope::Project(ws, proj) => (
+            " AND ((from_workspace_id = :ws AND from_project_id = :proj) \
+                OR (to_workspace_id = :ws AND to_project_id = :proj))",
+            Some(*ws.as_bytes()),
+            Some(*proj.as_bytes()),
+        ),
+    };
+    let filter = format!(
+        "state IN ('claimed', 'cancelled') \
+         AND COALESCE(CASE state WHEN 'claimed' THEN claimed_at ELSE cancelled_at END, \
+                      created_at) < :cutoff{scope_clause}"
+    );
+    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> =
+        vec![(":cutoff", &cutoff_us as &dyn rusqlite::ToSql)];
+    if let Some(ws) = ws.as_ref() {
+        params.push((":ws", ws as &dyn rusqlite::ToSql));
+    }
+    if let Some(proj) = proj.as_ref() {
+        params.push((":proj", proj as &dyn rusqlite::ToSql));
+    }
+
+    let tx = conn.transaction()?;
+    let projects = {
+        let mut stmt = tx.prepare(&format!(
+            "WITH sel AS (
+                 SELECT from_project_id, to_project_id FROM agent_messages WHERE {filter}
+             ),
+             touched(project_id) AS (
+                 SELECT from_project_id FROM sel UNION SELECT to_project_id FROM sel
+             )
+             SELECT w.name, p.name,
+                    (SELECT COUNT(*) FROM sel
+                      WHERE sel.from_project_id = t.project_id OR sel.to_project_id = t.project_id),
+                    (SELECT COUNT(*) FROM agent_messages m
+                      WHERE m.from_project_id = t.project_id OR m.to_project_id = t.project_id)
+             FROM touched t
+             JOIN projects p ON p.id = t.project_id
+             JOIN workspaces w ON w.id = p.workspace_id
+             ORDER BY w.name, p.name"
+        ))?;
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            let removed: u64 = row.get(2)?;
+            let total: u64 = row.get(3)?;
+            Ok(MessagePurgeProject {
+                workspace: row.get(0)?,
+                project: row.get(1)?,
+                removed,
+                remaining: total.saturating_sub(removed),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let removed = match mode {
+        PurgeMode::Preview => tx.query_row(
+            &format!("SELECT COUNT(*) FROM agent_messages WHERE {filter}"),
+            params.as_slice(),
+            |row| row.get::<_, u64>(0),
+        )?,
+        PurgeMode::Commit => {
+            let removed = tx.execute(
+                &format!("DELETE FROM agent_messages WHERE {filter}"),
+                params.as_slice(),
+            )? as u64;
+            if removed > 0 {
+                audit_with_detail(
+                    &tx,
+                    "purge_messages",
+                    ws.as_ref(),
+                    proj.as_ref(),
+                    None,
+                    None,
+                    Timestamp::now().as_microsecond(),
+                    &format!("removed={removed} cutoff={cutoff_us}"),
+                )?;
+            }
+            removed
+        }
+    };
+    tx.commit()?;
+    Ok(MessagePurgeSummary { removed, projects })
 }
 
 /// Take a pending message out of its recipient's queue so it can be edited.
@@ -21048,6 +21207,7 @@ pub(crate) mod tests {
                         nature: ai_memory_core::MessageNature::Unknown,
                         evidence: None,
                         to_agent: None,
+                        to_session: None,
                     },
                 )
                 .unwrap();
