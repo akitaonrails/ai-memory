@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the selected versions and page of the history listing when comparing
+  versions from different pages.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
