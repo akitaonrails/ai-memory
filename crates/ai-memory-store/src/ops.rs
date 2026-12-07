@@ -3425,6 +3425,90 @@ fn reresolve_workspace_qualified_links_to_moved_project_in_tx(
     Ok(())
 }
 
+/// Re-resolve every link whose literal target a project merge changes, so the
+/// live graph matches a clean reindex of the merged Markdown (#2727).
+///
+/// The merge re-stamps the source's pages into the target and keeps their
+/// `PageId`s, so no edge is rewritten on its own. A bare edge on a page now in
+/// the target resolves against both halves, so a link from one half to a path
+/// only the other held starts resolving. An edge naming the target reaches the
+/// paths the source brought, and one naming the source reaches nothing: the
+/// source has no pages left and is deleted next. Rows naming either project are
+/// selected by the link's target coordinates, never by the linking page's
+/// project, since any project can name them. A NULL-workspace edge resolves in
+/// the linking page's own workspace (the default one for a legacy
+/// `[[_global:path]]`), so those are re-resolved wherever they live; one in
+/// another workspace gets its unchanged target back.
+fn reresolve_links_after_merge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    source_project: &ProjectId,
+    target_project: &ProjectId,
+) -> StoreResult<()> {
+    let workspace_name: String = tx.query_row(
+        "SELECT name FROM workspaces WHERE id = ?1",
+        params![workspace_id.as_bytes()],
+        |row| row.get(0),
+    )?;
+    let project_name = |id: &ProjectId| -> StoreResult<String> {
+        Ok(tx.query_row(
+            "SELECT name FROM projects WHERE id = ?1",
+            params![id.as_bytes()],
+            |row| row.get(0),
+        )?)
+    };
+    let source_name = project_name(source_project)?;
+    let target_name = project_name(target_project)?;
+
+    let mut stmt = tx.prepare(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.to_project IS NULL AND p.workspace_id = ?1 AND p.project_id = ?2) \
+            OR (l.to_project IN (?3, ?4) \
+                AND (l.to_workspace IS NULL OR l.to_workspace = ?5))",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                workspace_id.as_bytes(),
+                target_project.as_bytes(),
+                source_name,
+                target_name,
+                workspace_name,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
+    }
+    Ok(())
+}
+
 fn refresh_incoming_links_for_path(
     tx: &rusqlite::Transaction<'_>,
     page: &NewPage,
@@ -10144,6 +10228,10 @@ pub fn move_project_workspace(
 /// name keys move to a target that carries no identity, so identity-based
 /// resolution reaches the merged project; a target that already has one keeps
 /// it.
+///
+/// Edges keep their rows, but a target named by path or project name can now
+/// reach a different page, so those are re-resolved as a clean reindex would
+/// resolve them (#2727).
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -10578,6 +10666,10 @@ pub fn merge_project(
             page_conflicts += 1;
         }
     }
+
+    // No link row moved with the pages, but their literal coordinates now
+    // reach different pages: re-resolve them as a clean reindex would.
+    reresolve_links_after_merge_in_tx(&tx, &workspace_id, &source_project, &target_project)?;
 
     audit_with_detail(
         &tx,
@@ -18693,6 +18785,117 @@ pub(crate) mod tests {
             edge(&conn, "moved"),
             Some(target_id),
             "new-coordinate link must resolve to the moved page"
+        );
+    }
+
+    /// A merge re-resolves the links whose literal target it changes, as a
+    /// clean reindex of the merged wiki would (#2727): bare links between the
+    /// two halves resolve, a link naming the target reaches the page the source
+    /// brought, and one naming the removed source, directly or qualified from
+    /// another workspace, goes unresolved. A same-named project in another
+    /// workspace keeps the links that resolve to it.
+    #[test]
+    fn merge_project_reresolves_links_naming_either_project() {
+        let (_tmp, mut conn, default_ws, observer) = fresh_db();
+        let source = get_or_create_project(&mut conn, &default_ws, "source", None).unwrap();
+        let target = get_or_create_project(&mut conn, &default_ws, "target", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other").unwrap();
+        let other_source = get_or_create_project(&mut conn, &other_ws, "source", None).unwrap();
+        let foreign = get_or_create_project(&mut conn, &other_ws, "observer", None).unwrap();
+        let link = |workspace: Option<&str>, project: Option<&str>, path: &str| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(path).unwrap(),
+            relation: None,
+        };
+
+        let mut source_page = page(default_ws, source, "notes/source-only.md", "s");
+        source_page.links = vec![link(None, None, "notes/target-only.md")];
+        let source_id = upsert_page(&mut conn, &source_page).unwrap();
+        let mut target_page = page(default_ws, target, "notes/target-only.md", "t");
+        target_page.links = vec![link(None, None, "notes/source-only.md")];
+        let target_id = upsert_page(&mut conn, &target_page).unwrap();
+        let elsewhere_id = upsert_page(
+            &mut conn,
+            &page(other_ws, other_source, "notes/source-only.md", "e"),
+        )
+        .unwrap();
+        let mut observer_page = page(default_ws, observer, "notes/observer.md", "o");
+        observer_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(None, Some("target"), "notes/source-only.md"),
+        ];
+        let observer_id = upsert_page(&mut conn, &observer_page).unwrap();
+        let mut foreign_page = page(other_ws, foreign, "notes/foreign.md", "f");
+        foreign_page.links = vec![
+            link(None, Some("source"), "notes/source-only.md"),
+            link(Some("default"), Some("source"), "notes/source-only.md"),
+        ];
+        let foreign_id = upsert_page(&mut conn, &foreign_page).unwrap();
+
+        let edge = |conn: &Connection, from: PageId, ws: Option<&str>, proj: Option<&str>| {
+            conn.query_row(
+                "SELECT to_page_id FROM links \
+                 WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                params![from.as_bytes(), ws, proj],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .unwrap()
+            .map(|b| PageId::from_slice(&b).unwrap())
+        };
+        assert_eq!(edge(&conn, source_id, None, None), None);
+        assert_eq!(edge(&conn, target_id, None, None), None);
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            Some(source_id)
+        );
+        assert_eq!(edge(&conn, observer_id, None, Some("target")), None);
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id)
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            Some(source_id)
+        );
+
+        let plan = vec![MergeProjectPage {
+            path: PagePath::new("notes/source-only.md").unwrap(),
+            source_page_id: source_id,
+            target_page_id: None,
+            merged_page: None,
+        }];
+        merge_project(&mut conn, default_ws, source, target, &plan, true).unwrap();
+
+        assert_eq!(
+            edge(&conn, source_id, None, None),
+            Some(target_id),
+            "a bare link from the source half must reach the target's page"
+        );
+        assert_eq!(
+            edge(&conn, target_id, None, None),
+            Some(source_id),
+            "a bare link from the target half must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("source")),
+            None,
+            "a link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, observer_id, None, Some("target")),
+            Some(source_id),
+            "a link naming the target must reach the page the source brought"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, Some("default"), Some("source")),
+            None,
+            "a qualified link naming the removed source must go unresolved"
+        );
+        assert_eq!(
+            edge(&conn, foreign_id, None, Some("source")),
+            Some(elsewhere_id),
+            "a link to the same-named project in another workspace must keep its page"
         );
     }
 

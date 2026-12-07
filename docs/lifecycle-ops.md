@@ -598,6 +598,14 @@ before installing the merged files and restores it if the transaction refuses;
 after a commit it removes the now-empty source tree, refreshes scope manifests
 and checkpoints the result.
 
+The same writer transaction re-resolves every link whose literal target the
+merge changes, so the live link graph matches a clean reindex of the merged
+wiki (#2727). A bare `[[path]]` written in either project resolves against
+both halves, a link naming the target (`[[<target>:path]]`, or
+`[[<workspace>/<target>:path]]` from anywhere) also reaches the pages the
+source brought, and one naming the source goes unresolved, since no project
+carries that name any more.
+
 A repository identity on the source (the git remote a checkout routes by, with
 its derived name keys) moves to the target when the target has none, so later
 captures and `ai-memory run` from that checkout resolve to the merged project

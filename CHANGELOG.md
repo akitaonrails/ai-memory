@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Re-resolved the links a project merge changes, so after `merge-project` a
+  bare `[[path]]` written in either project reaches the page the other one
+  held at that path, a link naming the target reaches the pages the source
+  brought, and a link naming the removed source goes unresolved, matching a
+  clean reindex of the merged wiki. Graph-neighbor retrieval, backlinks and
+  the lint's dangling cross-project link check read these edges. Run
+  `reindex` to reconcile links from merges made before this fix. (#2727)
+
 - Re-resolved workspace-qualified links that name a renamed workspace, so after
   `/admin/rename-workspace` a `[[<old-name>/<project>:path]]` link no longer
   resolves to the workspace's page and `[[<new-name>/<project>:path]]` does,

@@ -597,6 +597,14 @@ os arquivos mesclados e a restaura se a transação for recusada; após uma conf
 remove a árvore de origem agora vazia, atualiza manifestos de escopo e cria ponto de verificação
 para o resultado.
 
+A mesma transação do escritor resolve novamente cada link cujo alvo literal a
+mesclagem altera, para que o grafo de links ativo coincida com uma reindexação
+limpa da wiki mesclada (#2727). Um `[[path]]` simples escrito em qualquer um dos
+projetos resolve contra as duas metades, um link que nomeia o destino
+(`[[<target>:path]]`, ou `[[<workspace>/<target>:path]]` de qualquer lugar)
+também alcança as páginas trazidas pela origem, e um que nomeia a origem fica sem
+resolução, já que nenhum projeto tem mais esse nome.
+
 Uma identidade de repositório na origem (o remoto git pelo qual um checkout roteia, com
 suas chaves derivadas de nome) passa para o destino quando o destino não possui nenhuma,
 de modo que capturas posteriores e `ai-memory run` naquele checkout resolvam para o
