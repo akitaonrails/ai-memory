@@ -30,6 +30,16 @@ version in [`docs/changelog/`](docs/changelog/):
   that omit their addresses and later supplies an explicit column reference
   (follow-up to #2463). (#2711)
 
+- Recorded Claude Code `Interrupt` events as turn ends. Claude Code fires
+  `Interrupt` instead of `Stop` when a turn is interrupted (since v2.1.335),
+  and `Stop` does not run then, so such a turn never reached the stop handler:
+  no turn-end row and no turn-end drain. `install-hooks --agent claude-code`
+  and the Claude Code marketplace plugin now wire `Interrupt` to the stop
+  handler, storing the turn end as `interrupt` with `reason` and `source`
+  (`user`, `session`, or `system`). Claude Code older than v2.1.335 ignores the
+  event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
+  to add the entry. (#2717)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

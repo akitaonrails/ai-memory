@@ -42,12 +42,20 @@ use crate::commands::path_util::strip_windows_verbatim_prefix;
 /// the stop script the same way, and the server reads the error from the
 /// payload.
 ///
+/// `Interrupt` runs instead of `Stop` when a turn is interrupted, which `Stop`
+/// does not fire for (same page, Stop); it exists since v2.1.335 and says who
+/// stopped the turn in `source` (`user`, `session` or `system`) and what ended
+/// it in `reason` (<https://code.claude.com/docs/en/changelog>, v2.1.335). It
+/// reuses the stop script the same way, and the server reads both from the
+/// payload. A Claude Code older than v2.1.335 ignores an event it does not
+/// know with a settings warning, as it does for `StopFailure`.
+///
 /// Adding a hook event means updating this list AND adding the matching `.sh`
 /// and `.ps1` files under `hooks/claude-code/` (a reused script like
 /// post-tool-use needs no new file). Agents with different vocabularies keep
 /// their own event arrays below. The install-hooks parity test fails if a
 /// bundle drifts.
-pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 11] = [
+pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 12] = [
     ("SessionStart", "session-start.sh"),
     ("UserPromptSubmit", "user-prompt-submit.sh"),
     ("PreToolUse", "pre-tool-use.sh"),
@@ -56,6 +64,7 @@ pub(crate) const CLAUDE_CODE_EVENTS: [(&str, &str); 11] = [
     ("PreCompact", "pre-compact.sh"),
     ("Stop", "stop.sh"),
     ("StopFailure", "stop.sh"),
+    ("Interrupt", "stop.sh"),
     ("SessionEnd", "session-end.sh"),
     // Subagent boundaries — let the server seed/forget a subagent session id so
     // `drop_subagent_captures` can drop the whole nested session (Claude Code +
@@ -5208,6 +5217,7 @@ if (inheritOnly) {
             ("PreCompact", 30),
             ("Stop", 10),
             ("StopFailure", 10),
+            ("Interrupt", 10),
             ("SessionEnd", 15),
             ("SubagentStart", 10),
             ("SubagentStop", 10),
@@ -5225,6 +5235,15 @@ if (inheritOnly) {
             v.pointer("/hooks/PostToolUse/0/hooks/0/command"),
             "the failure event must reuse the post-tool-use handler"
         );
+        // The turns that end abnormally fire in place of Stop and run exactly
+        // its handler.
+        for abnormal in ["StopFailure", "Interrupt"] {
+            assert_eq!(
+                v.pointer(&format!("/hooks/{abnormal}/0/hooks/0/command")),
+                v.pointer("/hooks/Stop/0/hooks/0/command"),
+                "{abnormal} must reuse the stop handler"
+            );
+        }
     }
 
     /// Grok's vocabulary is unverified, so its payload keeps nine events.
