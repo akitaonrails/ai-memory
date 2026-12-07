@@ -48,7 +48,9 @@ or leave a message for the agent in another project, use
 
 ## Using it from an agent (MCP — the primary path)
 
-Four MCP tools (documented in the installed `ai-memory-messaging` skill):
+Four MCP tools (documented in the installed `ai-memory-messaging` skill, and
+available in both the default `full` MCP profile and the compact 12-tool `core`
+profile):
 
 | Tool | Role |
 |---|---|
