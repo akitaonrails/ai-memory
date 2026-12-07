@@ -17,7 +17,7 @@ for the full design, the hook-to-endpoint mapping, and the version-skew contract
 ## Install
 
 In the Python environment that runs Hermes, install the plugin from the root
-of the [ai-memory 3.8 source tree](https://github.com/akitaonrails/ai-memory/tree/release/3.8).
+of the [ai-memory source tree](https://github.com/akitaonrails/ai-memory).
 
 ```bash
 python -m pip install ./companions/ai-memory-hermes
