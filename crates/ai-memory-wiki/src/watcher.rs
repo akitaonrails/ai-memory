@@ -1170,7 +1170,7 @@ async fn reconcile_at(
 #[derive(Default)]
 pub(crate) struct ScopeDirectories {
     pub(crate) projects: Vec<(WorkspaceId, ProjectId, PathBuf)>,
-    pub(crate) empty_workspaces: Vec<(WorkspaceId, PathBuf)>,
+    pub(crate) workspaces: Vec<(WorkspaceId, PathBuf)>,
 }
 
 /// Walk the UUID-keyed workspace and project directories under the wiki root.
@@ -1211,7 +1211,6 @@ pub(crate) fn walk_scope_dirs(wiki_root: &Path) -> WikiResult<ScopeDirectories> 
             Ok(r) => r,
             Err(_) => continue,
         };
-        let project_count = out.projects.len();
         for proj_entry in proj_read {
             let proj_entry = proj_entry?;
             let proj_metadata = std::fs::symlink_metadata(proj_entry.path())?;
@@ -1227,9 +1226,7 @@ pub(crate) fn walk_scope_dirs(wiki_root: &Path) -> WikiResult<ScopeDirectories> 
             };
             out.projects.push((ws_id, proj_id, proj_entry.path()));
         }
-        if out.projects.len() == project_count {
-            out.empty_workspaces.push((ws_id, ws_entry.path()));
-        }
+        out.workspaces.push((ws_id, ws_entry.path()));
     }
     Ok(out)
 }

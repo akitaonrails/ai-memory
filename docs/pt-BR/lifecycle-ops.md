@@ -1545,7 +1545,8 @@ linhagem de migrações do SQLite:
 O que é reconstruído:
 
 - Espaços de trabalho e projetos a partir de `_meta.md`, preservando os UUIDs codificados nos
-  nomes dos diretórios da wiki. Manifestos de projeto opcionalmente contêm a identidade completa do
+  nomes dos diretórios da wiki. Um workspace com manifesto é restaurado mesmo quando não possui
+  diretórios de projeto. Manifestos de projeto opcionalmente contêm a identidade completa do
   repositório com host e sua origem; o manifesto também registra
   `canonical_name` e `legacy_name` como asserções de consistência. O reindex valida o par e as
   asserções, derivando então as chaves de compatibilidade indexadas a partir da identidade.

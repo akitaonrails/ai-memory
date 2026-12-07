@@ -3337,7 +3337,7 @@ impl Wiki {
             }
         }
 
-        for (ws, ws_dir) in scope_dirs.empty_workspaces {
+        for (ws, ws_dir) in scope_dirs.workspaces {
             if seen_ws.contains(&ws) || self.writer.workspace_is_purged(ws).await? {
                 continue;
             }
@@ -10459,6 +10459,74 @@ mod tests {
             .unwrap();
         assert_eq!(rebuilt_wiki.reindex_all().await.unwrap().workspaces, 0);
         assert_eq!(rebuilt.reader.workspace_name_by_id(ws).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reindex_restores_workspace_whose_sole_project_was_purged() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("sole-purged-ws")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/item.md",
+            "to be purged",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        wiki.backfill_scope_manifests().await.unwrap();
+
+        // Purge the project in SQLite while leaving its directory on disk (#607).
+        store
+            .writer
+            .purge_project(
+                ws,
+                proj,
+                "sole-purged-ws/scratch",
+                None,
+                false,
+                ai_memory_store::Compaction::Skip,
+                ai_memory_store::PurgeMode::Commit,
+            )
+            .await
+            .unwrap();
+        assert!(wiki.project_root(ws, proj).join("_meta.md").exists());
+
+        // Drop the workspace row so only `reindex_all` can restore it from
+        // `<ws>/_meta.md` after skipping the tombstoned `<ws>/<proj>` subdir.
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute("DELETE FROM workspaces WHERE id = ?1", [ws.as_bytes()])
+                .unwrap();
+        }
+        assert_eq!(store.reader.workspace_name_by_id(ws).await.unwrap(), None);
+
+        let summary = wiki.reindex_all().await.unwrap();
+        assert_eq!(summary.skipped_purged, 1);
+        assert_eq!(summary.projects, 0);
+        assert_eq!(summary.workspaces, 1);
+        assert_eq!(
+            store
+                .reader
+                .workspace_name_by_id(ws)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sole-purged-ws")
+        );
     }
 
     /// #643: a scope that first materializes *while the server is up* is
