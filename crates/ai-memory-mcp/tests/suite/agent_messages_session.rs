@@ -145,6 +145,7 @@ impl Harness {
                 cwd: Some("/repo".into()),
                 actor_user: user.map(|u| IdentityKey::User(u.into()).storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .expect("session");
