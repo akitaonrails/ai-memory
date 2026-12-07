@@ -15142,7 +15142,7 @@ mod tests {
                 1,
                 "case {agent}/{native_sid} must spool 1 entry"
             );
-            let spool_bytes = std::fs::read(&spooled_files[0].path()).unwrap();
+            let spool_bytes = std::fs::read(spooled_files[0].path()).unwrap();
             assert!(
                 spool_bytes.len() < 32 * 1024,
                 "case {agent}/{native_sid} spool entry must be < 32 KiB, got {} B",
@@ -15220,7 +15220,7 @@ mod tests {
                 for _ in 0..50 {
                     found = direct_store
                         .reader
-                        .observations_for_session(canonical_sid.clone())
+                        .observations_for_session(canonical_sid)
                         .await
                         .unwrap_or_default();
                     if !found.is_empty() {
