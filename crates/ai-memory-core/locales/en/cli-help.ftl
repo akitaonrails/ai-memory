@@ -218,7 +218,7 @@ cli-help-root-serve-base-path-help = { "Base path the whole HTTP surface is serv
 cli-help-root-serve-web-slug-help = { "Slug the web UI is mounted at, WITHIN `--base-path`. Default `/web` (the read-only `/api/v1` API always stays at `<base>/api/v1`). Set `/` to serve the UI at the base root itself (e.g. `/wiki` instead of `/wiki/web`). The server injects a normalised `<base href>` into the served HTML so the built-in UI and a custom `--web-ui-dir` SPA both resolve their assets under the prefix without a rebuild" }
 cli-help-root-serve-http-stateful-help = { "Run the HTTP transport in stateful (session) mode: the server issues an `Mcp-Session-Id` on `initialize` and requires it on every later request, with SSE-framed responses. Off by default — the HTTP transport is stateless and returns plain JSON, so stateless clients (OpenCode `type: \"remote\"`, `curl`) work without an `mcp-remote` stdio shim (issue #3). Enable this only for clients that need session continuity or server-initiated SSE streams. No effect on `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origin allowed to call /api/v1 cross-origin (CORS). Repeat the flag for multiple origins, or set AI_MEMORY_CORS_ALLOW_ORIGINS to a comma-separated list. Must be a fully-qualified origin (e.g. https://app.example.com); `*` is rejected (CORS spec forbids credentials + wildcard). Empty = same-origin only" }
-cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
 cli-help-root-reset-about = { "Wipe the data directory's wiki/, db/, raw/ contents" }
 cli-help-root-reset-confirm-help = { "Required to actually wipe data. Without this we just dry-run" }
 cli-help-root-compact-about = { "Reclaim free database pages. Deletes nothing" }
@@ -299,13 +299,13 @@ cli-help-root-install-mcp-apply-help = { "**Mutate** the client's config file in
 cli-help-root-install-mcp-config-file-help = { "Override the config-file path. Auto-detected per client when absent (e.g. `~/.claude.json` for Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "For Claude Code, register an ai-memory stdio bridge that forwards the current lifecycle session id to the HTTP server. This enables `[auto_scope] mode = \"per_session\"` for concurrent Claude Code sessions" }
 cli-help-root-install-mcp-flavor-help = { "Pin the tool-schema dialect in the installed MCP URL, for a client whose upstream 400s on the schemas ai-memory advertises by default. Needed when the client fronts several models and its name alone does not say which — a Command Code or OpenCode install routed to Vertex wants `gemini`. Kimi Code and Kiro already get theirs; this overrides" }
-cli-help-root-install-mcp-tool-profile-help = { "Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools)" }
+cli-help-root-install-mcp-tool-profile-help = { "Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools)" }
 cli-help-root-mcp-bridge-about = { "Internal stdio-to-HTTP MCP bridge: session-aware for Claude Code, or session-less (`--no-session-id`) for every other stdio MCP client" }
 cli-help-root-mcp-bridge-server-url-help = { "Remote ai-memory base URL or full `/mcp` endpoint" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Run as a plain stdio-to-HTTP bridge that forwards no session identity, for MCP clients other than Claude Code and Muse Code. Without it the bridge forwards the session id of the `--agent` that launched it and refuses to start when it is missing" }
 cli-help-root-mcp-bridge-agent-help = { "The harness that launches this session-aware bridge, which names the one variable its session id is read from: `claude-code` (the default) reads `CLAUDE_CODE_SESSION_ID`, `muse` reads `MUSE_SESSION_ID`. The other variable is never consulted, so an id inherited from a different harness's terminal is not forwarded" }
 cli-help-root-mcp-bridge-channel-help = { "Opt the bridge into one push channel for the launching session. `inbox` declares Claude's experimental `claude/channel` capability and pushes a count-only pending-mail notice into the running session when the count changes. Off by default: Claude channels are a research preview, and this bridge is not on Claude's allowlist, so it only loads with `--dangerously-load-development-channels server:<name>`; the flag is explicit" }
-cli-help-root-mcp-bridge-profile-help = { "Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools)" }
+cli-help-root-mcp-bridge-profile-help = { "Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools)" }
 cli-help-root-commit-about = { "Stage + commit the wiki tree under git" }
 cli-help-root-commit-message-help = { "Commit message" }
 cli-help-root-checkpoints-about = { "List recent wiki git checkpoints for recovery" }
@@ -618,3 +618,12 @@ cli-help-root-server-remove-about = { "Remove a server profile and its stored to
 cli-help-root-server-remove-name-help = { "Profile name to remove" }
 cli-help-root-completions-about = { "Print a shell-completion script to stdout. Generated from this binary's own command tree, so it never drifts from the real CLI surface. See `docs/shell-completions.md` for install paths" }
 cli-help-root-completions-shell-help = { "Shell to generate a completion script for" }
+
+cli-help-root-disconnect-profile-about = { "Disconnect standalone wiring in one exclusive relocated Claude profile" }
+cli-help-root-disconnect-profile-agent-help = { "Agent whose relocated profile is selected" }
+cli-help-root-disconnect-profile-config-dir-help = { "Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback" }
+cli-help-root-disconnect-profile-mcp-url-help = { "MCP endpoint installed in this profile" }
+cli-help-root-disconnect-profile-json-help = { "Emit the versioned machine-readable report" }
+cli-help-root-disconnect-profile-apply-help = { "Apply the confirmed preview; otherwise inspect without writing" }
+cli-help-root-disconnect-profile-yes-help = { "Confirm removal of persisted wiring for future sessions" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest returned by the preview; changed profiles are refused" }

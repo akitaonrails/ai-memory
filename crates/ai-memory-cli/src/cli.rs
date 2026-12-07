@@ -411,6 +411,8 @@ pub enum Command {
     /// Remove ai-memory's wiring (hooks, MCP, instructions, and default-root
     /// managed skills) from all detected agents. Dry-run unless `--apply`.
     Uninstall(UninstallArgs),
+    /// Disconnect standalone wiring in one exclusive relocated Claude profile.
+    DisconnectProfile(DisconnectProfileArgs),
     /// Upgrade a GitHub-release native install: download the matching
     /// release asset, verify its `.sha256`, atomically replace this
     /// binary (and sibling `hooks/` when present), then re-stage hooks
@@ -3037,12 +3039,12 @@ impl SchemaFlavor {
     }
 }
 
-/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 8 daily tools).
+/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 12 daily tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ToolProfileArg {
     /// Default 27-tool MCP surface.
     Full,
-    /// Compact 8-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`).
+    /// Compact 12-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`, `message_list`, `message_pop`, `message_send`, `message_cancel`).
     Core,
 }
 
@@ -3829,7 +3831,7 @@ pub struct InstallMcpArgs {
     /// wants `gemini`. Kimi Code and Kiro already get theirs; this overrides.
     #[arg(long, value_enum)]
     pub flavor: Option<SchemaFlavor>,
-    /// Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
+    /// Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
     #[arg(long = "tool-profile", value_enum)]
     pub tool_profile: Option<ToolProfileArg>,
     /// Reference the token by the `AI_MEMORY_AUTH_TOKEN` variable name
@@ -3882,7 +3884,7 @@ pub struct McpBridgeArgs {
     /// is explicit.
     #[arg(long, value_enum)]
     pub channel: Option<BridgeChannel>,
-    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools).
+    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools).
     #[arg(long = "profile", alias = "tool-profile", value_enum)]
     pub profile: Option<ToolProfileArg>,
 }
@@ -4034,7 +4036,7 @@ pub struct ServeArgs {
     /// credentials + wildcard). Empty = same-origin only.
     #[arg(long = "cors-allow-origin")]
     pub cors_allow_origin: Vec<String>,
-    /// Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
+    /// Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
     #[arg(long = "mcp-tool-profile", value_enum)]
     pub mcp_tool_profile: Option<ToolProfileArg>,
 }
@@ -6455,4 +6457,30 @@ mod tests {
             );
         }
     }
+}
+
+/// Arguments for a scoped, offline profile disconnect.
+#[derive(Debug, Args)]
+pub struct DisconnectProfileArgs {
+    /// Agent whose relocated profile is selected.
+    #[arg(long, value_parser = ["claude-code"])]
+    pub agent: String,
+    /// Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback.
+    #[arg(long)]
+    pub config_dir: std::path::PathBuf,
+    /// MCP endpoint installed in this profile.
+    #[arg(long, default_value = "http://127.0.0.1:49374/mcp")]
+    pub mcp_url: String,
+    /// Emit the versioned machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply the confirmed preview; otherwise inspect without writing.
+    #[arg(long, requires_all = ["yes", "expected_plan_digest"])]
+    pub apply: bool,
+    /// Confirm removal of persisted wiring for future sessions.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Digest returned by the preview; changed profiles are refused.
+    #[arg(long, requires = "apply")]
+    pub expected_plan_digest: Option<String>,
 }

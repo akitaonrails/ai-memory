@@ -23,7 +23,7 @@ export HOME
 CALLER_SPOOL="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/ai-memory}/hook-spool"
 unset AI_MEMORY_DATA_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 unset AI_MEMORY_RUN_ID AI_MEMORY_MANAGED_WORKSTREAM_ID AI_MEMORY_MANAGED_WORKSTREAM_NAME
-unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER
+unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
 HTTP_PID=""
 trap '[ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }; rm -rf "$TMP"; HOME=$ORIG_HOME' EXIT
 
@@ -1186,6 +1186,32 @@ else
     printf '  skip powershell spool behavioral probe (pwsh unavailable)\n'
 fi
 
+# --- Windows wrapper volume-token hand-off (boundary 10m) --------------
+# The wrapper copies the volume's root bearer to a host file so the native
+# host commands can authenticate. scripts/check-native-packaging.sh asserts
+# the POSIX wrapper's copy is mode 600 and never in argv; this asserts the
+# Windows wrapper's copy is owner-only, so a read grant inherited from above
+# the data dir (a sandbox group on %LOCALAPPDATA%) does not reach a bearer
+# that spooled hook entries then carry. Static first — no pwsh needed — then
+# a behavioral probe where pwsh exists.
+PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
+PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
+    && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
+    && printf ok || printf bad)
+assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
+
+if command -v pwsh >/dev/null 2>&1; then
+    PS_WRAPPER_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_wrapper_token_ps.ps1" "$(host_path "$PS_WRAPPER")" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_WRAPPER_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p' | head -1))) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL windows wrapper token behavioral probe\n%s\n' "$PS_WRAPPER_OUT"; }
+else
+    printf '  skip windows wrapper token behavioral probe (pwsh unavailable)\n'
+fi
+
 # --- external capture ownership (AI_MEMORY_CAPTURE_OWNER) -------------
 # A wrapper, extension or managed launcher that already produces this
 # session's capture events announces itself with AI_MEMORY_CAPTURE_OWNER.
@@ -1265,8 +1291,20 @@ assert_eq "owner: still no POST"               "0" "$(owner_posts)"
 assert_eq "owner: the handoff GET offers the baton (claim=0)" "1" \
     "$(awk '/^GET .*\/handoff\?.*claim=0/{n++} END{print n+0}' "$CURL_LOG")"
 
+# A provider-owned SessionStart has no context recipient. Even an offer-only
+# GET would register the temporary project on the server.
+HANDOFF=$(AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_get_start_handoff '{}' "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
+assert_eq "internal provider: no context is delivered" "" "$HANDOFF"
+assert_eq "internal provider: no additional GET" "1" "$(owner_requests)"
+
 # 2b. Claim control: with no owner the same handoff GET claims (no claim=0).
 unset AI_MEMORY_CAPTURE_OWNER
+owner_case internal_provider_only
+printf '%s' '{"e":"provider-only"}' \
+    | AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_post_hook "http://127.0.0.1:49374/hook?event=post-tool-use&agent=cursor" >/dev/null 2>&1
+assert_eq "internal provider without owner: post_hook sends nothing" "0" "$(owner_requests)"
+assert_eq "internal provider without owner: post_hook spools nothing" "0" "$(owner_spooled)"
+
 owner_case claim_control
 HANDOFF=$(set +e; ai_memory_get_handoff "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
 assert_eq "no owner: handoff GET still delivered" "HANDOFF BODY" "$HANDOFF"

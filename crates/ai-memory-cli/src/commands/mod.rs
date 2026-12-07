@@ -1119,3 +1119,5 @@ mod tests {
         assert_eq!(resolve_workspace(&config, Some("ws")).unwrap(), "ws");
     }
 }
+
+pub mod disconnect_profile;

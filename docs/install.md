@@ -352,10 +352,10 @@ configure ai-memory@ai-memory`:
   15 for `SessionEnd`, and 10 for the tool, turn-end, and subagent events.
 - Folderless sessions (a desktop scratch workspace with no project folder)
   are not captured through the plugin.
-- Eleven events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+- Twelve events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
-  `SessionEnd`, `SubagentStart` and `SubagentStop`. Claude Code fires
-  `PostToolUseFailure` *instead of* `PostToolUse` when a tool fails (a
+  `Interrupt`, `SessionEnd`, `SubagentStart` and `SubagentStop`. Claude Code
+  fires `PostToolUseFailure` *instead of* `PostToolUse` when a tool fails (a
   non-zero exit, a thrown error, an MCP error result). The observation records
   `outcome: error` and the error text, bounded like any tool excerpt and never
   the tool's arguments; the session page counts failed calls and quotes the
@@ -364,9 +364,13 @@ configure ai-memory@ai-memory`:
   rate limit, an exhausted balance, an overloaded server); that turn end is
   stored as `stop failure: <error>` with the error and its details, and the
   error text Claude Code puts in `last_assistant_message` is never captured as
-  a reply. An install made before these fixes has nine or ten events; re-run
-  `ai-memory install-hooks --agent claude-code --apply` (or `ai-memory setup`)
-  to add the rest. `ai-memory upgrade` refreshes the hooks the same way.
+  a reply. It fires `Interrupt` *instead of* `Stop` when the turn is
+  interrupted, which `Stop` does not run for (Claude Code 2.1.335 and later);
+  that turn end is stored as `interrupt` with what ended it (`reason`) and who
+  stopped it (`source`: `user`, `session` or `system`). An install made before
+  these fixes has nine, ten or eleven events; re-run `ai-memory install-hooks
+  --agent claude-code --apply` (or `ai-memory setup`) to add the rest.
+  `ai-memory upgrade` refreshes the hooks the same way.
 - Factory Droid can install this plugin through its Claude marketplace
   fallback. Its events are recorded as `droid`, and when `install-hooks
   --agent droid` hooks deliver the same event (`~/.factory/hooks.json`, or
@@ -2115,8 +2119,8 @@ The events are configured with PascalCase names (`SessionStart`,
 `PreToolUse`, …), which makes Copilot send the VS Code/Claude-compatible
 snake_case payload (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_result`), so ai-memory's existing extraction applies and native commands
-enforce `[capture] ignore_paths`. Ten events are wired, the same as Claude
-Code's, including `PostToolUseFailure`, which Copilot fires instead of
+enforce `[capture] ignore_paths`. Ten events are wired (Claude Code's twelve
+minus `StopFailure` and `Interrupt`), including `PostToolUseFailure`, which Copilot fires instead of
 `PostToolUse` when a tool errors. Entries sit directly in each event array with no `matcher`: Copilot
 rejects `matcher` on `SessionStart`, `Stop`, `SessionEnd`, and the subagent
 events, and omitting it elsewhere means "every invocation". Tool output is
@@ -2681,15 +2685,17 @@ unions to `"type": "integer"` plus `nullable: true` for every client, or append
 either way. Gemini CLI and Antigravity CLI normalize schemas client-side and
 need neither.
 
-**For tight context budgets, select the compact 8-tool `core` MCP profile.**
+**For tight context budgets, select the compact 12-tool `core` MCP profile.**
 Default `/mcp` exposes all 27 tools. Pass `--tool-profile core` to
 `ai-memory install-mcp` (which appends `?profile=core` on HTTP URLs, composes
 with `?flavor=`, and passes `--profile core` on `mcp-bridge` entries), run
 `ai-memory mcp-bridge --profile core`, or set a server-wide floor with
 `ai-memory serve --mcp-tool-profile core`. The `core` profile lists and permits
 only `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
-`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
-`memory_feedback`; calling any other tool or passing an unknown `?profile=`
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`,
+`memory_feedback`, `memory_message_list`, `memory_message_pop`,
+`memory_message_send`, and `memory_message_cancel`; calling any other tool or
+passing an unknown `?profile=`
 value fails closed with JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
@@ -4602,3 +4608,80 @@ write to `~/.local/share/ai-memory/hooks/`.
   every client in the [README Support Matrix](../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - what's actually
   running inside ai-memory
+
+## Disconnect one relocated Claude profile
+
+On macOS and Linux, `disconnect-profile` removes standalone wiring from one
+exclusive, relocated `CLAUDE_CONFIG_DIR`. It does not invoke `uninstall`, load
+server configuration, stop services, revoke credentials, or delete memory data.
+Close the selected profile's sessions and pause other configuration writers first.
+The result describes persisted wiring for future sessions; already running hooks
+and MCP connections are not revoked. Accounts and organizations sharing one
+configuration directory cannot be disconnected independently with this command.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+The preview writes nothing. The required digest binds the root identity, selected
+paths, file identities and contents, and MCP endpoint. Apply refuses a changed
+plan. Use `--mcp-url` for the endpoint originally installed in this profile; its
+default is `http://127.0.0.1:49374/mcp`. The scoped recognizer accepts only the generated POSIX command forms (including
+quoted paths and portable `$HOME` paths). Echoed signatures, comments and shell
+compounds are refused without changing the profile. It removes native and legacy hooks in `settings.json`, matching MCP entries in the
+profile's `.claude.json`, the managed block in `CLAUDE.md`, and managed
+`skills/*/SKILL.md` files whose frontmatter names the skill and is immediately
+followed by its ownership marker. A marker quoted in a body or code fence is
+not ownership. Instruction markers inside Markdown code or HTML examples are
+also refused. This metadata layout also supports the v3.5.1 skill assets. Unrelated entries and files remain. Empty skill
+directories remain too. Project-local wiring is outside this scope.
+
+This first implementation refuses plugin layouts, the default `.claude` directory
+(which can use MCP configuration outside its root), any selected root named
+`.claude`, symlinked roots or ancestors, symlinked managed paths, hardlinked managed
+files, unmarked skill files and unsupported platforms. Paths must be absolute;
+use their actual path, not a symlink alias such as macOS `/tmp`. A directory is
+the isolation unit, not an account, login, tenant, or cloud permission. Multiple
+names for the same physical directory do not create independent profiles.
+
+The JSON report has `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (the supplied spelling), `plan_digest`,
+`operations` (relative `path` and `kind`), `completed`, `reason`, and `recovery_dir`.
+Preview returns `planned` or `noop`. Apply exits zero only for `applied` or `noop`;
+`rejected` and `partial` exit nonzero. All statuses use the `status` field. A new
+preview after a completed disconnect returns `noop` with a fresh digest. Reusing
+an old digest is refused even when the changes were made by an earlier apply.
+Missing command support or a rejected preview is not permission to use global
+uninstall as a fallback.
+
+### Concurrency and recovery
+
+A persistent private lock serializes participating disconnect commands. It does
+not lock out Claude, installers or editors that ignore that lock. Every operation
+uses directory-relative descriptors, checks observed drift, and retains the
+version displaced by the atomic operation. Rewrites use atomic exchange; removals
+rename into the private recovery directory without replacing another file. A
+concurrent edit detected after the exchange produces `partial`; the displaced
+version is retained, never blindly swapped back over a second writer. A directory
+renamed after its last check can still receive an operation through its pinned
+descriptor. These checks do not promise an atomic transaction across files or
+protection against an adversary with the same filesystem permissions.
+
+Before changing wiring, apply creates `.ai-memory-disconnect-<id>/` with mode
+`0700`, a private manifest, and per-file recovery entries. The manifest maps each
+relative path to its recovery filename and the original and replacement SHA-256.
+A rewrite's recovery entry contains the staged replacement before exchange and
+the displaced original after exchange: compare its hash with the manifest before
+restoring anything. An unrecognized hash means concurrent content was preserved.
+A removal's entry holds the displaced file. Never restore blindly over a newer
+configuration. The report contains no configuration contents; recovery files can
+contain sensitive settings and must stay private.
+
+After an interrupted or partial operation, inspect the report and private
+manifest. Resolve concurrent edits manually, then run a fresh preview and confirm
+its new digest to finish remaining wiring. Completed per-file changes need not be
+undone to retry. Recovery directories and the coordination lock are retained;
+remove recovery directories only after verifying the result and keeping any
+version you need. Existing installs require no migration or new receipt.

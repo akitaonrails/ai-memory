@@ -2,13 +2,16 @@
 //!
 //! Verifies over real Axum `/mcp` Streamable HTTP requests that:
 //! 1. Default `/mcp` keeps all 27 tools untouched, while `/mcp?profile=core`
-//!    (and `/mcp?flavor=gemini&profile=core`) serves strictly the 8 core daily
+//!    (and `/mcp?flavor=gemini&profile=core`) serves strictly the 12 core daily
 //!    tools (with schema dialect transforms composed cleanly).
-//! 2. Calling non-core tools (`memory_delete_page`, `memory_write_pages_batch`,
-//!    `memory_forget_sweep`, `memory_message_send`) on `/mcp?profile=core` is
-//!    refused at the `ServerHandler::call_tool` choke point with JSON-RPC
-//!    `invalid_params` (`-32602`) and mutates zero state, while core tools
-//!    (`memory_write_page`, `memory_query`) succeed on `/mcp?profile=core` and
+//! 2. Calling all 15 non-core tools (including `memory_delete_page`,
+//!    `memory_write_pages_batch`, `memory_forget_sweep`, and
+//!    `memory_handoff_begin`) on `/mcp?profile=core` is refused at the
+//!    `ServerHandler::call_tool` choke point with JSON-RPC `invalid_params`
+//!    (`-32602`) and mutates zero state, while core tools (`memory_write_page`,
+//!    `memory_query`, `memory_handoff_list`, and the full
+//!    `memory_message_send`/`memory_message_list`/`memory_message_pop`/
+//!    `memory_message_cancel` workflow) succeed on `/mcp?profile=core`, and
 //!    `memory_delete_page` succeeds on `/mcp` and `/mcp?profile=full`.
 //! 3. Unknown or blank `?profile=` values fail closed with `-32602` instead of
 //!    falling back to `Full`, and an operator-configured
@@ -108,7 +111,7 @@ fn call_tool_request(name: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
-async fn tools_list_serves_all_27_by_default_and_strictly_8_core_tools_under_profile_core() {
+async fn tools_list_serves_all_27_by_default_and_strictly_12_core_tools_under_profile_core() {
     let tmp = TempDir::new().unwrap();
     let (router, _store, _ws, _api, _web) = make_router(&tmp, McpToolProfile::Full).await;
 
@@ -121,6 +124,10 @@ async fn tools_list_serves_all_27_by_default_and_strictly_8_core_tools_under_pro
         27,
         "default /mcp must expose all 27 tools"
     );
+    let default_names: BTreeSet<&str> = default_tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
 
     let core_resp = post_jsonrpc(&router, "/mcp?profile=core", list_tools_request()).await;
     let core_tools = core_resp["result"]["tools"]
@@ -131,10 +138,23 @@ async fn tools_list_serves_all_27_by_default_and_strictly_8_core_tools_under_pro
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     let expected_core: BTreeSet<&str> = CORE_MCP_TOOL_NAMES.into_iter().collect();
-    assert_eq!(core_tools.len(), 8);
+    assert_eq!(core_tools.len(), 12);
     assert_eq!(core_names, expected_core);
+    for msg_tool in [
+        "memory_message_list",
+        "memory_message_pop",
+        "memory_message_send",
+        "memory_message_cancel",
+    ] {
+        assert!(core_names.contains(msg_tool), "{msg_tool}");
+    }
+    assert_eq!(
+        default_names.difference(&core_names).count(),
+        15,
+        "exactly 15 tools must remain excluded from core"
+    );
 
-    // Combining ?flavor=gemini&profile=core filters to the 8 core tools AND
+    // Combining ?flavor=gemini&profile=core filters to the 12 core tools AND
     // applies Gemini-safe schema normalization (root combinators stripped,
     // nullable union types collapsed to single type + nullable: true).
     let gemini_core_resp = post_jsonrpc(
@@ -224,9 +244,19 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
         "expected written page in query hits: {query_text}"
     );
 
-    // Adversarial bypass attempts on /mcp?profile=core: every non-core tool must
-    // fail closed at ServerHandler::call_tool with JSON-RPC -32602 (invalid_params).
-    for (tool_name, args) in [
+    // Adversarial bypass attempts on /mcp?profile=core: all 15 non-core tools must
+    // fail closed at ServerHandler::call_tool with JSON-RPC -32602 (invalid_params)
+    // and zero side effects.
+    let full_list = post_jsonrpc(&router, "/mcp", list_tools_request()).await;
+    let all_tool_names: BTreeSet<String> = full_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    let core_set: BTreeSet<&str> = CORE_MCP_TOOL_NAMES.into_iter().collect();
+
+    let non_core_calls = [
         (
             "memory_delete_page",
             json!({
@@ -256,17 +286,110 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
             }),
         ),
         (
-            "memory_message_send",
+            "memory_handoff_begin",
             json!({
-                "from_workspace": "default",
-                "from_project": "acme-api",
-                "to_workspace": "default",
-                "to_project": "acme-web",
-                "subject": "bypass",
-                "body": "Should never be queued",
+                "workspace": "default",
+                "project": "acme-api",
+                "summary": "Should never open a baton",
+                "shared": true,
             }),
         ),
-    ] {
+        (
+            "memory_handoff_cancel",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_restore_page",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+                "path": "decisions/auth.md",
+                "rev": "HEAD",
+            }),
+        ),
+        (
+            "memory_resolve_write_target",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+                "title": "Auth token policy",
+                "body": "Use short-lived rotation tokens.",
+            }),
+        ),
+        (
+            "memory_consolidate",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_auto_improve",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_lint",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        ("memory_install_self_routing", json!({})),
+        (
+            "memory_read_session_observations",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_status",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_briefing",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+        (
+            "memory_explore",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+    ];
+    let tested_non_core: BTreeSet<String> = non_core_calls
+        .iter()
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    let expected_non_core: BTreeSet<String> = all_tool_names
+        .iter()
+        .filter(|name| !core_set.contains(name.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(
+        tested_non_core.len(),
+        15,
+        "core profile must leave strictly 15 non-core tools"
+    );
+    assert_eq!(
+        tested_non_core, expected_non_core,
+        "every non-core tool must be covered by the refusal matrix"
+    );
+
+    for (tool_name, args) in non_core_calls {
         let refused = post_jsonrpc(
             &router,
             "/mcp?profile=core",
@@ -309,14 +432,165 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
             .is_empty(),
         "refused memory_write_pages_batch must write nothing"
     );
-    // 3. acme-web inbox has zero pending messages.
-    let pending_messages = store.reader.pending_message_count(ws, web).await.unwrap();
+    // 3. Zero open handoffs were created by refused memory_handoff_begin (checked via core memory_handoff_list).
+    let handoff_list_resp = post_jsonrpc(
+        &router,
+        "/mcp?profile=core",
+        call_tool_request(
+            "memory_handoff_list",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        handoff_list_resp.get("error").is_none(),
+        "memory_handoff_list must succeed on /mcp?profile=core: {handoff_list_resp}"
+    );
+    let handoff_payload: Value = serde_json::from_str(
+        handoff_list_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        pending_messages, 0,
-        "refused memory_message_send must queue nothing"
+        handoff_payload["handoffs"].as_array().map(Vec::len),
+        Some(0),
+        "refused memory_handoff_begin must create zero batons: {handoff_payload}"
+    );
+    // 4. acme-web inbox has zero pending messages before messaging controls run.
+    assert_eq!(
+        store.reader.pending_message_count(ws, web).await.unwrap(),
+        0
     );
 
-    // Legitimate control 3: memory_delete_page succeeds on /mcp?profile=full (and default /mcp).
+    // Legitimate control 3: all four memory_message_* tools succeed end-to-end on /mcp?profile=core.
+    for (subject, body) in [
+        ("upgrade client", "Please upgrade ai-memory to 3.7.4."),
+        ("follow-up", "Retractable second message."),
+    ] {
+        let send_resp = post_jsonrpc(
+            &router,
+            "/mcp?profile=core",
+            call_tool_request(
+                "memory_message_send",
+                json!({
+                    "from_workspace": "default",
+                    "from_project": "acme-api",
+                    "to_workspace": "default",
+                    "to_project": "acme-web",
+                    "subject": subject,
+                    "body": body,
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            send_resp.get("error").is_none(),
+            "memory_message_send must succeed on /mcp?profile=core: {send_resp}"
+        );
+        assert_ne!(send_resp["result"]["isError"], json!(true), "{send_resp}");
+    }
+    assert_eq!(
+        store.reader.pending_message_count(ws, web).await.unwrap(),
+        2,
+        "two messages must be pending in acme-web"
+    );
+
+    let list_msg_resp = post_jsonrpc(
+        &router,
+        "/mcp?profile=core",
+        call_tool_request(
+            "memory_message_list",
+            json!({
+                "workspace": "default",
+                "project": "acme-web",
+                "box": "inbox",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        list_msg_resp.get("error").is_none(),
+        "memory_message_list must succeed on /mcp?profile=core: {list_msg_resp}"
+    );
+    assert_ne!(
+        list_msg_resp["result"]["isError"],
+        json!(true),
+        "{list_msg_resp}"
+    );
+    let listed_text = list_msg_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        listed_text.contains("upgrade client") && listed_text.contains("follow-up"),
+        "expected both pending messages in memory_message_list: {listed_text}"
+    );
+
+    let pop_msg_resp = post_jsonrpc(
+        &router,
+        "/mcp?profile=core",
+        call_tool_request(
+            "memory_message_pop",
+            json!({
+                "workspace": "default",
+                "project": "acme-web",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        pop_msg_resp.get("error").is_none(),
+        "memory_message_pop must succeed on /mcp?profile=core: {pop_msg_resp}"
+    );
+    assert_ne!(
+        pop_msg_resp["result"]["isError"],
+        json!(true),
+        "{pop_msg_resp}"
+    );
+    let popped_text = pop_msg_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        popped_text.contains("upgrade client"),
+        "expected oldest message claimed by memory_message_pop: {popped_text}"
+    );
+    assert_eq!(
+        store.reader.pending_message_count(ws, web).await.unwrap(),
+        1,
+        "one message must remain pending after pop"
+    );
+
+    let cancel_msg_resp = post_jsonrpc(
+        &router,
+        "/mcp?profile=core",
+        call_tool_request(
+            "memory_message_cancel",
+            json!({
+                "workspace": "default",
+                "project": "acme-api",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        cancel_msg_resp.get("error").is_none(),
+        "memory_message_cancel must succeed on /mcp?profile=core: {cancel_msg_resp}"
+    );
+    assert_ne!(
+        cancel_msg_resp["result"]["isError"],
+        json!(true),
+        "{cancel_msg_resp}"
+    );
+    assert_eq!(
+        store.reader.pending_message_count(ws, web).await.unwrap(),
+        0,
+        "memory_message_cancel must clear remaining pending outbox mail"
+    );
+
+    // Legitimate control 4: memory_delete_page succeeds on /mcp?profile=full (and default /mcp).
     let delete_full = post_jsonrpc(
         &router,
         "/mcp?profile=full",
@@ -397,8 +671,8 @@ async fn unknown_profile_fails_closed_and_server_core_floor_cannot_be_widened() 
             .unwrap_or_else(|| panic!("expected tools array on {uri}: {list_resp}"));
         assert_eq!(
             tools.len(),
-            8,
-            "{uri} must stay pinned to the 8 core tools when server floor is Core"
+            12,
+            "{uri} must stay pinned to the 12 core tools when server floor is Core"
         );
 
         let refused = post_jsonrpc(

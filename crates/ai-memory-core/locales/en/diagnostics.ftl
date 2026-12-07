@@ -611,6 +611,7 @@ diag-scheduled-forget-sweep-had-scope-errors = scheduled forget sweep had { $val
 diag-scheduled-rule-based-lint-had-scope-errors = scheduled rule-based lint had { $value0 } scope errors
 diag-scheduled-llm-lint-had-scope-errors = scheduled LLM lint had { $value0 } scope errors
 diag-building-embedder-from-config = building embedder from config
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs is set, but embedding_provider is unset, so the keyless local default would run and ignore those keys; set embedding_provider to the provider the keys belong to, or remove embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER: the reranker judges candidates with the configured LLM provider. Set a provider or unset AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = building LLM provider chain from config
 diag-llm-provider-configured-but-chain-construction-returned = LLM provider configured but chain construction returned none
@@ -1087,3 +1088,9 @@ diag-about-to-migrate-the-database-schema-without-a = about to migrate the datab
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = invalid page path: { $value0 }
+
+diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted

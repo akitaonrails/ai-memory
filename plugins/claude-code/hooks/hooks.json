@@ -89,6 +89,17 @@
         ]
       }
     ],
+    "Interrupt": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/ai-memory-hook\" claude-code stop"
+          }
+        ]
+      }
+    ],
     "SessionEnd": [
       {
         "matcher": "",

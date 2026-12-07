@@ -263,10 +263,18 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
 - Optional RFC 3339 `started_at`, `ended_at`, and per-message `occurred_at`
   fields are validated before any network write and forwarded as `occurred_at`
   in the hook payloads.
+- An optional per-message `author` (one line, at most 128 bytes) names the
+  participant who wrote the message. It is scrubbed like the content and
+  stored as an `<author>: ` prefix on the message text; it is display text,
+  never an ai-memory user or a page's `author_id`. Messages without it import
+  exactly as before.
 - Event `ingest_key`s hash `(session_id, index, role, sanitized_content)`
-  without `occurred_at` or `ended_at`. The importer sends `ingest_retain=1`, so
-  the server retains each event's key for the imported session's lifetime
-  rather than sweeping it on the ordinary 30-day key TTL. A timer may replay
+  without `occurred_at` or `ended_at`. A message's `<author>: ` prefix is part
+  of that hashed content, so adding, changing or removing an author on an
+  existing message gives it a new key and a timer re-import stores it again.
+  The importer sends `ingest_retain=1`, so the server retains each event's key
+  for the imported session's lifetime rather than sweeping it on the ordinary
+  30-day key TTL. A timer may replay
   the full envelope indefinitely: unchanged turns stay deduplicated and only
   genuinely new turns are written. Keys written by an importer built before
   this change are upgraded to retained in place the first time the current
