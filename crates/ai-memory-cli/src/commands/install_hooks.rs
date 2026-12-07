@@ -5492,7 +5492,7 @@ pub(crate) const TS_FIND_SETTINGS_MARKER: &str = r#"function declaresSettings(te
   }
   if (/^\s*aliases\s*=/m.test(text)) return true;
   if (/^\s*server\s*=/m.test(text)) return true;
-  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs"]) {
+  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "extra_scopes", "include_extra_scopes", "attach_direct_launches", "lease_idle_secs"]) {
     if (tomlFlag(text, key) !== undefined) return true;
   }
   return false;
@@ -5589,6 +5589,8 @@ pub(crate) fn ts_apply_marker_params(
   let profileConsume: string | undefined;
   let defaultResultLimit: string | undefined;
   let minRelevance: string | undefined;
+  let extraScopes: string | undefined;
+  let briefingExtra: string | undefined;
   let handoffValue: string | undefined;
   let recoveryValue: string | undefined;
   let explicitIdentity: string | undefined;
@@ -5608,6 +5610,8 @@ pub(crate) fn ts_apply_marker_params(
         defaultGlobal = tomlFlag(body, "default_global");
         briefing = tomlFlag(body, "inject_on_session_start");
         briefingBudget = tomlFlag(body, "max_chars");
+        briefingExtra = tomlFlag(body, "include_extra_scopes");
+        extraScopes = tomlFlag(body, "extra_scopes") ?? "";
         profileContribute = profileFlag(tomlFlag(body, "contribute"));
         profileConsume = profileFlag(tomlFlag(body, "consume"));
         handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
@@ -5642,10 +5646,12 @@ pub(crate) fn ts_apply_marker_params(
       defaultGlobal = tomlFlag(body, "default_global");
       briefing = tomlFlag(body, "inject_on_session_start");
       briefingBudget = tomlFlag(body, "max_chars");
+      briefingExtra = tomlFlag(body, "include_extra_scopes");
       profileContribute = profileFlag(tomlFlag(body, "contribute"));
       profileConsume = profileFlag(tomlFlag(body, "consume"));
       defaultResultLimit = tomlFlag(body, "default_result_limit") ?? "";
       minRelevance = tomlFlag(body, "min_relevance") ?? "";
+      extraScopes = tomlFlag(body, "extra_scopes") ?? "";
       handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
       recoveryValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false));
       explicitIdentity = tomlKey(body, "identity");
@@ -5677,10 +5683,12 @@ pub(crate) fn ts_apply_marker_params(
   if (defaultGlobal) url.searchParams.set("default_global", defaultGlobal);
   if (briefing) url.searchParams.set("briefing", briefing);
   if (briefingBudget) url.searchParams.set("briefing_budget", briefingBudget);
+  if (briefingExtra) url.searchParams.set("briefing_extra_scopes", briefingExtra);
   if (profileContribute) url.searchParams.set("profile_contribute", profileContribute);
   if (profileConsume) url.searchParams.set("profile_consume", profileConsume);
   if (defaultResultLimit !== undefined) url.searchParams.set("default_result_limit", defaultResultLimit);
   if (minRelevance !== undefined) url.searchParams.set("min_relevance", minRelevance);
+  if (extraScopes !== undefined) url.searchParams.set("extra_scopes", extraScopes);
   if (handoffValue !== undefined) url.searchParams.set("handoff", handoffValue);
   if (recoveryValue !== undefined) url.searchParams.set("recovery", recoveryValue);
   return true;
@@ -15806,6 +15814,8 @@ model = "gpt-5"
             plugin.contains("url.searchParams.set(\"default_result_limit\", defaultResultLimit)")
         );
         assert!(plugin.contains("url.searchParams.set(\"min_relevance\", minRelevance)"));
+        assert!(plugin.contains("url.searchParams.set(\"extra_scopes\", extraScopes)"));
+        assert!(plugin.contains("url.searchParams.set(\"briefing_extra_scopes\", briefingExtra)"));
         assert!(
             plugin
                 .contains("tomlScopedFlag(body, \"deliver_on_session_start\", \"recovery\", true)")
@@ -15822,7 +15832,7 @@ model = "gpt-5"
         ));
         assert!(plugin.contains("if (/^\\s*aliases\\s*=/m.test(text)) return true;"));
         assert!(plugin.contains(
-            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\", \"attach_direct_launches\", \"lease_idle_secs\"])"
+            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\", \"extra_scopes\", \"include_extra_scopes\", \"attach_direct_launches\", \"lease_idle_secs\"])"
         ));
         assert!(plugin.contains("if (declaresSettings(text)) return marker;"));
         assert!(plugin.contains(
@@ -22148,6 +22158,72 @@ mod identity_parity_tests {
         );
         assert!(query.contains("identity_style=path"), "{query}");
         assert!(query.contains("aliases=%5B%22main%22%5D"), "{query}");
+    }
+
+    /// #2696: the generated TypeScript front door reads `[recall]
+    /// extra_scopes` like the native, shell and PowerShell hooks: forwarded
+    /// as written (URL-encoded) with the brief's `include_extra_scopes`
+    /// opt-in, sent empty from a resolved marker without the key, and the key
+    /// alone makes a marker a settings boundary.
+    #[test]
+    fn generated_typescript_forwards_recall_extra_scopes() {
+        if !Command::new("node")
+            .args(["--experimental-strip-types", "-e", "0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let outer = tmp.path().join("org");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join(".ai-memory.toml"), "workspace = \"outer\"\n").unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[recall]\nextra_scopes = \"default/org-context, acme/shared\" # org\n\
+             [briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n",
+        )
+        .unwrap();
+        let run = |cwd: &std::path::Path, name: &str| {
+            let module = tmp.path().join(name);
+            let source = format!(
+                "import {{ execFileSync }} from \"node:child_process\";\nimport {{ closeSync, existsSync, openSync, readFileSync, readSync, statSync }} from \"node:fs\";\nimport {{ basename, dirname, join, resolve, sep }} from \"node:path\";\nimport {{ homedir }} from \"node:os\";\nfunction tomlKey(text:string,key:string):string|undefined{{const m=new RegExp(`^\\\\s*${{key}}\\\\s*=\\\\s*\"([^\"]*)\"`,`m`).exec(text);return m?.[1];}}\n{}\n{}\nconst url=new URL(\"http://h/hook\");applyMarkerParams(url,{});process.stdout.write(url.search);",
+                super::TS_REPO_ROOT_PROJECT,
+                super::ts_apply_marker_params(None, true),
+                serde_json::to_string(&cwd.to_string_lossy()).unwrap(),
+            );
+            std::fs::write(&module, source).unwrap();
+            let output = Command::new("node")
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&module)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        let query = run(&inner, "extra-inner.ts");
+        assert!(
+            query.contains("extra_scopes=default%2Forg-context%2C+acme%2Fshared"),
+            "{query}"
+        );
+        assert!(query.contains("briefing_extra_scopes=true"), "{query}");
+        assert!(!query.contains("workspace=outer"), "{query}");
+        let cleared = run(&outer, "extra-outer.ts");
+        assert!(
+            cleared.contains("&extra_scopes=&") || cleared.ends_with("&extra_scopes="),
+            "{cleared}"
+        );
+        assert!(!cleared.contains("briefing_extra_scopes"), "{cleared}");
     }
 
     #[test]

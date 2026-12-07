@@ -1306,6 +1306,11 @@ pub struct HybridSearchOutcome {
     /// (which have no similarity floor) or their graph neighbours, so the
     /// compiled wiki holds nothing that matches the query's own terms.
     pub lexical_match: bool,
+    /// Owning `(workspace_id, project_id)` of each returned hit by `PageId`,
+    /// populated without an extra database query so multi-scope searches and
+    /// `[recall] extra_scopes` queries can attach `workspace`/`project`
+    /// provenance to every hit (#2696).
+    pub hit_scopes: std::collections::HashMap<PageId, (WorkspaceId, ProjectId)>,
 }
 
 /// Per-query wall time of each retrieval stream, in milliseconds, for an
@@ -9674,6 +9679,7 @@ impl ReaderPool {
         let mut timings: Option<StreamTimings> = None;
         let mut lexical_match = false;
         let mut per_scope = Vec::with_capacity(scopes.len());
+        let mut hit_scopes = std::collections::HashMap::new();
         for &(workspace_id, project_id) in scopes {
             let (hits, scope_timings, scope_lexical_match) = self
                 .hybrid_search_inner(
@@ -9698,6 +9704,9 @@ impl ReaderPool {
                     .accumulate(&scope_timings);
             }
             lexical_match |= scope_lexical_match;
+            for (hit, _) in &hits {
+                hit_scopes.insert(hit.id, (workspace_id, project_id));
+            }
             per_scope.push(hits);
         }
         let hits = if per_scope.len() == 1 {
@@ -9742,6 +9751,7 @@ impl ReaderPool {
             hits,
             timings,
             lexical_match,
+            hit_scopes,
         })
     }
 
@@ -11487,6 +11497,75 @@ impl ReaderPool {
             recent_pages_limit,
             ai_memory_core::SlotVisibility::All,
         )
+        .await
+    }
+
+    /// Fetch pinned and `_rules/*` core pages for an opted-in `[briefing]
+    /// include_extra_scopes` extra project (#2696), strictly excluding `_slots/*`
+    /// and recent pages.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn extra_scope_brief_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        core_pages_limit: usize,
+    ) -> StoreResult<Vec<BriefPageBody>> {
+        let core_limit = core_pages_limit.clamp(1, 100) as i64;
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT path, title, body, pinned, updated_at, frontmatter_json \
+                 FROM pages \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{not_expired} \
+                   AND path NOT GLOB '_slots/*' \
+                   AND (path GLOB '_rules/*' OR pinned = 1) \
+                 ORDER BY pinned DESC, path ASC \
+                 LIMIT ?3",
+                not_expired = not_expired("pages", "?4"),
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        core_limit,
+                        now_us(),
+                    ],
+                    |row| {
+                        let updated_us: i64 = row.get(4)?;
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                            updated_us,
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(path, title, body, pinned, updated_us, frontmatter)| {
+                    jiff::Timestamp::from_microsecond(updated_us)
+                        .map(|ts| BriefPageBody {
+                            path,
+                            title,
+                            body,
+                            pinned,
+                            updated_at: ts.to_string(),
+                            frontmatter_json: serde_json::from_str(&frontmatter)
+                                .unwrap_or_else(|_| serde_json::json!({})),
+                        })
+                        .map_err(|e| {
+                            StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(
+                                format!("bad updated_at: {e}"),
+                            ))
+                        })
+                })
+                .collect::<StoreResult<Vec<_>>>()
+        })
         .await
     }
 
@@ -16213,6 +16292,22 @@ impl ReaderPool {
     ) -> StoreResult<crate::RetrievalCriteria> {
         self.with_conn(move |conn| {
             crate::retrieval_criteria::project_retrieval_criteria(conn, workspace_id, project_id)
+        })
+        .await
+    }
+
+    /// The `[recall] extra_scopes` list stored on a project (empty when unset
+    /// or cleared, #2696).
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn project_extra_scopes(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<crate::ScopeName>> {
+        self.with_conn(move |conn| {
+            crate::retrieval_criteria::project_extra_scopes(conn, workspace_id, project_id)
         })
         .await
     }

@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 120);
+        assert_eq!(version, 122);
         run(&mut conn).unwrap();
     }
 
@@ -458,6 +458,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn v122_adds_nullable_project_extra_scopes_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'pre_v122',1);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let extra_scopes: Option<String> = conn
+            .query_row(
+                "SELECT extra_scopes FROM projects WHERE name = 'pre_v122'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            extra_scopes, None,
+            "rows written before V122 must default to NULL extra_scopes"
+        );
     }
 
     #[test]

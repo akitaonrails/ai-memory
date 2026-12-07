@@ -129,7 +129,9 @@ pub use reader::{
     UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
     f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
-pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_criteria::{
+    MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
+};
 pub use retrieval_history::{
     DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
     RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
@@ -144,8 +146,8 @@ pub use scope::{
     create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
     lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
     lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
-    resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
-    resolve_many_existing_scopes_guarded_for_caller,
+    resolve_extra_read_scopes_for_caller, resolve_many_existing_scopes,
+    resolve_many_existing_scopes_guarded, resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
     SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,

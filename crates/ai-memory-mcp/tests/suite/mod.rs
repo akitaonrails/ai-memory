@@ -42,6 +42,7 @@ mod message_routes;
 mod proxy_reserved_scopes;
 mod query_answer;
 mod query_default_limit;
+mod query_extra_scopes;
 mod query_min_relevance;
 mod query_observation_stream;
 mod query_pin_first;
