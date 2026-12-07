@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserved Markdown frontmatter in OMC and agentmemory vault imports when
+  the opening and closing delimiters use different LF or CRLF line endings.
+
 ## [3.7.4] - 2026-12-07
 
 ### Fixed
