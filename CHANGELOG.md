@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Clarified that startup restores missing reindex scope manifests from the
+  original SQLite scope records. (#2707)
+
 - Re-resolved links affected by `rename-project` and `move-session`
   (`--pages move`), including scoped links naming a renamed project's old or
   new coordinate and bare or scoped links from and to a moved
