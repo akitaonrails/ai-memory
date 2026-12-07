@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed relative tarball and log paths in the scheduled backup example so it
+  writes and rotates files in the directories selected by the operator.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
