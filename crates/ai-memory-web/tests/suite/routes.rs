@@ -364,6 +364,59 @@ async fn smoke_page_view_returns_200() {
 }
 
 #[tokio::test]
+async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A body that tries to close the holding element and open a script.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/share.md",
+        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/notes/share.md")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+
+    let start = text
+        .find(r#"<textarea id="page-markdown""#)
+        .expect("source holder");
+    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
+    // The source, not the rendered HTML, with its leading H1 kept.
+    assert!(holder.contains("# Share"), "{holder}");
+    assert!(holder.contains("- **bold** item"), "{holder}");
+    // The first `</textarea>` after the holder opens is the template's own,
+    // so the body's copy and its script tag arrived escaped.
+    assert!(!holder.contains("<script>"), "{holder}");
+    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(text.contains("data-copy-markdown"), "copy action");
+    assert!(
+        text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
+        "download action names the file"
+    );
+}
+
+#[tokio::test]
 async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
