@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- `memory_patch_page` now stops at unnamed Markdown headings such as a
+  bare `##`. Replacing the preceding section could delete the text under
+  that heading. The unnamed section remains unavailable as an edit target.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
