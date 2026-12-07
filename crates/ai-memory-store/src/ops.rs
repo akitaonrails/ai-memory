@@ -7865,6 +7865,31 @@ fn rename_project_in_tx(
              (race with concurrent purge or delete)"
         ))),
         Ok(_) => {
+            // Scoped links resolve by the literal name, which changes here
+            // without changing any page IDs. Use the same scope for legacy
+            // NULL-workspace global links as for newly written global links.
+            tx.execute(
+                "UPDATE links SET to_page_id = ( \
+                    SELECT target.id FROM pages target \
+                    WHERE target.workspace_id = ?1 AND target.project_id = ?2 \
+                      AND target.path = links.to_path AND target.is_latest = 1 \
+                      AND links.to_project = ?4 \
+                 ) \
+                 WHERE to_project IN (?3, ?4) \
+                   AND COALESCE(to_workspace, CASE WHEN to_project = ?5 THEN ?6 ELSE ( \
+                       SELECT source_ws.name FROM pages source_page \
+                       JOIN workspaces source_ws ON source_ws.id = source_page.workspace_id \
+                       WHERE source_page.id = links.from_page_id \
+                   ) END) = (SELECT name FROM workspaces WHERE id = ?1)",
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    current,
+                    trimmed,
+                    ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                    ai_memory_core::DEFAULT_WORKSPACE_NAME,
+                ],
+            )?;
             let detail = serde_json::json!({ "from": current, "to": trimmed }).to_string();
             audit_with_detail(
                 tx,
@@ -7889,10 +7914,9 @@ fn rename_project_in_tx(
 
 /// Rename a project within its workspace.
 ///
-/// Only the `name` column is updated — all pages, sessions, observations,
-/// and handoffs remain associated with the same `project_id`. No files
-/// move on disk (the wiki is flat: every page from every project lives
-/// under `wiki/`; only the `project_id` foreign key distinguishes them).
+/// Pages, sessions, observations, and handoffs remain associated with the
+/// same `project_id`. Re-resolve links that name either coordinate so the
+/// derived graph matches the unchanged Markdown after a clean reindex.
 ///
 /// # Errors
 /// - [`StoreError::InvalidProjectName`] when `new_name` is empty,
@@ -11068,6 +11092,7 @@ pub fn move_session(
         params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let mut moved_page_ids: Vec<Vec<u8>> = Vec::new();
     if candidate_versions > 0 {
         match pages {
             PagesMode::Move => {
@@ -11086,6 +11111,15 @@ pub fn move_session(
                 if taken.is_some() || candidate_latest > 1 {
                     return Err(StoreError::PagePathTaken { path: page_path });
                 }
+                moved_page_ids = tx
+                    .prepare(&format!(
+                        "SELECT id FROM pages WHERE {page_scope_sql} AND path = ?3"
+                    ))?
+                    .query_map(
+                        params![page_scope_params.0, page_scope_params.1, page_path.as_str()],
+                        |row| row.get(0),
+                    )?
+                    .collect::<Result<_, _>>()?;
                 // The moved versions' `page_sources` rows repeat the page
                 // coordinate (V112); re-stamp them first, while the pages
                 // can still be found under the scope they are leaving.
@@ -11170,6 +11204,7 @@ pub fn move_session(
     }
     if matches!(pages, PagesMode::Move) {
         migrate_moved_page_metadata(&tx, &page_path, &to_ws[..], &to_proj[..])?;
+        reresolve_links_after_session_page_move_in_tx(&tx, &moved_page_ids, &page_path)?;
     }
     summary.page_versions_in_target = tx.query_row(
         "SELECT COUNT(*) FROM pages WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3",
@@ -11295,6 +11330,66 @@ fn migrate_moved_page_metadata(
                 params![&link.entity_id[..]],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Re-resolve outgoing bare/project-only links from moved `sessions/<id>.md`
+/// versions and every incoming bare or scoped link targeting `page_path`, so
+/// `move_session(..., PagesMode::Move)` leaves the live `links` graph identical
+/// to a clean `Wiki::reindex_all`.
+fn reresolve_links_after_session_page_move_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    moved_page_ids: &[Vec<u8>],
+    page_path: &str,
+) -> StoreResult<()> {
+    if moved_page_ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = vec!["?"; moved_page_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT l.rowid, p.workspace_id, p.project_id, l.to_workspace, l.to_project, l.to_path \
+         FROM links l \
+         JOIN pages p ON p.id = l.from_page_id \
+         WHERE (l.from_page_id IN ({placeholders}) \
+                AND (l.to_project IS NULL OR l.to_workspace IS NULL)) \
+            OR l.to_path = ?"
+    );
+    let mut bound: Vec<rusqlite::types::Value> = moved_page_ids
+        .iter()
+        .map(|id| rusqlite::types::Value::Blob(id.clone()))
+        .collect();
+    bound.push(rusqlite::types::Value::Text(page_path.to_owned()));
+
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(bound.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (rowid, ws_blob, proj_blob, to_workspace, to_project, to_path) in rows {
+        let from_workspace = WorkspaceId::from_slice(&ws_blob)?;
+        let from_project = ProjectId::from_slice(&proj_blob)?;
+        let link = LinkTarget {
+            workspace: to_workspace,
+            project: to_project,
+            path: PagePath::new(to_path)?,
+            relation: None,
+        };
+        let resolved = latest_page_id_for_link(tx, &from_workspace, &from_project, &link)?;
+        tx.execute(
+            "UPDATE links SET to_page_id = ?1 WHERE rowid = ?2",
+            params![resolved.as_ref().map(|id| &id.as_bytes()[..]), rowid],
+        )?;
     }
     Ok(())
 }
@@ -21802,6 +21897,128 @@ pub(crate) mod tests {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         rename_project(&mut conn, &ws, &proj, "renamed-live", None)
             .expect("rename of live project must succeed");
+    }
+
+    #[test]
+    fn rename_project_reresolves_links_to_old_and_new_names() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let sibling = get_or_create_project(&mut conn, &other, "scratch", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_page =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let sibling_page =
+            upsert_page(&mut conn, &page(other, sibling, target_path, "sibling")).unwrap();
+
+        let link = |workspace: Option<&str>, project: Option<&str>| LinkTarget {
+            workspace: workspace.map(str::to_owned),
+            project: project.map(str::to_owned),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        };
+        let mut local = page(default, target, "notes/local.md", "local");
+        local.links = vec![
+            link(None, None),
+            link(None, Some("scratch")),
+            link(None, Some("renamed")),
+        ];
+        let local_id = upsert_page(&mut conn, &local).unwrap();
+        let mut remote = page(other, sibling, "notes/remote.md", "remote");
+        remote.links = vec![
+            link(None, Some("scratch")),
+            link(Some("default"), Some("scratch")),
+            link(Some("default"), Some("renamed")),
+        ];
+        let remote_id = upsert_page(&mut conn, &remote).unwrap();
+        let resolved = |conn: &Connection, source: PageId, ws, proj| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links \
+                     WHERE from_page_id = ?1 AND to_workspace IS ?2 AND to_project IS ?3",
+                    params![source.as_bytes(), ws, proj],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        let cases = [
+            (local_id, None, None, Some(target_page), Some(target_page)),
+            (local_id, None, Some("scratch"), Some(target_page), None),
+            (local_id, None, Some("renamed"), None, Some(target_page)),
+            (
+                remote_id,
+                None,
+                Some("scratch"),
+                Some(sibling_page),
+                Some(sibling_page),
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("scratch"),
+                Some(target_page),
+                None,
+            ),
+            (
+                remote_id,
+                Some("default"),
+                Some("renamed"),
+                None,
+                Some(target_page),
+            ),
+        ];
+        for (source, ws, proj, before, _) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), before);
+        }
+        rename_project(&mut conn, &default, &target, "renamed", None).unwrap();
+        for (source, ws, proj, _, after) in cases {
+            assert_eq!(resolved(&conn, source, ws, proj), after, "{ws:?}/{proj:?}");
+        }
+    }
+
+    #[test]
+    fn rename_project_reresolves_legacy_global_links() {
+        let (_tmp, mut conn, default, target) = fresh_db();
+        let other = get_or_create_workspace(&mut conn, "other").unwrap();
+        let observer = get_or_create_project(&mut conn, &other, "observer", None).unwrap();
+        let target_path = "notes/target.md";
+        let target_id =
+            upsert_page(&mut conn, &page(default, target, target_path, "target")).unwrap();
+        let mut source = page(other, observer, "notes/source.md", "source");
+        source.links.push(LinkTarget {
+            workspace: None,
+            project: Some(ai_memory_core::GLOBAL_SCOPE_PROJECT.into()),
+            path: PagePath::new(target_path).unwrap(),
+            relation: None,
+        });
+        let source_id = upsert_page(&mut conn, &source).unwrap();
+        conn.execute(
+            "UPDATE links SET to_workspace = NULL WHERE from_page_id = ?1",
+            [source_id.as_bytes()],
+        )
+        .unwrap();
+        let resolved = |conn: &Connection| {
+            let blob: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT to_page_id FROM links WHERE from_page_id = ?1",
+                    [source_id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            blob.map(|id| PageId::from_slice(&id).unwrap())
+        };
+        assert_eq!(resolved(&conn), None);
+        rename_project(
+            &mut conn,
+            &default,
+            &target,
+            ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved(&conn), Some(target_id));
+        rename_project(&mut conn, &default, &target, "scratch", None).unwrap();
+        assert_eq!(resolved(&conn), None);
     }
 
     /// A profile project is found by name and a private one's owner is in its

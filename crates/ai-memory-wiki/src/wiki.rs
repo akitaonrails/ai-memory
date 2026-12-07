@@ -11300,6 +11300,338 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn move_session_page_reresolves_links_matching_clean_reindex() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+
+        let src_ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let src_proj = store
+            .writer
+            .get_or_create_project(src_ws, "source", None)
+            .await
+            .unwrap();
+        let src_sibling = store
+            .writer
+            .get_or_create_project(src_ws, "sibling", None)
+            .await
+            .unwrap();
+        let dst_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+        let dst_proj = store
+            .writer
+            .get_or_create_project(dst_ws, "dest", None)
+            .await
+            .unwrap();
+        let dst_sibling = store
+            .writer
+            .get_or_create_project(dst_ws, "sibling", None)
+            .await
+            .unwrap();
+
+        let sid = SessionId::new();
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: sid,
+                workspace_id: src_ws,
+                project_id: src_proj,
+                agent_kind: ai_memory_core::AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store.writer.end_session(sid, None).await.unwrap();
+        let session_path = format!("sessions/{sid}.md");
+
+        // Targets for outgoing bare, project-only, and workspace-qualified links
+        // from the moved session page.
+        for (ws, proj, path, body) in [
+            (src_ws, src_proj, "notes/shared.md", "src shared"),
+            (src_ws, src_proj, "notes/src-only.md", "src only"),
+            (src_ws, src_sibling, "notes/peer.md", "src peer"),
+            (dst_ws, dst_proj, "notes/shared.md", "dst shared"),
+            (dst_ws, dst_proj, "notes/dst-only.md", "dst only"),
+            (dst_ws, dst_sibling, "notes/peer.md", "dst peer"),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+
+        // Session page with outgoing bare, project-only, and workspace-qualified links.
+        let session_body = format!(
+            "Session links: [[notes/shared.md]] [[notes/src-only.md]] [[notes/dst-only.md]] \
+             [[sibling:notes/peer.md]] [[default/source:notes/src-only.md]]"
+        );
+        wiki.write_page(req(
+            src_ws,
+            src_proj,
+            &session_path,
+            &session_body,
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // Incoming bare and scoped links across both workspaces.
+        let in_source_body = format!("Bare link in source: [[{session_path}]]");
+        let in_dest_body = format!("Bare forward link in dest: [[{session_path}]]");
+        let src_sibling_body = format!(
+            "Scoped from default/sibling: [[source:{session_path}]] [[other/dest:{session_path}]]"
+        );
+        let dst_sibling_body = format!(
+            "Scoped from other/sibling: [[default/source:{session_path}]] [[dest:{session_path}]]"
+        );
+        for (ws, proj, path, body) in [
+            (
+                src_ws,
+                src_proj,
+                "notes/in-source.md",
+                in_source_body.as_str(),
+            ),
+            (dst_ws, dst_proj, "notes/in-dest.md", in_dest_body.as_str()),
+            (
+                src_ws,
+                src_sibling,
+                "notes/from-src-sibling.md",
+                src_sibling_body.as_str(),
+            ),
+            (
+                dst_ws,
+                dst_sibling,
+                "notes/from-dst-sibling.md",
+                dst_sibling_body.as_str(),
+            ),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+
+        let outcome = wiki
+            .move_session_page(
+                sid,
+                (src_ws, src_proj),
+                (dst_ws, dst_proj),
+                PagesMode::Move,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.file, SessionPageFile::Moved);
+        wiki.backfill_scope_manifests().await.unwrap();
+
+        type LinkSnapshotRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<(String, String, String)>,
+        );
+        async fn snapshot_links(reader: &ai_memory_store::ReaderPool) -> Vec<LinkSnapshotRow> {
+            reader
+                .with_conn(|conn| {
+                    let mut stmt = conn.prepare(
+                        "SELECT sw.name, sp.name, src.path, \
+                                l.to_workspace, l.to_project, l.to_path, \
+                                tw.name, tp.name, dst.path \
+                         FROM links l \
+                         JOIN pages src ON src.id = l.from_page_id AND src.is_latest = 1 \
+                         JOIN workspaces sw ON sw.id = src.workspace_id \
+                         JOIN projects sp ON sp.id = src.project_id \
+                         LEFT JOIN pages dst ON dst.id = l.to_page_id \
+                         LEFT JOIN workspaces tw ON tw.id = dst.workspace_id \
+                         LEFT JOIN projects tp ON tp.id = dst.project_id \
+                         ORDER BY sw.name, sp.name, src.path, \
+                                  COALESCE(l.to_workspace, ''), COALESCE(l.to_project, ''), l.to_path",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            let target = match (
+                                row.get::<_, Option<String>>(6)?,
+                                row.get::<_, Option<String>>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                            ) {
+                                (Some(w), Some(p), Some(path)) => Some((w, p, path)),
+                                _ => None,
+                            };
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, Option<String>>(3)?,
+                                row.get::<_, Option<String>>(4)?,
+                                row.get::<_, String>(5)?,
+                                target,
+                            ))
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(rows)
+                })
+                .await
+                .unwrap()
+        }
+
+        let live_links = snapshot_links(&store.reader).await;
+
+        // Spot-check all 4 directions before comparing the full graph with reindex_all.
+        let find_target =
+            |fw: &str, fp: &str, fpath: &str, tw: Option<&str>, tp: Option<&str>, tpath: &str| {
+                live_links
+                    .iter()
+                    .find(|r| {
+                        r.0 == fw
+                            && r.1 == fp
+                            && r.2 == fpath
+                            && r.3.as_deref() == tw
+                            && r.4.as_deref() == tp
+                            && r.5 == tpath
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing link {fw}/{fp}:{fpath} -> {tw:?}/{tp:?}:{tpath}")
+                    })
+                    .6
+                    .clone()
+            };
+        // (a) Outgoing bare & project-only links from moved session page:
+        assert_eq!(
+            find_target(
+                "other",
+                "dest",
+                &session_path,
+                None,
+                None,
+                "notes/shared.md"
+            ),
+            Some(("other".into(), "dest".into(), "notes/shared.md".into()))
+        );
+        assert_eq!(
+            find_target(
+                "other",
+                "dest",
+                &session_path,
+                None,
+                None,
+                "notes/src-only.md"
+            ),
+            None
+        );
+        assert_eq!(
+            find_target(
+                "other",
+                "dest",
+                &session_path,
+                None,
+                None,
+                "notes/dst-only.md"
+            ),
+            Some(("other".into(), "dest".into(), "notes/dst-only.md".into()))
+        );
+        assert_eq!(
+            find_target(
+                "other",
+                "dest",
+                &session_path,
+                None,
+                Some("sibling"),
+                "notes/peer.md"
+            ),
+            Some(("other".into(), "sibling".into(), "notes/peer.md".into()))
+        );
+        // (b) Incoming bare link in source project lost its target:
+        assert_eq!(
+            find_target(
+                "default",
+                "source",
+                "notes/in-source.md",
+                None,
+                None,
+                &session_path
+            ),
+            None
+        );
+        // (c) Incoming bare forward link in destination project resolved:
+        assert_eq!(
+            find_target(
+                "other",
+                "dest",
+                "notes/in-dest.md",
+                None,
+                None,
+                &session_path
+            ),
+            Some(("other".into(), "dest".into(), session_path.clone()))
+        );
+        // (d) Incoming scoped links updated in both workspaces:
+        assert_eq!(
+            find_target(
+                "default",
+                "sibling",
+                "notes/from-src-sibling.md",
+                None,
+                Some("source"),
+                &session_path
+            ),
+            None
+        );
+        assert_eq!(
+            find_target(
+                "default",
+                "sibling",
+                "notes/from-src-sibling.md",
+                Some("other"),
+                Some("dest"),
+                &session_path
+            ),
+            Some(("other".into(), "dest".into(), session_path.clone()))
+        );
+        assert_eq!(
+            find_target(
+                "other",
+                "sibling",
+                "notes/from-dst-sibling.md",
+                Some("default"),
+                Some("source"),
+                &session_path
+            ),
+            None
+        );
+        assert_eq!(
+            find_target(
+                "other",
+                "sibling",
+                "notes/from-dst-sibling.md",
+                None,
+                Some("dest"),
+                &session_path
+            ),
+            Some(("other".into(), "dest".into(), session_path.clone()))
+        );
+
+        // Full parity check against a clean `Wiki::reindex_all`.
+        let clean_tmp = TempDir::new().unwrap();
+        copy_tree(wiki.root(), &clean_tmp.path().join("wiki"));
+        let rebuilt_store = Store::open(clean_tmp.path()).unwrap();
+        let rebuilt_wiki = Wiki::new(clean_tmp.path(), rebuilt_store.writer.clone()).unwrap();
+        rebuilt_wiki.reindex_all().await.unwrap();
+        let reindexed_links = snapshot_links(&rebuilt_store.reader).await;
+
+        assert_eq!(live_links, reindexed_links);
+    }
+
+    #[tokio::test]
     async fn move_session_page_regenerate_removes_source_file() {
         let tmp = TempDir::new().unwrap();
         let (store, wiki, ws, src, dst, sid, path) = session_with_page(&tmp).await;

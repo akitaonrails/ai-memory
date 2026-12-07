@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Re-resolved links affected by `rename-project` and `move-session`
+  (`--pages move`), including scoped links naming a renamed project's old or
+  new coordinate and bare or scoped links from and to a moved
+  `sessions/<id>.md` page, so the live link graph matches a clean reindex of
+  the wiki. (#2709)
+
 - Re-resolved the links a project merge changes, so after `merge-project` a
   bare `[[path]]` written in either project reaches the page the other one
   held at that path, a link naming the target reaches the pages the source
