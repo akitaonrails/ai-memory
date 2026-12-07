@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
+  exit quietly when a pipe reader such as `head` closes early, in both text
+  and `--json` output. They previously panicked and exited with code 101. (#2753)
+
+## [3.7.4] - 2026-12-07
+
+### Fixed
+
 - Kept fenced code blocks and inline code spans literal when `agentmemory-vault`
   rewrites Obsidian wikilinks, and let a rerun conditionally upgrade untouched
   pages written by the earlier rewriter without overwriting edited pages.
@@ -105,10 +113,6 @@ version in [`docs/changelog/`](docs/changelog/):
   event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
   to add the entry. (#2717)
 
-- `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
-  exit quietly when a pipe reader such as `head` closes early, in both text
-  and `--json` output. They previously panicked and exited with code 101. (#2753)
-
 - Discovered alternate harnesses in the managed-run exit menu from the launch
   search path, including overrides from run profiles, `--env-file`, and `--env`.
   (#2710)
@@ -139,6 +143,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Corrected the cookbook's `check-diff` example to pass the Git range as
   `--base` and documented the API setting needed to report source-file
   drift. (#2750)
+
+- Kept raw observations when their session's summary has expired, even if the
+  forget sweep has yet to remove the summary. The dry run now excludes those
+  observations from the prune count. (#2752)
+
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose. (#2754)
 
 ## [3.7.3] - 2026-12-05
 
@@ -7554,7 +7565,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
