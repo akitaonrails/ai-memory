@@ -884,27 +884,88 @@ export interface Handoff {
   readonly createdAt: string | undefined;
   /** Owning operator key, or `null` for a shared or unattributed handoff. */
   readonly owner: string | null;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * A handoff's lifecycle metadata, as `memory_handoff_list` returns it with
+ * `metadata_only=true`: no summary, questions, steps, files, cwd or owner.
+ */
+export interface HandoffMetadata {
+  /** Handoff id. */
+  readonly id: string;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Harness that wrote it. */
+  readonly fromAgent: string;
+  /** Harness it was addressed to, or `null`. */
+  readonly toAgent: string | null;
+  /** `open`, `accepted` or `expired`. */
+  readonly state: string;
+  /** Creation time. */
+  readonly createdAt: string;
+  /** Harness that claimed it, or `null`. */
+  readonly acceptedBy: string | null;
+  /** When it was claimed, or `null`. */
+  readonly acceptedAt: string | null;
+  /** Session that claimed it, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
+  /** True for a handoff written with `memory_handoff_begin`. */
+  readonly manual: boolean;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Lifecycle states `memory_handoff_list` can select. */
+export type HandoffListState = "open" | "accepted" | "expired" | "all";
 
 /** Arguments of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsArgs extends ScopedArgs {
   /** Root-only recovery: also list other operators' handoffs. */
   anyOwner?: boolean;
-  /** Maximum handoffs (default 50, clamped to 200). */
+  /** Maximum handoffs per page (default 50, clamped to 200). */
   limit?: number;
+  /** Lifecycle state to list (server default `open`). */
+  state?: HandoffListState;
+  /** Keep only handoffs this session claimed (canonical or native id). */
+  acceptedBySession?: string;
+  /** The previous page's `nextAfter`. */
+  after?: string;
 }
+
+/** Arguments of {@link HandoffsNamespace.history}. */
+export type HandoffHistoryArgs = ListHandoffsArgs;
 
 /** Result of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsResult {
-  /** Open handoffs this caller may claim. */
+  /** Handoffs in the selected state (open ones by default). */
   readonly handoffs: readonly Handoff[];
   /**
    * A session that never ended and holds newer work than every open handoff,
    * when there is one: read it before relying on an older handoff.
    */
   readonly newerUnendedSession: SessionActivity | undefined;
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Result of {@link HandoffsNamespace.history}. */
+export interface HandoffHistoryResult {
+  /** Lifecycle metadata for each matching handoff. */
+  readonly handoffs: readonly HandoffMetadata[];
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -1283,6 +1344,10 @@ export interface ApiHandoff {
   readonly summary: UntrustedText | undefined;
   /** True when the server withheld the prompt-derived fields. */
   readonly redacted: boolean;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }

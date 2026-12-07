@@ -46,6 +46,18 @@ version in [`docs/changelog/`](docs/changelog/):
   bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
   `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
 
+- `memory_handoff_list` can now read handoff history without claiming
+  anything. `state` picks `open` (the default, so existing callers see no
+  change), `accepted`, `expired` or `all`; accepted rows carry the receiving
+  `accepted_by_session`. `accepted_by_session` also works as a filter applied
+  before the limit, `metadata_only=true` drops the summary, questions, steps,
+  files, cwd and owner fields, and `after` with the returned `next_after` pages
+  through the full history until `has_more` is false. The owner filter applies
+  in every state, so another operator's accepted or expired handoffs stay
+  hidden like their open ones. The `/api/v1` handoff listing now includes
+  `from_session_id`, `accepted_by_session` and `accepted_by_agent`, and the
+  TypeScript SDK adds `handoffs.history`. The tool count stays 27 (#2733).
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

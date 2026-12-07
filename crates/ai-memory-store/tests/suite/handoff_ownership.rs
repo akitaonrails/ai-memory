@@ -760,6 +760,177 @@ async fn handoff_listing_is_owner_scoped_and_covers_every_state() {
     );
 }
 
+/// The paged history read behind `memory_handoff_list state=…` (#2733) keeps
+/// another operator's accepted and expired batons invisible in every state,
+/// never walks into them through the keyset cursor, and never changes a row:
+/// after any number of listings the open baton is still claimed exactly once.
+#[tokio::test]
+async fn paged_handoff_history_is_owner_scoped_read_only_and_keeps_single_claim() {
+    use ai_memory_core::HandoffState;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+
+    // Bob: one accepted, one expired, one open. Alice: one accepted. Shared:
+    // one open (the baton the single-claim check consumes).
+    let bob_accepted = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "bob accepted", Some("bob")))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(acceptance(
+                bob_accepted,
+                ws,
+                proj,
+                Some(operator("bob")),
+                filter_for("bob"),
+                None,
+            ))
+            .await
+            .unwrap()
+    );
+    let bob_expired = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "bob expired", Some("bob")))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .cancel_handoff(bob_expired, ws, proj, filter_for("bob"))
+            .await
+            .unwrap()
+    );
+    let bob_open = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "bob open", Some("bob")))
+        .await
+        .unwrap();
+    let alice_accepted = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "alice accepted", Some("alice")))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(acceptance(
+                alice_accepted,
+                ws,
+                proj,
+                Some(operator("alice")),
+                filter_for("alice"),
+                None,
+            ))
+            .await
+            .unwrap()
+    );
+    let shared_open = store
+        .writer
+        .insert_handoff(handoff(ws, proj, "shared open", None))
+        .await
+        .unwrap();
+
+    let bob_ids = [bob_accepted, bob_expired, bob_open];
+    for state in [
+        None,
+        Some(HandoffState::Open),
+        Some(HandoffState::Accepted),
+        Some(HandoffState::Expired),
+    ] {
+        // Walk the whole history one row per page so every cursor boundary is
+        // exercised.
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store
+                .reader
+                .list_handoffs_page(ws, proj, state, filter_for("alice"), None, after, 1)
+                .await
+                .unwrap();
+            for h in &page.handoffs {
+                seen.push(h.scope.id);
+                assert!(
+                    !bob_ids.contains(&h.scope.id),
+                    "alice listed bob's {:?} baton under state {state:?}",
+                    h.lifecycle.state
+                );
+            }
+            if !page.has_more {
+                break;
+            }
+            let last = page.handoffs.last().unwrap();
+            after = Some((last.lifecycle.created_at.as_microsecond(), last.scope.id));
+            assert!(seen.len() <= 5, "pagination did not terminate");
+        }
+        let expected: Vec<HandoffId> = match state {
+            None => vec![shared_open, alice_accepted],
+            Some(HandoffState::Open) => vec![shared_open],
+            Some(HandoffState::Accepted) => vec![alice_accepted],
+            Some(HandoffState::Expired) => vec![],
+        };
+        assert_eq!(seen, expected, "state {state:?}");
+    }
+
+    // Control: Bob sees his own three plus the shared one.
+    let bob_view = store
+        .reader
+        .list_handoffs_page(ws, proj, None, filter_for("bob"), None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(bob_view.handoffs.len(), 4);
+    assert!(
+        !bob_view
+            .handoffs
+            .iter()
+            .any(|h| h.scope.id == alice_accepted)
+    );
+
+    // Listing changed nothing: the shared baton is still open and is claimed
+    // exactly once; a second claim is refused.
+    let still_open = store
+        .reader
+        .handoff_by_id(shared_open)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_open.lifecycle.state, HandoffState::Open);
+    assert!(still_open.lifecycle.accepted_at.is_none());
+    assert!(
+        store
+            .writer
+            .accept_handoff(acceptance(
+                shared_open,
+                ws,
+                proj,
+                Some(operator("alice")),
+                filter_for("alice"),
+                None,
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .writer
+            .accept_handoff(acceptance(
+                shared_open,
+                ws,
+                proj,
+                Some(operator("bob")),
+                filter_for("bob"),
+                None,
+            ))
+            .await
+            .unwrap(),
+        "a listed baton must still be single-claim"
+    );
+}
+
 /// The owner key is not a validated identifier: behind a trusted proxy what
 /// follows the `oidc:` prefix includes the OIDC identity a trusted proxy
 /// asserted. A value carrying a single quote therefore

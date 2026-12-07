@@ -18,6 +18,7 @@ import type {
   Briefing,
   SessionActivity,
   Handoff,
+  HandoffMetadata,
   Message,
   Observation,
   ObservationHit,
@@ -325,6 +326,26 @@ export function handoff(value: unknown, where: string): Handoff {
     state: str(o, "state", where),
     createdAt: optStr(o, "created_at", where),
     owner: nullableStr(o, "owner_user", where),
+    fromSessionId: nullableStr(o, "from_session_id", where),
+    acceptedBySession: nullableStr(o, "accepted_by_session", where),
+    raw: o,
+  };
+}
+
+/** A `metadata_only` row from `memory_handoff_list`. */
+export function handoffMetadata(value: unknown, where: string): HandoffMetadata {
+  const o = record(value, where);
+  return {
+    id: str(o, "id", where),
+    fromSessionId: nullableStr(o, "from_session_id", where),
+    fromAgent: str(o, "from_agent", where),
+    toAgent: nullableStr(o, "to_agent", where),
+    state: str(o, "state", where),
+    createdAt: str(o, "created_at", where),
+    acceptedBy: nullableStr(o, "accepted_by", where),
+    acceptedAt: nullableStr(o, "accepted_at", where),
+    acceptedBySession: nullableStr(o, "accepted_by_session", where),
+    manual: bool(o, "manual", where),
     raw: o,
   };
 }
@@ -471,6 +492,8 @@ export function apiHandoff(value: unknown, where: string): ApiHandoff {
     agent: optStr(o, "agent", where),
     summary: summary === undefined ? undefined : untrusted(summary),
     redacted: flag(o, "redacted"),
+    fromSessionId: nullableStr(o, "from_session_id", where),
+    acceptedBySession: nullableStr(o, "accepted_by_session", where),
     raw: o,
   };
 }

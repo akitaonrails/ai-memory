@@ -76,8 +76,8 @@ pub use auto_improve_approval::{
 };
 pub use error::{MemoryError, MemoryResult};
 pub use handoff::{
-    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffOrigin, HandoffScope,
-    HandoffState, NewHandoff,
+    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffMetadata, HandoffOrigin,
+    HandoffScope, HandoffState, NewHandoff,
 };
 pub use ids::{
     AgentKind, ApiCredentialId, AutoImproveProposalId, AutoImproveRunId, EntityId, HandoffId,

@@ -10864,6 +10864,68 @@ impl ReaderPool {
         .await
     }
 
+    /// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+    ///
+    /// Ownership, state, accepting-session, and keyset cursor predicates all run
+    /// in SQL before `LIMIT`, so a bounded page cannot skip visible matches due
+    /// to unrelated rows ahead of the limit.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_handoffs_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        state: Option<HandoffState>,
+        owner_filter: OwnerFilter,
+        accepted_by_session: Option<SessionId>,
+        after: Option<(i64, HandoffId)>,
+        limit: usize,
+    ) -> StoreResult<HandoffListPage> {
+        let limit = limit.clamp(1, 500);
+        let fetch_limit = limit.saturating_add(1);
+        let state = state.map(|s| s.as_str().to_string());
+        self.with_conn(move |conn| {
+            let (sql, owner_param) = handoff_listing_sql(
+                state.is_some(),
+                &owner_filter,
+                accepted_by_session.is_some(),
+                after.is_some(),
+                fetch_limit,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> =
+                vec![workspace_id.as_bytes(), project_id.as_bytes()];
+            if let Some(state) = state.as_ref() {
+                binds.push(state);
+            }
+            if let Some(owner) = owner_param.as_ref() {
+                binds.push(owner);
+            }
+            let session_bytes = accepted_by_session.map(|s| *s.as_bytes());
+            if let Some(session) = session_bytes.as_ref() {
+                binds.push(session);
+            }
+            let after_params = after.map(|(ts, id)| (ts, *id.as_bytes()));
+            if let Some((ts, id)) = after_params.as_ref() {
+                binds.push(ts);
+                binds.push(id);
+            }
+            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
+            let mut handoffs = Vec::new();
+            for row in rows {
+                handoffs.push(row??);
+            }
+            let has_more = handoffs.len() > limit;
+            if has_more {
+                handoffs.truncate(limit);
+            }
+            Ok(HandoffListPage { handoffs, has_more })
+        })
+        .await
+    }
+
     /// List a project's handoffs, newest first.
     ///
     /// The system had no handoff listing at all: every reader fetched "the
@@ -10882,31 +10944,17 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         limit: usize,
     ) -> StoreResult<Vec<Handoff>> {
-        let state = state.map(|s| s.as_str().to_string());
-        self.with_conn(move |conn| {
-            // Push the owner predicate and the limit into SQL rather than
-            // filtering a fully materialised result set in Rust: without them
-            // this reads (and sorts) every handoff the project has ever
-            // accumulated, and the caller's limit provides no protection
-            // because it is applied after the rows are already loaded.
-            let (sql, owner_param) = handoff_listing_sql(state.is_some(), &owner_filter, limit);
-            let mut stmt = conn.prepare(&sql)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> =
-                vec![workspace_id.as_bytes(), project_id.as_bytes()];
-            if let Some(state) = state.as_ref() {
-                binds.push(state);
-            }
-            if let Some(owner) = owner_param.as_ref() {
-                binds.push(owner);
-            }
-            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            Ok(out)
-        })
+        self.list_handoffs_page(
+            workspace_id,
+            project_id,
+            state,
+            owner_filter,
+            None,
+            None,
+            limit,
+        )
         .await
+        .map(|page| page.handoffs)
     }
 
     /// Look up a handoff by id.
@@ -16729,41 +16777,71 @@ fn sessions_for_scope_sql(
 fn handoff_listing_sql(
     has_state: bool,
     owner_filter: &OwnerFilter,
-    limit: usize,
+    has_accepted_session: bool,
+    has_after: bool,
+    sql_limit: usize,
 ) -> (String, Option<String>) {
     const SELECT: &str = "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
                 cwd, summary, open_questions, next_steps, files_touched, state, \
                 created_at, accepted_by, accepted_at, accepted_by_session, \
                 owner_user, accepted_by_user, manual \
          FROM handoffs";
-    let state_clause = if has_state { " AND state = ?3" } else { "" };
-    let owner_index = if has_state { 4 } else { 3 };
-    let sql_limit = limit.clamp(1, 500);
-    match owner_filter {
-        OwnerFilter::User(owner) => (
+    let mut next_idx = 3usize;
+    let state_clause = if has_state {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND state = ?{idx}")
+    } else {
+        String::new()
+    };
+    let (owner_idx, owner_param) = match owner_filter {
+        OwnerFilter::User(owner) => {
+            let idx = next_idx;
+            next_idx += 1;
+            (Some(idx), Some(owner.clone()))
+        }
+        OwnerFilter::Unattributed | OwnerFilter::Any => (None, None),
+    };
+    let session_clause = if has_accepted_session {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND accepted_by_session = ?{idx}")
+    } else {
+        String::new()
+    };
+    let after_clause = if has_after {
+        let ts_idx = next_idx;
+        let id_idx = next_idx + 1;
+        format!(" AND (created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND id < ?{id_idx}))")
+    } else {
+        String::new()
+    };
+    let sql_limit = sql_limit.clamp(1, 501);
+    match owner_idx {
+        Some(owner_idx) => (
             format!(
                 "{SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user IS NULL \
+                   AND owner_user IS NULL{session_clause}{after_clause} \
                  UNION ALL \
                  {SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user = ?{owner_index} \
-                 ORDER BY created_at DESC \
+                   AND owner_user = ?{owner_idx}{session_clause}{after_clause} \
+                 ORDER BY created_at DESC, id DESC \
                  LIMIT {sql_limit}"
             ),
-            Some(owner.clone()),
+            owner_param,
         ),
-        _ => {
-            let (owner_clause, owner_param) = handoff_owner_sql(owner_filter, owner_index);
+        None => {
+            let (owner_clause, _) = handoff_owner_sql(owner_filter, 0);
             (
                 format!(
                     "{SELECT} \
-                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause} \
-                     ORDER BY created_at DESC \
+                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause}{session_clause}{after_clause} \
+                     ORDER BY created_at DESC, id DESC \
                      LIMIT {sql_limit}"
                 ),
-                owner_param,
+                None,
             )
         }
     }
@@ -18078,6 +18156,15 @@ fn slot_exclusion_sql(
     }
 }
 
+/// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+#[derive(Debug, Clone)]
+pub struct HandoffListPage {
+    /// Matching handoffs on this page (at most `limit`).
+    pub handoffs: Vec<Handoff>,
+    /// True when at least one older matching row exists past this page.
+    pub has_more: bool,
+}
+
 /// SQL fragment restricting a handoff query to what `filter` can actually see,
 /// plus the owner key it expects bound at `?{param_index}` — the first free
 /// positional parameter of the statement it is spliced into.
@@ -19239,7 +19326,13 @@ mod tests {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         let ws = WorkspaceId::new();
         let proj = ProjectId::new();
-        let (sql, owner) = handoff_listing_sql(false, &OwnerFilter::User("user:alice".into()), 50);
+        let (sql, owner) = handoff_listing_sql(
+            false,
+            &OwnerFilter::User("user:alice".into()),
+            false,
+            false,
+            51,
+        );
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let details = stmt
             .query_map(

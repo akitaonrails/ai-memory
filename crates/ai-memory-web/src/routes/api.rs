@@ -1114,6 +1114,9 @@ fn serves_handoff_body(
 struct ApiHandoffEntry {
     id: String,
     agent: String,
+    /// Canonical session identifier that created the handoff, or `null` when
+    /// created without an attributed session.
+    from_session_id: Option<String>,
     at: String,
     state: String,
     /// Prompt-derived text, withheld from a caller the server can neither name
@@ -1138,6 +1141,10 @@ struct ApiHandoffEntry {
     /// Operator that consumed it, when it has been accepted.
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted_by: Option<String>,
+    /// Agent harness kind that consumed it, or `null` when unaccepted.
+    accepted_by_agent: Option<String>,
+    /// Canonical session identifier that consumed it, or `null` when unrecorded.
+    accepted_by_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     accepted_at: Option<String>,
 }
@@ -1239,6 +1246,7 @@ async fn handoffs_handler(
         .map(|h| ApiHandoffEntry {
             id: h.scope.id.to_string(),
             agent: h.origin.from_agent.as_str().to_owned(),
+            from_session_id: h.origin.from_session_id.map(|id| id.to_string()),
             at: h.lifecycle.created_at.to_string(),
             state: h.lifecycle.state.as_str().to_owned(),
             summary: with_body.then_some(h.content.summary),
@@ -1249,6 +1257,8 @@ async fn handoffs_handler(
             cwd: h.origin.cwd,
             owner: h.origin.owner_user,
             accepted_by: h.lifecycle.accepted_by_user,
+            accepted_by_agent: h.lifecycle.accepted_by.map(|a| a.as_str().to_owned()),
+            accepted_by_session: h.lifecycle.accepted_by_session.map(|id| id.to_string()),
             accepted_at: h.lifecycle.accepted_at.map(|t| t.to_string()),
         })
         .collect();

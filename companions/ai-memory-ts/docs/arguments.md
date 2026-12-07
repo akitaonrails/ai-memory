@@ -140,7 +140,7 @@ Methods: `handoffs.begin`
 
 ## `memory_handoff_list`
 
-Methods: `handoffs.list`
+Methods: `handoffs.list`, `handoffs.history`
 
 | Wire name | SDK name |
 |---|---|
@@ -148,6 +148,10 @@ Methods: `handoffs.list`
 | `project` | `project` |
 | `any_owner` | `anyOwner` |
 | `limit` | `limit` |
+| `state` | `state` |
+| `accepted_by_session` | `acceptedBySession` |
+| `after` | `after` |
+| `metadata_only` | `metadataOnly` |
 
 ## `memory_handoff_accept`
 

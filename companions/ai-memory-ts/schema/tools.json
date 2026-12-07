@@ -376,6 +376,18 @@
   },
   "memory_handoff_list": {
     "properties": {
+      "accepted_by_session": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "after": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "any_owner": {
         "type": [
           "boolean",
@@ -388,7 +400,19 @@
           "null"
         ]
       },
+      "metadata_only": {
+        "type": [
+          "boolean",
+          "null"
+        ]
+      },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "state": {
         "type": [
           "null",
           "string"
