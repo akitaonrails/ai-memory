@@ -289,6 +289,7 @@ fn render(
     } else {
         String::new()
     };
+    let is_listed = |id| history.versions.iter().any(|version| version.id == id);
     let view = HistoryView {
         i18n: i18n.clone(),
         workspace: workspace.to_owned(),
@@ -305,9 +306,12 @@ fn render(
         },
         shown_end,
         limit: history.limit,
+        offset: history.offset,
         newer_href,
         older_href,
         versions,
+        off_page_from: from_id.filter(|id| !is_listed(*id)),
+        off_page_to: (!is_listed(to_id)).then_some(to_id),
         from_short: history
             .from
             .as_ref()

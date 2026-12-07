@@ -2516,28 +2516,35 @@ async fn start_maintenance_scheduler(
         /// project created moments before its first real event is never
         /// racing the sweep.
         const HOLLOW_PROJECT_MIN_AGE_DAYS: u32 = 7;
-        const HOLLOW_SWEEP_INTERVAL: std::time::Duration =
-            std::time::Duration::from_secs(24 * 60 * 60);
+        const PLANNER_STATS_REFRESH_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(60 * 60);
+        const HOLLOW_SWEEP_TICKS: u64 = 24;
         /// Short startup delay so the sweep never competes with migration
         /// and first-request work on boot.
         const HOLLOW_SWEEP_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+        let reader = reader.clone();
         let writer = writer.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(HOLLOW_SWEEP_STARTUP_DELAY).await;
+            let mut tick: u64 = 0;
             loop {
-                match writer
-                    .sweep_hollow_projects(HOLLOW_PROJECT_MIN_AGE_DAYS)
-                    .await
-                {
-                    Ok(deleted) if deleted.is_empty() => {}
-                    Ok(deleted) => info!(
-                        count = deleted.len(),
-                        projects = deleted.join(", "),
-                        "hollow-project sweep deleted empty project rows"
-                    ),
-                    Err(e) => tracing::warn!(error = %e, "hollow-project sweep failed"),
+                if tick.is_multiple_of(HOLLOW_SWEEP_TICKS) {
+                    match writer
+                        .sweep_hollow_projects(HOLLOW_PROJECT_MIN_AGE_DAYS)
+                        .await
+                    {
+                        Ok(deleted) if deleted.is_empty() => {}
+                        Ok(deleted) => info!(
+                            count = deleted.len(),
+                            projects = deleted.join(", "),
+                            "hollow-project sweep deleted empty project rows"
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "hollow-project sweep failed"),
+                    }
                 }
-                tokio::time::sleep(HOLLOW_SWEEP_INTERVAL).await;
+                refresh_live_planner_stats(&writer, &reader).await;
+                tick = tick.wrapping_add(1);
+                tokio::time::sleep(PLANNER_STATS_REFRESH_INTERVAL).await;
             }
         }));
     }
@@ -3106,21 +3113,28 @@ async fn run_scheduled_sweep_tick(
         }
     }
 
-    if !close_abandoned_sessions {
-        return Ok(outcome);
-    }
-
-    let cutoff_us = jiff::Timestamp::now().as_microsecond()
-        - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
-    match writer.close_abandoned_sessions(cutoff_us).await {
-        Ok(closed) => outcome.abandoned_sessions_closed = closed,
-        Err(e) => {
-            outcome.errors += 1;
-            tracing::warn!(error = %e, "scheduled abandoned-session close failed");
+    if close_abandoned_sessions {
+        let cutoff_us = jiff::Timestamp::now().as_microsecond()
+            - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
+        match writer.close_abandoned_sessions(cutoff_us).await {
+            Ok(closed) => outcome.abandoned_sessions_closed = closed,
+            Err(e) => {
+                outcome.errors += 1;
+                tracing::warn!(error = %e, "scheduled abandoned-session close failed");
+            }
         }
     }
 
+    refresh_live_planner_stats(writer, reader).await;
+
     Ok(outcome)
+}
+
+async fn refresh_live_planner_stats(writer: &WriterHandle, reader: &ReaderPool) {
+    match writer.optimize_planner_stats().await {
+        Ok(()) => reader.refresh_planner_stats(),
+        Err(e) => tracing::warn!(error = %e, "scheduled planner-statistics refresh failed"),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -7964,6 +7978,126 @@ mod tests {
                 "sweep should evict the eligible page in every project"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scheduled_sweep_tick_refreshes_live_reader_planner_statistics() {
+        let (_tmp, store, wiki, ws, proj, _second) = two_project_wiki().await;
+        let sid = ai_memory_core::SessionId::new();
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "seed".into(),
+                    body: "seed needle".into(),
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let plan_sql = "EXPLAIN QUERY PLAN \
+                        SELECT COUNT(*) FROM observations_fts \
+                        CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                        WHERE observations_fts MATCH 'needle'";
+
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute_batch("ANALYZE observations;").unwrap();
+        }
+
+        // Prime `store.reader`'s pooled connection while `sqlite_stat1` records 1 row.
+        let stale_plan: Vec<String> = store
+            .reader
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(plan_sql)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert!(
+            stale_plan.iter().any(|d| d.contains("SCAN observations")),
+            "expected stale stats to scan observations, got {stale_plan:?}"
+        );
+
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE copies(n) AS (
+                     VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 512
+                 )
+                 INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+                 SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+                 FROM observations CROSS JOIN copies;",
+            )
+            .unwrap();
+        }
+
+        let outcome = run_scheduled_sweep_tick(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &ai_memory_store::DecayParams::default(),
+            0.0,
+            ObservationRetention::default(),
+            ai_memory_consolidate::LedgerRetention::default(),
+            0,
+            false,
+            ai_memory_consolidate::ColdClusterDedup::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.errors, 0);
+
+        let (estimate, fresh_plan): (i64, Vec<String>) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                let mut stmt = conn.prepare(plan_sql)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((est, rows))
+            })
+            .await
+            .unwrap();
+        assert!(estimate > 1, "expected refreshed estimate, got {estimate}");
+        assert!(
+            fresh_plan
+                .iter()
+                .any(|d| d.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "expected rowid lookup after scheduled sweep tick, got {fresh_plan:?}"
+        );
     }
 
     #[tokio::test]

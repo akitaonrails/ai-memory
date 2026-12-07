@@ -379,8 +379,10 @@ covers the same tests, slower, no tiers.
   `companions/ai-memory-hermes`: `ruff check .` and `pytest` (unit tests over a
   stubbed `httpx` transport, no binary needed), plus
   `AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration` against a
-  real server. It is Python with one dependency (`httpx`); nothing in the core
-  workspace or the server distribution depends on it.
+  real server. `.github/workflows/hermes.yml` runs `ruff check .` and the unit
+  `pytest` suite on a pull request that touches it. It is Python with one
+  dependency (`httpx`); nothing in the core workspace or the server
+  distribution depends on it.
 
 ### Platform notes
 

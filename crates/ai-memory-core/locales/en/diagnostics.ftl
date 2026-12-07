@@ -1087,3 +1087,9 @@ diag-about-to-migrate-the-database-schema-without-a = about to migrate the datab
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = invalid page path: { $value0 }
+
+diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted

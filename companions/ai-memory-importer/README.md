@@ -57,6 +57,19 @@ other SQLite/export adapters intentionally stay outside this repository; they
 only need to emit the generic envelope (for example, piping `sqlite3` / `jq`
 output into `--file -` on a periodic timer for hookless desktop harnesses).
 
+A message may also carry an optional `author`, the participant who wrote it
+(for example `"author": "Ana Souza"` on a `user` message in a group chat). It
+is a single line of at most 128 bytes with no control characters or Unicode
+line/paragraph separators, and it goes through the same local scrub as the
+content. The importer writes it as an `<author>: ` prefix on the message text,
+so the stored observation and its title read
+`Ana Souza: What evidence supports this claim?`. The author is display text
+only: it is not an ai-memory user, not an auth principal, and not a page's
+`author_id`. The prefix counts toward the message's size cap. A message
+without `author` is sent exactly as before, so its ingest key is unchanged;
+adding, changing or removing an author on an existing message gives that
+message a new key, and a re-import stores it again.
+
 The importer replays the conversation through ai-memory's public hook pipeline:
 one `session-start`, the ordered messages, and one `session-end`. User messages
 use the canonical `user-prompt` event. Assistant/system messages use the
@@ -91,9 +104,10 @@ reserved family.
 `agentmemory-vault --dir <vault>` reads the Obsidian vault agentmemory's
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
-index is skipped. A wikilink to another imported page is rewritten to its new
-path; a link to anything else becomes plain text. `--workspace` and
-`--project` name the one destination.
+index is skipped. In prose, a wikilink to another imported page is rewritten to
+its new path and a link to anything else becomes plain text, while fenced code
+blocks and inline code spans stay literal. `--workspace` and `--project` name
+the one destination.
 
 `agentmemory-export --file <export.json> --mapping <mapping.json>` reads the
 `ExportData` JSON file agentmemory's export command writes. It takes a file
@@ -233,8 +247,10 @@ XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
-It accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml` part
-alongside numbered worksheet parts.
+Cells without an explicit address occupy the next column, starting at A in
+each row.
+The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
+part alongside numbered worksheet parts.
 
 XLSX worksheet and PPTX slide relationship IDs accept any prefix bound to the
 Office relationship namespace, including the Transitional and Strict variants.

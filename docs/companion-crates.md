@@ -129,7 +129,8 @@ Initial source support is intentionally narrow:
 
 - oh-my-claudecode / OMC flat markdown wiki directories.
 - generic external-conversation JSON envelopes (`project`, `source`,
-  `session_id`, and bounded `role`/`content` messages), replayed through the
+  `session_id`, and bounded `role`/`content` messages with an optional
+  display-only `author`), replayed through the
   public ordered hook-batch surface. Product-specific export adapters remain
   outside this repository.
 - agentmemory exports: its Obsidian vault (`agentmemory-vault`) and its
@@ -542,7 +543,9 @@ by MrLuciano showed the integration first; this is an independent, clean-room
 implementation against the documented HTTP contracts.
 
 It is not part of the server distribution and nothing in the core workspace
-depends on it. Build and test it separately (its own ruff + pytest gate):
+depends on it. Build and test it separately (`.github/workflows/hermes.yml`
+runs `ruff check .` and the unit `pytest` suite on pull requests touching
+`companions/ai-memory-hermes`):
 
 ```bash
 cd companions/ai-memory-hermes

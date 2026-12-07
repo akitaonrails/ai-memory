@@ -218,7 +218,7 @@ cli-help-root-serve-base-path-help = { "Caminho base de toda a interface HTTP (p
 cli-help-root-serve-web-slug-help = { "Caminho da interface web DENTRO de `--base-path`. Padrão `/web` (a API `/api/v1` de leitura permanece em `<base>/api/v1`). Use `/` para servir a interface na própria raiz base (ex.: `/wiki` em vez de `/wiki/web`). O servidor injeta `<base href>` normalizado no HTML para que a interface integrada e uma SPA em `--web-ui-dir` resolvam recursos sob o prefixo sem recompilação" }
 cli-help-root-serve-http-stateful-help = { "Executar o transporte HTTP com estado de sessão: o servidor emite `Mcp-Session-Id` em `initialize` e o exige nas solicitações posteriores, com respostas SSE. Desabilitado por padrão — HTTP é sem estado e retorna JSON simples, permitindo clientes sem estado (OpenCode `type: \"remote\"`, `curl`) sem ponte stdio `mcp-remote` (issue #3). Habilite somente para clientes que precisam de continuidade de sessão ou fluxos SSE iniciados pelo servidor. Sem efeito em `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origem autorizada a chamar /api/v1 entre origens (CORS). Repita para várias origens ou defina AI_MEMORY_CORS_ALLOW_ORIGINS como lista separada por vírgulas. Exige origem completa (ex.: https://app.example.com); `*` é recusado (CORS proíbe credenciais com curinga). Vazio = somente mesma origem" }
-cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 8 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 12 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
 cli-help-root-reset-about = { "Apagar o conteúdo de wiki/, db/ e raw/ do diretório de dados" }
 cli-help-root-reset-confirm-help = { "Obrigatório para realmente apagar os dados. Sem esta opção, apenas simula" }
 cli-help-root-compact-about = { "Recuperar páginas livres do banco de dados. Não exclui nada" }
@@ -299,13 +299,13 @@ cli-help-root-install-mcp-apply-help = { "Modificar o arquivo de configuração 
 cli-help-root-install-mcp-config-file-help = { "Substituir o caminho do arquivo de configuração. Detectado por cliente quando ausente (ex.: `~/.claude.json` para Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "No Claude Code, registrar uma ponte stdio ai-memory que encaminha o ID da sessão de ciclo de vida atual ao servidor HTTP. Habilita `[auto_scope] mode = \"per_session\"` para sessões concorrentes do Claude Code" }
 cli-help-root-install-mcp-flavor-help = { "Fixar o dialeto de esquema das ferramentas na URL MCP instalada para clientes cujo provedor retorna HTTP 400 aos esquemas padrão. Necessário quando o cliente usa vários modelos e seu nome não identifica qual — Command Code ou OpenCode via Vertex precisam de `gemini`. Kimi Code e Kiro já recebem seus dialetos; esta opção os substitui" }
-cli-help-root-install-mcp-tool-profile-help = { "Fixar a superfície de ferramentas MCP na entrada instalada (`core` expõe o perfil diário de 8 ferramentas e recusa as demais em `tools/call`; `full` mantém as 27 ferramentas)" }
+cli-help-root-install-mcp-tool-profile-help = { "Fixar a superfície de ferramentas MCP na entrada instalada (`core` expõe o perfil diário de 12 ferramentas e recusa as demais em `tools/call`; `full` mantém as 27 ferramentas)" }
 cli-help-root-mcp-bridge-about = { "Ponte MCP interna de stdio para HTTP: com sessão para Claude Code ou sem sessão (`--no-session-id`) para demais clientes MCP stdio" }
 cli-help-root-mcp-bridge-server-url-help = { "URL base remota do ai-memory ou endpoint `/mcp` completo" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Executar como ponte stdio para HTTP sem encaminhar identidade de sessão, para clientes diferentes de Claude Code e Muse Code. Sem esta opção, encaminha o ID de sessão do `--agent` iniciador e recusa iniciar se ele estiver ausente" }
 cli-help-root-mcp-bridge-agent-help = { "Cliente que inicia esta ponte com sessão, determinando a variável lida: `claude-code` (padrão) lê `CLAUDE_CODE_SESSION_ID`; `muse` lê `MUSE_SESSION_ID`. A outra variável nunca é consultada para não encaminhar um ID herdado do terminal de outro cliente" }
 cli-help-root-mcp-bridge-channel-help = { "Ativa um canal de envio para a sessão que inicia a ponte. `inbox` declara o canal experimental `claude/channel` do Claude e envia apenas a contagem de mensagens pendentes quando ela muda. Desligado por padrão: canais do Claude são uma prévia de pesquisa e esta ponte não está na lista de permissões do Claude, então só carrega com `--dangerously-load-development-channels server:<nome>`; a flag é explícita" }
-cli-help-root-mcp-bridge-profile-help = { "Restringir a superfície de ferramentas MCP da ponte (`core` anexa `profile=core` ao servidor e aplica a lista de 8 ferramentas localmente; `full` mantém as 27 ferramentas)" }
+cli-help-root-mcp-bridge-profile-help = { "Restringir a superfície de ferramentas MCP da ponte (`core` anexa `profile=core` ao servidor e aplica a lista de 12 ferramentas localmente; `full` mantém as 27 ferramentas)" }
 cli-help-root-commit-about = { "Preparar e registrar em commit a árvore da wiki no git" }
 cli-help-root-commit-message-help = { "Mensagem do commit" }
 cli-help-root-checkpoints-about = { "Listar checkpoints git recentes da wiki para recuperação" }
@@ -618,3 +618,12 @@ cli-help-root-server-remove-about = { "Remover um perfil de servidor e seu token
 cli-help-root-server-remove-name-help = { "Nome do perfil a remover" }
 cli-help-root-completions-about = { "Exibir em stdout um script de autocompletar para shell. Gerado da árvore de comandos deste binário para não divergir da CLI real. Caminhos de instalação em `docs/shell-completions.md`" }
 cli-help-root-completions-shell-help = { "Shell para o qual gerar o script de autocompletar" }
+
+cli-help-root-disconnect-profile-about = { "Desconecta a integração independente em um perfil Claude exclusivo e realocado" }
+cli-help-root-disconnect-profile-agent-help = { "Agente cujo perfil realocado foi selecionado" }
+cli-help-root-disconnect-profile-config-dir-help = { "CLAUDE_CONFIG_DIR absoluto e exclusivo; sem fallback para home ou ambiente" }
+cli-help-root-disconnect-profile-mcp-url-help = { "Endpoint MCP instalado neste perfil" }
+cli-help-root-disconnect-profile-json-help = { "Emite o relatório versionado para automação" }
+cli-help-root-disconnect-profile-apply-help = { "Aplica a prévia confirmada; caso contrário inspeciona sem gravar" }
+cli-help-root-disconnect-profile-yes-help = { "Confirma a remoção da integração persistida para sessões futuras" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest retornado pela prévia; perfis alterados são recusados" }
