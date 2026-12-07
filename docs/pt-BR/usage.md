@@ -886,7 +886,10 @@ para seu histórico (`/web/w/<ws>/<proj>/h/<path>`): cada versão armazenada, a 
 primeiro, com o autor onde a gravação foi atribuída, e um diff unificado
 entre quaisquer duas delas (por padrão, a mais recente contra a versão que ela
 substituiu). Uma versão que outra gravação substituiu permanece listada; uma expirada
-não, e uma página cujo TTL expirou não possui histórico. A página do projeto
+não, e uma página cujo TTL expirou não possui histórico. Ao lado desse link,
+**Copiar markdown** e **Baixar .md** entregam o markdown de origem da página,
+para compartilhar uma página com quem não tem acesso ao servidor. Copiar exige
+HTTPS ou um endereço de loopback, onde os navegadores permitem acesso à área de transferência. A página do projeto
 lista sessões recentes, e cada uma abre uma linha do tempo
 (`/web/w/<ws>/<proj>/s/<session-id>`) que pagina através das observações
 capturadas da sessão em ordem, com links primeiro/anterior/próximo/último, um campo de salto

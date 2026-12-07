@@ -47,6 +47,11 @@ version in [`docs/changelog/`](docs/changelog/):
   bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
   `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
 
+- The `/web` page view gained **Copy markdown** and **Download .md** next to
+  its history link, so a page can be sent to someone who has no access to the
+  server. Both hand over the page's markdown source; Copy appears only where
+  the browser allows clipboard access (HTTPS or a loopback address). (#2715)
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed
