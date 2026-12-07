@@ -3232,13 +3232,14 @@ struct Inner {
     pool: Mutex<Pool>,
     in_flight: std::sync::Arc<tokio::sync::Semaphore>,
     soft_cap: usize,
+    stats_generation: std::sync::atomic::AtomicU64,
 }
 
 /// The idle connections and whether the pool still hands out new ones. One
 /// lock covers both, so a checkout or a return cannot interleave with
 /// [`ReaderPool::close`] between reading the flag and touching the idle list.
 struct Pool {
-    idle: Vec<Connection>,
+    idle: Vec<(Connection, u64)>,
     closed: bool,
 }
 
@@ -3344,6 +3345,7 @@ impl ReaderPool {
                 }),
                 in_flight: std::sync::Arc::new(tokio::sync::Semaphore::new(soft_cap.max(1))),
                 soft_cap: soft_cap.max(1),
+                stats_generation: std::sync::atomic::AtomicU64::new(0),
             }),
             tuning: RetrievalTuning::default(),
             fts_stopwords: FtsStopwords::default(),
@@ -3365,6 +3367,25 @@ impl ReaderPool {
         pool.closed = true;
         pool.idle.clear();
         self.inner.in_flight.close();
+    }
+
+    /// Recycle pooled read-only connections so subsequent reads load refreshed
+    /// `sqlite_stat1` planner statistics written by
+    /// [`crate::WriterHandle::optimize_planner_stats`] (`#2706`).
+    ///
+    /// SQLite caches `sqlite_stat1` inside each connection's in-memory schema
+    /// and does not reload it on an open read-only connection after another
+    /// connection updates statistics. Bumping the generation drops idle
+    /// connections immediately and retires any in-flight connection when it
+    /// returns.
+    pub fn refresh_planner_stats(&self) {
+        let next = self
+            .inner
+            .stats_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let mut pool = self.inner.pool.lock();
+        pool.idle.retain(|(_, generation)| *generation >= next);
     }
 
     /// Configure the opt-in ranking signals used by [`Self::hybrid_search`].
@@ -3461,9 +3482,9 @@ impl ReaderPool {
             .map_err(|_| StoreError::ReaderClosed)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let conn = checkout(&inner)?;
-            let result = f(&conn);
-            checkin(&inner, conn);
+            let checked_out = checkout(&inner)?;
+            let result = f(&checked_out.0);
+            checkin(&inner, checked_out);
             result
         })
         .await
@@ -18627,25 +18648,33 @@ fn has_trailing_path_separator(path: &str) -> bool {
     path.len() > 1 && path.ends_with(['/', '\\'])
 }
 
-fn checkout(inner: &Inner) -> StoreResult<Connection> {
+fn checkout(inner: &Inner) -> StoreResult<(Connection, u64)> {
+    let current_gen = inner
+        .stats_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     {
         let mut pool = inner.pool.lock();
         if pool.closed {
             return Err(StoreError::ReaderClosed);
         }
-        if let Some(conn) = pool.idle.pop() {
-            return Ok(conn);
+        while let Some((conn, generation)) = pool.idle.pop() {
+            if generation == current_gen {
+                return Ok((conn, generation));
+            }
         }
     }
-    open_read_only(&inner.db_path)
+    Ok((open_read_only(&inner.db_path)?, current_gen))
 }
 
-fn checkin(inner: &Inner, conn: Connection) {
+fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     let mut pool = inner.pool.lock();
-    // A connection returned after `close` is dropped, not pooled: pooling it
-    // would revive a reader the shutdown just released.
-    if !pool.closed && pool.idle.len() < inner.soft_cap {
-        pool.idle.push(conn);
+    let current_gen = inner
+        .stats_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    // A connection returned after `close` or from an older planner-stats
+    // generation is dropped, not pooled.
+    if !pool.closed && generation == current_gen && pool.idle.len() < inner.soft_cap {
+        pool.idle.push((conn, generation));
     }
 }
 
@@ -18988,6 +19017,35 @@ mod tests {
             Err(StoreError::ReaderClosed)
         ));
         pool.close();
+    }
+
+    #[test]
+    fn refresh_planner_stats_drops_idle_and_retires_in_flight_connections() {
+        use super::{ReaderPool, checkin, checkout};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("pool.sqlite");
+        rusqlite::Connection::open(&path).unwrap();
+        let pool = ReaderPool::new(&path, 4).unwrap();
+
+        let idle_conn = checkout(&pool.inner).unwrap();
+        let in_flight_conn = checkout(&pool.inner).unwrap();
+        checkin(&pool.inner, idle_conn);
+        assert_eq!(pool.inner.pool.lock().idle.len(), 1);
+
+        pool.refresh_planner_stats();
+        assert_eq!(pool.inner.pool.lock().idle.len(), 0);
+
+        checkin(&pool.inner, in_flight_conn);
+        assert_eq!(
+            pool.inner.pool.lock().idle.len(),
+            0,
+            "stale-generation in-flight connection must not re-enter the pool"
+        );
+
+        let fresh = checkout(&pool.inner).unwrap();
+        checkin(&pool.inner, fresh);
+        assert_eq!(pool.inner.pool.lock().idle.len(), 1);
     }
 
     /// The percentage is what an operator actually reads, and it divides by a

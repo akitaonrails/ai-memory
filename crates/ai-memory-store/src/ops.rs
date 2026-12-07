@@ -8350,6 +8350,21 @@ pub fn compact(conn: &mut Connection) -> StoreResult<CompactSummary> {
     })
 }
 
+/// Refresh SQLite planner statistics for any table whose row count grew or
+/// shrank substantially since its last analysis (`#2706`).
+///
+/// `0x10002` checks root-page size changes across every table (including tables
+/// only queried by `ReaderPool`, never by the writer connection), while
+/// `analysis_limit = 400` bounds each triggered table sample to milliseconds.
+///
+/// # Errors
+/// Propagates any SQLite pragma error.
+pub fn optimize_planner_stats(conn: &Connection) -> StoreResult<()> {
+    conn.pragma_update(None, "analysis_limit", 400)?;
+    conn.execute_batch("PRAGMA optimize = 0x10002;")?;
+    Ok(())
+}
+
 /// `page_count * page_size` — the database's own view of its size, which is
 /// what `VACUUM` acts on. Deliberately not the filesystem size: a `-wal`
 /// sidecar holds committed pages not yet checkpointed into the main file, so

@@ -160,6 +160,9 @@ pub(crate) enum WriteCmd {
         project_id: ProjectId,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    OptimizePlannerStats {
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     PurgedSessionIds {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1594,6 +1597,22 @@ impl WriterHandle {
     pub async fn workspace_is_purged(&self, workspace_id: WorkspaceId) -> StoreResult<bool> {
         self.scope_is_purged(workspace_id, ProjectId(Uuid::nil()))
             .await
+    }
+
+    /// Refresh SQLite planner statistics (`PRAGMA analysis_limit = 400;
+    /// PRAGMA optimize = 0x10002;`) on the writer connection (`#2706`).
+    ///
+    /// Pair with [`crate::ReaderPool::refresh_planner_stats`] so already-open
+    /// pooled read-only connections reload the updated `sqlite_stat1` rows.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the writer actor has shut down,
+    /// or propagates any SQLite pragma error.
+    pub async fn optimize_planner_stats(&self) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::OptimizePlannerStats { reply: tx })
+            .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
     /// Session ids tombstoned by `purge_session` in this scope. The wiki
@@ -4946,6 +4965,10 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = ops::scope_is_purged(&conn, &workspace_id, &project_id);
                 send_or_warn(reply, result, "scope_is_purged");
+            }
+            WriteCmd::OptimizePlannerStats { reply } => {
+                let result = ops::optimize_planner_stats(&conn);
+                send_or_warn(reply, result, "optimize_planner_stats");
             }
             WriteCmd::PurgedSessionIds {
                 workspace_id,
