@@ -3002,8 +3002,13 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // Mid-session notice poll (#1942): authorized like a session start, then
     // read-only. Returning here skips every claim, write and pointer publish
     // below.
+    let notice_session = query
+        .session_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(SessionId::from_native);
     if crate::payload::query_flag_truthy(query.inbox_only.as_deref()) {
-        return Ok(pending_inbox_notice(state, ws, proj, agent).await);
+        return Ok(pending_inbox_notice(state, ws, proj, agent, notice_session).await);
     }
     // A managed run's ledger is additive, not a replacement. Resolve and
     // authorize the request's repository before interpreting the run id: a
@@ -3299,7 +3304,7 @@ async fn fetch_and_accept_handoff_at_for_caller(
     // text into the on-start context. Nothing is popped here; the agent pops
     // deliberately via memory_message_pop.
     let inbox_notice = combine_handoff_and_brief(
-        pending_inbox_notice(state, ws, proj, agent).await,
+        pending_inbox_notice(state, ws, proj, agent, notice_session).await,
         lint_warnings_notice(state, ws, proj).await,
     );
     // A delivered baton supplies the recovery body. Keep another session's
@@ -3731,18 +3736,20 @@ fn humanize_handoff_age_secs(seconds: i64) -> String {
     format!("{value} {unit}{} ago", if value == 1 { "" } else { "s" })
 }
 
-/// The count-only inbox notice for mail `agent` could claim in `(ws, proj)`,
-/// or `None` for an empty inbox. Shared by the session-start fetch and the
+/// The count-only inbox notice for mail `agent` in `session` could claim in
+/// `(ws, proj)`, or `None` for an empty inbox. Mail addressed to another
+/// session is not counted (#2745). Shared by the session-start fetch and the
 /// `inbox_only` mid-session poll (#1942), so both render the same text.
 async fn pending_inbox_notice(
     state: &HookState,
     ws: WorkspaceId,
     proj: ProjectId,
     agent: AgentKind,
+    session: Option<SessionId>,
 ) -> Option<String> {
     match state
         .reader
-        .pending_messages_for_agent(ws, proj, agent)
+        .pending_messages_for_agent(ws, proj, agent, session)
         .await
     {
         Ok(0) => None,
@@ -8682,6 +8689,7 @@ pub(crate) mod tests {
                     to_workspace_id: state.workspace_id,
                     to_project_id: state.project_id,
                     to_agent,
+                    to_session: None,
                     subject: Some(format!("subject {i}")),
                     body: format!("please do task {i}"),
                     nature: ai_memory_core::MessageNature::Unknown,
@@ -9132,6 +9140,68 @@ pub(crate) mod tests {
             state.active_project.get(),
             Some((state.workspace_id, state.project_id))
         );
+    }
+
+    /// The inbox notice counts only mail the calling session could claim
+    /// (#2745): shared mail, plus mail addressed to that session. Mail for a
+    /// sibling session is left out, so session B is not told to pop mail it
+    /// cannot have; a caller with no session sees only the shared mail.
+    #[tokio::test]
+    async fn inbox_notice_counts_only_mail_this_session_can_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = make_state(&tmp).await;
+        seed_inbox(&state, 1).await;
+        let sender = state
+            .writer
+            .get_or_create_project(state.workspace_id, "sender-proj".to_string(), None)
+            .await
+            .unwrap();
+        state
+            .writer
+            .insert_message(ai_memory_core::NewAgentMessage {
+                from_workspace_id: state.workspace_id,
+                from_project_id: sender,
+                from_agent: AgentKind::ClaudeCode,
+                from_session_id: None,
+                from_owner_user: None,
+                to_workspace_id: state.workspace_id,
+                to_project_id: state.project_id,
+                to_agent: None,
+                to_session: Some(SessionId::from_native("session-a")),
+                subject: None,
+                body: "for session a".into(),
+                nature: ai_memory_core::MessageNature::Unknown,
+                evidence: None,
+            })
+            .await
+            .unwrap();
+        let state = Arc::new(state);
+        let cwd = tmp.path().to_string_lossy().into_owned();
+        for (session, expected) in [
+            (Some("session-a"), "2 cross-project messages waiting"),
+            (Some("session-b"), "1 cross-project message waiting"),
+            (None, "1 cross-project message waiting"),
+        ] {
+            let query = HandoffQuery {
+                inbox_only: Some("1".into()),
+                session_id: session.map(Into::into),
+                ..session_start_query(&cwd)
+            };
+            let (status, body) = read_handoff_response(
+                handle_handoff(
+                    State(state.clone()),
+                    Query(query),
+                    None,
+                    None,
+                    None,
+                    HeaderMap::new(),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(body.contains(expected), "{session:?}: {body}");
+        }
     }
 
     /// The notice poll is authorized like a session start: a viewer with no

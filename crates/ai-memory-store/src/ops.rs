@@ -7338,6 +7338,10 @@ pub(crate) fn row_to_agent_message(
             to_agent: row
                 .get::<_, Option<String>>(14)?
                 .map(|s| AgentKind::from_wire(&s)),
+            to_session: row
+                .get::<_, Option<Vec<u8>>>(15)?
+                .map(|bytes| SessionId::from_slice(&bytes))
+                .transpose()?,
             origin: MessageOrigin {
                 from_workspace_id: WorkspaceId::from_slice(&from_ws)?,
                 from_project_id: ProjectId::from_slice(&from_pj)?,
@@ -7373,7 +7377,7 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent";
+     nature, evidence, to_agent, to_session_id";
 
 /// Send a message into a recipient project's inbox.
 ///
@@ -7418,8 +7422,8 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14)",
+             nature, evidence, to_agent, to_session_id \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7435,6 +7439,7 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             m.nature.as_str(),
             evidence,
             m.to_agent.map(|a| a.as_str()),
+            m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7474,6 +7479,10 @@ pub(crate) fn pop_message_in_transaction(
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     validate_identity_storage_key(claim.claiming_user.as_deref(), "message recipient")?;
+    // Session-addressed mail (#2745) is claimable only by its session. A claim
+    // without a session binds NULL, which never equals a stored session, so it
+    // sees unaddressed mail only. Every guard below repeats this predicate.
+    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
     // Choose the target: an explicit id, or the oldest pending in this inbox.
     let target: Option<MessageId> = match specific_id {
         Some(id) => Some(id),
@@ -7482,11 +7491,13 @@ pub(crate) fn pop_message_in_transaction(
                 "SELECT id FROM agent_messages \
                  WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
                    AND (to_agent IS NULL OR to_agent = ?3) \
+                   AND (to_session_id IS NULL OR to_session_id = ?4) \
                  ORDER BY created_at ASC LIMIT 1",
                 params![
                     claim.workspace_id.as_bytes(),
                     claim.project_id.as_bytes(),
-                    claim.claiming_agent.as_str()
+                    claim.claiming_agent.as_str(),
+                    session,
                 ],
                 |row| row.get::<_, Vec<u8>>(0),
             )
@@ -7503,12 +7514,14 @@ pub(crate) fn pop_message_in_transaction(
         .query_row(
             "SELECT 1 FROM agent_messages \
              WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = 'pending' \
-               AND (to_agent IS NULL OR to_agent = ?4)",
+               AND (to_agent IS NULL OR to_agent = ?4) \
+               AND (to_session_id IS NULL OR to_session_id = ?5)",
             params![
                 target.as_bytes(),
                 claim.workspace_id.as_bytes(),
                 claim.project_id.as_bytes(),
                 claim.claiming_agent.as_str(),
+                session,
             ],
             |_| Ok(true),
         )
@@ -7520,12 +7533,12 @@ pub(crate) fn pop_message_in_transaction(
     // Guard 2: atomic compare-and-set. Only one racing session flips
     // 'pending' -> 'claimed'; a loser changes 0 rows and gets nothing.
     let now = Timestamp::now().as_microsecond();
-    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
     let changed = tx.execute(
         "UPDATE agent_messages SET state = 'claimed', claimed_at = ?1, \
              claimed_by_session = ?2, claimed_by_agent = ?3, claimed_by_user = ?4 \
          WHERE id = ?5 AND to_workspace_id = ?6 AND to_project_id = ?7 AND state = 'pending' \
-           AND (to_agent IS NULL OR to_agent = ?3)",
+           AND (to_agent IS NULL OR to_agent = ?3) \
+           AND (to_session_id IS NULL OR to_session_id = ?2)",
         params![
             now,
             session,
@@ -21194,6 +21207,7 @@ pub(crate) mod tests {
                         nature: ai_memory_core::MessageNature::Unknown,
                         evidence: None,
                         to_agent: None,
+                        to_session: None,
                     },
                 )
                 .unwrap();

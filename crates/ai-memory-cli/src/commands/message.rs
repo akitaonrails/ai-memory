@@ -46,6 +46,8 @@ struct AgentMessage {
     claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +99,8 @@ struct SendRequest<'a> {
     nature: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_session: Option<&'a str>,
     body: &'a str,
 }
 
@@ -106,6 +110,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(args.from_project.as_deref(), "--from-project")?;
     super::refuse_empty_explicit(Some(args.to_workspace.as_str()), "--to-workspace")?;
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
+    super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -143,6 +148,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             subject: args.subject.as_deref(),
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
+            to_session: args.to_session.as_deref(),
             body: &body,
         },
     )
@@ -290,6 +296,15 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
             )
         );
         println!("    {from} -> {to}");
+        if let Some(session) = m.to_session.as_deref() {
+            println!(
+                "{}",
+                i18n.format(
+                    "cli-message-for-session",
+                    &[("value0", super::show::terminal_text(session).to_string())]
+                )
+            );
+        }
     }
     Ok(())
 }
@@ -299,6 +314,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
@@ -311,6 +327,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
             workspace: &workspace,
             project: &project,
             message_id: args.id.as_deref(),
+            session_id: args.session.as_deref(),
         },
     )
     .await?;
@@ -483,6 +500,8 @@ struct PopRequest<'a> {
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
@@ -858,6 +877,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             claimed_at: None,
             to_agent: None,
+            to_session: None,
         }
     }
 
@@ -987,6 +1007,7 @@ mod tests {
             workspace: None,
             project: Some("   ".into()),
             id: None,
+            session: None,
             agent: None,
             json: false,
         };
@@ -1004,6 +1025,7 @@ mod tests {
             workspace: None,
             project: None,
             id: Some("   ".into()),
+            session: None,
             agent: None,
             json: false,
         };
@@ -1042,6 +1064,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -1065,6 +1088,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -1086,6 +1110,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -1105,6 +1130,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -1125,6 +1151,7 @@ mod tests {
                 workspace: Some(String::new()),
                 project: None,
                 id: None,
+                session: None,
                 agent: None,
                 json: false,
             },

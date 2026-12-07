@@ -758,6 +758,7 @@ export class MessagesNamespace {
         to_workspace: to.workspace,
         to_project: to.project,
         to_agent: a.toAgent,
+        to_session: a.toSession,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -806,9 +807,15 @@ export class MessagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     if (a.messageId !== undefined) requireText(a.messageId, "messageId", where);
     if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
     const decoded = await this.#core.invoke(
       "memory_message_pop",
-      wire({ ...scopeWire(scope), message_id: a.messageId, agent: a.agent }),
+      wire({
+        ...scopeWire(scope),
+        message_id: a.messageId,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
       true,
       options,
     );

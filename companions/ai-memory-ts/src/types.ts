@@ -981,6 +981,13 @@ export interface SendMessageArgs {
    */
   toAgent?: string;
   /**
+   * Restrict claiming to this one session, already registered in the
+   * recipient project and visible to you. The server refuses an unknown
+   * session and one you cannot see with the same error. With `toAgent`, the
+   * session must be of that harness. Omit for mail any session may claim.
+   */
+  toSession?: string;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -1047,6 +1054,8 @@ export interface Message {
   readonly fromAgent: string | undefined;
   /** The harness the message is addressed to, or `null` for shared project mail. */
   readonly toAgent: string | null;
+  /** The one session that may claim the message, or `null` when any may. */
+  readonly toSession: string | null;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */
@@ -1084,6 +1093,12 @@ export interface PopMessageArgs extends ScopedArgs {
    * harness can only be claimed by that harness.
    */
   agent?: string;
+  /**
+   * Your own session id, for a client whose requests do not carry it. Mail
+   * addressed to a session can only be claimed by that session; the server
+   * refuses a session you cannot see in this project.
+   */
+  sessionId?: string;
 }
 
 /** Result of {@link MessagesNamespace.pop}. */

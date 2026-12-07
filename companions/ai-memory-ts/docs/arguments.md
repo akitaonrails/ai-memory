@@ -191,6 +191,7 @@ Methods: `messages.send`
 | `to_workspace` | `toWorkspace` |
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
+| `to_session` | `toSession` |
 | `from_workspace` | `fromWorkspace` |
 | `from_project` | `fromProject` |
 | `from_agent` | `fromAgent` |
@@ -221,6 +222,7 @@ Methods: `messages.pop`
 | `project` | `project` |
 | `message_id` | `messageId` |
 | `agent` | `agent` |
+| `session_id` | `sessionId` |
 
 ## `memory_message_cancel`
 

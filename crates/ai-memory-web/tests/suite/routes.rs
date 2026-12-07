@@ -6208,6 +6208,7 @@ async fn send_mail(
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: None,
+            to_session: None,
             subject: Some(subject.to_owned()),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,

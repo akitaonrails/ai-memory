@@ -880,6 +880,9 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// Only this session of the recipient project may collect the message.
+    #[arg(long)]
+    pub to_session: Option<String>,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -928,6 +931,9 @@ pub struct MessagePopArgs {
     /// Pop this specific message instead of the oldest pending one.
     #[arg(long)]
     pub id: Option<String>,
+    /// Receive mail addressed to this session (your own session id).
+    #[arg(long)]
+    pub session: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,

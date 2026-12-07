@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 119);
+        assert_eq!(version, 120);
         run(&mut conn).unwrap();
     }
 
@@ -417,6 +417,47 @@ mod tests {
             (state.as_str(), created_at, cancelled_at),
             ("cancelled", 5, None)
         );
+    }
+
+    /// V120 adds `to_session_id` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL, so it stays claimable by any
+    /// session exactly as before (#2745), and the session inbox index exists.
+    #[test]
+    fn v120_leaves_existing_messages_unaddressed_and_indexes_the_session_inbox() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 119).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, to_agent, to_session): (String, Option<String>, Option<Vec<u8>>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_session_id FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_session),
+            ("pending", Some("codex"), None)
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_messages_session_inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
     }
 
     #[test]

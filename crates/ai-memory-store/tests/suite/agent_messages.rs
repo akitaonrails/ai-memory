@@ -10,7 +10,7 @@
 
 use ai_memory_core::{
     AgentKind, MessageBox, MessageClaim, MessageNature, MessageState, NewAgentMessage, ProjectId,
-    WorkspaceId,
+    SessionId, WorkspaceId,
 };
 use ai_memory_store::{MAX_PENDING_INBOX_MESSAGES, MessagePurgeScope, PurgeMode, Store};
 
@@ -126,6 +126,7 @@ fn message(
         to_workspace_id: to.0,
         to_project_id: to.1,
         to_agent: None,
+        to_session: None,
         subject: Some("need a thing".into()),
         body: body.into(),
         nature: ai_memory_core::MessageNature::Unknown,
@@ -201,6 +202,143 @@ async fn addressed_messages_are_claimed_once_only_by_the_selected_harness() {
         store.reader.pending_message_count(b.0, b.1).await.unwrap(),
         0
     );
+}
+
+async fn session(store: &Store, at: (WorkspaceId, ProjectId), agent: AgentKind) -> SessionId {
+    let id = SessionId::new();
+    store
+        .writer
+        .begin_session(ai_memory_core::NewSession {
+            occurred_at: None,
+            id,
+            workspace_id: at.0,
+            project_id: at.1,
+            agent_kind: agent,
+            cwd: Some("/repo".into()),
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    id
+}
+
+/// Two sessions of one harness share a project (#2745). Mail addressed to
+/// session A is invisible to session B by queue pop and by id, and to a claim
+/// that names no session; A alone claims it. Shared mail still reaches B, and
+/// the per-session notice count follows the same predicate.
+#[tokio::test]
+async fn session_addressed_mail_is_claimed_only_by_that_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let session_a = session(&store, b, AgentKind::Codex).await;
+    let session_b = session(&store, b, AgentKind::Codex).await;
+    let mut directed = message(a, b, "for session a");
+    directed.to_agent = Some(AgentKind::Codex);
+    directed.to_session = Some(session_a);
+    let id = store.writer.insert_message(directed).await.unwrap();
+
+    let as_session = |sid: Option<SessionId>| {
+        let mut c = claim(b);
+        c.claiming_agent = AgentKind::Codex;
+        c.claiming_session = sid;
+        c
+    };
+    for intruder in [Some(session_b), None] {
+        assert!(
+            store
+                .writer
+                .pop_message(as_session(intruder), None)
+                .await
+                .unwrap()
+                .is_none(),
+            "a queue pop by {intruder:?} must not reach session A's mail"
+        );
+        assert!(
+            store
+                .writer
+                .pop_message(as_session(intruder), Some(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "a pop by id from {intruder:?} must not reach session A's mail"
+        );
+    }
+    let count = |sid| {
+        store
+            .reader
+            .pending_messages_for_agent(b.0, b.1, AgentKind::Codex, sid)
+    };
+    assert_eq!(count(Some(session_b)).await.unwrap(), 0);
+    assert_eq!(count(None).await.unwrap(), 0);
+    assert_eq!(count(Some(session_a)).await.unwrap(), 1);
+
+    // Control: shared mail is still claimable by session B.
+    let shared = store
+        .writer
+        .insert_message(message(a, b, "shared"))
+        .await
+        .unwrap();
+    assert_eq!(count(Some(session_b)).await.unwrap(), 1);
+    let popped = store
+        .writer
+        .pop_message(as_session(Some(session_b)), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.id, shared);
+    assert_eq!(popped.to_session, None);
+
+    let listed = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].to_session, Some(session_a));
+
+    let popped = store
+        .writer
+        .pop_message(as_session(Some(session_a)), None)
+        .await
+        .unwrap()
+        .expect("session A claims its own mail");
+    assert_eq!(popped.id, id);
+    assert_eq!(popped.to_session, Some(session_a));
+}
+
+/// Mail queued before V120 has no session address and stays claimable by any
+/// session of the project, the behaviour it was sent under (#2745).
+#[tokio::test]
+async fn mail_queued_before_session_addressing_stays_shared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let sid = session(&store, b, AgentKind::Codex).await;
+    let id = ai_memory_core::MessageId::new();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO agent_messages (id, from_workspace_id, from_project_id, from_agent, \
+             to_workspace_id, to_project_id, body, state, created_at) \
+             VALUES (?1, ?2, ?3, 'other', ?4, ?5, 'legacy', 'pending', ?6)",
+            rusqlite::params![
+                id.as_bytes(),
+                a.0.as_bytes(),
+                a.1.as_bytes(),
+                b.0.as_bytes(),
+                b.1.as_bytes(),
+                jiff::Timestamp::now().as_microsecond(),
+            ],
+        )
+        .unwrap();
+    let mut c = claim(b);
+    c.claiming_session = Some(sid);
+    let popped = store.writer.pop_message(c, None).await.unwrap().unwrap();
+    assert_eq!((popped.id, popped.to_session), (id, None));
 }
 
 /// The core queue contract: A sends to B, B pops it exactly once, a second pop

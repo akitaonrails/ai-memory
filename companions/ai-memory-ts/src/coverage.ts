@@ -152,6 +152,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
       "to_workspace",
       "to_project",
       "to_agent",
+      "to_session",
       "from_workspace",
       "from_project",
       "from_agent",
@@ -171,7 +172,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
     status: "wrapped",
     methods: ["messages.pop"],
     phase: 2,
-    sends: [...SCOPE, "message_id", "agent"],
+    sends: [...SCOPE, "message_id", "agent", "session_id"],
   },
   memory_message_cancel: {
     status: "wrapped",

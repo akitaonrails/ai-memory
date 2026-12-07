@@ -22,6 +22,19 @@ version in [`docs/changelog/`](docs/changelog/):
   from its cancellation; mail cancelled earlier falls back to its creation
   time. Backed by the root-only `POST /admin/messages/purge`. (#2694)
 
+- A message can be addressed to one session, not only to a harness:
+  `memory_message_send` takes an optional `to_session` (`ai-memory message
+  send --to-session`), and only that session can claim the message, by queue
+  pop or by id. The session must already be registered in the recipient
+  project and visible to the sender; an unknown session, one in another
+  project and another operator's session are refused with the same error and
+  nothing is queued. A session-aware client pops as its own session; a static
+  client passes `session_id` to `memory_message_pop` (`ai-memory message pop
+  --session`). `memory_message_list`, the CLI listing and the `/web` inbox show
+  the addressed session, and the inbox notices count only mail the receiving
+  session can claim. Stored as `agent_messages.to_session_id` (V120); mail
+  sent earlier has none and is claimed as before. (#2745)
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session

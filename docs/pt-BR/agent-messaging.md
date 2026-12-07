@@ -55,9 +55,9 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado. O mesmo projeto é um destinatário válido. |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada. O mesmo projeto é um destinatário válido. |
 | `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
-| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). |
+| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
 **No Kimi (projeto A), enviando:**
@@ -80,6 +80,38 @@ projeto do remetente como destinatário também. Clientes MCP estáticos podem d
 a sessão do chamador não registrar seu harness; uma sessão registrada tem
 precedência, mas apenas uma que pertença ao projeto de envio (e, em um
 servidor multiusuário, ao operador que está chamando). Qualquer outro id de sessão é ignorado.
+
+### Endereçando uma sessão
+
+`to_agent` escolhe um harness, mas duas sessões do mesmo harness podem
+trabalhar num projeto, por exemplo duas sessões do Codex em branches separados,
+coordenadas por uma sessão do Claude Code. Defina `to_session` com o id de uma
+sessão para que só ela possa reivindicar a mensagem:
+
+- A sessão precisa já estar registrada no projeto destinatário e ser visível
+  para você: num servidor multiusuário, uma sessão sua ou uma sem operador
+  registrado. Uma sessão que não existe, uma de outro projeto e a sessão de
+  outro operador recebem a mesma recusa (`to_session is not a registered
+  session you can see in the recipient project`), e nada entra na fila. A
+  recusa não diz qual dos casos foi, então `to_session` não serve para
+  descobrir quais ids de sessão existem.
+- Com `to_agent` também, a sessão precisa ser daquele harness.
+- Só essa sessão pode retirar a mensagem, pela fila ou por `message_id`. Um
+  cliente com sessão retira como a própria sessão sem passar nada, e nomear um
+  `session_id` diferente é recusado. Um cliente estático passa o id da própria
+  sessão em `session_id`; o servidor só o aceita para uma sessão que o
+  chamador vê naquele projeto. Um pop sem sessão só reivindica mensagens sem
+  sessão de destino.
+- `memory_message_list` retorna `to_session` (null quando qualquer sessão pode
+  reivindicar), para que uma sessão saiba quais mensagens pendentes são suas.
+- Os avisos de caixa de entrada no início e no meio da sessão contam só o que
+  a sessão receptora pode reivindicar: mensagens compartilhadas, as do seu
+  harness e as endereçadas a ela.
+
+Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicadas
+exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
+apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
+ela nunca vira mensagem compartilhada.
 
 **No Claude (projeto B), recebendo:**
 
@@ -151,6 +183,9 @@ ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-session <session-id> "Rebase your branch on main."
+ai-memory message pop --session <your-session-id>   # mail addressed to you
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 
@@ -401,7 +436,8 @@ editar.
 Colocar uma mensagem na fila não inicia nem desperta um agente, nem o autoriza a seguir
 a solicitação. O destinatário verifica sua caixa de entrada de forma independente e avalia a
 solicitação sob as mesmas regras de entrada não confiável que outras mensagens entre projetos. Avisos de início de sessão contam
-apenas mensagens compartilhadas e mensagens endereçadas ao harness receptor.
+apenas mensagens compartilhadas e mensagens endereçadas ao harness ou à sessão receptora.
+Uma mensagem endereçada a uma sessão mostra qual sessão pode coletá-la.
 
 Uma mensagem pertence à caixa de correio do seu projeto. Leitores daquele projeto podem lê-la,
 e um projeto remetente ou destinatário que o visualizador não possa ler é exibido sem
