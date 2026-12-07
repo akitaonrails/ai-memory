@@ -117,11 +117,13 @@
   var source=document.getElementById("page-markdown"),copy=document.querySelector("[data-copy-markdown]"),download=document.querySelector("[data-download-markdown]");
   // The clipboard API exists only in a secure context (HTTPS or loopback).
   if(navigator.clipboard&&navigator.clipboard.writeText){
+    var label=copy.textContent,timer;
     copy.parentElement.hidden=false;
     copy.addEventListener("click",function(){
       navigator.clipboard.writeText(source.value).then(function(){
-        var label=copy.textContent;copy.textContent=copy.dataset.done;
-        setTimeout(function(){copy.textContent=label;},1500);
+        copy.textContent=copy.dataset.done;
+        clearTimeout(timer);
+        timer=setTimeout(function(){copy.textContent=label;},1500);
       }).catch(function(){});
     });
   }
