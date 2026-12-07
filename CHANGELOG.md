@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Restored empty workspaces from their wiki manifests during reindex,
+  preserving their names and UUIDs. (#2744)
+
 - Clarified that startup restores missing reindex scope manifests from the
   original SQLite scope records. (#2707)
 

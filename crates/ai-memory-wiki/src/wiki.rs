@@ -3200,9 +3200,10 @@ impl Wiki {
     /// optional repository identity from each self-describing `_meta.md`
     /// manifest (preserving the ids
     /// the tree is keyed by, via [`WriterHandle::ensure_workspace_with_id`] /
-    /// [`ensure_project_with_id`]), then reindexes every page. Pages are
-    /// detected by content (a frontmatter file named `log.md` is a page; the
-    /// raw `## [..]` ledger, `_meta.md` and `bootstrap.md` are skipped).
+    /// [`ensure_project_with_id`]), then reindexes every page. A workspace
+    /// manifest also restores its workspace when it has no project directories.
+    /// Pages are detected by content (a frontmatter file named `log.md` is a
+    /// page; the raw `## [..]` ledger, `_meta.md` and `bootstrap.md` are skipped).
     ///
     /// Intended for a freshly-migrated (clean) store, e.g. to move a data dir
     /// onto a different migration lineage without carrying the old
@@ -3223,15 +3224,15 @@ impl Wiki {
     pub async fn reindex_all(&self) -> WikiResult<ReindexSummary> {
         self.inspect_wiki_tree()?;
         let root = self.root().to_path_buf();
-        let project_dirs =
-            tokio::task::spawn_blocking(move || crate::watcher::walk_project_dirs(&root))
+        let scope_dirs =
+            tokio::task::spawn_blocking(move || crate::watcher::walk_scope_dirs(&root))
                 .await
                 .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
 
         let mut summary = ReindexSummary::default();
         let mut seen_ws = std::collections::HashSet::new();
 
-        for (ws, proj, proj_root) in project_dirs {
+        for (ws, proj, proj_root) in scope_dirs.projects {
             // A purged scope must not be resurrected from an on-disk directory
             // its purge failed to remove (#607). The tombstone is terminal:
             // skip the whole directory rather than recreating the scope row and
@@ -3248,21 +3249,8 @@ impl Wiki {
                 continue;
             }
             if seen_ws.insert(ws) {
-                let ws_dir = proj_root
-                    .parent()
-                    .unwrap_or(proj_root.as_path())
-                    .to_path_buf();
-                let meta = Self::read_scope_meta(&ws_dir)?;
-                let name = meta
-                    .get("workspace")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        WikiError::Io(std::io::Error::other(format!(
-                            "{}/_meta.md is missing the `workspace` name",
-                            ws_dir.display()
-                        )))
-                    })?;
-                self.writer.ensure_workspace_with_id(ws, name).await?;
+                let ws_dir = proj_root.parent().unwrap_or(proj_root.as_path());
+                self.reindex_workspace_manifest(ws, ws_dir).await?;
                 summary.workspaces += 1;
             }
 
@@ -3348,7 +3336,37 @@ impl Wiki {
                 }
             }
         }
+
+        for (ws, ws_dir) in scope_dirs.workspaces {
+            if seen_ws.contains(&ws) || self.writer.workspace_is_purged(ws).await? {
+                continue;
+            }
+            match self.reindex_workspace_manifest(ws, &ws_dir).await {
+                Ok(()) => {
+                    seen_ws.insert(ws);
+                    summary.workspaces += 1;
+                }
+                // A bare UUID directory can be unfinished or leftover.
+                Err(WikiError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(summary)
+    }
+
+    async fn reindex_workspace_manifest(&self, ws: WorkspaceId, ws_dir: &Path) -> WikiResult<()> {
+        let meta = Self::read_scope_meta(ws_dir)?;
+        let name = meta
+            .get("workspace")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| {
+                WikiError::Io(std::io::Error::other(format!(
+                    "{}/_meta.md is missing the `workspace` name",
+                    ws_dir.display()
+                )))
+            })?;
+        self.writer.ensure_workspace_with_id(ws, name).await?;
+        Ok(())
     }
 
     /// Write a `_meta.md` scope manifest under `dir` from `frontmatter`,
@@ -10374,7 +10392,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_writes_manifest_for_empty_workspace() {
+    async fn backfill_then_reindex_restores_empty_workspaces() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let ws = store
@@ -10397,6 +10415,118 @@ mod tests {
         )
         .unwrap();
         assert!(meta.contains("workspace: empty-ws"));
+
+        let destination = TempDir::new().unwrap();
+        let copied_wiki = destination.path().join("wiki");
+        copy_tree(wiki.root(), &copied_wiki);
+        let orphan_id = WorkspaceId::new();
+        std::fs::create_dir(copied_wiki.join(orphan_id.to_string())).unwrap();
+
+        let rebuilt = Store::open(destination.path()).unwrap();
+        let rebuilt_wiki = Wiki::new(destination.path(), rebuilt.writer.clone()).unwrap();
+        let summary = rebuilt_wiki.reindex_all().await.unwrap();
+
+        assert_eq!(summary.workspaces, 1);
+        assert_eq!(summary.projects, 0);
+        assert_eq!(summary.pages, 0);
+        assert_eq!(
+            rebuilt
+                .reader
+                .workspace_name_by_id(ws)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("empty-ws")
+        );
+        assert_eq!(
+            rebuilt
+                .reader
+                .workspace_name_by_id(orphan_id)
+                .await
+                .unwrap(),
+            None
+        );
+
+        rebuilt
+            .writer
+            .delete_workspace(
+                ws,
+                false,
+                ai_memory_store::Compaction::Skip,
+                ai_memory_store::PurgeMode::Commit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebuilt_wiki.reindex_all().await.unwrap().workspaces, 0);
+        assert_eq!(rebuilt.reader.workspace_name_by_id(ws).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn reindex_restores_workspace_whose_sole_project_was_purged() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("sole-purged-ws")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/item.md",
+            "to be purged",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        wiki.backfill_scope_manifests().await.unwrap();
+
+        // Purge the project in SQLite while leaving its directory on disk (#607).
+        store
+            .writer
+            .purge_project(
+                ws,
+                proj,
+                "sole-purged-ws/scratch",
+                None,
+                false,
+                ai_memory_store::Compaction::Skip,
+                ai_memory_store::PurgeMode::Commit,
+            )
+            .await
+            .unwrap();
+        assert!(wiki.project_root(ws, proj).join("_meta.md").exists());
+
+        // Drop the workspace row so only `reindex_all` can restore it from
+        // `<ws>/_meta.md` after skipping the tombstoned `<ws>/<proj>` subdir.
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute("DELETE FROM workspaces WHERE id = ?1", [ws.as_bytes()])
+                .unwrap();
+        }
+        assert_eq!(store.reader.workspace_name_by_id(ws).await.unwrap(), None);
+
+        let summary = wiki.reindex_all().await.unwrap();
+        assert_eq!(summary.skipped_purged, 1);
+        assert_eq!(summary.projects, 0);
+        assert_eq!(summary.workspaces, 1);
+        assert_eq!(
+            store
+                .reader
+                .workspace_name_by_id(ws)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sole-purged-ws")
+        );
     }
 
     /// #643: a scope that first materializes *while the server is up* is

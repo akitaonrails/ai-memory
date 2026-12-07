@@ -1622,7 +1622,8 @@ SQLite migration lineage:
 What is rebuilt:
 
 - Workspaces and projects from `_meta.md`, preserving the UUIDs encoded in the
-  wiki directory names. Project manifests optionally carry the full hostful
+  wiki directory names. A workspace with a manifest is restored even when it
+  has no project directories. Project manifests optionally carry the full hostful
   repository identity and its source; the manifest also records
   `canonical_name` and `legacy_name` as consistency assertions. Reindex validates the pair and
   assertions, then derives the indexed compatibility keys from the identity.

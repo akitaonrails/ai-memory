@@ -1590,6 +1590,12 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Whether the whole workspace was deleted and tombstoned.
+    pub async fn workspace_is_purged(&self, workspace_id: WorkspaceId) -> StoreResult<bool> {
+        self.scope_is_purged(workspace_id, ProjectId(Uuid::nil()))
+            .await
+    }
+
     /// Session ids tombstoned by `purge_session` in this scope. The wiki
     /// reindex consults these so a purge whose page-file removal did not
     /// complete cannot be undone by the next pass (#701). Loaded once per
