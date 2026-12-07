@@ -497,6 +497,9 @@ just accuracy:
 - **context tokens** — the context an agent would ingest from the result,
   estimated as **chars / 4** over each returned hit's `title` + `snippet`
   (a documented heuristic, not a real tokenizer), reported **mean / median**.
+  The **top 5 context tokens** mean counts only the first five displayed hits
+  per question, or all hits if fewer were returned. It is unavailable for `grep`,
+  which returns session ranks without display text.
 
 ### `retrieval --engine raw-rag` — source-preserving local baseline
 

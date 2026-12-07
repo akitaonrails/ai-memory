@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added a top-five context token estimate to retrieval benchmark reports and
+  A/B comparisons, based on the titles and snippets of the first five results.
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session

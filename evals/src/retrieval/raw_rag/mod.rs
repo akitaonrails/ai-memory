@@ -223,6 +223,7 @@ pub(super) async fn run(run: &RunContext<'_>) -> Result<report::Report> {
             outcome.latency.as_millis(),
             outcome.context_tokens,
         );
+        score.top_five_context_tokens = Some(outcome.top_five_context_tokens());
         score.ingest_ms = metadata.index_ms;
         if let Some(qa) = &run.qa {
             match qa
