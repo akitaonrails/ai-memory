@@ -6796,8 +6796,8 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
         .await
         .unwrap();
     for (path, title) in [
-        ("notes/a-old.md", "Same"),
-        ("notes/z-new.md", "Same"),
+        ("notes/a-old.md", "Äpfel"),
+        ("notes/z-new.md", "äPFEL"),
         ("notes/m-first.md", "Alpha"),
     ] {
         store
@@ -6810,8 +6810,11 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
 
     let (_, body) = get_body(&app, "/w/default/scratch/p/notes/?sort=title").await;
     let at = |p: &str| body.find(p).unwrap_or_else(|| panic!("{p} missing"));
-    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Same");
-    assert!(at("z-new.md") < at("a-old.md"), "newer duplicate first");
+    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Äpfel");
+    assert!(
+        at("z-new.md") < at("a-old.md"),
+        "titles that are equal after Unicode lowercasing sort by recency"
+    );
     assert!(body.contains("aria-current=\"true\""));
 }
 
