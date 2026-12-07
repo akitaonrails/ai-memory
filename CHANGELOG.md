@@ -51,6 +51,12 @@ version in [`docs/changelog/`](docs/changelog/):
   entries carry, and the copy is written only after the restriction succeeds.
   (#2723)
 
+- Stopped the Cursor LLM provider's own calls from creating projects and
+  sessions through ai-memory hooks or queuing more consolidation work.
+  Upgrade the native hook binary and refresh any copied script hooks so
+  SessionStart also skips handoff lookups in the temporary workspace.
+  (#2718, #2720)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
