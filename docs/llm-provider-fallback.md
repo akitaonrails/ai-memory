@@ -314,7 +314,7 @@ Issue: #2746
 
 The embedder has no provider chain: a vector is only comparable with vectors
 from the same provider, model and dimension, so switching models during an
-outage would split the index. What it can do is change keys.
+outage would split the index. It can change keys instead:
 `embedding_fallback_api_key_envs` lists environment variables that hold reserve
 API keys for the configured embedding provider:
 
@@ -337,8 +337,8 @@ A key is set aside only when the failure is about that key:
 | `429` rate limit | Yes, for the retry hint or 30 seconds, at most one hour |
 | `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
 
-A plain `401` keeps the rule above: it is a key to fix, not one to route
-around. When the cooldown ends, the next real call probes the key again, so a
+A plain `401` keeps the rule above: the key needs fixing, so the call does not
+move to the next one. When the cooldown ends, the next real call probes the key again, so a
 topped-up primary takes over without a restart. When every key is cooling
 down, the call probes the primary and returns its error. Cooldowns are kept in
 memory; a restart clears them.
@@ -347,8 +347,8 @@ Each name is read once from the environment snapshot `Config::load` takes. A
 missing or empty variable stops `ai-memory serve` when it builds the embedder,
 naming the variable. A non-empty list is refused for `local` and `copilot`,
 which use no API key, and also when `embedding_provider` is unset, because the
-keyless local default would otherwise run and ignore the keys. The list lives in `config.toml`, like the other fallback lists.
-The server log names a key only by its position, never by its value.
+keyless local default would otherwise run and ignore the keys. The list lives
+in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
 ## Health reporting
 

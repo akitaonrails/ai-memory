@@ -4628,15 +4628,17 @@ ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile 
 The preview writes nothing. The required digest binds the root identity, selected
 paths, file identities and contents, and MCP endpoint. Apply refuses a changed
 plan. Use `--mcp-url` for the endpoint originally installed in this profile; its
-default is `http://127.0.0.1:49374/mcp`. The scoped recognizer accepts only the generated POSIX command forms (including
-quoted paths and portable `$HOME` paths). Echoed signatures, comments and shell
-compounds are refused without changing the profile. It removes native and legacy hooks in `settings.json`, matching MCP entries in the
-profile's `.claude.json`, the managed block in `CLAUDE.md`, and managed
-`skills/*/SKILL.md` files whose frontmatter names the skill and is immediately
-followed by its ownership marker. A marker quoted in a body or code fence is
-not ownership. Instruction markers inside Markdown code or HTML examples are
-also refused. This metadata layout also supports the v3.5.1 skill assets. Unrelated entries and files remain. Empty skill
-directories remain too. Project-local wiring is outside this scope.
+default is `http://127.0.0.1:49374/mcp`. The scoped recognizer accepts only the
+generated POSIX command forms, including quoted paths and portable `$HOME`
+paths, and refuses echoed signatures, comments and shell compounds without
+changing the profile. It removes native and legacy hooks in `settings.json`,
+matching MCP entries in the profile's `.claude.json`, the managed block in
+`CLAUDE.md`, and managed `skills/*/SKILL.md` files whose frontmatter names the
+skill and is immediately followed by its ownership marker. A marker quoted in a
+body or code fence does not establish ownership, and instruction markers inside
+Markdown code or HTML examples are also refused. This metadata layout also
+supports the v3.5.1 skill assets. Unrelated entries and files remain, and so do
+empty skill directories. Project-local wiring is outside this scope.
 
 This first implementation refuses plugin layouts, the default `.claude` directory
 (which can use MCP configuration outside its root), any selected root named

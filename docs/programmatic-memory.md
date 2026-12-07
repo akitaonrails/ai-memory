@@ -142,10 +142,10 @@ never lands in the active project, which may be stale. A batch with neither a
 destination nor a `cwd` is refused as before. An explicit destination always
 takes precedence over `cwd`.
 
-`cwd` is a safety net, not a way to name a project. Static MCP clients still
-pass `workspace` and `project` on every project-scoped call, as the routing
-rules require; an older server ignores an unknown `cwd` and writes to its
-active project.
+`cwd` only catches writes that name no project. Static MCP clients still pass
+`workspace` and `project` on every project-scoped call, as the routing rules
+require; an older server ignores an unknown `cwd` and writes to its active
+project.
 
 Bulk importers can use `memory_write_pages_batch` for 1-100 page versions in
 one existing destination. Every entry must set exactly one of `create_only`

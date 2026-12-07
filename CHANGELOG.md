@@ -36,7 +36,7 @@ version in [`docs/changelog/`](docs/changelog/):
   from its cancellation; mail cancelled earlier falls back to its creation
   time. Backed by the root-only `POST /admin/messages/purge`. (#2694)
 
-- A message can be addressed to one session, not only to a harness:
+- A message can now be addressed to one session as well as to a harness:
   `memory_message_send` takes an optional `to_session` (`ai-memory message
   send --to-session`), and only that session can claim the message, by queue
   pop or by id. The session must already be registered in the recipient
