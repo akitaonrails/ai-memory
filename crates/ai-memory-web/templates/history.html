@@ -45,6 +45,17 @@
   <h2 id="versions-heading" class="section-label mb-3">{{ i18n.three("web-history-versions-range", shown_start, shown_end, total) }}</h2>
   <form action="{{ history_href }}" method="get">
     <input type="hidden" name="limit" value="{{ limit }}">
+    {% if offset > 0 %}<input type="hidden" name="offset" value="{{ offset }}">{% endif %}
+    {% if off_page_from.is_some() || off_page_to.is_some() %}
+    <div class="mb-3 flex flex-wrap gap-3 text-xs text-muted">
+      {% if let Some(id) = off_page_from %}
+      <label class="inline-flex items-center gap-2"><input type="radio" name="from" value="{{ id }}" checked> {{ i18n.one("web-diff-from-value0", from_short) }}</label>
+      {% endif %}
+      {% if let Some(id) = off_page_to %}
+      <label class="inline-flex items-center gap-2"><input type="radio" name="to" value="{{ id }}" checked> {{ i18n.one("web-diff-to-value0", to_short) }}</label>
+      {% endif %}
+    </div>
+    {% endif %}
     <div class="overflow-x-auto">
       <table class="w-full text-sm">
         <thead>

@@ -378,7 +378,7 @@ fn is_bridge_command(command: &str) -> bool {
 /// Arguments of the session-less bridge for `args`: the URL carries the
 /// client's schema-flavor and tool-profile markers, and an explicit
 /// `--tool-profile core` also passes `--profile core` so the bridge enforces
-/// the 8-tool allowlist locally as well as upstream.
+/// the 12-tool allowlist locally as well as upstream.
 fn session_less_bridge_args(args: &InstallMcpArgs) -> Vec<String> {
     let base_url = args.server_url.as_deref().unwrap_or(DEFAULT_MCP_URL);
     let mut argv = vec![

@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-cli"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-consolidate"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-core"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-eval"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-hooks"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-llm"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-mcp"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-consolidate",
  "ai-memory-core",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-store"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -303,14 +303,14 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-test-support"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "socket2",
 ]
 
 [[package]]
 name = "ai-memory-web"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-wiki"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "ai-memory-llm",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "ai-memory-workstream"
-version = "3.7.3"
+version = "3.7.4"
 dependencies = [
  "ai-memory-core",
  "anyhow",
@@ -3821,10 +3821,11 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
  "indexmap",
  "itoa",
  "memchr",

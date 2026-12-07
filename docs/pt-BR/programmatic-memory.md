@@ -253,15 +253,31 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
 - Os campos opcionais RFC 3339 `started_at`, `ended_at` e `occurred_at` por
   mensagem são validados antes de qualquer escrita de rede e encaminhados como
   `occurred_at` nos payloads de hook.
+- Um `author` opcional por mensagem (uma linha, no máximo 128 bytes) identifica
+  o participante que escreveu a mensagem. Ele passa pela mesma higienização que
+  o conteúdo e é armazenado como um prefixo `<author>: ` no texto da mensagem; é
+  apenas texto de exibição, nunca um usuário do ai-memory nem o `author_id` de
+  uma página. Mensagens sem esse campo são importadas exatamente como antes.
 - Os `ingest_key`s de eventos calculam o hash sobre
   `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
-  `ended_at`. O servidor deduplica os turnos inalterados do prefixo por 30 dias,
-  contados a partir da primeira aceitação de cada evento. Reexecuções não
-  renovam esse prazo. Se o timer reenvia o envelope completo, pare de reenviar
-  a conversa antes de completar 30 dias da primeira importação. Quando uma
-  chave expira, reenviar o envelope pode duplicar observações na mesma sessão,
-  mesmo que a única mudança seja um novo turno no final.
+  `ended_at`. O prefixo `<author>: ` de uma mensagem faz parte desse conteúdo
+  com hash, portanto adicionar, alterar ou remover o autor em uma mensagem
+  existente gera uma nova chave e uma reimportação por timer a armazena
+  novamente. O importador envia `ingest_retain=1`, de modo que o servidor retém
+  a chave de cada evento durante toda a vida útil da sessão importada, em vez de
+  removê-la no TTL comum de 30 dias. Um timer pode reenviar o envelope completo
+  indefinidamente: turnos inalterados permanecem deduplicados e apenas turnos
+  genuinamente novos são gravados. Chaves gravadas por um importador compilado
+  antes dessa mudança são promovidas para retidas no local na primeira vez que o
+  importador atual reimportar, de modo que uma atualização não reduplica a
+  transcrição.
 - Enquanto as chaves do prefixo estiverem retidas, novas mensagens disparam
   `ReEnd`, que atualiza o resumo da sessão e substitui o auto-handoff anterior
   ainda não reivindicado. Passe `--no-handoff` (`auto_handoff=0`) ao importar
   arquivos históricos que não devam deixar um bastão aberto.
+- Cada `ReEnd` em uma sessão com consolidação por LLM habilitada reenfileira a
+  consolidação de toda a sessão, de modo que um timer que reimporta uma conversa
+  em crescimento paga pela consolidação a cada execução. Passe
+  `--no-consolidate` (`consolidate=0`) no timer para capturar o conteúdo sem
+  consolidar e, depois, execute uma vez sem a flag para consolidar a transcrição
+  final.
