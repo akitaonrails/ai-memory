@@ -11794,15 +11794,13 @@ mod tests {
         }
 
         // Session page with outgoing bare, project-only, and workspace-qualified links.
-        let session_body = format!(
-            "Session links: [[notes/shared.md]] [[notes/src-only.md]] [[notes/dst-only.md]] \
-             [[sibling:notes/peer.md]] [[default/source:notes/src-only.md]]"
-        );
+        let session_body = "Session links: [[notes/shared.md]] [[notes/src-only.md]] \
+             [[notes/dst-only.md]] [[sibling:notes/peer.md]] [[default/source:notes/src-only.md]]";
         wiki.write_page(req(
             src_ws,
             src_proj,
             &session_path,
-            &session_body,
+            session_body,
             serde_json::json!({}),
         ))
         .await
