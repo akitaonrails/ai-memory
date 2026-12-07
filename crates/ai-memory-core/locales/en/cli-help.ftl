@@ -618,3 +618,12 @@ cli-help-root-server-remove-about = { "Remove a server profile and its stored to
 cli-help-root-server-remove-name-help = { "Profile name to remove" }
 cli-help-root-completions-about = { "Print a shell-completion script to stdout. Generated from this binary's own command tree, so it never drifts from the real CLI surface. See `docs/shell-completions.md` for install paths" }
 cli-help-root-completions-shell-help = { "Shell to generate a completion script for" }
+
+cli-help-root-disconnect-profile-about = { "Disconnect standalone wiring in one exclusive relocated Claude profile" }
+cli-help-root-disconnect-profile-agent-help = { "Agent whose relocated profile is selected" }
+cli-help-root-disconnect-profile-config-dir-help = { "Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback" }
+cli-help-root-disconnect-profile-mcp-url-help = { "MCP endpoint installed in this profile" }
+cli-help-root-disconnect-profile-json-help = { "Emit the versioned machine-readable report" }
+cli-help-root-disconnect-profile-apply-help = { "Apply the confirmed preview; otherwise inspect without writing" }
+cli-help-root-disconnect-profile-yes-help = { "Confirm removal of persisted wiring for future sessions" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest returned by the preview; changed profiles are refused" }

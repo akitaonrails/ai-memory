@@ -4608,3 +4608,80 @@ write to `~/.local/share/ai-memory/hooks/`.
   every client in the [README Support Matrix](../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - what's actually
   running inside ai-memory
+
+## Disconnect one relocated Claude profile
+
+On macOS and Linux, `disconnect-profile` removes standalone wiring from one
+exclusive, relocated `CLAUDE_CONFIG_DIR`. It does not invoke `uninstall`, load
+server configuration, stop services, revoke credentials, or delete memory data.
+Close the selected profile's sessions and pause other configuration writers first.
+The result describes persisted wiring for future sessions; already running hooks
+and MCP connections are not revoked. Accounts and organizations sharing one
+configuration directory cannot be disconnected independently with this command.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+The preview writes nothing. The required digest binds the root identity, selected
+paths, file identities and contents, and MCP endpoint. Apply refuses a changed
+plan. Use `--mcp-url` for the endpoint originally installed in this profile; its
+default is `http://127.0.0.1:49374/mcp`. The scoped recognizer accepts only the generated POSIX command forms (including
+quoted paths and portable `$HOME` paths). Echoed signatures, comments and shell
+compounds are refused without changing the profile. It removes native and legacy hooks in `settings.json`, matching MCP entries in the
+profile's `.claude.json`, the managed block in `CLAUDE.md`, and managed
+`skills/*/SKILL.md` files whose frontmatter names the skill and is immediately
+followed by its ownership marker. A marker quoted in a body or code fence is
+not ownership. Instruction markers inside Markdown code or HTML examples are
+also refused. This metadata layout also supports the v3.5.1 skill assets. Unrelated entries and files remain. Empty skill
+directories remain too. Project-local wiring is outside this scope.
+
+This first implementation refuses plugin layouts, the default `.claude` directory
+(which can use MCP configuration outside its root), any selected root named
+`.claude`, symlinked roots or ancestors, symlinked managed paths, hardlinked managed
+files, unmarked skill files and unsupported platforms. Paths must be absolute;
+use their actual path, not a symlink alias such as macOS `/tmp`. A directory is
+the isolation unit, not an account, login, tenant, or cloud permission. Multiple
+names for the same physical directory do not create independent profiles.
+
+The JSON report has `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (the supplied spelling), `plan_digest`,
+`operations` (relative `path` and `kind`), `completed`, `reason`, and `recovery_dir`.
+Preview returns `planned` or `noop`. Apply exits zero only for `applied` or `noop`;
+`rejected` and `partial` exit nonzero. All statuses use the `status` field. A new
+preview after a completed disconnect returns `noop` with a fresh digest. Reusing
+an old digest is refused even when the changes were made by an earlier apply.
+Missing command support or a rejected preview is not permission to use global
+uninstall as a fallback.
+
+### Concurrency and recovery
+
+A persistent private lock serializes participating disconnect commands. It does
+not lock out Claude, installers or editors that ignore that lock. Every operation
+uses directory-relative descriptors, checks observed drift, and retains the
+version displaced by the atomic operation. Rewrites use atomic exchange; removals
+rename into the private recovery directory without replacing another file. A
+concurrent edit detected after the exchange produces `partial`; the displaced
+version is retained, never blindly swapped back over a second writer. A directory
+renamed after its last check can still receive an operation through its pinned
+descriptor. These checks do not promise an atomic transaction across files or
+protection against an adversary with the same filesystem permissions.
+
+Before changing wiring, apply creates `.ai-memory-disconnect-<id>/` with mode
+`0700`, a private manifest, and per-file recovery entries. The manifest maps each
+relative path to its recovery filename and the original and replacement SHA-256.
+A rewrite's recovery entry contains the staged replacement before exchange and
+the displaced original after exchange: compare its hash with the manifest before
+restoring anything. An unrecognized hash means concurrent content was preserved.
+A removal's entry holds the displaced file. Never restore blindly over a newer
+configuration. The report contains no configuration contents; recovery files can
+contain sensitive settings and must stay private.
+
+After an interrupted or partial operation, inspect the report and private
+manifest. Resolve concurrent edits manually, then run a fresh preview and confirm
+its new digest to finish remaining wiring. Completed per-file changes need not be
+undone to retry. Recovery directories and the coordination lock are retained;
+remove recovery directories only after verifying the result and keeping any
+version you need. Existing installs require no migration or new receipt.

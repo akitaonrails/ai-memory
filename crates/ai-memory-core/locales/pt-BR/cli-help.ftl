@@ -618,3 +618,12 @@ cli-help-root-server-remove-about = { "Remover um perfil de servidor e seu token
 cli-help-root-server-remove-name-help = { "Nome do perfil a remover" }
 cli-help-root-completions-about = { "Exibir em stdout um script de autocompletar para shell. Gerado da árvore de comandos deste binário para não divergir da CLI real. Caminhos de instalação em `docs/shell-completions.md`" }
 cli-help-root-completions-shell-help = { "Shell para o qual gerar o script de autocompletar" }
+
+cli-help-root-disconnect-profile-about = { "Desconecta a integração independente em um perfil Claude exclusivo e realocado" }
+cli-help-root-disconnect-profile-agent-help = { "Agente cujo perfil realocado foi selecionado" }
+cli-help-root-disconnect-profile-config-dir-help = { "CLAUDE_CONFIG_DIR absoluto e exclusivo; sem fallback para home ou ambiente" }
+cli-help-root-disconnect-profile-mcp-url-help = { "Endpoint MCP instalado neste perfil" }
+cli-help-root-disconnect-profile-json-help = { "Emite o relatório versionado para automação" }
+cli-help-root-disconnect-profile-apply-help = { "Aplica a prévia confirmada; caso contrário inspeciona sem gravar" }
+cli-help-root-disconnect-profile-yes-help = { "Confirma a remoção da integração persistida para sessões futuras" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest retornado pela prévia; perfis alterados são recusados" }

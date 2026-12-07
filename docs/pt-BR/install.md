@@ -4565,3 +4565,94 @@ gravam em `~/.local/share/ai-memory/hooks/`.
   cada cliente na [Matriz de compatibilidade do README](../../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - o que realmente está
   em execução dentro do ai-memory
+
+## Desconectar um único perfil Claude realocado
+
+No macOS e no Linux, `disconnect-profile` remove a integração autônoma de um
+único `CLAUDE_CONFIG_DIR` exclusivo e realocado. Ele não invoca `uninstall`, não
+carrega a configuração do servidor, não interrompe serviços, não revoga
+credenciais nem exclui dados de memória. Feche primeiro as sessões do perfil
+selecionado e pause outros gravadores de configuração. O resultado descreve a
+integração persistida para sessões futuras; hooks e conexões MCP já em execução
+não são revogados. Contas e organizações que compartilham um mesmo diretório de
+configuração não podem ser desconectadas de forma independente com este comando.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+A prévia não grava nada. O digest obrigatório vincula a identidade da raiz, os
+caminhos selecionados, as identidades e os conteúdos dos arquivos e o endpoint
+MCP. A aplicação recusa um plano alterado. Use `--mcp-url` para o endpoint
+originalmente instalado neste perfil; o padrão é
+`http://127.0.0.1:49374/mcp`. O reconhecedor com escopo aceita apenas as formas
+de comando POSIX geradas (incluindo caminhos entre aspas e caminhos portáteis
+com `$HOME`). Assinaturas ecoadas, comentários e comandos compostos de shell são
+recusados sem alterar o perfil. Ele remove hooks nativos e legados em
+`settings.json`, entradas MCP correspondentes no `.claude.json` do perfil, o
+bloco gerenciado em `CLAUDE.md` e arquivos gerenciados `skills/*/SKILL.md` cujo
+frontmatter nomeia a skill e é imediatamente seguido pelo seu marcador de
+propriedade. Um marcador citado no corpo ou em um bloco de código não indica
+propriedade. Marcadores de instrução dentro de código Markdown ou exemplos HTML
+também são recusados. Esse layout de metadados também oferece suporte aos
+arquivos de skills da v3.5.1. Entradas e arquivos não relacionados permanecem.
+Diretórios de skills vazios também permanecem. A integração local ao projeto
+está fora desse escopo.
+
+Esta primeira implementação recusa layouts de plugin, o diretório `.claude`
+padrão (que pode usar configuração MCP fora de sua raiz), qualquer raiz
+selecionada chamada `.claude`, raízes ou ancestrais com links simbólicos,
+caminhos gerenciados com links simbólicos, arquivos gerenciados com hardlinks,
+arquivos de skills sem marcador e plataformas sem suporte. Os caminhos devem ser
+absolutos; use o caminho físico real, não um alias de link simbólico como `/tmp`
+no macOS. Um diretório é a unidade de isolamento, não uma conta, login, tenant
+ou permissão em nuvem. Vários nomes para o mesmo diretório físico não criam
+perfis independentes.
+
+O relatório JSON possui `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (a grafia fornecida), `plan_digest`,
+`operations` (`path` relativo e `kind`), `completed`, `reason` e
+`recovery_dir`. A prévia retorna `planned` ou `noop`. A aplicação encerra com
+código zero apenas para `applied` ou `noop`; `rejected` e `partial` encerram com
+código diferente de zero. Todos os estados usam o campo `status`. Uma nova
+prévia após uma desconexão concluída retorna `noop` com um novo digest.
+Reutilizar um digest antigo é recusado mesmo quando as alterações foram feitas
+por uma aplicação anterior. A ausência de suporte ao comando ou uma prévia
+rejeitada não é permissão para usar o `uninstall` global como alternativa.
+
+### Concorrência e recuperação
+
+Um bloqueio privado persistente serializa comandos `disconnect-profile`
+participantes. Ele não bloqueia o Claude, instaladores ou editores que ignorem
+esse bloqueio. Cada operação usa descritores relativos ao diretório, verifica
+desvios observados e retém a versão deslocada pela operação atômica. Reescritas
+usam troca atômica; remoções renomeiam para o diretório privado de recuperação
+sem substituir outro arquivo. Uma edição concorrente detectada após a troca
+produz `partial`; a versão deslocada é retida, nunca revertida às cegas sobre um
+segundo gravador. Um diretório renomeado após sua última verificação ainda pode
+receber uma operação por meio de seu descritor fixado. Essas verificações não
+prometem uma transação atômica entre vários arquivos nem proteção contra um
+adversário com as mesmas permissões de sistema de arquivos.
+
+Antes de alterar a integração, a aplicação cria `.ai-memory-disconnect-<id>/`
+com modo `0700`, um manifesto privado e entradas de recuperação por arquivo. O
+manifesto mapeia cada caminho relativo para o seu arquivo de recuperação e para
+os hashes SHA-256 original e substituto. A entrada de recuperação de uma
+reescrita contém o substituto preparado antes da troca e o original deslocado
+após a troca: compare o hash com o manifesto antes de restaurar qualquer coisa.
+Um hash não reconhecido significa que conteúdo concorrente foi preservado. A
+entrada de uma remoção guarda o arquivo deslocado. Nunca restaure às cegas sobre
+uma configuração mais recente. O relatório não contém conteúdo de configuração;
+os arquivos de recuperação podem conter configurações sensíveis e devem
+permanecer privados.
+
+Após uma operação interrompida ou parcial, inspecione o relatório e o manifesto
+privado. Resolva manualmente edições concorrentes e, em seguida, execute uma
+nova prévia e confirme o novo digest para concluir a integração restante.
+Alterações por arquivo já concluídas não precisam ser desfeitas para tentar
+novamente. Os diretórios de recuperação e o bloqueio de coordenação são
+mantidos; remova os diretórios de recuperação apenas após verificar o resultado
+e guardar qualquer versão necessária. Instalações existentes não exigem migração
+nem novo recibo.
