@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Kept the selected versions and page of the history listing when comparing
-  versions from different pages.
+  versions from different pages. (#2740)
 
 ## [3.7.3] - 2026-12-05
 
