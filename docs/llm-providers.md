@@ -667,6 +667,12 @@ hybrid paths apply the same bounded page-authority adjustment after candidate
 generation; embeddings improve relevance recall but do not decide which source
 is canonical.
 
+When a key runs out of credit or hits its rate limit, the embedder can move to
+reserve keys for the same provider: list their environment variable names in
+`embedding_fallback_api_key_envs`. The vectors keep the same
+`{provider, model, dim}` identity, so nothing is re-embedded. See
+[Embedding API key fallback](llm-provider-fallback.md#embedding-api-key-fallback).
+
 Asymmetric embedding models, trained with a different instruction for
 queries than for the text being indexed, need that instruction added to the
 text itself; the OpenAI-compatible `/v1/embeddings` wire format has no field
