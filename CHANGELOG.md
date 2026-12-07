@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
-  page summaries for each directory view.
+  page summaries for each directory view. (#2757)
 
 ## [3.7.4] - 2026-12-07
 
