@@ -78,10 +78,248 @@ fn execute(args: &DisconnectProfileArgs) -> Report {
     report
 }
 
+// Only the POSIX forms emitted by render_shared belong to this narrow scope.
+// Parsing shell words is not enough: re-rendering rejects shell operators,
+// comments and expansion forms that happen to contain the native signature.
+fn owned_hook(command: &str) -> bool {
+    use super::render_shared::{CLAUDE_CODE_EVENTS, shell_quote};
+    let Some(words) = shlex::split(command) else {
+        return false;
+    };
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let render_path = |word: &str| {
+        if (word == "$HOME" || word.starts_with("$HOME/"))
+            && !word
+                .get(6..)
+                .unwrap_or_default()
+                .chars()
+                .any(|c| matches!(c, '"' | '$' | '`' | '\\') || c.is_control())
+        {
+            format!("\"{word}\"")
+        } else {
+            shell_quote(word)
+        }
+    };
+    if let Some(url) = first.strip_prefix("AI_MEMORY_HOOK_URL=") {
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return false;
+        };
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return false;
+        }
+        let mut rest = words.as_slice();
+        let mut rendered = Vec::new();
+        for key in [
+            "AI_MEMORY_HOOK_URL=",
+            "AI_MEMORY_AUTH_TOKEN=",
+            "AI_MEMORY_PROJECT_STRATEGY=",
+        ] {
+            if let Some(value) = rest.first().and_then(|word| word.strip_prefix(key)) {
+                if value.is_empty() {
+                    return false;
+                }
+                rendered.push(format!("{key}{}", shell_quote(value)));
+                rest = &rest[1..];
+            }
+        }
+        let [script] = rest else {
+            return false;
+        };
+        if !CLAUDE_CODE_EVENTS
+            .iter()
+            .any(|(_, name)| script.ends_with(&format!("/hooks/claude-code/{name}")))
+        {
+            return false;
+        }
+        rendered.push(shell_quote(script));
+        return rendered.join(" ") == command;
+    }
+    if !matches!(
+        std::path::Path::new(first)
+            .file_name()
+            .and_then(|name| name.to_str()),
+        Some("ai-memory" | "ai_memory")
+    ) {
+        return false;
+    }
+    let mut rendered = vec![render_path(first)];
+    let mut rest = &words[1..];
+    if let [flag, path, tail @ ..] = rest
+        && flag == "--data-dir"
+    {
+        if path.is_empty() {
+            return false;
+        }
+        rendered.extend([flag.clone(), render_path(path)]);
+        rest = tail;
+    }
+    let [
+        hook,
+        event_flag,
+        event,
+        agent_flag,
+        agent,
+        url_flag,
+        url,
+        tail @ ..,
+    ] = rest
+    else {
+        return false;
+    };
+    if hook != "hook"
+        || event_flag != "--event"
+        || agent_flag != "--agent"
+        || agent != "claude-code"
+        || url_flag != "--server-url"
+        || !CLAUDE_CODE_EVENTS
+            .iter()
+            .any(|(_, script)| script.strip_suffix(".sh") == Some(event.as_str()))
+    {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return false;
+    }
+    rendered.extend(rest[..7].iter().map(|word| shell_quote(word)));
+    let mut tail = tail;
+    for flag in ["--auth-token", "--project-strategy"] {
+        if let [key, value, next @ ..] = tail
+            && key == flag
+        {
+            if value.is_empty() {
+                return false;
+            }
+            rendered.extend([key.clone(), shell_quote(value)]);
+            tail = next;
+        }
+    }
+    if tail == ["--capture-assistant"] {
+        rendered.push("--capture-assistant".into());
+    } else if !tail.is_empty() {
+        return false;
+    }
+    rendered.join(" ") == command
+}
+
+pub(super) fn strip_hooks(content: &str) -> anyhow::Result<(String, bool)> {
+    fn remove(entry: &mut serde_json::Value) -> bool {
+        entry.get("type").and_then(|v| v.as_str()) == Some("command")
+            && entry.get("args").is_none()
+            && entry
+                .get("command")
+                .and_then(|v| v.as_str())
+                .is_some_and(owned_hook)
+    }
+    fn ambiguous(entry: &serde_json::Value) -> bool {
+        entry
+            .get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(|command| {
+                super::uninstall::hook_command_is_ours(command)
+                    && (!owned_hook(command)
+                        || entry.get("args").is_some()
+                        || entry.get("hooks").is_some()
+                        || entry.get("type").and_then(|v| v.as_str()) != Some("command"))
+            })
+            || entry
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .is_some_and(|handlers| handlers.iter().any(ambiguous))
+    }
+    let mut changed = false;
+    let next = super::apply_shared::mutate_json(content, |root| {
+        let Some(events) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
+            return Ok(());
+        };
+        if events
+            .values()
+            .filter_map(|entries| entries.as_array())
+            .flatten()
+            .any(ambiguous)
+        {
+            anyhow::bail!("profile hook is not a supported generated command");
+        }
+        events.retain(|_, entries| {
+            let Some(entries) = entries.as_array_mut() else {
+                return true;
+            };
+            let mut event_changed = false;
+            entries.retain_mut(|entry| {
+                if remove(entry) {
+                    event_changed = true;
+                    return false;
+                }
+                if let Some(handlers) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                    let before = handlers.len();
+                    handlers.retain_mut(|handler| !remove(handler));
+                    if handlers.len() != before {
+                        event_changed = true;
+                        return !handlers.is_empty();
+                    }
+                }
+                true
+            });
+            changed |= event_changed;
+            !event_changed || !entries.is_empty()
+        });
+        if changed && events.is_empty() {
+            root.remove("hooks");
+        }
+        Ok(())
+    })?;
+    Ok((next, changed))
+}
+
+pub(super) fn validate_instruction_ownership(content: &str) -> anyhow::Result<()> {
+    use pulldown_cmark::{Event, Parser, Tag};
+    if let Some((start, end)) = ai_memory_core::find_managed_block(content) {
+        for (event, range) in Parser::new(content).into_offset_iter() {
+            let quoted = matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_))
+                || matches!(event, Event::Start(Tag::HtmlBlock))
+                    && range.start != start
+                    && range.start != end;
+            if quoted && (range.contains(&start) || range.contains(&end)) {
+                anyhow::bail!("profile instruction ownership marker is quoted");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn owned_skill(path: &str, content: &str) -> bool {
+    use ai_memory_core::routing_skills::{MANAGED_MARKER, MANAGED_SKILLS};
+    let Some(skill) = MANAGED_SKILLS
+        .iter()
+        .find(|skill| path.strip_prefix("skills/") == Some(skill.relative_path))
+    else {
+        return false;
+    };
+    let normalized = content.replace("\r\n", "\n");
+    let Some(front) = normalized.strip_prefix("---\n") else {
+        return false;
+    };
+    let Some((metadata, body)) = front.split_once("\n---\n") else {
+        return false;
+    };
+    // Both current and historical managed assets place the marker immediately
+    // after frontmatter. A quoted example in a user-authored body is not ownership.
+    metadata
+        .lines()
+        .filter(|line| line.starts_with("name:"))
+        .eq([format!("name: {}", skill.name)])
+        && body.starts_with(&format!("{MANAGED_MARKER}\n"))
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod disk {
     use super::*;
-    use ai_memory_core::routing_skills::{MANAGED_MARKER, MANAGED_SKILLS};
+    use ai_memory_core::routing_skills::MANAGED_SKILLS;
     use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
     use sha2::{Digest, Sha256};
     use std::fs::File;
@@ -221,7 +459,7 @@ mod disk {
             }
         }
         let replacement = if path.starts_with("skills/") {
-            if !content.contains(MANAGED_MARKER) {
+            if !owned_skill(path, content) {
                 return Err("unmanaged-skill");
             }
             None

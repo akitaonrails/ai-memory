@@ -2269,16 +2269,16 @@ pub(super) fn disconnect_profile_content(
     mcp_url: &str,
 ) -> Result<Option<String>> {
     let (next, changed) = match path {
-        "settings.json" => {
-            let result = strip_ai_memory_hooks(content)?;
-            (result.new_content, !result.removed_events.is_empty())
-        }
+        "settings.json" => super::disconnect_profile::strip_hooks(content)?,
         ".claude.json" => {
             let (next, hits) =
                 strip_mcp_json_client(content, McpClient::ClaudeCode, None, mcp_url)?;
             (next, !hits.is_empty())
         }
-        "CLAUDE.md" => strip_instructions_block(content),
+        "CLAUDE.md" => {
+            super::disconnect_profile::validate_instruction_ownership(content)?;
+            strip_instructions_block(content)
+        }
         _ => return Ok(None),
     };
     Ok(Some(if changed { next } else { content.to_string() }))

@@ -387,3 +387,11 @@ after exchange retain originals and permit a fresh confirmed plan to finish.
 The lock covers participating disconnect commands only. External writers and
 renames after a check remain possible; recovery preserves displaced content and
 never blindly rolls it back. See [installation recovery](install.md#concurrency-and-recovery).
+
+Scoped hook ownership additionally requires the generated executable/argv and
+canonical POSIX rendering, and skill ownership requires the named frontmatter
+followed immediately by the marker. The echoed/commented/compound command and
+fenced-marker tests refuse ambiguous content while retaining legitimate controls.
+The corresponding mutation checks fail when the scoped recognizer is replaced
+with the global substring matcher, the positional skill marker check is replaced
+with `contains`, or the instruction code-example guard is removed.

@@ -1098,3 +1098,7 @@ diag-loading-local-cross-encoder-reranker = carregando reranker cross-encoder lo
 diag-invalid-page-path = caminho de página inválido: { $value0 }
 
 diag-profile-disconnect-incomplete = o desligamento do perfil não foi concluído
+
+diag-profile-hook-unsupported = o hook do perfil não é um comando gerado compatível
+
+diag-profile-instruction-quoted = o marcador de propriedade das instruções do perfil está em uma citação

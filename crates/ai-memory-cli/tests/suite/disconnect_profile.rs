@@ -66,3 +66,29 @@ fn disconnect_profile_cli_confirms_digest_and_never_loads_server_configuration()
     assert!(!temp.path().join(".config").exists());
     assert!(!temp.path().join(".local").exists());
 }
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn unsupported_platform_refuses_without_accessing_the_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join("does-not-exist");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ai-memory"))
+        .env("HOME", temp.path())
+        .arg("--config")
+        .arg(temp.path().join("does-not-exist.toml"))
+        .args([
+            "disconnect-profile",
+            "--agent",
+            "claude-code",
+            "--config-dir",
+        ])
+        .arg(&profile)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "rejected");
+    assert_eq!(report["reason"], "unsupported-platform");
+    assert!(!profile.exists());
+}

@@ -345,7 +345,7 @@ fn crash_after_exchange_keeps_published_wiring_and_recovery_bytes() {
 #[test]
 fn legacy_hook_signature_and_custom_mcp_endpoint_are_removed() {
     let (_temp, mut args) = fixture();
-    std::fs::write(args.config_dir.join("settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"AI_MEMORY_HOOK_URL=http://127.0.0.1:49374/hook /synthetic/hooks/stop.sh"}]}]}}"#).unwrap();
+    std::fs::write(args.config_dir.join("settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"AI_MEMORY_HOOK_URL=http://127.0.0.1:49374/hook /synthetic/hooks/claude-code/stop.sh"}]}]}}"#).unwrap();
     args.mcp_url = "https://memory.example.invalid/mcp".into();
     std::fs::write(
         args.config_dir.join(".claude.json"),
@@ -442,4 +442,124 @@ fn interrupted_stage_is_distinguished_from_original_by_manifest_hashes() {
     assert_ne!(entry["original_sha256"], entry["replacement_sha256"]);
     confirm(&mut args);
     assert_eq!(super::super::execute(&args).status, "applied");
+}
+
+#[test]
+fn echoed_commented_and_compound_hook_signatures_never_authorize_removal() {
+    let native =
+        "ai-memory hook --event stop --agent claude-code --server-url http://127.0.0.1:49374";
+    for command in [
+        format!("echo '{native}'"),
+        format!("# {native}"),
+        format!("{native}; echo keep"),
+        "echo AI_MEMORY_HOOK_URL=http://127.0.0.1:49374 /hooks/claude-code/stop.sh".to_string(),
+    ] {
+        let (_temp, args) = fixture();
+        let settings = serde_json::json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":command},{"type":"command","command":native}]}]}}).to_string();
+        std::fs::write(args.config_dir.join("settings.json"), &settings).unwrap();
+        let report = super::super::execute(&args);
+        assert_eq!(report.status, "rejected", "{command}: {report:?}");
+        assert_eq!(
+            std::fs::read_to_string(args.config_dir.join("settings.json")).unwrap(),
+            settings
+        );
+    }
+    let (_temp, mut control) = fixture();
+    confirm(&mut control);
+    assert_eq!(super::super::execute(&control).status, "applied");
+}
+
+#[test]
+fn a_fenced_skill_marker_does_not_claim_user_authored_content() {
+    let (_temp, args) = fixture();
+    let skill_path = args
+        .config_dir
+        .join("skills")
+        .join(MANAGED_SKILLS[0].relative_path);
+    let custom = "---\nname: ai-memory-retrieval\n---\n# My own instructions\n\nExample only:\n```html\n<!-- ai-memory-managed: routing-skill -->\n```\nKeep this user content.\n";
+    std::fs::write(&skill_path, custom).unwrap();
+    let report = super::super::execute(&args);
+    assert_eq!(report.status, "rejected");
+    assert_eq!(report.reason.as_deref(), Some("unmanaged-skill"));
+    assert_eq!(std::fs::read_to_string(skill_path).unwrap(), custom);
+    for skill in MANAGED_SKILLS {
+        assert!(owned_skill(
+            &format!("skills/{}", skill.relative_path),
+            skill.content
+        ));
+    }
+}
+
+#[test]
+fn generated_quoted_paths_and_historical_skill_headers_remain_supported() {
+    for command in [
+        "'/opt/memory tools/ai-memory' --data-dir '/tmp/synthetic data' hook --event stop --agent claude-code --server-url http://127.0.0.1:49374 --capture-assistant",
+        "\"$HOME/.local/bin/ai-memory\" --data-dir \"$HOME/.local/share/ai-memory\" hook --event session-start --agent claude-code --server-url https://memory.example.invalid --project-strategy git-remote",
+    ] {
+        assert!(super::super::owned_hook(command), "{command}");
+    }
+    // v3.5.1 used the same name/frontmatter/marker boundary; skill body changes
+    // are deliberately not interpreted as ownership metadata.
+    let historical = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/disconnect-profile-skill-v3.5.1.md"
+    ));
+    assert!(owned_skill(
+        "skills/ai-memory-retrieval/SKILL.md",
+        historical
+    ));
+}
+
+#[test]
+fn instruction_examples_do_not_authorize_block_removal() {
+    for fence in ["```html", "~~~~html", "<pre>"] {
+        let (_temp, args) = fixture();
+        let close = if fence == "<pre>" {
+            "</pre>"
+        } else if fence.starts_with('~') {
+            "~~~~"
+        } else {
+            "```"
+        };
+        let quoted = format!(
+            "User documentation\n\n{fence}\n<!-- ai-memory:start -->\nexample only\n<!-- ai-memory:end -->\n{close}\n"
+        );
+        std::fs::write(args.config_dir.join("CLAUDE.md"), &quoted).unwrap();
+        let report = super::super::execute(&args);
+        assert_eq!(report.status, "rejected", "{fence}: {report:?}");
+        assert_eq!(
+            std::fs::read_to_string(args.config_dir.join("CLAUDE.md")).unwrap(),
+            quoted
+        );
+    }
+    for body in [
+        ai_memory_core::SNIPPET_BODY,
+        ai_memory_core::COMPACT_SNIPPET_BODY,
+    ] {
+        let (_temp, mut control) = fixture();
+        std::fs::write(
+            control.config_dir.join("CLAUDE.md"),
+            format!(
+                "User instructions\n<!-- ai-memory:start -->\n{}\n<!-- ai-memory:end -->\n",
+                body.trim()
+            ),
+        )
+        .unwrap();
+        confirm(&mut control);
+        assert_eq!(super::super::execute(&control).status, "applied");
+    }
+}
+
+#[test]
+fn a_native_command_in_an_unknown_handler_shape_is_refused() {
+    let (_temp, args) = fixture();
+    let content = serde_json::json!({"hooks":{"Stop":[{"hooks":[{
+        "type":"command", "command":"ai-memory hook --event stop --agent claude-code --server-url http://127.0.0.1:49374", "args":["custom"],
+    }]}]}}).to_string();
+    std::fs::write(args.config_dir.join("settings.json"), &content).unwrap();
+    assert_eq!(super::super::execute(&args).status, "rejected");
+    assert_eq!(
+        std::fs::read_to_string(args.config_dir.join("settings.json")).unwrap(),
+        content
+    );
 }

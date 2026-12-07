@@ -1089,3 +1089,7 @@ diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker
 diag-invalid-page-path = invalid page path: { $value0 }
 
 diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted
