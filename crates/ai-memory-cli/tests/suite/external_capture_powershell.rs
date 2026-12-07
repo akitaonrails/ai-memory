@@ -51,7 +51,11 @@ function Invoke-WebRequest {
     return [pscustomobject]@{ Content = 'HANDOFF FROM SERVER'; StatusCode = 200 }
 }
 
-Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
+if ($env:AI_MEMORY_TEST_SESSION_START_ENVELOPE -eq '1') {
+    Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff -SessionStartEnvelope
+} else {
+    Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
+}
 "#;
 
     struct Run {
@@ -70,6 +74,14 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
 
     /// Run the helper once under `owner`. `None` leaves the variable unset.
     fn run(owner: Option<&str>, internal_provider: bool) -> Run {
+        run_with_envelope(owner, internal_provider, false)
+    }
+
+    fn run_with_envelope(
+        owner: Option<&str>,
+        internal_provider: bool,
+        session_start_envelope: bool,
+    ) -> Run {
         let sandbox = tempfile::tempdir().unwrap();
         let tmp = sandbox.path().to_path_buf();
         let driver = tmp.join("driver.ps1");
@@ -109,9 +121,11 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
         if let Some(owner) = owner {
             command.env("AI_MEMORY_CAPTURE_OWNER", owner);
         }
-
         if internal_provider {
             command.env("AI_MEMORY_INTERNAL_PROVIDER", "cursor");
+        }
+        if session_start_envelope {
+            command.env("AI_MEMORY_TEST_SESSION_START_ENVELOPE", "1");
         }
         let mut child = command.spawn().expect("spawn PowerShell");
         // Read-AiMemoryStdin only reads when stdin is redirected, which a pipe
@@ -179,6 +193,10 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
         let run = run(Some("ai-memory-cursor-provider"), true);
         assert!(run.requests.is_empty(), "{:?}", run.requests);
         assert!(run.stdout.trim().is_empty(), "{:?}", run.stdout);
+
+        let envelope = run_with_envelope(None, true, true);
+        assert!(envelope.requests.is_empty(), "{:?}", envelope.requests);
+        assert_eq!(envelope.stdout.trim(), "{}");
     }
 
     #[test]

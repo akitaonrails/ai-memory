@@ -1273,6 +1273,12 @@ assert_eq "internal provider: no additional GET" "1" "$(owner_requests)"
 
 # 2b. Claim control: with no owner the same handoff GET claims (no claim=0).
 unset AI_MEMORY_CAPTURE_OWNER
+owner_case internal_provider_only
+printf '%s' '{"e":"provider-only"}' \
+    | AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_post_hook "http://127.0.0.1:49374/hook?event=post-tool-use&agent=cursor" >/dev/null 2>&1
+assert_eq "internal provider without owner: post_hook sends nothing" "0" "$(owner_requests)"
+assert_eq "internal provider without owner: post_hook spools nothing" "0" "$(owner_spooled)"
+
 owner_case claim_control
 HANDOFF=$(set +e; ai_memory_get_handoff "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
 assert_eq "no owner: handoff GET still delivered" "HANDOFF BODY" "$HANDOFF"

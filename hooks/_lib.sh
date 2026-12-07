@@ -1176,7 +1176,7 @@ ai_memory_post_hook() {
     # drain hang off the result below, so this one check suppresses all three.
     # Delivery is untouched: an explicit ai_memory_drain_spool still ships the
     # backlog. Stdin is drained so the caller's pipe does not take an EPIPE.
-    if ai_memory_capture_owned_externally; then
+    if [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] || ai_memory_capture_owned_externally; then
         cat >/dev/null 2>&1 || true
         return 0
     fi
