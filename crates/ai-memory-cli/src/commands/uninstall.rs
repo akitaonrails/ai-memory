@@ -2260,6 +2260,7 @@ fn strip_mcp_toml(content: &str, name: Option<&str>, url: &str) -> Result<(Strin
 }
 
 /// Pure transforms shared with the scoped disconnect, without global discovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn disconnect_profile_content(
     path: &str,
     content: &str,

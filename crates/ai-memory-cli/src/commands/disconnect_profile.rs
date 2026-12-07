@@ -81,6 +81,7 @@ fn execute(args: &DisconnectProfileArgs) -> Report {
 // Only the POSIX forms emitted by render_shared belong to this narrow scope.
 // Parsing shell words is not enough: re-rendering rejects shell operators,
 // comments and expansion forms that happen to contain the native signature.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn owned_hook(command: &str) -> bool {
     use super::render_shared::{CLAUDE_CODE_EVENTS, shell_quote};
     let Some(words) = shlex::split(command) else {
@@ -206,6 +207,7 @@ fn owned_hook(command: &str) -> bool {
     rendered.join(" ") == command
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn strip_hooks(content: &str) -> anyhow::Result<(String, bool)> {
     fn remove(entry: &mut serde_json::Value) -> bool {
         entry.get("type").and_then(|v| v.as_str()) == Some("command")
@@ -275,6 +277,7 @@ pub(super) fn strip_hooks(content: &str) -> anyhow::Result<(String, bool)> {
     Ok((next, changed))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn validate_instruction_ownership(content: &str) -> anyhow::Result<()> {
     use pulldown_cmark::{Event, Parser, Tag};
     if let Some((start, end)) = ai_memory_core::find_managed_block(content) {
