@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Restored empty workspaces from their wiki manifests during reindex,
+  preserving their names and UUIDs.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed

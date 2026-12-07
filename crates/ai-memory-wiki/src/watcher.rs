@@ -1039,14 +1039,14 @@ async fn reconcile_at(
 ) -> WikiResult<ReconcileStats> {
     let root = wiki.root().to_path_buf();
     // Walk all per-project subdirectories: <ws_uuid>/<proj_uuid>/
-    let project_dirs = tokio::task::spawn_blocking(move || walk_project_dirs(&root))
+    let scope_dirs = tokio::task::spawn_blocking(move || walk_scope_dirs(&root))
         .await
         .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
 
     let tombstones_enabled = wiki.reconcile_tombstones_deleted_pages();
     let mut stats = ReconcileStats::default();
     let mut next_fingerprints = IndexedFingerprints::with_capacity(indexed_fingerprints.len());
-    for (ws, proj, proj_root) in project_dirs {
+    for (ws, proj, proj_root) in scope_dirs.projects {
         // The directory name parses as a valid UUID pair, but that does not
         // mean the store knows the project. An orphan directory (e.g. a shell
         // the OKF migration seeded an index.md into, or a leftover from older
@@ -1167,14 +1167,19 @@ async fn reconcile_at(
     Ok(stats)
 }
 
-/// Walk `<wiki_root>` and return all `(WorkspaceId, ProjectId, proj_root)` tuples
-/// whose first two path segments parse as valid UUIDs.
-pub(crate) fn walk_project_dirs(
-    wiki_root: &Path,
-) -> WikiResult<Vec<(WorkspaceId, ProjectId, std::path::PathBuf)>> {
+#[derive(Default)]
+pub(crate) struct ScopeDirectories {
+    pub(crate) projects: Vec<(WorkspaceId, ProjectId, PathBuf)>,
+    pub(crate) empty_workspaces: Vec<(WorkspaceId, PathBuf)>,
+}
+
+/// Walk the UUID-keyed workspace and project directories under the wiki root.
+pub(crate) fn walk_scope_dirs(wiki_root: &Path) -> WikiResult<ScopeDirectories> {
     let root_metadata = match std::fs::symlink_metadata(wiki_root) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ScopeDirectories::default());
+        }
         Err(error) => return Err(error.into()),
     };
     if crate::confinement::is_link_like(&root_metadata) {
@@ -1183,7 +1188,7 @@ pub(crate) fn walk_project_dirs(
             reason: "symbolic links and reparse points are not allowed in the wiki project tree",
         });
     }
-    let mut out = Vec::new();
+    let mut out = ScopeDirectories::default();
     let ws_read = match std::fs::read_dir(wiki_root) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -1206,6 +1211,7 @@ pub(crate) fn walk_project_dirs(
             Ok(r) => r,
             Err(_) => continue,
         };
+        let project_count = out.projects.len();
         for proj_entry in proj_read {
             let proj_entry = proj_entry?;
             let proj_metadata = std::fs::symlink_metadata(proj_entry.path())?;
@@ -1219,7 +1225,10 @@ pub(crate) fn walk_project_dirs(
             let Ok(proj_id) = ProjectId::from_str(proj_str) else {
                 continue;
             };
-            out.push((ws_id, proj_id, proj_entry.path()));
+            out.projects.push((ws_id, proj_id, proj_entry.path()));
+        }
+        if out.projects.len() == project_count {
+            out.empty_workspaces.push((ws_id, ws_entry.path()));
         }
     }
     Ok(out)
