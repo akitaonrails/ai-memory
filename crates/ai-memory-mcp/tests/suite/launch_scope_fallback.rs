@@ -501,7 +501,6 @@ async fn page_writes_use_the_callers_checkout_before_the_active_project() {
                 h.workspace,
                 alpha,
             ),
-            ("remote", json!({"cwd": "/client/remote"}), other_ws, remote),
             (
                 "explicit",
                 json!({"cwd": checkout, "workspace": "default", "project": "acme-api"}),
@@ -523,6 +522,23 @@ async fn page_writes_use_the_callers_checkout_before_the_active_project() {
             );
         }
     }
+    // The single-page tool keeps #2680's pointer fallback for an unmatched
+    // cwd; the batch tool refuses it (covered by the next test).
+    let (text, failed) = write(
+        "memory_write_page",
+        json!({"cwd": "/client/remote"}),
+        "notes/remote-memory_write_page.md".into(),
+    )
+    .await;
+    assert!(!failed, "{text}");
+    assert!(
+        h.store
+            .reader
+            .latest_page_id_by_ids(other_ws, remote, "notes/remote-memory_write_page.md".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
     for target in [
         json!({}),
         json!({"cwd": " "}),
@@ -641,4 +657,63 @@ async fn a_checkout_cwd_never_writes_into_a_project_the_caller_cannot_write() {
         assert!(h.page_in(vault, &path).await, "write grant: {tool}");
         assert!(!h.page_in(scratch, &path).await, "write grant: {tool}");
     }
+}
+
+/// A bulk import never lands in the active-project pointer (#2705): the
+/// pointer may be stale, and before `cwd` support an unscoped batch was
+/// refused. Only a cwd inside one registered checkout stands in for the
+/// destination; an unmatched or missing cwd is refused and writes nothing.
+#[tokio::test]
+async fn a_batch_without_a_matching_checkout_never_falls_back_to_the_active_project() {
+    let h = harness().await;
+    let alpha = h
+        .store
+        .writer
+        .get_or_create_project(h.workspace, "alpha", Some("/work/alpha".into()))
+        .await
+        .unwrap();
+    let scratch = h
+        .store
+        .reader
+        .find_project(h.workspace, "scratch".into())
+        .await
+        .unwrap()
+        .expect("the baked project exists");
+    // A static client's pointer, as a stale earlier session left it.
+    h.active.set_for(
+        &ai_memory_core::ActorKey {
+            user: Some("user:alice".into()),
+            session_id: Some("stale-session".into()),
+        },
+        h.workspace,
+        h.web,
+        false,
+    );
+    let batch = |mut target: Value, path: &str| {
+        let h = &h;
+        target["pages"] = json!([{"path": path, "body": "# Import", "create_only": true}]);
+        async move { h.call("", None, "memory_write_pages_batch", target).await }
+    };
+
+    for (case, target) in [
+        ("unmatched cwd", json!({"cwd": "/client/elsewhere"})),
+        ("no cwd", json!({})),
+    ] {
+        let (text, failed) = batch(target, "notes/import.md").await;
+        assert!(
+            failed,
+            "{case}: the batch wrote without a destination: {text}"
+        );
+        for project in [alpha, scratch, h.api, h.web] {
+            assert!(
+                !h.page_in(project, "notes/import.md").await,
+                "{case}: a page landed in a project nobody named"
+            );
+        }
+    }
+
+    let (text, failed) = batch(json!({"cwd": "/work/alpha/src"}), "notes/import.md").await;
+    assert!(!failed, "{text}");
+    assert!(h.page_in(alpha, "notes/import.md").await);
+    assert!(!h.page_in(h.web, "notes/import.md").await);
 }

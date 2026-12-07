@@ -136,8 +136,11 @@ matched project is authorized like a named one, so a caller without write
 access to it is refused and nothing falls back to another project. If the
 directory matches different project scopes, the call fails before writing.
 If it matches none (for example, a remote checkout with no stored
-`repo_path`), the server uses its usual active-project resolution. An explicit
-destination always takes precedence over `cwd`.
+`repo_path`), `memory_write_page` uses its usual active-project resolution,
+while `memory_write_pages_batch` refuses and writes nothing: a bulk import
+never lands in the active project, which may be stale. A batch with neither a
+destination nor a `cwd` is refused as before. An explicit destination always
+takes precedence over `cwd`.
 
 `cwd` is a safety net, not a way to name a project. Static MCP clients still
 pass `workspace` and `project` on every project-scoped call, as the routing

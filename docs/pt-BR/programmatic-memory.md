@@ -132,8 +132,11 @@ projeto ativo. O projeto encontrado é autorizado como um projeto nomeado, entã
 um chamador sem acesso de escrita a ele é recusado e nada cai em outro projeto.
 Se o diretório corresponder a escopos de projeto diferentes, a chamada falha
 antes de gravar. Se não corresponder a nenhum (por exemplo, um checkout remoto
-sem `repo_path` gravado), o servidor usa a resolução usual do projeto ativo. Um
-destino explícito sempre tem precedência sobre `cwd`.
+sem `repo_path` gravado), `memory_write_page` usa a resolução usual do projeto
+ativo, enquanto `memory_write_pages_batch` recusa e não grava nada: uma
+importação em lote nunca cai no projeto ativo, que pode estar desatualizado. Um
+lote sem destino e sem `cwd` é recusado como antes. Um destino explícito sempre
+tem precedência sobre `cwd`.
 
 `cwd` é uma rede de segurança, não um jeito de nomear o projeto. Clientes MCP
 estáticos continuam passando `workspace` e `project` em toda chamada com escopo

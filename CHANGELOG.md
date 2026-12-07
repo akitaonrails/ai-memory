@@ -17,8 +17,11 @@ version in [`docs/changelog/`](docs/changelog/):
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same
   lookup as manual handoffs: the match is authorized like a named project and
-  an ambiguous match is refused before writing. Static MCP clients still pass
-  `workspace` and `project` on every project-scoped call. (#2705)
+  an ambiguous match is refused before writing. When the `cwd` matches no
+  checkout, `memory_write_page` keeps using the active project, but
+  `memory_write_pages_batch` refuses and writes nothing, so a bulk import never
+  lands in a stale active project. Static MCP clients still pass `workspace`
+  and `project` on every project-scoped call. (#2705)
 
 - Added `disconnect-profile` for confirmed, digest-bound removal of standalone
   wiring from one exclusive relocated Claude profile on macOS and Linux, with

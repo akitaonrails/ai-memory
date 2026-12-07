@@ -511,8 +511,9 @@ should be proposed from a completed session, or at explicit wrap-up \
 - `memory_write_pages_batch` — only for a bounded bulk import that must land \
   several complete pages atomically. Both page-write tools also accept a checkout \
   `cwd`: when a write names no destination, a `cwd` inside a registered checkout \
-  picks that project before the active project, and an unmatched path falls back \
-  to it. This does not relax the static-client rule above; pass `workspace` and \
+  picks that project. For `memory_write_page` an unmatched path falls back to the \
+  active project; the batch tool refuses instead and never uses the active \
+  project. This does not relax the static-client rule above; pass `workspace` and \
   `project` anyway. Every item requires `create_only` or \
   `expected_page_id`; do not use this for routine notes.\n\
 - `memory_resolve_write_target` — before a bulk importer writes, validate an \
@@ -2408,7 +2409,9 @@ struct BatchWritePageEntry {
 struct BatchWritePagesArgs {
     /// Working directory used when no workspace, project, or project id is supplied.
     /// The whole batch uses the same checkout lookup and write authorization as a
-    /// single page write. Static MCP clients still pass `workspace` and `project`.
+    /// single page write, but an absent, unmatched or ambiguous `cwd` is refused:
+    /// a batch never falls back to the active project. Static MCP clients still
+    /// pass `workspace` and `project`.
     #[serde(default)]
     cwd: Option<String>,
     /// Existing destination workspace. Static MCP clients must pass it; only a
@@ -6324,7 +6327,7 @@ impl AiMemoryServer {
             idempotent_hint = false,
             open_world_hint = false
         ),
-        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. When the call names no destination, a top-level `cwd` uses the same checkout lookup, write authorization and active-project fallback as `memory_write_page`; static MCP clients still pass `workspace` + `project`. The response preserves request order and returns one page id per item."
+        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. When the call names no destination, a top-level `cwd` inside one registered checkout selects that project, with the same lookup and write authorization as `memory_write_page`; an absent, unmatched or ambiguous `cwd` is refused and writes nothing, because a batch never falls back to the active project. Static MCP clients still pass `workspace` + `project`. The response preserves request order and returns one page id per item."
     )]
     async fn memory_write_pages_batch(
         &self,
@@ -6368,6 +6371,9 @@ impl AiMemoryServer {
         {
             Some(ids) => ids,
             None if workspace.is_none() && args.project.is_none() && args.project_id.is_none() => {
+                // #2705: a bulk import never falls back to the active-project
+                // pointer, which may be stale; only a cwd that resolves to one
+                // registered checkout stands in for the destination.
                 let cwd = args
                     .cwd
                     .as_deref()
@@ -6375,13 +6381,23 @@ impl AiMemoryServer {
                     .filter(|cwd| !cwd.is_empty())
                     .ok_or_else(|| {
                         McpError::invalid_params(
-                            "pass cwd or an explicit workspace with project or project_id",
+                            "pass an explicit workspace with project or project_id, or a cwd \
+                             inside a registered checkout",
                             None,
                         )
                     })?;
-                self.resolve_write_target_with_actor_cwd(None, None, &actor_key, viewer, Some(cwd))
-                    .await?
-                    .scope
+                self.scope_resolver_as(viewer)
+                    .resolve_write_scope_from_cwd_only(cwd, &actor_key)
+                    .await
+                    .map_err(Self::scope_error)?
+                    .ok_or_else(|| {
+                        McpError::invalid_params(
+                            "cwd is not inside a registered checkout; pass an explicit \
+                             workspace with project or project_id (a batch never writes to \
+                             the active project)",
+                            None,
+                        )
+                    })?
                     .as_tuple()
             }
             None => {

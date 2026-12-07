@@ -1411,6 +1411,31 @@ impl<'a> ScopeResolver<'a> {
         Ok(found)
     }
 
+    /// Resolve `cwd` to the one existing project whose `repo_path` contains it
+    /// and authorize a write there, with no active-project fallback (#2705).
+    /// For bulk writes, where a stale pointer could land a whole import in the
+    /// wrong project: `None` when nothing matches,
+    /// [`ScopeResolutionError::AmbiguousUnscopedWrite`] when the cwd names two
+    /// distinct scopes, and the usual authorization error when the caller
+    /// cannot write the match.
+    ///
+    /// # Errors
+    /// Ambiguous match, authorization refusal, or a store read failure.
+    pub async fn resolve_write_scope_from_cwd_only(
+        &self,
+        cwd: &str,
+        actor: &ActorKey,
+    ) -> Result<Option<ResolvedScope>, ScopeResolutionError> {
+        let Some(cwd) = trimmed_opt(Some(cwd)) else {
+            return Ok(None);
+        };
+        let Some(scope) = self.resolve_existing_scope_from_cwd(cwd, actor).await? else {
+            return Ok(None);
+        };
+        self.authorize_scope(scope, ProjectAccess::Write).await?;
+        Ok(Some(scope))
+    }
+
     /// Like [`Self::resolve_write_args`], but for a fully unscoped write it
     /// first resolves the caller's `cwd` to an existing project by `repo_path`
     /// prefix, before falling back to the active-project pointer. A static MCP
