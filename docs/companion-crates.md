@@ -129,7 +129,8 @@ Initial source support is intentionally narrow:
 
 - oh-my-claudecode / OMC flat markdown wiki directories.
 - generic external-conversation JSON envelopes (`project`, `source`,
-  `session_id`, and bounded `role`/`content` messages), replayed through the
+  `session_id`, and bounded `role`/`content` messages with an optional
+  display-only `author`), replayed through the
   public ordered hook-batch surface. Product-specific export adapters remain
   outside this repository.
 - agentmemory exports: its Obsidian vault (`agentmemory-vault`) and its

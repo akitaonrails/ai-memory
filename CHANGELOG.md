@@ -40,6 +40,14 @@ version in [`docs/changelog/`](docs/changelog/):
   `--no-consolidate` and consolidate once by running without it. The flag is
   additive and off by default. (#2672)
 
+- `ai-memory-importer external-conversation` accepts an optional per-message
+  `author`, so an imported group chat keeps who said what instead of
+  collapsing every message to the importing client. The author is one line of
+  at most 128 bytes, is scrubbed like the message content, and is stored as an
+  `<author>: ` prefix on the message text. It is display text only, never an
+  ai-memory user or a page's `author_id`. Messages without it import exactly
+  as before, with unchanged ingest keys. (#2681)
+
 - Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
   to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
   `x86_64`), each with a `.sha256` checksum, so a cron/timer host no longer
