@@ -18,6 +18,7 @@ jobs:
   unit:
     name: Ruff and pytest (Hermes)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: companions/ai-memory-hermes
