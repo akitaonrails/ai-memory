@@ -224,12 +224,7 @@ fn confirm(prompt: &str) -> Result<()> {
     if n == 0 {
         bail!("aborted (no input)");
     }
-    let trimmed = buf.trim();
-    if !trimmed.eq_ignore_ascii_case("y")
-        && !trimmed.eq_ignore_ascii_case("yes")
-        && !trimmed.eq_ignore_ascii_case("s")
-        && !trimmed.eq_ignore_ascii_case("sim")
-    {
+    if !crate::localization::is_affirmative(&buf) {
         bail!("aborted");
     }
     Ok(())

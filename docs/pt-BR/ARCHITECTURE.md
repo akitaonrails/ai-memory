@@ -1290,9 +1290,10 @@ Fica em `<data_dir>/config.toml`. Valores escalares podem ser substituídos por 
 de ambiente prefixadas com `AI_MEMORY_*`; listas como `[[llm_fallbacks]]` são exclusivas do arquivo.
 
 ```toml
-language = "en"                    # human-facing terminal language: "en" or "pt-BR";
-                                   # --language overrides it. JSON, MCP and stored
-                                   # content keep their format (docs/localization.md)
+language = "en"                    # human-facing terminal language: "en", "pt-BR"
+                                   # or "es-AR"; --language overrides it. JSON, MCP
+                                   # and stored content keep their format
+                                   # (docs/localization.md)
 bind = "127.0.0.1:49374"
 log_level = "info"                 # default filter also pins `rmcp=warn` (the MCP SDK's
                                    # per-request info logs) and drops the 300s reconcile

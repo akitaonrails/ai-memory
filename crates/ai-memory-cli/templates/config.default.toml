@@ -6,7 +6,7 @@
 # `data_dir` is intentionally absent here: it's set by `--data-dir`
 # or `AI_MEMORY_DATA_DIR`, and the config file lives inside it.
 
-# Human-facing terminal language: "en" or "pt-BR". --language overrides this.
+# Human-facing terminal language: "en", "pt-BR" or "es-AR". --language overrides this.
 # JSON, MCP, stored content and technical diagnostics keep their original format.
 language = "en"
 

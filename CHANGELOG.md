@@ -74,6 +74,14 @@ version in [`docs/changelog/`](docs/changelog/):
   leaves every event on the harness's 600-second default, which no other
   signal shows (#2621).
 
+- Added Argentine Spanish (`es-AR`) as an interface language for the web UI
+  and human CLI output. Select it with `--language es-AR`,
+  `AI_MEMORY_LANGUAGE=es-AR`, `language = "es-AR"` in `config.toml` or the web
+  language selector. Any Spanish browser or locale tag (`es`, `es-MX`,
+  `es_ES.UTF-8`) gets the same catalog. Confirmation prompts now accept
+  `si`/`sí` next to `y`/`yes` and `s`/`sim` in every language. The bundled web
+  guides stay in English under `es-AR`. (#2566)
+
 - `ai-memory doctor` now explains why a Claude Code agent that ran here
   captured nothing under an SDK/ACP host (OpenBot, ACP) launched with
   `--setting-sources` excluding `user` (or `CLAUDE_AGENT_SDK_*`): user-level

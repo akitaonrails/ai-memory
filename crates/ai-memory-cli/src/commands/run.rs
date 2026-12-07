@@ -7755,7 +7755,7 @@ mod tests {
         let name = "re\u{1b}]52;c;cHduZWQ=\u{7}search\u{1b}[2J\u{202e}";
         let id = "new\u{1b}[31mest";
         let has_control = |text: &str| text.contains(['\u{1b}', '\u{7}', '\u{202e}']);
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let i18n = Localizer::new(language);
             let mut output = Vec::new();
             choose_after_run(
@@ -11006,10 +11006,7 @@ mod tests {
             captured_args.display().to_string(),
         )];
 
-        for (index, language) in [Language::English, Language::PortugueseBrazil]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, &language) in Language::ALL.iter().enumerate() {
             config.language = language;
             config.i18n = Localizer::new(language);
             let error =
@@ -11036,10 +11033,12 @@ mod tests {
                 let report = crate::localization::failure_report(
                     &crate::localization::localize_failure(error, language),
                 );
-                assert!(
-                    report.contains("Outro serviço pode estar usando"),
-                    "{report}"
-                );
+                let localized = match language {
+                    Language::PortugueseBrazil => "Outro serviço pode estar usando",
+                    Language::SpanishArgentina => "Puede que otro servicio esté usando",
+                    Language::English => unreachable!("English is checked above"),
+                };
+                assert!(report.contains(localized), "{report}");
                 assert!(report.contains("405 Method Not Allowed"), "{report}");
                 assert!(!report.contains("Another service may"), "{report}");
                 assert!(!report.contains("<html>foreign</html>"), "{report}");
