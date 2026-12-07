@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept fenced code blocks and inline code spans literal when `agentmemory-vault`
+  rewrites Obsidian wikilinks, and let a rerun conditionally upgrade untouched
+  pages written by the earlier rewriter without overwriting edited pages.
+  (#2748)
+
 - Refreshed SQLite planner statistics (`PRAGMA optimize = 0x10002` with
   `analysis_limit = 400`) both when opening a store and during periodic live
   server maintenance, and recycled pooled read-only `ReaderPool` connections so
