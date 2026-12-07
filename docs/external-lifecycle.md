@@ -14,6 +14,11 @@ the harness you launch, for example `example.runtime`. Any non-whitespace value
 opts that process and its inheriting children into external capture. Unset,
 empty and whitespace-only values preserve normal native capture.
 
+For example, have the launcher run `AI_MEMORY_CAPTURE_OWNER=example.runtime codex`
+or `AI_MEMORY_CAPTURE_OWNER=example.runtime claude` for automated sessions.
+The hooks read the variable at runtime, so reinstalling them preserves this
+behavior without a guard in the generated hook commands.
+
 ```text
 Orchestrator
   |-- launches harness with AI_MEMORY_CAPTURE_OWNER=example.runtime
@@ -39,12 +44,11 @@ Older installations do not understand this context.
 | MCP recall and deliberate writes | Unchanged |
 | Repository capture policy | The producer checks and applies it before queueing each event |
 
-Claude Code receives context through SessionStart. Kimi Code receives it through
-UserPromptSubmit because it discards SessionStart output. The same existing
-delivery paths remain in use. Context delivery may register the receiving session
-and claim a handoff; suppressing capture does not make it read-only. Harnesses
-without automatic injection can still use `memory_handoff_accept` through MCP.
-Do not also claim that handoff in the orchestrator if the hook owns delivery.
+Hooks can still contact the server for context. Claude Code requests it at
+SessionStart and Kimi Code at UserPromptSubmit. Under external capture, hooks
+send `claim=0` on handoff requests. The server can register the project and
+offer a pending handoff by ID, leaving it open for another session. To claim
+that handoff, call `memory_handoff_accept` with the offered ID.
 
 This is inherited process context, not server configuration, a security identity,
 or a lease. Keep it out of the shared server's environment and global shell
