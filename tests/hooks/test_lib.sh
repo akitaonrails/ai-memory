@@ -1197,8 +1197,10 @@ fi
 PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
 PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
     && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
-    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary' "$PS_WRAPPER" \
-    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $TokenDir' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
     && printf ok || printf bad)
 assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
 
