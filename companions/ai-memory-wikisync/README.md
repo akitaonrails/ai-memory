@@ -90,8 +90,9 @@ pinned: true
 Only the fields `memory_write_page` accepts and this tool round-trips appear:
 `title`, `tags` (when there are any), `pinned` (when true), and `tier` (when
 it is not the default `semantic`). The values are JSON strings and lists,
-which are also valid YAML. A sync sends these fields back with every import,
-because the tool clears whatever a write omits. Server-generated keys
+which are also valid YAML. A title keeps its line breaks inside the quoted
+string as escapes such as `\n`. A sync sends these fields back with every
+import, because the tool clears whatever a write omits. Server-generated keys
 (`type`, `generated`, `last_modified_by`) never reach the repository.
 
 All local bookkeeping lives in one state file,

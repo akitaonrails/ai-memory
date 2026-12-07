@@ -20,6 +20,9 @@ version in [`docs/changelog/`](docs/changelog/):
   applying the batch, so an unavailable MCP tool leaves pages and the
   sync baseline unchanged. (#2739)
 
+- Preserved multiline page titles in Wikisync when importing repository edits
+  to previously exported pages. (#2708)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
