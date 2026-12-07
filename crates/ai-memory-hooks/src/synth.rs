@@ -1738,6 +1738,10 @@ mod tests {
                 "Another Claude session sent a message. It is shown below.",
             ),
             obs(ObservationKind::UserPrompt, "<task-notification>\ndone"),
+            obs(
+                ObservationKind::UserPrompt,
+                "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]",
+            ),
         ];
         let tally = tally_session(&obs);
         assert_eq!(tally.title, "fix the auth bug");
@@ -2270,6 +2274,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2340,6 +2345,7 @@ mod load_with_count_scopes {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

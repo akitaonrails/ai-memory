@@ -123,6 +123,11 @@ existing `_meta.md` scope manifest is unchanged: it is ai-memory's
 identity record, and `index.md` is the OKF-facing description.
 `log.md` is not adopted: git is the log.
 
+When exporting a v0.2 or unversioned bundle as v0.3, `export-okf` adds a
+leading `/` to path fields that reach an archived file through the legacy
+bundle-root fallback. An existing directory-relative target keeps priority,
+and the wiki on disk stays unchanged.
+
 OKF v0.3 §3.1 reserves `index.md` and `log.md` at every level. If a concept
 page (one with `type` frontmatter) occupies one of those names at any depth,
 the export refuses with that page's path rather than silently dropping it;

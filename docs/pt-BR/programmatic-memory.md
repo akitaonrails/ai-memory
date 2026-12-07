@@ -124,6 +124,25 @@ Chamadas exatas a `memory_read_page` e `memory_write_page` podem selecionar um d
 por ID estável com `workspace` + `project_id`. Isso é mutuamente
 exclusivo com `project` e `scope`; nunca cria um projeto apenas por nome.
 
+Em um servidor 3.8, as duas ferramentas de escrita de página também aceitam um
+`cwd` no nível superior, a mesma busca por checkout que `memory_handoff_begin`
+usa. Ele só vale quando a chamada não indica destino: um diretório dentro de um
+checkout registrado no servidor manda a escrita para esse projeto em vez do
+projeto ativo. O projeto encontrado é autorizado como um projeto nomeado, então
+um chamador sem acesso de escrita a ele é recusado e nada cai em outro projeto.
+Se o diretório corresponder a escopos de projeto diferentes, a chamada falha
+antes de gravar. Se não corresponder a nenhum (por exemplo, um checkout remoto
+sem `repo_path` gravado), `memory_write_page` usa a resolução usual do projeto
+ativo, enquanto `memory_write_pages_batch` recusa e não grava nada: uma
+importação em lote nunca cai no projeto ativo, que pode estar desatualizado. Um
+lote sem destino e sem `cwd` é recusado como antes. Um destino explícito sempre
+tem precedência sobre `cwd`.
+
+`cwd` é uma rede de segurança, não um jeito de nomear o projeto. Clientes MCP
+estáticos continuam passando `workspace` e `project` em toda chamada com escopo
+de projeto, como as regras de roteamento exigem; um servidor mais antigo ignora
+um `cwd` desconhecido e grava no projeto ativo.
+
 Importadores em lote podem usar `memory_write_pages_batch` para 1-100 versões de página em
 um único destino existente. Cada entrada deve definir exatamente um entre `create_only`
 ou `expected_page_id`. O servidor recusa caminhos duplicados, corpos com mais de 1 MiB,
@@ -253,10 +272,31 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
 - Os campos opcionais RFC 3339 `started_at`, `ended_at` e `occurred_at` por
   mensagem são validados antes de qualquer escrita de rede e encaminhados como
   `occurred_at` nos payloads de hook.
+- Um `author` opcional por mensagem (uma linha, no máximo 128 bytes) identifica
+  o participante que escreveu a mensagem. Ele passa pela mesma higienização que
+  o conteúdo e é armazenado como um prefixo `<author>: ` no texto da mensagem; é
+  apenas texto de exibição, nunca um usuário do ai-memory nem o `author_id` de
+  uma página. Mensagens sem esse campo são importadas exatamente como antes.
 - Os `ingest_key`s de eventos calculam o hash sobre
   `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
-  `ended_at`, de modo que reexecuções periódicas por timer são idempotentes nos
-  turnos de prefixo inalterados e disparam `ReEnd` (atualizando o resumo da
-  sessão e substituindo o auto-handoff anterior ainda não reivindicado) apenas
-  quando novas mensagens chegam. Passe `--no-handoff` (`auto_handoff=0`) ao
-  importar arquivos históricos que não devam deixar um bastão aberto.
+  `ended_at`. O prefixo `<author>: ` de uma mensagem faz parte desse conteúdo
+  com hash, portanto adicionar, alterar ou remover o autor em uma mensagem
+  existente gera uma nova chave e uma reimportação por timer a armazena
+  novamente. O importador envia `ingest_retain=1`, de modo que o servidor retém
+  a chave de cada evento durante toda a vida útil da sessão importada, em vez de
+  removê-la no TTL comum de 30 dias. Um timer pode reenviar o envelope completo
+  indefinidamente: turnos inalterados permanecem deduplicados e apenas turnos
+  genuinamente novos são gravados. Chaves gravadas por um importador compilado
+  antes dessa mudança são promovidas para retidas no local na primeira vez que o
+  importador atual reimportar, de modo que uma atualização não reduplica a
+  transcrição.
+- Enquanto as chaves do prefixo estiverem retidas, novas mensagens disparam
+  `ReEnd`, que atualiza o resumo da sessão e substitui o auto-handoff anterior
+  ainda não reivindicado. Passe `--no-handoff` (`auto_handoff=0`) ao importar
+  arquivos históricos que não devam deixar um bastão aberto.
+- Cada `ReEnd` em uma sessão com consolidação por LLM habilitada reenfileira a
+  consolidação de toda a sessão, de modo que um timer que reimporta uma conversa
+  em crescimento paga pela consolidação a cada execução. Passe
+  `--no-consolidate` (`consolidate=0`) no timer para capturar o conteúdo sem
+  consolidar e, depois, execute uma vez sem a flag para consolidar a transcrição
+  final.

@@ -18,8 +18,8 @@ use walkdir::WalkDir;
 use super::{
     DEFAULT_DEST_PREFIX, Destination, MAX_EXPLICIT_TITLE_CHARS, Manifest, PlannedPage,
     PlannedVersion, apply_pages, ingest_key, link_target, memory_kind_tier, one_line, preflight,
-    print_done, print_plan, provenance_line, rewrite_wikilinks, tags_from, validate_dest_prefix,
-    validate_id, validate_planned_path,
+    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_legacy,
+    tags_from, validate_dest_prefix, validate_id, validate_planned_path,
 };
 use crate::{
     DEFAULT_SERVER_URL, ImportClient, YamlMap, first_h1_line, sha256_hex, sha256_parts, slugify,
@@ -54,6 +54,8 @@ pub(crate) struct VaultArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write the pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -130,7 +132,11 @@ pub(crate) async fn run(args: VaultArgs) -> Result<()> {
         .as_deref()
         .ok_or_else(|| anyhow!("--apply requires --manifest-out <path>"))?;
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     let destinations = plan.pages.iter().map(|p| p.destination.clone()).collect();
     if let Err(error) = preflight(&client, &destinations, args.create_destination).await {
         return Err(manifest.fail(manifest_path, error));
@@ -280,9 +286,9 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
 
     let mut planned = Vec::with_capacity(pages.len());
     for page in pages {
-        let linked = rewrite_wikilinks(&page.body, |target| {
-            links.get(target.trim_end_matches(".md")).cloned()
-        });
+        let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
+        let linked = rewrite_wikilinks(&page.body, resolve);
+        let legacy_linked = rewrite_wikilinks_legacy(&page.body, resolve);
         let body = ai_memory_client::sanitize_external_text(&linked);
         let title = first_h1_line(&body)
             .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
@@ -303,11 +309,16 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
             .get("version")
             .and_then(serde_json::Value::as_u64);
         let key = ingest_key(&format!("vault-{}", page.record), &page.id);
-        let body = format!(
-            "{}\n\n---\n{}\n",
-            body.trim_end(),
-            provenance_line(page.record, &page.id, version, &key)
-        );
+        let provenance = provenance_line(page.record, &page.id, version, &key);
+        let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
+        let mut previous_bodies = Vec::new();
+        if legacy_linked != linked {
+            let legacy_sanitized = ai_memory_client::sanitize_external_text(&legacy_linked);
+            let legacy_body = format!("{}\n\n---\n{provenance}\n", legacy_sanitized.trim_end());
+            if legacy_body != body {
+                previous_bodies.push(legacy_body);
+            }
+        }
         planned.push(PlannedPage {
             record: page.record,
             destination: destination.clone(),
@@ -322,7 +333,7 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
                 tier,
                 tags: tags_from(tags.iter().map(String::as_str)),
                 expires_at: None,
-                previous_bodies: Vec::new(),
+                previous_bodies,
             }],
         });
     }
@@ -561,6 +572,7 @@ pub(crate) mod tests {
             project: Some("p".into()),
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: url.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.to_path_buf()),
             create_destination: false,
@@ -759,6 +771,104 @@ pub(crate) mod tests {
                 .unwrap()
                 .iter()
                 .all(|page| page["versions"][0]["status"] == "planned")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_spans_stay_literal_and_rerun_upgrades_earlier_vault_output_only_when_unedited() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/alpha.md",
+            "---\nid: \"alpha\"\n---\n# Deployment\n\nSee [[beta|Beta]] and [[missing|fallback]].\n\n```bash\nif [[ -f \"$file\" ]]; then echo \"[[beta|Beta]]\"; fi\n```\n\n~~~json\n[[1,2],[3,4]]\n~~~\n\nUse `[[ -z \"$var\" ]]` for emptiness.\n",
+        );
+        put(
+            td.path(),
+            "memories/beta.md",
+            "---\nid: \"beta\"\n---\n# Beta\n",
+        );
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap();
+        let alpha = planned
+            .pages
+            .iter()
+            .find(|p| p.path.ends_with("alpha.md"))
+            .unwrap();
+        let new_body = &alpha.versions[0].body;
+        assert!(
+            new_body.contains("See [[imported/agentmemory/memories/beta|Beta]] and fallback."),
+            "{new_body}"
+        );
+        assert!(
+            new_body.contains("if [[ -f \"$file\" ]]; then echo \"[[beta|Beta]]\"; fi"),
+            "{new_body}"
+        );
+        assert!(new_body.contains("[[1,2],[3,4]]"), "{new_body}");
+        assert!(
+            new_body.contains("Use `[[ -z \"$var\" ]]` for emptiness."),
+            "{new_body}"
+        );
+        assert_eq!(alpha.versions[0].previous_bodies.len(), 1);
+        let legacy_body = alpha.versions[0].previous_bodies[0].clone();
+
+        // Seed the pre-3.7.4 mangled output on the server: rerun must repair it
+        // conditionally via expected_page_id and keep the old version in history.
+        let server = MockServer::start(&[("w", "p")]);
+        server.state().pages.insert(
+            (
+                "w".into(),
+                "p".into(),
+                "imported/agentmemory/memories/alpha.md".into(),
+            ),
+            vec![crate::agentmemory::mock::StoredVersion {
+                page_id: "legacy-v1".into(),
+                body: legacy_body.clone(),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+        let manifest = td.path().join("manifest.json");
+        run(args(td.path(), &server.url, &manifest)).await.unwrap();
+        let chain = server
+            .state()
+            .chain("w", "p", "imported/agentmemory/memories/alpha.md");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].page_id, "legacy-v1");
+        assert_eq!(chain[1].body, *new_body);
+        assert_eq!(chain[1].arguments["expected_page_id"], "legacy-v1");
+
+        // A third rerun sees the repaired body and writes nothing.
+        run(args(td.path(), &server.url, &manifest)).await.unwrap();
+        assert_eq!(
+            server
+                .state()
+                .chain("w", "p", "imported/agentmemory/memories/alpha.md")
+                .len(),
+            2
+        );
+
+        // An edited earlier page is still refused.
+        let server_edited = MockServer::start(&[("w", "p")]);
+        server_edited.state().pages.insert(
+            (
+                "w".into(),
+                "p".into(),
+                "imported/agentmemory/memories/alpha.md".into(),
+            ),
+            vec![crate::agentmemory::mock::StoredVersion {
+                page_id: "edited-v1".into(),
+                body: format!("{legacy_body}\nHand note.\n"),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+        let error = run(args(td.path(), &server_edited.url, &manifest))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not write"), "{error:#}");
+        assert_eq!(
+            server_edited
+                .state()
+                .chain("w", "p", "imported/agentmemory/memories/alpha.md")
+                .len(),
+            1
         );
     }
 }

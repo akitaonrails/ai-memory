@@ -637,6 +637,7 @@ async fn purging_a_session_deletes_the_query_signals_it_wrote_last() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -720,6 +721,7 @@ async fn purges_delete_query_signals_a_session_left_in_another_project() {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -848,6 +850,7 @@ async fn purge_project_with_a_foreign_workspace_keeps_the_query_signals() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

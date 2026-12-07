@@ -132,6 +132,18 @@ AI_MEMORY_AUTO_HANDOFF=off claude -p "Review the parser change"
 
 The hook forwards it as `auto_handoff=0` on that session's events, so its end (or OpenCode/Antigravity turn checkpoint) writes the summary page and queues consolidation without leaving a baton. Other sessions, including ones running at the same time in the same project, keep the server's `create_on_session_end` behavior. `off`, `0`, `false` and `no` turn it off; any other value, or leaving it unset, changes nothing. It can only remove this session's automatic baton, never create one the server would not. The native `ai-memory hook`, the shell and PowerShell hook bundles and the generated TypeScript plugins all read it (#1951).
 
+### Several conversations in one folder
+
+The automatic handoff goes to the next session that starts in the folder. When one folder hosts several independent conversations at once, as a launcher that keeps parallel chats for one bot does, that next session can be an unrelated conversation, which then receives and consumes the other one's baton. A launcher that knows which conversation a session continues can set `AI_MEMORY_LINEAGE` to a key of its own (its conversation id, for example) in the environment the harness and its hooks run in:
+
+```bash
+AI_MEMORY_LINEAGE=orca:bot-7:chat-42 claude --resume
+```
+
+The session keeps the first lineage its hooks send. Its automatic handoff carries that lineage, and a starting session receives an automatic handoff only from its own lineage. The same limit applies to the notice naming a session that never ended, to the unfinished-session recovery snapshot, and to the expiry of older automatic batons in the same directory, so one conversation never retires another's baton. Sessions without the variable form their own group: they see each other's handoffs exactly as before and never another lineage's, so an install where nobody sets it behaves as it always did. Handoffs written with `memory_handoff_begin` ignore lineage and stay project-wide, and an explicit `memory_handoff_accept` can still claim any handoff by id.
+
+A key is 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`, after surrounding whitespace is trimmed. Unset or blank sends nothing. Any other value is dropped with one line on stderr (its length, never its text), and the event is still delivered without a lineage. The native `ai-memory hook`, the shell and PowerShell hook bundles and the generated TypeScript plugins all read it. It is an environment variable only, with no `config.toml` key (#2702).
+
 ## Compaction recovery
 
 When Claude Code or Codex compact their working context, the
@@ -886,7 +898,10 @@ to its history (`/web/w/<ws>/<proj>/h/<path>`): every stored version, newest
 first, with the author where the write was attributed, and a unified diff
 between any two of them (by default the latest against the version it
 replaced). A version another write replaced stays listed; an expired one does
-not, and a page whose TTL has passed has no history. The project page
+not, and a page whose TTL has passed has no history. Next to that link,
+**Copy markdown** and **Download .md** hand over the page's markdown source,
+for sharing a page with someone who has no access to the server. Copy needs
+HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
 captured observations in order, with first/prev/next/last links, a jump field

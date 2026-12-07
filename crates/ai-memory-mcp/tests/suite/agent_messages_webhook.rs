@@ -78,6 +78,7 @@ async fn harness() -> Harness {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

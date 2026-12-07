@@ -105,4 +105,27 @@ expect_exit 1 "the migration gate accepted an edited shipped migration" \
         bash ../scripts/check-migrations-immutable.sh origin/main
 )
 
+# Both branches below have the pre-release file. Only the second one removed
+# a section that was already in its history.
+git checkout -q main
+git branch before-release
+python3 - <<'PY'
+from pathlib import Path
+
+changelog = Path("CHANGELOG.md")
+changelog.write_text(
+    changelog.read_text().replace("## [1.0.0]", "## [1.0.1]\n\n- second.\n\n## [1.0.0]")
+)
+PY
+git commit --no-gpg-sign -qam release
+git update-ref refs/remotes/origin/main HEAD
+git checkout -q before-release
+expect_exit 0 "the frozen gate rejected a branch that predates the latest release" \
+    bash scripts/check-changelog-frozen.sh origin/main
+git checkout -q main
+git show before-release:CHANGELOG.md >CHANGELOG.md
+git commit --no-gpg-sign -qam "restore the pre-release changelog"
+expect_exit 1 "the frozen gate accepted removal of the latest released section" \
+    bash scripts/check-changelog-frozen.sh origin/main
+
 echo "frozen gates: ok"

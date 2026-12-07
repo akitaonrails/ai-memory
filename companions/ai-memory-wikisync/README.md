@@ -90,8 +90,9 @@ pinned: true
 Only the fields `memory_write_page` accepts and this tool round-trips appear:
 `title`, `tags` (when there are any), `pinned` (when true), and `tier` (when
 it is not the default `semantic`). The values are JSON strings and lists,
-which are also valid YAML. A sync sends these fields back with every import,
-because the tool clears whatever a write omits. Server-generated keys
+which are also valid YAML. A title keeps its line breaks inside the quoted
+string as escapes such as `\n`. A sync sends these fields back with every
+import, because the tool clears whatever a write omits. Server-generated keys
 (`type`, `generated`, `last_modified_by`) never reach the repository.
 
 All local bookkeeping lives in one state file,
@@ -196,10 +197,11 @@ Safety rules:
   changes on the server
   after it was classified is refused by the server, reported as "changed
   during this run", and left with its old state for the next run; the other
-  pages still sync, and the run exits non-zero. A server without these
-  preconditions (before ai-memory 3.0) is detected before anything is
-  written and refused. The repository side is guarded the same way: an
-  export, a file delete, or an import's rewrite (below) touches a file only
+  pages still sync, and the run exits non-zero. Before applying, sync checks
+  that the server advertises the tool and precondition for each planned
+  mutation. For example, the compact `core` profile permits imports but
+  blocks a batch that would also delete a server page. An export, a file
+  delete, or an import's rewrite (below) touches a repository file only
   while it still holds the bytes the plan read, so a file edited during the
   run is kept, reported as "changed in the repository during this run", and
   picked up by the next run.
@@ -245,6 +247,27 @@ A clone without a state file (every CI checkout: the state is never
 committed) compares the repository with the server directly, so a page that
 differs is drift (3), not a conflict. `--check` cannot be combined with
 `--apply`. See [the cookbook](../../docs/cookbook.md) for a GitHub Actions job.
+
+### Preserve page line endings in Git
+
+Wikisync compares the exported Markdown files byte for byte. With
+`core.autocrlf=true`, Git can check out an LF page with CRLF line endings.
+In a fresh clone, `git status` is clean but `sync --check` reports drift
+(exit 3). To keep the original bytes on every platform, add this rule to the
+repository's root `.gitattributes` before committing the first export.
+Adjust `docs/wiki` to match your export directory.
+
+```gitattributes
+docs/wiki/**/*.md -text
+```
+
+The rule disables Git's line-ending conversion for those pages during both
+staging and checkout. It also preserves CRLF already present in a server
+page's body. For an existing wiki, commit the rule and run `sync --check`
+in a fresh clone. If the original commit already converted a page's line
+endings, compare the tracked page with a fresh export before updating it.
+
+### Install the post-merge hook
 
 `install-hook` writes a git `post-merge` hook so a pull or merge reports
 (or, opt-in, applies) a sync:

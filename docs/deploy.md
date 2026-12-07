@@ -540,16 +540,16 @@ ssh "$SERVER" "tail -100 $DEPLOY_DIR/data/logs/ai-memory.log.$(date +%F)"
       retries:    4
   ```
 
-  A non-empty spool with an aging oldest entry means hooks are reaching
-  the local queue but not the server; events are not lost, they drain
-  once it is reachable. `pending: 0` means capture is keeping up.
+  An increasing age for the oldest entry signals a delivery backlog.
+  If observations are missing with `pending: 0`, run `ai-memory doctor`
+  from the affected project checkout. It compares recent local harness
+  sessions with the server's capture counts for that project.
 
-  The spool is **client-side**, so this section reflects the machine you
-  run the command on, not the server. It is the local data dir even when
-  `AI_MEMORY_SERVER_URL` points at a homelab. It is also printed when the
-  server cannot be reached at all (to stderr, so `--json` consumers still
-  get a single object on stdout), which is when a backlog matters most. `--json` carries the same numbers under a `spool` object
-  (`pending`, `oldest_age_ms`, `retries_total`).
+  The spool lives in the **client's data directory**, even when
+  `AI_MEMORY_SERVER_URL` points at a homelab. On success, `status --json`
+  reports `pending`, `oldest_age_ms`, and `retries_total` under `spool`.
+  If the server is unreachable, the command exits nonzero, leaves stdout
+  empty, and prints the local spool report to stderr.
 
 - **Provider failures**: `ai-memory status` reports passive LLM and
   embedding health from the last real provider call. A fresh process

@@ -244,6 +244,7 @@ async fn dashboard_metric_links_sort_filter_and_reject_unknown_views() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -361,6 +362,59 @@ async fn smoke_page_view_returns_200() {
     // The title is derived from the H1 heading.
     assert!(text.contains("Foo"), "expected page title");
     assert!(text.contains("Hello world"), "expected rendered body");
+}
+
+#[tokio::test]
+async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A body that tries to close the holding element and open a script.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/share.md",
+        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/notes/share.md")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+
+    let start = text
+        .find(r#"<textarea id="page-markdown""#)
+        .expect("source holder");
+    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
+    // The source, not the rendered HTML, with its leading H1 kept.
+    assert!(holder.contains("# Share"), "{holder}");
+    assert!(holder.contains("- **bold** item"), "{holder}");
+    // The first `</textarea>` after the holder opens is the template's own,
+    // so the body's copy and its script tag arrived escaped.
+    assert!(!holder.contains("<script>"), "{holder}");
+    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(text.contains("data-copy-markdown"), "copy action");
+    assert!(
+        text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
+        "download action names the file"
+    );
 }
 
 #[tokio::test]
@@ -840,6 +894,57 @@ async fn web_search_without_a_term_lists_recent_pages() {
     assert_eq!(status, StatusCode::OK);
     assert!(empty.contains("Enter a search term above."), "{empty}");
     assert!(!empty.contains("most recently updated pages"), "{empty}");
+}
+
+#[tokio::test]
+async fn web_search_without_a_term_filters_recent_pages_before_the_limit() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let mut matching = new_page(ws, project, "keep.md", "Matching decision", "body");
+    matching.frontmatter_json = serde_json::json!({"kind": "decision"});
+    store.writer.upsert_page(matching).await.unwrap();
+
+    // The ten newest pages each match one of the two filters.
+    for i in 0..10 {
+        let mut newer = new_page(
+            ws,
+            project,
+            &format!("recent-{i}.md"),
+            "Other recent page",
+            "body",
+        );
+        if i % 2 == 0 {
+            newer.frontmatter_json = serde_json::json!({"kind": "decision"});
+            newer.tier = Tier::Episodic;
+        }
+        store.writer.upsert_page(newer).await.unwrap();
+    }
+
+    let web = router(store.reader, wiki);
+    for uri in [
+        "/search?kind=decision&tier=semantic",
+        "/search?scope=default/scratch&kind=decision&tier=semantic",
+    ] {
+        let (status, html) = get_text(&web, uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Matching decision"),
+            "{uri} omitted the matching page"
+        );
+        assert!(
+            !html.contains("Other recent page"),
+            "{uri} included an unrelated page"
+        );
+    }
 }
 
 async fn search_body_with_pages_at(n: usize, uri: &str) -> String {
@@ -2019,6 +2124,7 @@ async fn seed_session(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3209,6 +3315,128 @@ async fn api_handoff_listing_serves_body_to_named_caller() {
         "{text}"
     );
     assert!(!text.contains("bob_handoff_marker"), "{text}");
+}
+
+#[tokio::test]
+async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synthesizing_nulls() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let author_session = ai_memory_core::SessionId::from_native("author-session-1");
+    let receiver_session = ai_memory_core::SessionId::from_native("receiver-session-2");
+    for (id, agent) in [
+        (author_session, ai_memory_core::AgentKind::ClaudeCode),
+        (receiver_session, ai_memory_core::AgentKind::Codex),
+    ] {
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: agent,
+                cwd: None,
+                actor_user: Some(user_key("alice").storage_key()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut with_sessions = handoff_for(ws, proj, "with_sessions", Some(&user_key("alice")));
+    with_sessions.from_session_id = Some(author_session);
+    let hid_with = store.writer.insert_handoff(with_sessions).await.unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_with,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Codex,
+                accepting_session: Some(receiver_session),
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let hid_null = store
+        .writer
+        .insert_handoff(handoff_for(
+            ws,
+            proj,
+            "null_sessions",
+            Some(&user_key("alice")),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_null,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Other,
+                accepting_session: None,
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let app = api_router(store.reader.clone(), wiki.clone());
+    let resp = app
+        .oneshot(api_req(
+            "/workspaces/default/projects/scratch/handoffs?state=accepted",
+            Some("alice"),
+            Some(ai_memory_core::AuthLevel::User),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&raw).unwrap();
+    let entries = json["handoffs"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{json}");
+
+    let recorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_with.to_string())
+        .unwrap();
+    assert_eq!(recorded["from_session_id"], author_session.to_string());
+    assert_eq!(recorded["accepted_by"], "user:alice");
+    assert_eq!(recorded["accepted_by_agent"], "codex");
+    assert_eq!(
+        recorded["accepted_by_session"],
+        receiver_session.to_string()
+    );
+
+    let unrecorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_null.to_string())
+        .unwrap();
+    assert!(unrecorded["from_session_id"].is_null());
+    assert_eq!(unrecorded["accepted_by"], "user:alice");
+    assert_eq!(unrecorded["accepted_by_agent"], "other");
+    assert!(unrecorded["accepted_by_session"].is_null());
 }
 
 #[tokio::test]
@@ -4412,6 +4640,7 @@ async fn project_view_shows_agent_attribution() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4486,6 +4715,7 @@ async fn project_view_shows_session_token_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4559,6 +4789,7 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4640,6 +4871,7 @@ async fn project_view_session_without_usage_shows_dash_not_zero() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -6157,6 +6389,7 @@ async fn send_mail(
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: None,
+            to_session: None,
             subject: Some(subject.to_owned()),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,

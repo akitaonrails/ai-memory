@@ -93,6 +93,11 @@ pub(crate) enum WriteCmd {
         criteria: crate::RetrievalCriteria,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    SetProjectExtraScopes {
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     RecordProfileHarvest {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -159,6 +164,9 @@ pub(crate) enum WriteCmd {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         reply: oneshot::Sender<StoreResult<bool>>,
+    },
+    OptimizePlannerStats {
+        reply: oneshot::Sender<StoreResult<()>>,
     },
     PurgedSessionIds {
         workspace_id: WorkspaceId,
@@ -320,6 +328,7 @@ pub(crate) enum WriteCmd {
         ingest_key: Option<String>,
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
         reply: oneshot::Sender<StoreResult<HookSessionAdmission>>,
     },
     EndAdmittedSession {
@@ -463,6 +472,13 @@ pub(crate) enum WriteCmd {
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
         reply: oneshot::Sender<StoreResult<u64>>,
+    },
+    /// Delete (or preview) claimed and cancelled messages finished before a cutoff.
+    PurgeFinishedMessages {
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+        reply: oneshot::Sender<StoreResult<crate::ops::MessagePurgeSummary>>,
     },
     /// Retro-fit sessions + observations to per-cwd projects and graveyard
     /// mash-up pages. Executed in one transaction for atomicity.
@@ -1277,6 +1293,28 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Persist a project's `[recall] extra_scopes` list (forwarded from its
+    /// marker at session start, #2696). Passing an empty list clears the column
+    /// back to `NULL`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error.
+    pub async fn set_project_extra_scopes(
+        &self,
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::SetProjectExtraScopes {
+            project_id,
+            scopes,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Record one project's profile candidates and advance its harvest marks
     /// in one transaction. Re-recording a candidate is a no-op; returns how
     /// many were new.
@@ -1587,6 +1625,28 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Whether the whole workspace was deleted and tombstoned.
+    pub async fn workspace_is_purged(&self, workspace_id: WorkspaceId) -> StoreResult<bool> {
+        self.scope_is_purged(workspace_id, ProjectId(Uuid::nil()))
+            .await
+    }
+
+    /// Refresh SQLite planner statistics (`PRAGMA analysis_limit = 400;
+    /// PRAGMA optimize = 0x10002;`) on the writer connection (`#2706`).
+    ///
+    /// Pair with [`crate::ReaderPool::refresh_planner_stats`] so already-open
+    /// pooled read-only connections reload the updated `sqlite_stat1` rows.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the writer actor has shut down,
+    /// or propagates any SQLite pragma error.
+    pub async fn optimize_planner_stats(&self) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::OptimizePlannerStats { reply: tx })
+            .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -1999,6 +2059,33 @@ impl WriterHandle {
         moved_from_cwd: Option<String>,
         display_name: Option<SessionDisplayName>,
     ) -> StoreResult<HookSessionAdmission> {
+        self.admit_hook_session_event_retained(
+            session,
+            obs,
+            owner_filter,
+            ingest_key,
+            moved_from_cwd,
+            display_name,
+            false,
+        )
+        .await
+    }
+
+    /// Admit an event, optionally renaming the session, and mark its ingest
+    /// key durable when `retain_ingest_key` is set (external-corpus replays,
+    /// #2626). A durable key is kept for the session's lifetime instead of
+    /// being swept on the 30-day ordinary-key TTL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_hook_session_event_retained(
+        &self,
+        session: NewSession,
+        obs: Sanitized<NewObservation>,
+        owner_filter: OwnerFilter,
+        ingest_key: Option<String>,
+        moved_from_cwd: Option<String>,
+        display_name: Option<SessionDisplayName>,
+        retain_ingest_key: bool,
+    ) -> StoreResult<HookSessionAdmission> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AdmitHookSessionEvent {
             session,
@@ -2007,6 +2094,7 @@ impl WriterHandle {
             ingest_key,
             moved_from_cwd,
             display_name,
+            retain_ingest_key,
             reply: tx,
         })
         .await?;
@@ -2493,6 +2581,29 @@ impl WriterHandle {
             from_workspace_id,
             from_project_id,
             specific_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete claimed and cancelled messages that finished before
+    /// `cutoff_us`, or with [`crate::ops::PurgeMode::Preview`] only report what
+    /// would go. Pending and editing messages are never touched (#2694).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn purge_finished_messages(
+        &self,
+        scope: crate::ops::MessagePurgeScope,
+        cutoff_us: i64,
+        mode: crate::ops::PurgeMode,
+    ) -> StoreResult<crate::ops::MessagePurgeSummary> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeFinishedMessages {
+            scope,
+            cutoff_us,
+            mode,
             reply: tx,
         })
         .await?;
@@ -4736,6 +4847,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "set_project_retrieval_criteria");
             }
+            WriteCmd::SetProjectExtraScopes {
+                project_id,
+                scopes,
+                reply,
+            } => {
+                let result =
+                    crate::retrieval_criteria::set_project_extra_scopes(&conn, project_id, &scopes);
+                send_or_warn(reply, result, "set_project_extra_scopes");
+            }
             WriteCmd::RecordProfileHarvest {
                 workspace_id,
                 project_id,
@@ -4940,6 +5060,10 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = ops::scope_is_purged(&conn, &workspace_id, &project_id);
                 send_or_warn(reply, result, "scope_is_purged");
+            }
+            WriteCmd::OptimizePlannerStats { reply } => {
+                let result = ops::optimize_planner_stats(&conn);
+                send_or_warn(reply, result, "optimize_planner_stats");
             }
             WriteCmd::PurgedSessionIds {
                 workspace_id,
@@ -5201,9 +5325,10 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 ingest_key,
                 moved_from_cwd,
                 display_name,
+                retain_ingest_key,
                 reply,
             } => {
-                let result = ops::admit_hook_session_event(
+                let result = ops::admit_hook_session_event_retained(
                     &mut conn,
                     &session,
                     &obs,
@@ -5211,6 +5336,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     ingest_key.as_deref(),
                     moved_from_cwd.as_deref(),
                     display_name.as_ref(),
+                    retain_ingest_key,
                 );
                 send_or_warn(reply, result, "admit_hook_session_event");
             }
@@ -5458,6 +5584,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     specific_id,
                 );
                 send_or_warn(reply, result, "cancel_messages");
+            }
+            WriteCmd::PurgeFinishedMessages {
+                scope,
+                cutoff_us,
+                mode,
+                reply,
+            } => {
+                let result = ops::purge_finished_messages(&mut conn, scope, cutoff_us, mode);
+                send_or_warn(reply, result, "purge_finished_messages");
             }
             WriteCmd::Reorg {
                 workspace_id,
@@ -7111,6 +7246,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

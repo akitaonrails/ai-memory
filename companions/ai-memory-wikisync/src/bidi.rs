@@ -392,9 +392,7 @@ pub async fn run(args: &SyncArgs, mode: SyncMode) -> Result<Outcome> {
     Ok(outcome)
 }
 
-/// Refuse to write through a server that would ignore the preconditions:
-/// one without `expected_page_id` in its tool schema, or whose `/api/v1`
-/// pages carry no version id to send.
+/// Check each precondition and tool needed by the planned server mutations.
 async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     let missing_id = plan
         .imports
@@ -407,7 +405,17 @@ async fn ensure_conditional_writes(mcp: &McpClient, plan: &Plan) -> Result<()> {
     if missing_id {
         bail!("{}; nothing was written", mcp::server_too_old());
     }
-    if let Err(error) = mcp.ensure_conditional_writes().await {
+    let mut required = Vec::new();
+    if plan.imports.iter().any(|import| import.create) {
+        required.push(("memory_write_page", "create_only"));
+    }
+    if plan.imports.iter().any(|import| !import.create) {
+        required.push(("memory_write_page", "expected_page_id"));
+    }
+    if !plan.server_deletes.is_empty() {
+        required.push(("memory_delete_page", "expected_page_id"));
+    }
+    if let Err(error) = mcp.ensure_conditional_tools(&required).await {
         bail!("{error:#}; nothing was written");
     }
     Ok(())

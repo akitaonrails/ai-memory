@@ -80,6 +80,15 @@ async fn documentation_catalog_and_search_work_without_registered_projects() {
 }
 
 #[tokio::test]
+async fn documentation_messaging_guide_shows_inbox_status_and_setup_link() {
+    let (_tmp, web, _) = setup();
+    let (status, _, html) = get(&web, "/docs/agent-messaging").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains(r#"data-feature="inbox""#));
+    assert!(html.contains(r#"href="docs/features#agent-inbox-and-directed-messages""#));
+}
+
+#[tokio::test]
 async fn documentation_every_registered_guide_has_matching_html_markdown_and_json() {
     let (_tmp, web, api) = setup();
     let (_, _, body) = get(&api, "/docs").await;

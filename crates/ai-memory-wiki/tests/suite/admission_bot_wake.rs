@@ -548,6 +548,7 @@ fn mail(f: &MailFixture, to_agent: Option<AgentKind>) -> NewAgentMessage {
         to_workspace_id: f.ws,
         to_project_id: f.bot,
         to_agent,
+        to_session: None,
         subject: Some("deploy request".into()),
         body: "please deploy the hotfix".into(),
         nature: MessageNature::Unknown,

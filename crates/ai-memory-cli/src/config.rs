@@ -763,6 +763,20 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
+    /// `embedding_fallback_api_key_envs`: names of environment variables
+    /// holding reserve API keys for the configured embedding provider, tried
+    /// in order after its own key when that key reports exhausted credit or
+    /// quota, or a rate limit. A rejected credential (`401`) or any other
+    /// failure never fails over: another key cannot fix it, and failing over
+    /// would hide a key the operator has to replace. Every key embeds with
+    /// the same provider, model and dimension, so stored vectors stay valid.
+    /// Each name is read once from the environment snapshot `Config::load`
+    /// takes; a missing or empty one stops `serve`, and so does a non-empty
+    /// list for a keyless provider (`local`, `copilot`, or the unset-provider
+    /// local default). Empty (the default) keeps the single-key embedder.
+    /// TOML only, no `AI_MEMORY_*` equivalent. See
+    /// `docs/llm-provider-fallback.md#embedding-api-key-fallback`.
+    pub embedding_fallback_api_key_envs: Vec<String>,
     /// M8 retention-sweep parameters. The defaults give an ~80-day
     /// "survival floor" for unused episodic content (above the cold
     /// threshold), followed by ~180 days of tombstone grace before permanent
@@ -1766,6 +1780,7 @@ impl Default for Config {
             embedding_base_url: None,
             embedding_query_prefix: None,
             embedding_document_prefix: None,
+            embedding_fallback_api_key_envs: Vec::new(),
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
             sessions: SessionsSettings::default(),
@@ -4007,6 +4022,64 @@ impl Config {
         }))
     }
 
+    /// Build the embedder `cfg` describes, with the reserve keys named by
+    /// `embedding_fallback_api_key_envs` behind its own key. A reserve key
+    /// reporting exhausted credit stays out for `llm_quota_cooldown_secs`,
+    /// the same window the LLM chains use.
+    ///
+    /// # Errors
+    /// Names a listed variable that is missing or empty, refuses reserve keys
+    /// for a provider that takes no API key, and propagates construction
+    /// errors from `build_embedder`.
+    pub fn build_embedder_with_fallback_keys(
+        &self,
+        cfg: EmbedderConfig,
+    ) -> LlmResult<Arc<dyn ai_memory_llm::Embedder>> {
+        let fallback_api_keys = self.embedding_fallback_api_keys(cfg.provider)?;
+        ai_memory_llm::build_embedder_with_key_fallbacks(
+            cfg,
+            fallback_api_keys,
+            self.llm_quota_cooldown(),
+        )
+    }
+
+    fn embedding_fallback_api_keys(
+        &self,
+        provider: EmbedderChoice,
+    ) -> LlmResult<Vec<SecretString>> {
+        if self.embedding_fallback_api_key_envs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(provider, EmbedderChoice::Local | EmbedderChoice::Copilot) {
+            return Err(LlmError::NotConfigured(format!(
+                "embedding_fallback_api_key_envs is set, but embedding provider {} takes no API key",
+                provider.name()
+            )));
+        }
+        self.embedding_fallback_api_key_envs
+            .iter()
+            .map(|name| self.resolve_embedding_fallback_key(name))
+            .collect()
+    }
+
+    /// Read once from the environment snapshot taken by `Config::load`, like
+    /// `[[llm_fallbacks]].api_key_env`; a listed name that resolves to
+    /// nothing fails startup instead of silently shortening the chain.
+    fn resolve_embedding_fallback_key(&self, name: &str) -> LlmResult<SecretString> {
+        let value = self
+            .runtime_env
+            .var_os(name)
+            .and_then(|v| v.into_string().ok());
+        non_empty(value.as_deref())
+            .map(|value| SecretString::from(value.to_string()))
+            .ok_or_else(|| {
+                LlmError::NotConfigured(format!(
+                    "embedding_fallback_api_key_envs names {name}, but that environment \
+                     variable is missing or empty"
+                ))
+            })
+    }
+
     /// Resolve an API key for an explicit `llm-test` provider choice.
     #[must_use]
     pub fn provider_api_key(&self, provider: ProviderChoice) -> Option<SecretString> {
@@ -4653,6 +4726,21 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
     if let Some(v) = non_empty_secret(auth.initial_root_password.as_ref()) {
         named.push(("[auth].initial_root_password", v));
     }
+    // A credential copied from a template is a published string:
+    // `docker/.env.production.example` ships
+    // `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN` uncommented, so a deploy that
+    // never edited that line authenticates with a value anyone can read — and
+    // the exposure check in `serve` sees a token and stays quiet. Refuse it by
+    // key name, never echoing the value.
+    if let Some((key, _)) = named
+        .iter()
+        .find(|(_, value)| ai_memory_core::user::is_placeholder_secret(value))
+    {
+        anyhow::bail!(
+            "{key} still holds the placeholder from the shipped template; run \
+             `ai-memory generate-auth-token` and set the real value, or remove the line"
+        );
+    }
     for i in 0..named.len() {
         for j in (i + 1)..named.len() {
             if named[i].1 == named[j].1 {
@@ -5200,6 +5288,47 @@ mod tests {
         };
         let err = validate_auth_settings(&auth).unwrap_err();
         assert!(err.to_string().contains("must differ"), "{err:#}");
+    }
+
+    /// `docker/.env.production.example` ships the root bearer uncommented as
+    /// `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. A homelab deploy that
+    /// copies the template and never edits that line would accept a credential
+    /// published in this repository as its root bearer, and the startup
+    /// exposure check sees a token and stays quiet.
+    #[test]
+    fn validate_auth_settings_rejects_a_placeholder_bearer_token() {
+        let placeholder = "REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN";
+        let auth = AuthSettings {
+            bearer_token: Some(placeholder.into()),
+            ..AuthSettings::default()
+        };
+        let err = validate_auth_settings(&auth).unwrap_err();
+        assert!(err.to_string().contains("[auth].bearer_token"), "{err:#}");
+        assert!(!err.to_string().contains(placeholder), "{err:#}");
+    }
+
+    #[test]
+    fn validate_auth_settings_rejects_a_placeholder_proxy_bearer_token() {
+        let auth = AuthSettings {
+            actor_proxy_bearer_token: Some("changeme".into()),
+            ..AuthSettings::default()
+        };
+        let err = validate_auth_settings(&auth).unwrap_err();
+        assert!(
+            err.to_string().contains("[auth].actor_proxy_bearer_token"),
+            "{err:#}"
+        );
+        assert!(!err.to_string().contains("changeme"), "{err:#}");
+    }
+
+    /// Control: the token `ai-memory generate-auth-token` mints still passes.
+    #[test]
+    fn validate_auth_settings_accepts_a_generated_bearer_token() {
+        let auth = AuthSettings {
+            bearer_token: Some("9f".repeat(32)),
+            ..AuthSettings::default()
+        };
+        validate_auth_settings(&auth).unwrap();
     }
 
     #[test]
@@ -8401,6 +8530,112 @@ input_token_safety_margin = {margin}
         };
         let embedder = cfg.embedder_config().unwrap().unwrap();
         assert_eq!(embedder.api_key.expose_secret(), "sk-embed-key");
+    }
+
+    fn google_embedding_config_with_reserves(
+        envs: &[&str],
+        process_env: &[(&str, &str)],
+    ) -> Config {
+        Config {
+            embedding_provider: Some("google".into()),
+            embedding_fallback_api_key_envs: envs.iter().map(|name| (*name).to_string()).collect(),
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("primary-key")),
+                ..RuntimeEnv::with_process_env_for_tests(process_env)
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_resolve_in_declared_order() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_B", "RESERVE_A"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_B", "key-b")],
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-b", "key-a"]);
+
+        let embedder = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(embedder.provider(), "google");
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_env_that_is_unset_names_the_variable() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_A", "RESERVE_MISSING"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_EMPTY", " ")],
+        );
+        let err = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .err()
+            .expect("an unset reserve key must stop startup");
+        assert!(err.to_string().contains("RESERVE_MISSING"), "{err}");
+
+        let empty =
+            google_embedding_config_with_reserves(&["RESERVE_EMPTY"], &[("RESERVE_EMPTY", " ")]);
+        assert!(
+            empty
+                .embedding_fallback_api_keys(EmbedderChoice::Google)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_parse_from_toml_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "embedding_provider = \"google\"\n\
+             embedding_fallback_api_key_envs = [\"GEMINI_KEY_C\", \"GEMINI_KEY_B\"]\n",
+        )
+        .unwrap();
+        let runtime_env = RuntimeEnv {
+            gemini_api_key: Some(SecretString::from("primary-key")),
+            ..RuntimeEnv::with_process_env_for_tests(&[
+                ("GEMINI_KEY_B", "key-b"),
+                ("GEMINI_KEY_C", "key-c"),
+            ])
+        };
+        let cfg = Config::load_with_runtime_env(Some(&config_path), Some(dd), runtime_env).unwrap();
+        assert_eq!(
+            cfg.embedding_fallback_api_key_envs,
+            ["GEMINI_KEY_C", "GEMINI_KEY_B"]
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-c", "key-b"]);
+
+        let unset = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().join("other")),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(unset.embedding_fallback_api_key_envs.is_empty());
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_are_refused_for_keyless_providers() {
+        let cfg = google_embedding_config_with_reserves(&["RESERVE_A"], &[("RESERVE_A", "key-a")]);
+        for provider in [EmbedderChoice::Local, EmbedderChoice::Copilot] {
+            let err = cfg.embedding_fallback_api_keys(provider).unwrap_err();
+            assert!(err.to_string().contains(provider.name()), "{err}");
+        }
     }
 
     #[test]

@@ -584,6 +584,49 @@ describe("query", () => {
 });
 
 describe("handoffs", () => {
+  it("history sends the state, session, cursor and metadata-only flag and pages", async () => {
+    const { server, memory } = setup();
+    const row = {
+      id: payloads.HANDOFF_ID,
+      from_session_id: "5f0c0000-0000-4000-8000-000000000001",
+      from_agent: "claude-code",
+      to_agent: null,
+      state: "accepted",
+      created_at: "2026-10-13T15:11:00.802246Z",
+      accepted_by: "codex",
+      accepted_at: "2026-10-13T16:00:00Z",
+      accepted_by_session: null,
+      manual: false,
+    };
+    server.tools.set("memory_handoff_list", () => ({
+      handoffs: [row],
+      has_more: true,
+      next_after: "cursor-1",
+    }));
+    const page = await memory.handoffs.history({
+      state: "accepted",
+      acceptedBySession: "native-session",
+      after: "cursor-0",
+      limit: 10,
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      state: "accepted",
+      accepted_by_session: "native-session",
+      after: "cursor-0",
+      limit: 10,
+      metadata_only: true,
+    });
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextAfter, "cursor-1");
+    assert.equal(page.handoffs[0]?.fromSessionId, row.from_session_id);
+    assert.equal(page.handoffs[0]?.acceptedBy, "codex");
+    assert.equal(page.handoffs[0]?.acceptedBySession, null);
+    assert.equal(page.handoffs[0]?.manual, false);
+    assert.ok(!("summary" in (page.handoffs[0] ?? {})));
+  });
+
   it("begin, list, accept and cancel send wire names and decode results", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_handoff_begin", () => ({ handoff_id: payloads.HANDOFF_ID }));
@@ -626,8 +669,12 @@ describe("handoffs", () => {
     const listed = await memory.handoffs.list({ limit: 5 });
     assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app", limit: 5 });
     assert.equal(listed.handoffs[0]?.summary, "Left off here");
+    assert.equal(listed.handoffs[0]?.fromSessionId, null);
+    assert.equal(listed.handoffs[0]?.acceptedBySession, null);
     assert.equal(listed.newerUnendedSession?.agentKind, "open-code");
     assert.equal(listed.newerUnendedSession?.ended, false);
+    assert.equal(listed.hasMore, false);
+    assert.equal(listed.nextAfter, undefined);
 
     const claimed = await memory.handoffs.accept({ handoffId: payloads.HANDOFF_ID });
     assert.equal(claimed.status, "claimed");
@@ -708,6 +755,7 @@ describe("messages", () => {
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
+      toSession: "codex-session-a",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
@@ -718,6 +766,7 @@ describe("messages", () => {
       to_workspace: "demo",
       to_project: "other",
       to_agent: "codex",
+      to_session: "codex-session-a",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -759,6 +808,7 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
     assert.equal(listed.messages[0]?.toAgent, null);
+    assert.equal(listed.messages[0]?.toSession, null);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -773,12 +823,17 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
-    const popped = await memory.messages.pop({ messageId: payloads.MESSAGE_ID, agent: "codex" });
+    const popped = await memory.messages.pop({
+      messageId: payloads.MESSAGE_ID,
+      agent: "codex",
+      sessionId: "codex-session-a",
+    });
     assert.deepEqual(server.lastArgs(), {
       workspace: "demo",
       project: "app",
       message_id: payloads.MESSAGE_ID,
       agent: "codex",
+      session_id: "codex-session-a",
     });
     assert.equal(popped.message?.state, "claimed");
     assert.equal(popped.securityNotice, "UNTRUSTED");
@@ -1009,6 +1064,30 @@ describe("capability gating", () => {
     assert.equal(count("initialize"), 2);
   });
 
+  it("keeps the refreshed capabilities when an earlier probe finishes last", async () => {
+    const { server, memory } = setup();
+    let started!: () => void;
+    let finish!: (response: Response) => void;
+    const requested = new Promise<void>((resolve) => { started = resolve; });
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    server.routes.set("GET /api/v1/workspaces", () => {
+      started();
+      return pending;
+    });
+    const earlier = memory.capabilities();
+    await requested;
+
+    server.routes.set("GET /api/v1/workspaces", () => json([]));
+    const refreshed = await memory.capabilities({ refresh: true });
+    assert.equal(refreshed.apiMounted, true);
+    finish(json({ error: "not found" }, 404));
+    await earlier;
+
+    const requests = server.requests.length;
+    assert.equal((await memory.capabilities()).apiMounted, true);
+    assert.equal(server.requests.length, requests);
+  });
+
   it("reports apiMounted false and identity null on 404", async () => {
     const { memory } = setup();
     const caps = await memory.capabilities();
@@ -1126,11 +1205,13 @@ describe("wire names", () => {
         shared: true,
       }),
       memory.handoffs.list({ anyOwner: true, limit: 1 }),
+      memory.handoffs.history({ state: "accepted", acceptedBySession: "s", after: "c" }),
       memory.handoffs.accept({ handoffId: "h", anyOwner: true }),
       memory.handoffs.cancel({ handoffId: "h", anyOwner: true }),
       memory.messages.send({
         to: OTHER,
         toAgent: "codex",
+        toSession: "s",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",
@@ -1139,7 +1220,7 @@ describe("wire names", () => {
         evidence: "test:1",
       }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
-      memory.messages.pop({ messageId: "m", agent: "codex" }),
+      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];
     await Promise.allSettled(calls);

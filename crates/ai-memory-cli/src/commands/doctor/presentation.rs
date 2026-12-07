@@ -161,6 +161,15 @@ pub(super) fn render(
             } else {
                 terminal.line(format_args!(
                     "{}", i18n.format("cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a", &[("value0", row.agent.to_string())])));
+                // An SDK/ACP host (OpenBot, ACP) that launches Claude Code with
+                // `--setting-sources` excluding `user` loads neither the
+                // user-level hooks nor the plugin, so `--apply` into the user
+                // settings never fires. Point those hosts at a project-scope
+                // install in the launch folder (#2670).
+                if row.agent == ai_memory_core::AgentKind::ClaudeCode.as_str() {
+                    terminal.line(format_args!(
+                        "{}", i18n.text("cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources")));
+                }
             }
         }
         if let Some(count) = row.mixed_capture_sessions.filter(|count| *count > 0) {

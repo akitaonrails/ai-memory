@@ -1,5 +1,5 @@
-//! `ai-memory message` — send, list, pop, and cancel cross-project agent
-//! messages.
+//! `ai-memory message` — send, list, pop, cancel, and purge cross-project
+//! agent messages.
 //!
 //! A message is a directed, claim-once note from one project (the sender
 //! coordinate) to another (the recipient coordinate): an agent in project A
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     MessageArgs, MessageCancelArgs, MessageCommand, MessageListArgs, MessagePopArgs,
-    MessageSendArgs,
+    MessagePurgeArgs, MessageSendArgs,
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route, post_json};
@@ -46,6 +46,8 @@ struct AgentMessage {
     claimed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to_session: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +84,7 @@ pub async fn run(config: &Config, args: MessageArgs) -> Result<()> {
         MessageCommand::List(args) => list(config, args).await,
         MessageCommand::Pop(args) => pop(config, args).await,
         MessageCommand::Cancel(args) => cancel(config, args).await,
+        MessageCommand::Purge(args) => purge(config, args).await,
     }
 }
 
@@ -96,6 +99,8 @@ struct SendRequest<'a> {
     nature: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_session: Option<&'a str>,
     body: &'a str,
 }
 
@@ -105,6 +110,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(args.from_project.as_deref(), "--from-project")?;
     super::refuse_empty_explicit(Some(args.to_workspace.as_str()), "--to-workspace")?;
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
+    super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -142,6 +148,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             subject: args.subject.as_deref(),
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
+            to_session: args.to_session.as_deref(),
             body: &body,
         },
     )
@@ -289,6 +296,15 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
             )
         );
         println!("    {from} -> {to}");
+        if let Some(session) = m.to_session.as_deref() {
+            println!(
+                "{}",
+                i18n.format(
+                    "cli-message-for-session",
+                    &[("value0", super::show::terminal_text(session).to_string())]
+                )
+            );
+        }
     }
     Ok(())
 }
@@ -298,6 +314,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
     super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
     super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
     super::refuse_empty_explicit(args.id.as_deref(), "--id")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
     let (workspace, project) =
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
@@ -310,6 +327,7 @@ async fn pop(config: &Config, args: MessagePopArgs) -> Result<()> {
             workspace: &workspace,
             project: &project,
             message_id: args.id.as_deref(),
+            session_id: args.session.as_deref(),
         },
     )
     .await?;
@@ -482,6 +500,8 @@ struct PopRequest<'a> {
     project: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     message_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
 }
 
 async fn cancel(config: &Config, args: MessageCancelArgs) -> Result<()> {
@@ -539,6 +559,118 @@ struct CancelRequest<'a> {
     message_id: Option<&'a str>,
 }
 
+#[derive(Debug, Serialize)]
+struct PurgeRequest<'a> {
+    older_than_days: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project: Option<&'a str>,
+    confirm: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PurgedProject {
+    workspace: String,
+    project: String,
+    removed: u64,
+    remaining: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct PurgeMessagesResponse {
+    dry_run: bool,
+    removed: u64,
+    #[serde(default)]
+    projects: Vec<PurgedProject>,
+}
+
+/// `message purge`: delete claimed and cancelled messages older than
+/// `--older-than-days` (#2694). Without `--confirm` the server only reports
+/// what would go. The route is root-only, like the other purges.
+async fn purge(config: &Config, args: MessagePurgeArgs) -> Result<()> {
+    let i18n = &config.i18n;
+    super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
+    super::refuse_empty_explicit(args.project.as_deref(), "--project")?;
+    let endpoint = ServerEndpoint::for_checkout(config).await?;
+    let resp: PurgeMessagesResponse = post_json(
+        &endpoint,
+        "/admin/messages/purge",
+        &PurgeRequest {
+            older_than_days: args.older_than_days,
+            workspace: args.workspace.as_deref(),
+            project: args.project.as_deref(),
+            confirm: args.confirm,
+        },
+    )
+    .await?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+    print!("{}", render_purge(i18n, args.older_than_days, &resp));
+    Ok(())
+}
+
+fn render_purge(
+    i18n: &ai_memory_core::i18n::Localizer,
+    older_than_days: u32,
+    resp: &PurgeMessagesResponse,
+) -> String {
+    if resp.removed == 0 {
+        let mut out = i18n.message(
+            "cli-message-purge-none",
+            &[("value0", older_than_days.into())],
+        );
+        out.push('\n');
+        return out;
+    }
+    let key = if resp.dry_run {
+        "cli-message-purge-would-remove"
+    } else {
+        "cli-message-purge-removed"
+    };
+    let mut out = i18n.message(
+        key,
+        &[
+            ("value0", resp.removed.into()),
+            ("value1", older_than_days.into()),
+        ],
+    );
+    out.push('\n');
+    for project in &resp.projects {
+        out.push_str(&i18n.message(
+            "cli-message-purge-project",
+            &[
+                (
+                    "value0",
+                    super::show::terminal_text(&project.workspace).into(),
+                ),
+                (
+                    "value1",
+                    super::show::terminal_text(&project.project).into(),
+                ),
+                ("value2", project.removed.into()),
+                ("value3", project.remaining.into()),
+            ],
+        ));
+        if project.remaining == 0 {
+            out.push_str(&i18n.text("cli-message-purge-last-message"));
+        }
+        out.push('\n');
+    }
+    if resp.projects.iter().any(|project| project.remaining == 0) {
+        out.push_str(&i18n.text("cli-message-purge-last-message-note"));
+        out.push('\n');
+    }
+    if resp.dry_run && resp.removed > 0 {
+        out.push_str(&i18n.text("cli-message-purge-confirm-hint"));
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +683,129 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         ServerEndpoint::from_pair(Some(url), None)
+    }
+
+    fn purge_response(dry_run: bool) -> PurgeMessagesResponse {
+        PurgeMessagesResponse {
+            dry_run,
+            removed: 3,
+            projects: vec![
+                PurgedProject {
+                    workspace: "team".into(),
+                    project: "receiver".into(),
+                    removed: 2,
+                    remaining: 0,
+                },
+                PurgedProject {
+                    workspace: "team".into(),
+                    project: "sender".into(),
+                    removed: 3,
+                    remaining: 4,
+                },
+            ],
+        }
+    }
+
+    /// A preview says nothing was deleted, how to delete, and which projects
+    /// the purge would leave without mail (#2694).
+    #[test]
+    fn purge_preview_names_the_projects_left_without_mail() {
+        let i18n = ai_memory_core::i18n::Localizer::new(ai_memory_core::i18n::Language::English);
+        let out = render_purge(&i18n, 30, &purge_response(true));
+        let plain = out.replace(['\u{2068}', '\u{2069}'], "");
+        assert!(
+            plain.contains("Would remove 3 finished messages"),
+            "{plain}"
+        );
+        assert!(plain.contains("at least 30 days ago (dry run)"), "{plain}");
+        assert!(
+            plain.contains("team/receiver: 2 removed, 0 kept (last message)"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("team/sender: 3 removed, 4 kept\n"),
+            "{plain}"
+        );
+        assert!(plain.contains("empty-project cleanup"), "{plain}");
+        assert!(plain.contains("--confirm"), "{plain}");
+
+        let none = render_purge(
+            &i18n,
+            30,
+            &PurgeMessagesResponse {
+                dry_run: true,
+                removed: 0,
+                projects: Vec::new(),
+            },
+        )
+        .replace(['\u{2068}', '\u{2069}'], "");
+        assert_eq!(
+            none,
+            "No finished messages were claimed or cancelled at least 30 days ago.\n"
+        );
+
+        let confirmed =
+            render_purge(&i18n, 30, &purge_response(false)).replace(['\u{2068}', '\u{2069}'], "");
+        assert!(
+            confirmed.starts_with("Removed 3 finished messages"),
+            "{confirmed}"
+        );
+        assert!(!confirmed.contains("--confirm"), "{confirmed}");
+    }
+
+    /// The purge goes to the root-only admin route and sends `confirm` only
+    /// when the operator passed `--confirm`.
+    #[tokio::test]
+    async fn purge_posts_its_window_scope_and_confirm_to_the_admin_route() {
+        let (seen, rx) = tokio::sync::oneshot::channel::<Value>();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Some(seen)));
+        let endpoint = serve(Router::new().route(
+            "/admin/messages/purge",
+            post(move |Json(body): Json<Value>| {
+                let seen = seen.clone();
+                async move {
+                    if let Some(tx) = seen.lock().unwrap().take() {
+                        let _ = tx.send(body);
+                    }
+                    Json(json!({ "dry_run": true, "removed": 0, "projects": [] }))
+                }
+            }),
+        ))
+        .await;
+        let reply: PurgeMessagesResponse = post_json(
+            &endpoint,
+            "/admin/messages/purge",
+            &PurgeRequest {
+                older_than_days: 30,
+                workspace: Some("team"),
+                project: None,
+                confirm: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(reply.dry_run);
+        assert_eq!(
+            rx.await.unwrap(),
+            json!({ "older_than_days": 30, "workspace": "team", "confirm": false })
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_refuses_empty_scope_flags_before_any_request() {
+        let config = Config::default();
+        let args = MessagePurgeArgs {
+            older_than_days: 30,
+            workspace: Some(" ".into()),
+            project: None,
+            confirm: true,
+            json: false,
+        };
+        let error = purge(&config, args).await.unwrap_err();
+        assert!(
+            error.to_string().contains("--workspace was passed empty"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]
@@ -622,6 +877,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             claimed_at: None,
             to_agent: None,
+            to_session: None,
         }
     }
 
@@ -751,6 +1007,7 @@ mod tests {
             workspace: None,
             project: Some("   ".into()),
             id: None,
+            session: None,
             agent: None,
             json: false,
         };
@@ -768,6 +1025,7 @@ mod tests {
             workspace: None,
             project: None,
             id: Some("   ".into()),
+            session: None,
             agent: None,
             json: false,
         };
@@ -806,6 +1064,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -829,6 +1088,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -850,6 +1110,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -869,6 +1130,7 @@ mod tests {
             subject: None,
             nature: "unknown".into(),
             evidence: None,
+            to_session: None,
             body: None,
             json: false,
         };
@@ -889,6 +1151,7 @@ mod tests {
                 workspace: Some(String::new()),
                 project: None,
                 id: None,
+                session: None,
                 agent: None,
                 json: false,
             },

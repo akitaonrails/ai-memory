@@ -43,6 +43,7 @@ async fn fixture() -> (
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -150,6 +151,7 @@ async fn operations_project_summary_counts_sessions_in_its_workspace() {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -203,6 +205,7 @@ async fn operations_inbox_filters_initial_agents_by_both_project_coordinates() {
                     actor_user: None,
                     occurred_at: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -288,6 +291,7 @@ async fn operations_browser_can_send_to_an_explicit_other_project() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -349,6 +353,7 @@ async fn operations_inbox_queue_context_hides_foreign_projects_and_preserves_mai
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -584,6 +589,7 @@ async fn operations_notifications_are_read_only_and_hide_restricted_projects() {
                     actor_user: None,
                     occurred_at: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1120,6 +1126,7 @@ async fn operations_message_requires_write_access_to_both_project_coordinates() 
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1209,6 +1216,7 @@ async fn operations_agent_aggregates_and_drilldowns_apply_ownership_before_total
                 actor_user: Some(owner),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1287,6 +1295,7 @@ async fn operations_root_drilldowns_reach_every_users_sessions_and_users_stay_ow
                 actor_user: Some(ai_memory_core::IdentityKey::User(name.into()).storage_key()),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1835,6 +1844,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             to_workspace_id: ws,
             to_project_id: dest,
             to_agent: Some(AgentKind::Codex),
+            to_session: None,
             subject: Some("from the source project".into()),
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,

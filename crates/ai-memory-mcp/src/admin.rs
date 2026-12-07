@@ -28,6 +28,8 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
+//!   agent messages older than a cutoff; a preview unless `confirm` is set.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -61,7 +63,7 @@ use std::sync::Arc;
 
 use std::future::Future;
 use std::io::Seek;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use crate::compact_job::CompactJobStatus;
@@ -777,6 +779,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/messages/send", post(crate::messages::send))
         .route("/admin/messages/pop", post(crate::messages::pop))
         .route("/admin/messages/cancel", post(crate::messages::cancel))
+        .route("/admin/messages/purge", post(handle_purge_messages))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -1081,24 +1084,19 @@ async fn build_okf_bundle_file(
         anyhow::bail!("project has no wiki directory yet");
     }
 
-    let entry_with_type = |entry: std::io::Result<std::fs::DirEntry>| {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        Ok::<_, std::io::Error>((entry, file_type))
-    };
     // Reuse the same root entries for root `index.md` inspection, family
     // discovery, and the streaming archive walk (#2613).
     let root_entries = std::fs::read_dir(&bundle_dir)?
-        .map(entry_with_type)
+        .map(okf_export_entry)
         .collect::<std::io::Result<Vec<_>>>()?;
 
     let mut existing_root_index_fm: Option<serde_json::Value> = None;
     let mut declared_bundle_version: Option<String> = None;
-    if let Some((root_index_entry, _)) = root_entries
+    if let Some((root_index_path, _)) = root_entries
         .iter()
-        .find(|(entry, ft)| ft.is_file() && entry.file_name() == "index.md")
+        .find(|(path, ft)| ft.is_file() && path.file_name().is_some_and(|n| n == "index.md"))
     {
-        let raw = std::fs::read_to_string(root_index_entry.path())?;
+        let raw = std::fs::read_to_string(root_index_path)?;
         let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
             anyhow::anyhow!("reserved file index.md has invalid YAML frontmatter: {e}")
         })?;
@@ -1117,16 +1115,35 @@ async fn build_okf_bundle_file(
 
     let mut families: Vec<String> = root_entries
         .iter()
-        .filter_map(|(entry, file_type)| {
+        .filter_map(|(path, file_type)| {
             if !file_type.is_dir() {
                 return None;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = path.file_name()?.to_string_lossy().into_owned();
             // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
             (name != "_pending" && !name.starts_with('.')).then_some(name)
         })
         .collect();
     families.sort();
+
+    let mut legacy_entries = Vec::new();
+    let legacy_members =
+        if declared_bundle_version.as_deref() != Some(ai_memory_core::okf::OKF_VERSION) {
+            // Match archive paths exactly, even on case-insensitive filesystems.
+            // Walk once and keep only the paths. The archive below uses the same
+            // entries so fallback resolution and archive membership agree.
+            visit_okf_export_pages(&bundle_dir, &root_entries, |path, name, rel_path| {
+                legacy_entries.push((path.to_path_buf(), name.to_string(), rel_path.to_string()));
+                Ok(())
+            })?;
+            std::iter::once("index.md")
+                .chain(legacy_entries.iter().filter_map(|(_, name, rel_path)| {
+                    (!matches!(name.as_str(), "index.md" | "log.md")).then_some(rel_path.as_str())
+                }))
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
 
     let mut tar_file = tempfile::tempfile()?;
     let encoder = GzEncoder::new(&mut tar_file, Compression::default());
@@ -1150,116 +1167,80 @@ async fn build_okf_bundle_file(
 
     // Read, validate and archive each page before loading the next one.
     // The completed temporary file is returned only after every page passes.
-    let mut root_entries = root_entries.into_iter();
-    let mut stack = vec![bundle_dir.clone()];
-    while let Some(dir) = stack.pop() {
-        let nested = (dir != bundle_dir)
-            .then(|| std::fs::read_dir(&dir))
-            .transpose()?;
-        let entries = root_entries
-            .by_ref()
-            .map(Ok)
-            .chain(nested.into_iter().flatten().map(entry_with_type));
-        for entry in entries {
-            let (entry, ft) = entry?;
-            let path = entry.path();
-            let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
-            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
-            if name.starts_with('.') {
-                continue;
-            }
-            if ft.is_dir() {
-                // Only the project's root `_pending/` is proposal staging;
-                // nested names contain ordinary pages, as in the watcher
-                // and migration walks.
-                if dir == bundle_dir && name == "_pending" {
-                    continue;
-                }
-                stack.push(path);
-            } else if ft.is_file() && path.extension().is_some_and(|e| e == "md") {
-                if dir == bundle_dir && name == "index.md" {
-                    continue;
-                }
-                let rel_str = path
-                    .strip_prefix(&bundle_dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if name == "index.md" || name == "log.md" {
-                    // The bundle's own `index.md` is generated above and `log.md`
-                    // is the raw event ledger (git is the log), so neither is
-                    // adopted as a concept. A concept page with `type` frontmatter
-                    // cannot ship under either reserved name (OKF v0.3 §3.1, #2233).
-                    let raw = std::fs::read_to_string(&path)?;
-                    let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
-                        anyhow::anyhow!("reserved file {rel_str} has invalid YAML frontmatter: {e}")
-                    })?;
-                    if ai_memory_core::okf::is_conformant(&parsed.frontmatter) {
-                        anyhow::bail!(
-                            "page {rel_str} occupies the OKF-reserved filename `{name}` \
+    let mut append_page = |path: &Path, name: &str, rel_str: &str| -> anyhow::Result<()> {
+        if name == "index.md" || name == "log.md" {
+            // The bundle's own `index.md` is generated above and `log.md`
+            // is the raw event ledger (git is the log), so neither is
+            // adopted as a concept. A concept page with `type` frontmatter
+            // cannot ship under either reserved name (OKF v0.3 §3.1, #2233).
+            let raw = std::fs::read_to_string(path)?;
+            let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
+                anyhow::anyhow!("reserved file {rel_str} has invalid YAML frontmatter: {e}")
+            })?;
+            if ai_memory_core::okf::is_conformant(&parsed.frontmatter) {
+                anyhow::bail!(
+                    "page {rel_str} occupies the OKF-reserved filename `{name}` \
                              (OKF v0.3 §3.1 reserves `index.md` and `log.md` at every \
                              level); rename it before exporting"
-                        );
-                    }
-                    ai_memory_core::okf::classify_and_validate_okf_markdown(
-                        &rel_str,
-                        &parsed.frontmatter,
-                        None,
-                    )
+                );
+            }
+            ai_memory_core::okf::classify_and_validate_okf_markdown(
+                rel_str,
+                &parsed.frontmatter,
+                None,
+            )
+            .map_err(|msg| anyhow::anyhow!("{msg}"))?;
+            return Ok(());
+        }
+        let raw = std::fs::read_to_string(path)?;
+        let parsed = ai_memory_wiki::parse(&raw)
+            .map_err(|e| anyhow::anyhow!("page {rel_str} has invalid YAML frontmatter: {e}"))?;
+        let fm = &parsed.frontmatter;
+        if !ai_memory_core::okf::is_conformant(fm) {
+            // OKF v0.3 §3.2 rule 2: non-concept repository docs like
+            // `README.md` or `AGENTS.md` without `type` do not make a
+            // bundle non-conformant and ship untouched.
+            if ai_memory_core::okf::NON_CONCEPT_DOC_FILENAMES.contains(&name) {
+                ai_memory_core::okf::classify_and_validate_okf_markdown(rel_str, fm, None)
                     .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-                    continue;
-                }
-                // A rotated event ledger is the same raw hook capture as the
-                // `log.md` above, only past a month boundary — it carries no
-                // frontmatter, so the conformance gate below failed the whole
-                // export for every project that ever captured an observation
-                // (#748). The check is content-gated exactly like the
-                // migration scan's (#669), so a prose page that happens to be
-                // named `log-2026-09.md` still ships and still has to conform.
-                if ai_memory_wiki::is_rotated_event_ledger(&path) {
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&path)?;
-                let parsed = ai_memory_wiki::parse(&raw).map_err(|e| {
-                    anyhow::anyhow!("page {rel_str} has invalid YAML frontmatter: {e}")
-                })?;
-                let fm = parsed.frontmatter;
-                if !ai_memory_core::okf::is_conformant(&fm) {
-                    // OKF v0.3 §3.2 rule 2: non-concept repository docs like
-                    // `README.md` or `AGENTS.md` without `type` do not make a
-                    // bundle non-conformant and ship untouched.
-                    if ai_memory_core::okf::NON_CONCEPT_DOC_FILENAMES.contains(&name.as_ref()) {
-                        ai_memory_core::okf::classify_and_validate_okf_markdown(
-                            &rel_str, &fm, None,
-                        )
-                        .map_err(|msg| anyhow::anyhow!("{msg}"))?;
-                        let bytes = raw.into_bytes();
-                        let mut header = tar::Header::new_gnu();
-                        header.set_size(bytes.len() as u64);
-                        header.set_mode(0o644);
-                        header.set_cksum();
-                        tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
-                        continue;
-                    }
-                    anyhow::bail!(
-                        "page {rel_str} is not OKF-conformant; run the server once to migrate \
-                         before exporting"
-                    );
-                }
-                ai_memory_core::okf::validate_concept_frontmatter(
-                    &rel_str,
-                    &fm,
-                    declared_bundle_version.as_deref(),
-                )
-                .map_err(|msg| anyhow::anyhow!("page {rel_str} is not OKF-conformant: {msg}"))?;
-                let bytes = augment_page_for_export(&raw, &rel_str, scope)?;
+                let bytes = raw.into_bytes();
                 let mut header = tar::Header::new_gnu();
                 header.set_size(bytes.len() as u64);
                 header.set_mode(0o644);
                 header.set_cksum();
-                tar.append_data(&mut header, &rel_str, bytes.as_slice())?;
+                tar.append_data(&mut header, rel_str, bytes.as_slice())?;
+                return Ok(());
             }
+            anyhow::bail!(
+                "page {rel_str} is not OKF-conformant; run the server once to migrate \
+                         before exporting"
+            );
+        }
+        ai_memory_core::okf::validate_concept_frontmatter(
+            rel_str,
+            fm,
+            declared_bundle_version.as_deref(),
+        )
+        .map_err(|msg| anyhow::anyhow!("page {rel_str} is not OKF-conformant: {msg}"))?;
+        let bytes = augment_page_for_export(
+            parsed,
+            rel_str,
+            scope,
+            declared_bundle_version.as_deref(),
+            &legacy_members,
+        )?;
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, rel_str, bytes.as_slice())?;
+        Ok(())
+    };
+    if legacy_members.is_empty() {
+        visit_okf_export_pages(&bundle_dir, &root_entries, append_page)?;
+    } else {
+        for (path, name, rel_path) in &legacy_entries {
+            append_page(path, name, rel_path)?;
         }
     }
 
@@ -1269,18 +1250,122 @@ async fn build_okf_bundle_file(
     Ok(tokio::fs::File::from_std(tar_file))
 }
 
+fn okf_export_entry(
+    entry: std::io::Result<std::fs::DirEntry>,
+) -> std::io::Result<(PathBuf, std::fs::FileType)> {
+    let entry = entry?;
+    Ok((entry.path(), entry.file_type()?))
+}
+
+fn visit_okf_export_pages(
+    bundle_dir: &Path,
+    root_entries: &[(PathBuf, std::fs::FileType)],
+    mut visit: impl FnMut(&Path, &str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut root_entries = root_entries.iter().cloned();
+    let mut stack = vec![bundle_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let nested = (dir != bundle_dir)
+            .then(|| std::fs::read_dir(&dir))
+            .transpose()?;
+        let entries = root_entries
+            .by_ref()
+            .map(Ok)
+            .chain(nested.into_iter().flatten().map(okf_export_entry));
+        for entry in entries {
+            let (path, file_type) = entry?;
+            let name = path
+                .file_name()
+                .expect("a directory entry has a name")
+                .to_string_lossy();
+            // OKF v0.3 §3.2 omits dot-paths. Root `_pending/` is proposal
+            // staging, while nested directories named `_pending` contain pages.
+            if name.starts_with('.') || (dir == bundle_dir && name == "_pending") {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file()
+                && path.extension().is_some_and(|e| e == "md")
+                && !(dir == bundle_dir && name == "index.md")
+            {
+                // Raw rotated ledgers are not concept files (#748). Their
+                // content check preserves a prose page with the same name.
+                if ai_memory_wiki::is_rotated_event_ledger(&path) {
+                    continue;
+                }
+                let rel_path = path
+                    .strip_prefix(bundle_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                visit(&path, &name, &rel_path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preserve_legacy_okf_paths(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    rel_path: &str,
+    version: Option<&str>,
+    members: &std::collections::HashSet<&str>,
+) {
+    use ai_memory_core::okf::{OKF_VERSION, resolve_okf_path, resolve_okf_path_in_bundle};
+
+    let root_fallback = |value: &mut serde_json::Value| {
+        let Some(raw) = value.as_str() else {
+            return;
+        };
+        let v03_path = resolve_okf_path(rel_path, raw, Some(OKF_VERSION));
+        if let Some(legacy_path) =
+            resolve_okf_path_in_bundle(rel_path, raw, version, |path| members.contains(path))
+            && Some(legacy_path) != v03_path
+        {
+            // Preserve URI escapes and optional fragments from the source field.
+            *value = serde_json::Value::String(format!("/{raw}"));
+        }
+    };
+    for name in ["resource", "computation", "superseded_by"] {
+        if let Some(path) = map.get_mut(name) {
+            root_fallback(path);
+        }
+    }
+    for name in ["executor", "attester"] {
+        if let Some(path) = map
+            .get_mut(name)
+            .and_then(|entry| entry.get_mut("resource"))
+        {
+            root_fallback(path);
+        }
+    }
+    if let Some(sources) = map.get_mut("sources") {
+        let entries = match sources {
+            serde_json::Value::Array(entries) => entries.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        for entry in entries {
+            if let Some(path) = entry.get_mut("resource") {
+                root_fallback(path);
+            }
+        }
+    }
+}
+
 /// Export-only augmentation of one wiki page's bytes for the OKF bundle:
 /// backfills `title`/`description` when derivable and rewrites local
 /// wikilinks to bundle-relative Markdown links (issue #960 items 2 and 3).
+/// Preserves path fields that only resolved through the v0.2 fallback.
 /// Never touches the on-disk wiki file — the caller tars the returned
 /// bytes instead of the source file.
 fn augment_page_for_export(
-    raw: &str,
+    mut md: Markdown,
     rel_path: &str,
     scope: (&str, &str),
+    version: Option<&str>,
+    legacy_members: &std::collections::HashSet<&str>,
 ) -> anyhow::Result<Vec<u8>> {
     let page_path = ai_memory_core::PagePath::new(rel_path.to_string())?;
-    let mut md = ai_memory_wiki::parse(raw)?;
 
     let title_missing = md
         .frontmatter
@@ -1311,13 +1396,13 @@ fn augment_page_for_export(
         })
         .flatten();
 
-    if !md.frontmatter.is_object() {
-        md.frontmatter = serde_json::Value::Object(serde_json::Map::new());
-    }
     let map = md
         .frontmatter
         .as_object_mut()
-        .expect("object ensured above");
+        .expect("concept frontmatter has been validated");
+    if !legacy_members.is_empty() {
+        preserve_legacy_okf_paths(map, rel_path, version, legacy_members);
+    }
     if let Some(title) = title {
         map.insert("title".into(), serde_json::Value::String(title));
     }
@@ -3723,6 +3808,93 @@ async fn handle_expire_handoffs(
                 "expired": expired,
                 "workspace": req.workspace,
                 "project": req.project,
+            })),
+        ),
+        Err(e) => internal_err(e.to_string()),
+    }
+}
+
+/// `POST /admin/messages/purge` request body.
+#[derive(Deserialize)]
+struct PurgeMessagesRequest {
+    /// Purge messages that finished (were claimed or cancelled) at least this
+    /// many days ago. Required, at least 1.
+    older_than_days: u32,
+    /// Limit the purge to messages sent from or to this workspace.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// With `workspace`, limit it to messages sent from or to this project.
+    #[serde(default)]
+    project: Option<String>,
+    /// Without `confirm: true` the server only reports what would go.
+    #[serde(default)]
+    confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
+/// that finished at least `older_than_days` ago (#2694).
+///
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
+async fn handle_purge_messages(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<PurgeMessagesRequest>,
+) -> impl IntoResponse {
+    if req.older_than_days == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (None, None) => ai_memory_store::MessagePurgeScope::All,
+        (Some(workspace), None) => match lookup_ws_no_create(&state, workspace).await {
+            Ok(ws) => ai_memory_store::MessagePurgeScope::Workspace(ws),
+            Err(e) => return e,
+        },
+        (Some(workspace), Some(project)) => {
+            match lookup_ws_proj_no_create(&state, workspace, project).await {
+                Ok((ws, proj)) => ai_memory_store::MessagePurgeScope::Project(ws, proj),
+                Err(e) => return e,
+            }
+        }
+        (None, Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "project requires workspace" })),
+            );
+        }
+    };
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
+    let cutoff_us = jiff::Timestamp::now()
+        .as_microsecond()
+        .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
+        ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
+    };
+    match state
+        .writer
+        .purge_finished_messages(scope, cutoff_us, mode)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": dry_run,
+                "older_than_days": req.older_than_days,
+                "removed": summary.removed,
+                "projects": summary.projects,
             })),
         ),
         Err(e) => internal_err(e.to_string()),
@@ -10890,6 +11062,7 @@ mod tests {
             ("POST", "/admin/messages/send"),
             ("POST", "/admin/messages/pop"),
             ("POST", "/admin/messages/cancel"),
+            ("POST", "/admin/messages/purge"),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -10933,6 +11106,7 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: recipient,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
@@ -11495,6 +11669,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11511,6 +11686,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11737,6 +11913,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11754,6 +11931,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11954,6 +12132,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12271,6 +12450,127 @@ mod tests {
         let fm = ai_memory_wiki::parse(&page_body).unwrap().frontmatter;
         assert!(ai_memory_core::okf::is_conformant(&fm));
         assert_eq!(fm["type"], "Gotcha");
+    }
+
+    #[tokio::test]
+    async fn export_okf_preserves_legacy_path_targets() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/source.md", "seed").await;
+        let proj_dir = scratch_project_dir(tmp.path());
+        std::fs::create_dir_all(proj_dir.join("notes/notes")).unwrap();
+        for path in [
+            "notes/ambiguous.md",
+            "notes/notes/ambiguous.md",
+            "notes/space name.md",
+            "notes/Case.md",
+        ] {
+            std::fs::write(proj_dir.join(path), "---\ntype: Note\n---\n").unwrap();
+        }
+        let summary = concat!(
+            "---\n",
+            "type: Note\n",
+            "superseded_by: notes/source.md\n",
+            "resource: notes/source.md\n",
+            "computation: notes/source.md\n",
+            "executor: { resource: notes/source.md }\n",
+            "attester: { resource: notes/source.md }\n",
+            "sources:\n",
+            "  - { resource: notes/source.md, author: process:fixture }\n",
+            "  - { resource: notes/ambiguous.md }\n",
+            "  - { resource: 'notes/space%20name.md#anchor' }\n",
+            "  - { resource: /notes/source.md }\n",
+            "  - { resource: https://example.org/reference }\n",
+            "  - { resource: notes/missing.md }\n",
+            "  - { resource: all queries in the warehouse }\n",
+            "  - { resource: notes/case.md }\n",
+            "---\n",
+            "\n",
+            "Legacy source references.\n",
+        );
+        let summary_path = proj_dir.join("notes/summary.md");
+        std::fs::write(&summary_path, summary).unwrap();
+        std::fs::write(
+            proj_dir.join("notes/single.md"),
+            "---\ntype: Note\nsources: { resource: notes/source.md }\n---\n",
+        )
+        .unwrap();
+
+        for version in [Some("0.2"), None, Some("0.3")] {
+            let index = version.map_or_else(
+                || "# Index\n".to_string(),
+                |version| format!("---\nokf_version: {version:?}\n---\n"),
+            );
+            std::fs::write(proj_dir.join("index.md"), index).unwrap();
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_ref()));
+            let entries: std::collections::HashMap<_, _> = archive
+                .entries()
+                .unwrap()
+                .enumerate()
+                .map(|(position, entry)| {
+                    use std::io::Read as _;
+                    let mut entry = entry.unwrap();
+                    let path = entry.path().unwrap().to_string_lossy().into_owned();
+                    if position == 0 {
+                        assert_eq!(path, "index.md");
+                    }
+                    let mut content = String::new();
+                    entry.read_to_string(&mut content).unwrap();
+                    (path, ai_memory_wiki::parse(&content).unwrap().frontmatter)
+                })
+                .collect();
+            assert_eq!(entries["index.md"]["okf_version"], "0.3");
+            let fallback = version != Some("0.3");
+            let source = if fallback {
+                "/notes/source.md"
+            } else {
+                "notes/source.md"
+            };
+            let frontmatter = &entries["notes/summary.md"];
+            assert_eq!(frontmatter["superseded_by"], source);
+            assert_eq!(frontmatter["resource"], source);
+            assert_eq!(frontmatter["computation"], source);
+            assert_eq!(frontmatter["executor"]["resource"], source);
+            assert_eq!(frontmatter["attester"]["resource"], source);
+            assert_eq!(frontmatter["sources"][0]["resource"], source);
+            assert_eq!(frontmatter["sources"][0]["author"], "process:fixture");
+            assert_eq!(frontmatter["sources"][1]["resource"], "notes/ambiguous.md");
+            assert_eq!(
+                frontmatter["sources"][2]["resource"],
+                if fallback {
+                    "/notes/space%20name.md#anchor"
+                } else {
+                    "notes/space%20name.md#anchor"
+                }
+            );
+            assert_eq!(frontmatter["sources"][3]["resource"], "/notes/source.md");
+            assert_eq!(
+                frontmatter["sources"][4]["resource"],
+                "https://example.org/reference"
+            );
+            assert_eq!(frontmatter["sources"][5]["resource"], "notes/missing.md");
+            assert_eq!(
+                frontmatter["sources"][6]["resource"],
+                "all queries in the warehouse"
+            );
+            assert_eq!(frontmatter["sources"][7]["resource"], "notes/case.md");
+            assert_eq!(entries["notes/single.md"]["sources"]["resource"], source);
+            assert_eq!(std::fs::read_to_string(&summary_path).unwrap(), summary);
+        }
     }
 
     /// OKF v0.3 §8.1: regenerating root `index.md` preserves existing bundle
@@ -13723,6 +14023,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -13885,6 +14186,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14031,6 +14333,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14155,6 +14458,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14261,6 +14565,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14420,6 +14725,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14515,6 +14821,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -16839,6 +17146,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17154,6 +17462,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

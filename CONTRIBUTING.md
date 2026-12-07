@@ -14,6 +14,15 @@ self-contained: SQLite is bundled via `rusqlite`'s `bundled` feature, and
 `libgit2` is vendored via `git2`'s `vendored-libgit2` feature. No system
 libraries need installing beyond a standard C toolchain.
 
+## Codex project instructions
+
+The repository's `.codex/config.toml` sets `project_doc_max_bytes = 65536`
+so Codex can load the full `AGENTS.md`, which exceeds its default 32 KiB
+budget. Codex loads project configuration only for trusted projects; see
+[Codex configuration](https://developers.openai.com/codex/config-basic/).
+This setting applies to this checkout and keeps `AGENTS.md` as the canonical
+instruction file.
+
 ## Commit attribution
 
 GitHub associates commits with accounts through the author email stored in
@@ -206,9 +215,9 @@ than the following major release.
 - **Pick the base branch from that impact.** A fix targets `main`. A new
   capability (flag, subcommand, MCP tool, config key, agent harness,
   provider, companion) targets the standing feature branch, currently
-  `release/3.7`. A fix to code that exists only on the feature branch
+  `release/3.8`. A fix to code that exists only on the feature branch
   targets that branch too.
 - **Check what already landed first.** Before opening a PR, look for the
-  issue's closing commit and search `git log origin/main origin/release/3.7`
+  issue's closing commit and search `git log origin/main origin/release/3.8`
   for the feature or fix. A closed issue usually means the work shipped;
   a PR that redoes it gets closed, however good it is.

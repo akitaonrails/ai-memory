@@ -65,6 +65,7 @@ async fn open_session(
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -859,6 +860,180 @@ async fn two_operators_promote_two_clone_keys_to_one_uuid_without_moving_active_
         .unwrap()
         .unwrap();
     assert!(shared.body.contains("alice wrote after promotion"));
+}
+
+/// #2680: an unscoped write carrying a `cwd` must land in the project that
+/// cwd belongs to, not in whatever project the actor's active-project pointer
+/// last resolved to. A static client (Claude Code after a `/clear`) forwards no
+/// lifecycle session id, so the pointer can still name a stale `/tmp` project;
+/// before this fix the manual `memory_handoff_begin` baton landed there and the
+/// repo's own SessionStart, which lists handoffs per project, never saw it.
+#[tokio::test]
+async fn an_unscoped_write_with_cwd_lands_in_the_cwds_project_not_a_stale_pointer() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{ActiveProject, ActiveProjectMode, ActorKey};
+    use ai_memory_store::ScopeResolver;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("acme".to_string())
+        .await
+        .unwrap();
+    let make = |ident: &'static str, name: &'static str, repo: &'static str| {
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .resolve_project_by_identity(
+                    ws,
+                    RepositoryIdentity {
+                        identity: ident.into(),
+                        source: IdentitySource::GitRemote,
+                    },
+                    IdentityStyle::HostPath,
+                    name,
+                    Some(repo.into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    // The stale pointer target and the project the cwd actually belongs to.
+    let stale = make("github.com/acme/scratch", "scratch", "/work/scratch").await;
+    let repo_b = make("github.com/acme/repo-b", "repo-b", "/work/repo-b").await;
+
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+    let actor = ActorKey {
+        user: Some("user:cleared".into()),
+        session_id: None,
+    };
+    // Pointer resolves to the stale scratch project (the /clear hazard).
+    active.set_for(&actor, ws, stale, false);
+
+    let resolver = || {
+        ScopeResolver::new(&store.reader, ws, stale)
+            .with_writer(&store.writer)
+            .with_active_project(&active)
+    };
+
+    // cwd inside repo-b wins over the stale pointer.
+    let resolved = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/work/repo-b/src"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.scope.project_id, repo_b,
+        "an unscoped write with a repo-b cwd must land in repo-b, not the stale pointer"
+    );
+
+    // Control: with no cwd, the pointer still decides (behaviour unchanged).
+    let pointer_only = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointer_only.scope.project_id, stale,
+        "without a cwd the active-project pointer still resolves the write"
+    );
+
+    // A cwd that matches no project's repo_path falls back to the pointer.
+    let unmatched = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/elsewhere/none"))
+        .await
+        .unwrap();
+    assert_eq!(
+        unmatched.scope.project_id, stale,
+        "a cwd matching no repo_path falls back to the pointer"
+    );
+}
+
+/// #2680 fail-closed: a `cwd` that resolves to two distinct scopes (the same
+/// path checked out as a project in two workspaces) must refuse rather than
+/// silently pick one, so the unscoped-write cwd path can never cross a project
+/// boundary by guessing.
+#[tokio::test]
+async fn an_unscoped_write_cwd_matching_two_scopes_fails_closed() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{ActiveProject, ActiveProjectMode, ActorKey};
+    use ai_memory_store::{ScopeResolutionError, ScopeResolver};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("acme".to_string())
+        .await
+        .unwrap();
+    let other_ws = store
+        .writer
+        .get_or_create_workspace("beta".to_string())
+        .await
+        .unwrap();
+    let mk = |ws, ident: &'static str, name: &'static str, repo: &'static str| {
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .resolve_project_by_identity(
+                    ws,
+                    RepositoryIdentity {
+                        identity: ident.into(),
+                        source: IdentitySource::GitRemote,
+                    },
+                    IdentityStyle::HostPath,
+                    name,
+                    Some(repo.into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    // Same checkout path, two workspaces: a genuinely ambiguous cwd.
+    let in_default = mk(
+        default_ws,
+        "github.com/acme/shared",
+        "shared",
+        "/work/shared",
+    )
+    .await;
+    let in_other = mk(other_ws, "github.com/beta/shared", "shared", "/work/shared").await;
+    assert_ne!(in_default, in_other);
+
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+    let actor = ActorKey {
+        user: Some("user:ambiguous".into()),
+        session_id: None,
+    };
+    // Pointer in the OTHER workspace, so both it and the default are searched.
+    active.set_for(&actor, other_ws, in_other, false);
+
+    let err = ScopeResolver::new(&store.reader, default_ws, in_default)
+        .with_writer(&store.writer)
+        .with_active_project(&active)
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/work/shared/pkg"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ScopeResolutionError::AmbiguousUnscopedWrite,
+        "a cwd resolving to two scopes must fail closed"
+    );
 }
 
 /// The collaboration guarantee, and the reason a team can use one server:
@@ -2191,6 +2366,168 @@ async fn parallel_live_sessions_keep_their_own_checkpoint_batons() {
         .unwrap()
         .unwrap();
     assert_eq!(state(alpha_baton).await, HandoffState::Expired);
+}
+
+/// Concurrent conversations in one folder (#2702). An automatic baton takes
+/// its source session's lineage, and neither same-directory supersession nor
+/// a claim's sweep reaches across lineages: conversation Y ending, or a Y
+/// baton being claimed, leaves conversation X's baton open. Within one
+/// lineage both still retire the older baton (control). A session keeps the
+/// first lineage it was given.
+#[tokio::test]
+async fn automatic_batons_supersede_only_within_their_conversation_lineage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let session = |lineage: Option<&str>| {
+        let store = &store;
+        let lineage = lineage.map(|l| ai_memory_core::SessionLineage::parse(l).unwrap());
+        async move {
+            let id = SessionId::new();
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: Some("/repo".into()),
+                    actor_user: None,
+                    origin: None,
+                    lineage,
+                })
+                .await
+                .unwrap();
+            id
+        }
+    };
+    let ended_baton = |id: SessionId, summary: &'static str| {
+        let store = &store;
+        async move {
+            store.writer.end_session(id, None).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            store
+                .writer
+                .insert_handoff(NewHandoff {
+                    workspace_id: ws,
+                    project_id: proj,
+                    from_session_id: Some(id),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: Some("/repo".into()),
+                    summary: summary.into(),
+                    open_questions: Vec::new(),
+                    next_steps: Vec::new(),
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let handoff = |id| {
+        let reader = store.reader.clone();
+        async move { reader.handoff_by_id(id).await.unwrap().unwrap() }
+    };
+    let lineage_of = |id: ai_memory_core::HandoffId| {
+        let path = store.db_path().to_path_buf();
+        move || -> Option<String> {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT lineage FROM handoffs WHERE id = ?1",
+                    [id.as_bytes().to_vec()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+    };
+
+    let x1 = session(Some("conv-x")).await;
+    // A later, different lineage never replaces the first one.
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: x1,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: Some("/repo".into()),
+            actor_user: None,
+            origin: None,
+            lineage: ai_memory_core::SessionLineage::parse("conv-z"),
+        })
+        .await
+        .unwrap();
+    let x_baton = ended_baton(x1, "x one").await;
+    assert_eq!(lineage_of(x_baton)().as_deref(), Some("conv-x"));
+
+    // Conversation Y ends in the same directory: X's baton survives.
+    let y1 = session(Some("conv-y")).await;
+    let y_baton = ended_baton(y1, "y one").await;
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    // A session with no lineage ends there too: X's and Y's both survive.
+    let n1 = session(None).await;
+    let n_baton = ended_baton(n1, "plain").await;
+    assert_eq!(lineage_of(n_baton)(), None);
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(y_baton).await.lifecycle.state, HandoffState::Open);
+
+    // Claiming Y's baton sweeps nothing of X's.
+    let receiver_y = session(Some("conv-y")).await;
+    assert!(
+        store
+            .writer
+            .accept_handoff(HandoffAcceptance {
+                handoff_id: y_baton,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: AgentKind::ClaudeCode,
+                accepting_session: Some(receiver_y),
+                accepting_user: None,
+                owner_filter: OwnerFilter::Any,
+                receiving_cwd: Some("/repo".into()),
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(n_baton).await.lifecycle.state, HandoffState::Open);
+
+    // Control: a newer X baton in the same directory retires the older one.
+    let x2 = session(Some("conv-x")).await;
+    let x2_baton = ended_baton(x2, "x two").await;
+    assert_eq!(
+        handoff(x_baton).await.lifecycle.state,
+        HandoffState::Expired
+    );
+    assert_eq!(handoff(x2_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(n_baton).await.lifecycle.state, HandoffState::Open);
+
+    // The startup selection itself is lineage-scoped (NULL matches NULL).
+    let pick = |lineage: Option<&str>| {
+        let reader = store.reader.clone();
+        let lineage = lineage.and_then(ai_memory_core::SessionLineage::parse);
+        async move {
+            reader
+                .startup_handoff(
+                    ws,
+                    proj,
+                    Some("/repo".into()),
+                    OwnerFilter::Any,
+                    jiff::Timestamp::now(),
+                    lineage,
+                )
+                .await
+                .unwrap()
+                .map(|h| h.scope.id)
+        }
+    };
+    assert_eq!(pick(Some("conv-x")).await, Some(x2_baton));
+    assert_eq!(pick(None).await, Some(n_baton));
+    assert_eq!(pick(Some("conv-q")).await, None);
 }
 
 /// Automatic delivery re-checks the source inside the claim, and the claim's
@@ -4978,6 +5315,7 @@ async fn another_operators_observations_lift_their_session_page_in_a_shared_proj
             cwd: Some("/repo".into()),
             actor_user: Some(operator("operator-b")),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -5031,6 +5369,7 @@ async fn owned_session(
             cwd: Some("/repo".into()),
             actor_user: owner,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -5215,6 +5554,7 @@ async fn owned_session_purge_refuses_foreign_shared_and_wrong_scope_sessions() {
                 cwd: None,
                 actor_user: owner.map(str::to_string),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5366,6 +5706,7 @@ async fn owned_session_purge_refuses_cross_project_cascades_with_admin_control()
             cwd: None,
             actor_user: Some("user:cascade-alice".into()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -6114,6 +6455,7 @@ async fn interrupted_recovery_refuses_foreign_scope_owner_and_receiver_with_cont
                 cwd: Some("/repo".into()),
                 actor_user: Some(operator(owner)),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6560,6 +6902,7 @@ async fn a_refused_link_names_the_holder_only_for_the_runs_own_operator_and_harn
                 cwd: Some("/repo".into()),
                 actor_user: actor_user.map(operator),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6638,6 +6981,7 @@ async fn agent_mismatch_names_the_bound_agent_only_to_an_admitted_owner() {
         cwd: Some("/repo".into()),
         actor_user: owner.map(str::to_owned),
         origin: None,
+        lineage: None,
     };
     let event = |id: SessionId| {
         Sanitized::new(
@@ -6789,9 +7133,14 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
     };
     let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10);
     let startup = || {
-        store
-            .reader
-            .startup_handoff(ws, proj, Some("/repo".into()), OwnerFilter::Any, cutoff)
+        store.reader.startup_handoff(
+            ws,
+            proj,
+            Some("/repo".into()),
+            OwnerFilter::Any,
+            cutoff,
+            None,
+        )
     };
 
     // Control: the busy session's automatic baton is not offered.

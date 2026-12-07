@@ -128,6 +128,25 @@ Exact `memory_read_page` and `memory_write_page` calls can select an existing
 destination by stable id with `workspace` + `project_id`. This is mutually
 exclusive with `project` and `scope`; it never creates a name-only project.
 
+On a 3.8 server, both page-write tools also accept a top-level `cwd`, the
+same checkout lookup `memory_handoff_begin` uses. It applies only when the
+call names no destination: a directory inside a checkout registered with the
+server sends the write to that project instead of the active project. The
+matched project is authorized like a named one, so a caller without write
+access to it is refused and nothing falls back to another project. If the
+directory matches different project scopes, the call fails before writing.
+If it matches none (for example, a remote checkout with no stored
+`repo_path`), `memory_write_page` uses its usual active-project resolution,
+while `memory_write_pages_batch` refuses and writes nothing: a bulk import
+never lands in the active project, which may be stale. A batch with neither a
+destination nor a `cwd` is refused as before. An explicit destination always
+takes precedence over `cwd`.
+
+`cwd` is a safety net, not a way to name a project. Static MCP clients still
+pass `workspace` and `project` on every project-scoped call, as the routing
+rules require; an older server ignores an unknown `cwd` and writes to its
+active project.
+
 Bulk importers can use `memory_write_pages_batch` for 1-100 page versions in
 one existing destination. Every entry must set exactly one of `create_only`
 or `expected_page_id`. The server refuses duplicate paths, bodies over 1 MiB,
@@ -254,9 +273,28 @@ openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
 - Optional RFC 3339 `started_at`, `ended_at`, and per-message `occurred_at`
   fields are validated before any network write and forwarded as `occurred_at`
   in the hook payloads.
+- An optional per-message `author` (one line, at most 128 bytes) names the
+  participant who wrote the message. It is scrubbed like the content and
+  stored as an `<author>: ` prefix on the message text; it is display text,
+  never an ai-memory user or a page's `author_id`. Messages without it import
+  exactly as before.
 - Event `ingest_key`s hash `(session_id, index, role, sanitized_content)`
-  without `occurred_at` or `ended_at`, so periodic timer reruns are idempotent
-  on unchanged prefix turns and trigger `ReEnd` (refreshing the session summary
-  and superseding the prior unclaimed auto-handoff) only when new messages
-  arrive. Pass `--no-handoff` (`auto_handoff=0`) when importing historical
-  archives that should not leave an open baton.
+  without `occurred_at` or `ended_at`. A message's `<author>: ` prefix is part
+  of that hashed content, so adding, changing or removing an author on an
+  existing message gives it a new key and a timer re-import stores it again.
+  The importer sends `ingest_retain=1`, so the server retains each event's key
+  for the imported session's lifetime rather than sweeping it on the ordinary
+  30-day key TTL. A timer may replay
+  the full envelope indefinitely: unchanged turns stay deduplicated and only
+  genuinely new turns are written. Keys written by an importer built before
+  this change are upgraded to retained in place the first time the current
+  importer re-imports, so an upgrade does not re-duplicate the transcript.
+- While the prefix keys are retained, new messages trigger `ReEnd`, which
+  refreshes the session summary and supersedes the prior unclaimed auto-handoff.
+  Pass `--no-handoff` (`auto_handoff=0`) when importing historical archives that
+  should not leave an open baton.
+- Each `ReEnd` on a session with LLM consolidation enabled requeues
+  consolidation of the whole session, so a timer that re-imports a growing
+  conversation pays for consolidation on every run. Pass `--no-consolidate`
+  (`consolidate=0`) on the timer to capture content without consolidating, then
+  run once without the flag to consolidate the final transcript.

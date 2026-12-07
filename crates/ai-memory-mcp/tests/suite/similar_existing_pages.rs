@@ -520,6 +520,7 @@ async fn overwrites_expected_page_id_sessions_profiles_and_restore_omit_similar_
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .expect("begin session");

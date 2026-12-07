@@ -26,6 +26,7 @@ install -Dpm0755 ai-memory %{buildroot}%{_bindir}/ai-memory
 install -Dpm0644 README.md %{buildroot}%{_datadir}/doc/ai-memory/README.md
 install -Dpm0644 docs/install.md %{buildroot}%{_datadir}/doc/ai-memory/install.md
 install -Dpm0644 LICENSE %{buildroot}%{_licensedir}/ai-memory/LICENSE
+install -d %{buildroot}%{_datadir}/ai-memory
 cp -a hooks %{buildroot}%{_datadir}/ai-memory/
 install -Dpm0644 packaging/systemd/ai-memory.service %{buildroot}%{_unitdir}/ai-memory.service
 install -Dpm0644 packaging/systemd/ai-memory-user.service %{buildroot}%{_userunitdir}/ai-memory.service
@@ -33,6 +34,10 @@ install -Dpm0644 packaging/sysusers/ai-memory.conf %{buildroot}%{_prefix}/lib/sy
 install -Dpm0644 packaging/tmpfiles/ai-memory.conf %{buildroot}%{_prefix}/lib/tmpfiles.d/ai-memory.conf
 install -Dpm0644 crates/ai-memory-cli/templates/config.default.toml %{buildroot}%{_sysconfdir}/ai-memory/config.toml
 install -Dpm0640 packaging/env/ai-memory.env %{buildroot}%{_sysconfdir}/ai-memory/env
+
+%check
+test -x %{buildroot}%{_datadir}/ai-memory/hooks/claude-code/stop.sh
+test -f %{buildroot}%{_datadir}/ai-memory/hooks/_lib.sh
 
 %files
 %config(noreplace) %{_sysconfdir}/ai-memory/config.toml

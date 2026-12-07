@@ -56,6 +56,8 @@ pub(crate) struct ClaudeMemArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -314,7 +316,11 @@ pub(crate) async fn run(args: ClaudeMemArgs) -> Result<()> {
         return Err(manifest.fail(manifest_path, error));
     }
     manifest.write(manifest_path)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     if let Err(error) = client.ensure_batch_writes().await {
         return Err(manifest.fail(manifest_path, error));
     }
@@ -1378,6 +1384,7 @@ mod tests {
                 mapping: mapping.clone(),
                 dest_prefix: DEFAULT_DEST_PREFIX.into(),
                 server_url: DEFAULT_SERVER_URL.into(),
+                auth: Default::default(),
                 apply: false,
                 manifest_out: Some(input.clone()),
                 show_body: false,
@@ -1415,6 +1422,7 @@ mod tests {
             mapping: mapping.clone(),
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: server.url.clone(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.clone()),
             show_body: false,
@@ -1495,6 +1503,7 @@ mod tests {
                 mapping: mapping_file,
                 dest_prefix: DEFAULT_DEST_PREFIX.into(),
                 server_url: server.url.clone(),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(files.path().join("manifest.json")),
                 show_body: false,
@@ -1545,6 +1554,7 @@ mod tests {
             mapping,
             dest_prefix: DEFAULT_DEST_PREFIX.into(),
             server_url: server.url.clone(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(files.path().join("manifest.json")),
             show_body: false,

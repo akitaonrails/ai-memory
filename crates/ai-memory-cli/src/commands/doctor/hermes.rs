@@ -185,7 +185,12 @@ fn ai_memory_hooks(config: &str) -> Vec<(String, String)> {
         let (Some(value), Some(event)) = (entry.strip_prefix("command:"), event.as_ref()) else {
             continue;
         };
-        let (command, consumed) = scalar(value, &lines[index..], indent);
+        // Fold continuation lines only when they are indented past the
+        // `command:` key, not merely past the `-` that introduces the entry.
+        // A sibling key such as `timeout:` aligned with `command:` ends the
+        // scalar instead of being swallowed into the command (#2669).
+        let key_indent = indent + (trimmed.len() - entry.len());
+        let (command, consumed) = scalar(value, &lines[index..], key_indent);
         index += consumed;
         let command = command.trim().to_owned();
         if is_ai_memory_hermes_hook(&command) {
@@ -381,6 +386,32 @@ mod tests {
         for (_, command) in &hooks {
             assert!(block.contains(&command.replace('\'', "''")), "{command}");
         }
+    }
+
+    /// An unquoted `command:` followed by a sibling `timeout:` key (Hermes's
+    /// own config shape) must read back as the command alone, not with the
+    /// timeout folded onto it, which would fail the exact allowlist match and
+    /// wrongly report the hook as not allowlisted (#2669).
+    #[test]
+    fn unquoted_command_is_not_folded_with_a_following_timeout() {
+        let yaml = format!("hooks:\n  pre_tool_call:\n    - command: {HOOK}\n      timeout: 20\n");
+        // The scalar reads back as the command alone, not with the timeout
+        // key folded onto it.
+        let hooks = ai_memory_hooks(&yaml);
+        assert_eq!(hooks.len(), 1, "{hooks:?}");
+        assert_eq!(hooks[0].0, "pre_tool_call");
+        assert_eq!(hooks[0].1, HOOK, "timeout must not fold into the command");
+
+        // So an approved hook in this shape reports as allowlisted, not flagged.
+        let root = tempfile::tempdir().unwrap();
+        write_home(root.path(), &yaml, &[("pre_tool_call", HOOK)]);
+        let reports = reports(root.path());
+        assert_eq!(reports.len(), 1);
+        assert!(
+            reports[0].not_allowlisted.is_empty(),
+            "unquoted command with a timeout key should be allowlisted: {:?}",
+            reports[0].not_allowlisted
+        );
     }
 
     /// Plain, double-quoted and folded scalars all read back as one command;

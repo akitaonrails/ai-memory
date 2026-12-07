@@ -154,6 +154,7 @@ async fn ungrounded_lint_flags_pruned_compiled_page_and_skips_manual_and_session
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -366,6 +367,12 @@ async fn code_stale_lint_detects_modified_and_missing_files_and_skips_clean_and_
             "notes/shallow.md",
             "Shallow commit",
             "src/clean.rs",
+            "deadbeefcafe1234",
+        ),
+        (
+            "notes/shallow-absent.md",
+            "File from an unfetched branch",
+            "src/other-branch.rs",
             "deadbeefcafe1234",
         ),
     ] {

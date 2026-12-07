@@ -639,7 +639,7 @@ readable wiki pages; the next session starts with a handoff.
 - Search Chinese, Japanese, Korean, and Arabic text with zero-LLM normalization:
   unspaced Han, Kana and Hangul substrings, plus Arabic diacritic/letter-variant
   folding and Arabic-Indic numerals.
-- Trim MCP tool context across any client with the 8-tool `core` profile
+- Trim MCP tool context across any client with the 12-tool `core` profile
   (`/mcp?profile=core` via `ai-memory install-mcp --tool-profile core`, or
   server-wide `ai-memory serve --mcp-tool-profile core`), and in Pi with
   `pi_direct_tools` (keep a chosen list of tools `direct` and defer the rest

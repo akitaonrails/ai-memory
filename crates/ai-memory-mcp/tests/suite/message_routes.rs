@@ -161,6 +161,7 @@ impl Fixture {
                 to_workspace_id: self.ws,
                 to_project_id: to,
                 to_agent: None,
+                to_session: None,
                 subject: None,
                 body: "mail-body-sentinel".into(),
                 nature: MessageNature::Unknown,
@@ -415,4 +416,74 @@ async fn admission_refuses_pop_and_cancel_and_only_root_can_skip_it() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["body"], "mail-body-sentinel");
+}
+
+/// `to_session` and `session_id` on the routes `ai-memory message` uses
+/// (#2745). A session of another operator and one that does not exist are
+/// refused alike and queue nothing; mail addressed to a session pops only
+/// for a caller naming that session, and only when it can see the session.
+#[tokio::test]
+async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    for (native, owner) in [("s-alice", "user:alice"), ("s-bob", "user:bob")] {
+        f.store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::from_native(native),
+                workspace_id: f.ws,
+                project_id: f.open_b,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some(owner.into()),
+                origin: None,
+            })
+            .await
+            .unwrap();
+    }
+    let addressed = |session: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["to_session"] = json!(session);
+        body
+    };
+
+    let (status, unknown) = f
+        .post(alice, "/messages/send", addressed("never-registered"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
+    let (status, hidden) = f.post(alice, "/messages/send", addressed("s-bob")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{hidden}");
+    assert_eq!(unknown, hidden, "absent and hidden sessions read the same");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f.post(alice, "/messages/send", addressed("s-alice")).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(
+        inbox["messages"][0]["to_session"],
+        ai_memory_core::SessionId::from_native("s-alice").to_string()
+    );
+
+    // Root here carries no operator identity, so alice's session is hidden
+    // from it: naming it is refused, and without it nothing pops.
+    let mut as_alices_session = scope("open-b");
+    as_alices_session["session_id"] = json!("s-alice");
+    let (status, _) = f
+        .post(Some(ROOT), "/messages/pop", as_alices_session.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (token, mut body) in [(Some(ROOT), scope("open-b")), (alice, scope("open-b"))] {
+        body["message_id"] = json!(id);
+        let (status, popped) = f.post(token, "/messages/pop", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(popped["message"].is_null(), "{popped}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
+
+    // Control: alice, naming her own session, claims it.
+    let (status, popped) = f.post(alice, "/messages/pop", as_alices_session).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(popped["message"]["id"], id);
 }

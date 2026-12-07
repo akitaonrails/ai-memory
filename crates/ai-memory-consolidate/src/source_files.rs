@@ -162,6 +162,14 @@ pub fn inspect_source_files_in_repo(
                 continue;
             }
 
+            let Ok(recorded_obj) = repo.revparse_single(&recorded_rev) else {
+                // Shallow clone or unfetched revision: skip without false positive.
+                continue;
+            };
+            let Ok(recorded_tree) = recorded_obj.peel_to_tree() else {
+                continue;
+            };
+
             // `git rm` removes the index entry as well as the file. Only a
             // skip-worktree entry justifies falling back to `HEAD` when a
             // worktree path is absent or replaced by a directory/non-directory
@@ -230,13 +238,6 @@ pub fn inspect_source_files_in_repo(
                 continue;
             };
 
-            let Ok(recorded_obj) = repo.revparse_single(&recorded_rev) else {
-                // Shallow clone or unfetched revision: skip without false positive.
-                continue;
-            };
-            let Ok(recorded_tree) = recorded_obj.peel_to_tree() else {
-                continue;
-            };
             let recorded_oid = recorded_tree
                 .get_path(Path::new(rel_path))
                 .ok()

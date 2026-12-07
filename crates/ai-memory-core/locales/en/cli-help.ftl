@@ -102,13 +102,14 @@ cli-help-root-handoffs-expire-all-help = { "Expire every open handoff in the sco
 cli-help-root-handoffs-expire-all-long-help = { "Expire every open handoff in the scope instead of listing them.\u000A\u000AUnlike the automatic sweep this does NOT spare manual handoffs or ones from another directory — those exemptions are exactly what a leftover backlog is made of, so honouring them would clear nothing. Pair with `--older-than-days` to keep recent batons.\u000A\u000AThis is a state change, not a delete: the summary and provenance survive and the handoff simply stops being consumable. Requires `--confirm`." }
 cli-help-root-handoffs-older-than-days-help = { "With `--expire-all`, only expire handoffs at least this many days old" }
 cli-help-root-handoffs-confirm-help = { "REQUIRED by `--expire-all`" }
-cli-help-root-message-about = { "Send, list, pop, or cancel cross-project agent messages (a directed, claim-once mailbox between two projects — see `docs/agent-messaging.md`)" }
+cli-help-root-message-about = { "Send, list, pop, cancel, or purge cross-project agent messages (a directed, claim-once mailbox between two projects — see `docs/agent-messaging.md`)" }
 cli-help-root-message-send-about = { "Drop a message into another project's inbox" }
 cli-help-root-message-send-to-workspace-help = { "Recipient workspace" }
 cli-help-root-message-send-to-project-help = { "Recipient project" }
 cli-help-root-message-send-subject-help = { "Optional one-line subject" }
 cli-help-root-message-send-nature-help = { "How the sender knows the claim" }
 cli-help-root-message-send-evidence-help = { "Supporting evidence. Required by the server for `--nature measured`" }
+cli-help-root-message-send-to-session-help = { "Only this session of the recipient project may collect the message" }
 cli-help-root-message-send-body-help = { "Message body. Omitted reads the full body from stdin" }
 cli-help-root-message-send-from-workspace-help = { "Sender workspace (defaults to the resolved scope)" }
 cli-help-root-message-send-from-project-help = { "Sender project (defaults to the resolved scope)" }
@@ -124,6 +125,7 @@ cli-help-root-message-pop-agent-help = { "Receive mail addressed to this harness
 cli-help-root-message-pop-workspace-help = { "Workspace to pop from (defaults to the resolved scope)" }
 cli-help-root-message-pop-project-help = { "Project to pop from (defaults to the resolved scope)" }
 cli-help-root-message-pop-id-help = { "Pop this specific message instead of the oldest pending one" }
+cli-help-root-message-pop-session-help = { "Receive mail addressed to this session (your own session id)" }
 cli-help-root-message-pop-json-help = { "Emit JSON instead of the human rendering" }
 cli-help-root-message-cancel-about = { "Retract still-pending messages this project has sent" }
 cli-help-root-message-cancel-workspace-help = { "Workspace to cancel from (defaults to the resolved scope)" }
@@ -131,6 +133,12 @@ cli-help-root-message-cancel-project-help = { "Project to cancel from (defaults 
 cli-help-root-message-cancel-id-help = { "Cancel this specific message" }
 cli-help-root-message-cancel-all-help = { "Cancel every pending message this project has sent. Requires exactly one of `--id` or `--all`" }
 cli-help-root-message-cancel-json-help = { "Emit JSON instead of a human confirmation" }
+cli-help-root-message-purge-about = { "Delete claimed and cancelled messages older than a number of days (a preview unless `--confirm`)" }
+cli-help-root-message-purge-older-than-days-help = { "Purge messages claimed or cancelled at least this many days ago" }
+cli-help-root-message-purge-workspace-help = { "Only purge messages sent from or to this workspace (default: every workspace)" }
+cli-help-root-message-purge-project-help = { "With `--workspace`, only purge messages sent from or to this project" }
+cli-help-root-message-purge-confirm-help = { "Delete the messages. Without it the command only reports what it would delete" }
+cli-help-root-message-purge-json-help = { "Emit JSON instead of the human report" }
 cli-help-root-workstreams-about = { "List recent managed workstreams selectable from the current checkout" }
 cli-help-root-workstreams-workspace-help = { "Workspace containing the managed workstreams. Defaults to the nearest `.ai-memory.toml` marker's `workspace`, else `default`" }
 cli-help-root-workstreams-project-help = { "Project override. Defaults to the current repository project" }
@@ -218,7 +226,7 @@ cli-help-root-serve-base-path-help = { "Base path the whole HTTP surface is serv
 cli-help-root-serve-web-slug-help = { "Slug the web UI is mounted at, WITHIN `--base-path`. Default `/web` (the read-only `/api/v1` API always stays at `<base>/api/v1`). Set `/` to serve the UI at the base root itself (e.g. `/wiki` instead of `/wiki/web`). The server injects a normalised `<base href>` into the served HTML so the built-in UI and a custom `--web-ui-dir` SPA both resolve their assets under the prefix without a rebuild" }
 cli-help-root-serve-http-stateful-help = { "Run the HTTP transport in stateful (session) mode: the server issues an `Mcp-Session-Id` on `initialize` and requires it on every later request, with SSE-framed responses. Off by default — the HTTP transport is stateless and returns plain JSON, so stateless clients (OpenCode `type: \"remote\"`, `curl`) work without an `mcp-remote` stdio shim (issue #3). Enable this only for clients that need session continuity or server-initiated SSE streams. No effect on `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origin allowed to call /api/v1 cross-origin (CORS). Repeat the flag for multiple origins, or set AI_MEMORY_CORS_ALLOW_ORIGINS to a comma-separated list. Must be a fully-qualified origin (e.g. https://app.example.com); `*` is rejected (CORS spec forbids credentials + wildcard). Empty = same-origin only" }
-cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
 cli-help-root-reset-about = { "Wipe the data directory's wiki/, db/, raw/ contents" }
 cli-help-root-reset-confirm-help = { "Required to actually wipe data. Without this we just dry-run" }
 cli-help-root-compact-about = { "Reclaim free database pages. Deletes nothing" }
@@ -299,13 +307,13 @@ cli-help-root-install-mcp-apply-help = { "**Mutate** the client's config file in
 cli-help-root-install-mcp-config-file-help = { "Override the config-file path. Auto-detected per client when absent (e.g. `~/.claude.json` for Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "For Claude Code, register an ai-memory stdio bridge that forwards the current lifecycle session id to the HTTP server. This enables `[auto_scope] mode = \"per_session\"` for concurrent Claude Code sessions" }
 cli-help-root-install-mcp-flavor-help = { "Pin the tool-schema dialect in the installed MCP URL, for a client whose upstream 400s on the schemas ai-memory advertises by default. Needed when the client fronts several models and its name alone does not say which — a Command Code or OpenCode install routed to Vertex wants `gemini`. Kimi Code and Kiro already get theirs; this overrides" }
-cli-help-root-install-mcp-tool-profile-help = { "Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools)" }
+cli-help-root-install-mcp-tool-profile-help = { "Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools)" }
 cli-help-root-mcp-bridge-about = { "Internal stdio-to-HTTP MCP bridge: session-aware for Claude Code, or session-less (`--no-session-id`) for every other stdio MCP client" }
 cli-help-root-mcp-bridge-server-url-help = { "Remote ai-memory base URL or full `/mcp` endpoint" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Run as a plain stdio-to-HTTP bridge that forwards no session identity, for MCP clients other than Claude Code and Muse Code. Without it the bridge forwards the session id of the `--agent` that launched it and refuses to start when it is missing" }
 cli-help-root-mcp-bridge-agent-help = { "The harness that launches this session-aware bridge, which names the one variable its session id is read from: `claude-code` (the default) reads `CLAUDE_CODE_SESSION_ID`, `muse` reads `MUSE_SESSION_ID`. The other variable is never consulted, so an id inherited from a different harness's terminal is not forwarded" }
 cli-help-root-mcp-bridge-channel-help = { "Opt the bridge into one push channel for the launching session. `inbox` declares Claude's experimental `claude/channel` capability and pushes a count-only pending-mail notice into the running session when the count changes. Off by default: Claude channels are a research preview, and this bridge is not on Claude's allowlist, so it only loads with `--dangerously-load-development-channels server:<name>`; the flag is explicit" }
-cli-help-root-mcp-bridge-profile-help = { "Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools)" }
+cli-help-root-mcp-bridge-profile-help = { "Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools)" }
 cli-help-root-commit-about = { "Stage + commit the wiki tree under git" }
 cli-help-root-commit-message-help = { "Commit message" }
 cli-help-root-checkpoints-about = { "List recent wiki git checkpoints for recovery" }
@@ -618,3 +626,12 @@ cli-help-root-server-remove-about = { "Remove a server profile and its stored to
 cli-help-root-server-remove-name-help = { "Profile name to remove" }
 cli-help-root-completions-about = { "Print a shell-completion script to stdout. Generated from this binary's own command tree, so it never drifts from the real CLI surface. See `docs/shell-completions.md` for install paths" }
 cli-help-root-completions-shell-help = { "Shell to generate a completion script for" }
+
+cli-help-root-disconnect-profile-about = { "Disconnect standalone wiring in one exclusive relocated Claude profile" }
+cli-help-root-disconnect-profile-agent-help = { "Agent whose relocated profile is selected" }
+cli-help-root-disconnect-profile-config-dir-help = { "Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback" }
+cli-help-root-disconnect-profile-mcp-url-help = { "MCP endpoint installed in this profile" }
+cli-help-root-disconnect-profile-json-help = { "Emit the versioned machine-readable report" }
+cli-help-root-disconnect-profile-apply-help = { "Apply the confirmed preview; otherwise inspect without writing" }
+cli-help-root-disconnect-profile-yes-help = { "Confirm removal of persisted wiring for future sessions" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest returned by the preview; changed profiles are refused" }
