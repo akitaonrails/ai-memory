@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Included `memory_message_list`, `memory_message_pop`, `memory_message_send`,
+  and `memory_message_cancel` in the `core` MCP tool profile (`/mcp?profile=core`,
+  `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and
+  `serve --mcp-tool-profile core`), so inbox notices and MCP initialization
+  instructions no longer point `core` sessions at tools that profile refuses.
+  (#2722)
+
 - Updated `serde_json` to 1.0.157 in the root and all five Rust companion
   lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
 
