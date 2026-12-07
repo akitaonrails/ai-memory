@@ -29316,7 +29316,11 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        assert_eq!(keys, ["from_agent", "message_id", "to_agent", "to_session"], "{fits}");
+        assert_eq!(
+            keys,
+            ["from_agent", "message_id", "to_agent", "to_session"],
+            "{fits}"
+        );
     }
 
     /// The limits in the tool and field descriptions are hand-written, so pin
