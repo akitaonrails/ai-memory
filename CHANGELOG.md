@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Rejected agent backups that exceed the restore size or entry limits before
+  publishing the archive, preserving any previous backup at the destination.
+
 ## [3.7.4] - 2026-12-07
 
 ### Fixed

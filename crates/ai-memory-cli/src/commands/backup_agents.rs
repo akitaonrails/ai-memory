@@ -25,7 +25,13 @@ use crate::commands::path_util::{
 };
 use crate::config::{Config, RuntimeEnv};
 
-const MAX_BACKUP_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+// `restore-agents` shares these limits so new backups fit its archive budget.
+pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
+pub(super) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const NARROW_SELECTION: &str = "Select fewer assets with --agents or --scope.";
+
 // The Docker wrappers request this private result when they would otherwise
 // require an archive on the host. Keep the code in sync with bin/ai-memory*
 // and outside the Docker engine's reserved 125–127 range.
@@ -1047,6 +1053,11 @@ fn build_archive(
     discovered: &[DiscoveredAsset],
     include_secrets: bool,
 ) -> Result<usize> {
+    if discovered.len() >= MAX_ARCHIVE_ENTRIES {
+        anyhow::bail!(
+            "agent backup would exceed {MAX_ARCHIVE_ENTRIES} entries including manifest.json. {NARROW_SELECTION}"
+        );
+    }
     let encoder = GzEncoder::new(output_file, Compression::default());
     let mut tar = Builder::new(encoder);
     tar.mode(tar::HeaderMode::Deterministic);
@@ -1059,17 +1070,18 @@ fn build_archive(
     };
 
     let mut entries = Vec::with_capacity(discovered.len());
+    let mut total_bytes = 0;
 
     for asset in discovered {
         let source_size = fs::symlink_metadata(&asset.source_path)
             .with_context(|| format!("inspecting {}", asset.source_path.display()))?
             .len();
-        if source_size > MAX_BACKUP_ASSET_BYTES {
+        if source_size > MAX_ASSET_BYTES {
             anyhow::bail!(
                 "refusing to archive {}: {} bytes exceeds the per-asset limit of {}",
                 asset.source_path.display(),
                 source_size,
-                MAX_BACKUP_ASSET_BYTES
+                MAX_ASSET_BYTES
             );
         }
         let raw_bytes = fs::read(&asset.source_path)
@@ -1088,12 +1100,23 @@ fn build_archive(
             (raw_bytes, false)
         };
 
+        let size = final_bytes.len() as u64;
+        if size > MAX_ASSET_BYTES {
+            anyhow::bail!(
+                "refusing to archive {}: stored size of {size} bytes exceeds the per-asset limit of {MAX_ASSET_BYTES}",
+                asset.source_path.display()
+            );
+        }
+        total_bytes = checked_archive_payload_size(total_bytes, size).with_context(|| {
+            format!("agent backup exceeds the restore payload limit. {NARROW_SELECTION}")
+        })?;
+
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
         let sha256 = format!("{:x}", hasher.finalize());
 
         let mut header = Header::new_gnu();
-        header.set_size(final_bytes.len() as u64);
+        header.set_size(size);
         let mode = portable_mode(&asset.source_path)?;
         header.set_mode(mode.unwrap_or(0o600));
         header.set_mtime(0);
@@ -1127,9 +1150,18 @@ fn build_archive(
 
     let manifest_bytes =
         serde_json::to_vec_pretty(&manifest).context("serializing agent backup manifest")?;
+    let manifest_size = manifest_bytes.len() as u64;
+    if manifest_size > MAX_MANIFEST_BYTES {
+        anyhow::bail!(
+            "backup manifest exceeds the {MAX_MANIFEST_BYTES} byte limit. {NARROW_SELECTION}"
+        );
+    }
+    checked_archive_payload_size(total_bytes, manifest_size).with_context(|| {
+        format!("agent backup exceeds the restore payload limit. {NARROW_SELECTION}")
+    })?;
 
     let mut manifest_header = Header::new_gnu();
-    manifest_header.set_size(manifest_bytes.len() as u64);
+    manifest_header.set_size(manifest_size);
     manifest_header.set_mode(0o644);
     manifest_header.set_mtime(0);
     manifest_header.set_cksum();
@@ -1145,6 +1177,13 @@ fn build_archive(
     let output = encoder.finish().context("finalising gzip stream")?;
     output.sync_all().context("syncing gzip stream")?;
     Ok(discovered.len())
+}
+
+pub(super) fn checked_archive_payload_size(total: u64, entry_size: u64) -> Result<u64> {
+    total
+        .checked_add(entry_size)
+        .filter(|total| *total <= MAX_ARCHIVE_BYTES)
+        .ok_or_else(|| anyhow::anyhow!("archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"))
 }
 
 /// Redact secrets inside an MCP configuration file while preserving valid
@@ -1516,6 +1555,39 @@ pub(crate) fn matches_agent_filter(agent: AgentKind, filter_list: &[String]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_reserves_an_archive_entry_for_the_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("notes.md");
+        fs::write(&source, "Test asset").unwrap();
+        let discovered: Vec<_> = (0..MAX_ARCHIVE_ENTRIES)
+            .map(|index| DiscoveredAsset {
+                agent: AgentKind::ClaudeCode,
+                kind: AgentAssetKind::Skill,
+                scope: AgentAssetScope::Project,
+                source_path: source.clone(),
+                target_relative: format!(".claude/skills/{index}/notes.md"),
+                archive_path: format!("project/claude/skills/{index}/notes.md"),
+            })
+            .collect();
+        let err = build_archive(tempfile::tempfile().unwrap(), &discovered, false).unwrap_err();
+        assert!(
+            err.to_string().contains("including manifest.json"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn archive_payload_limit_counts_the_manifest_bytes() {
+        let remaining = 1024;
+        let assets = MAX_ARCHIVE_BYTES - remaining;
+        assert_eq!(
+            checked_archive_payload_size(assets, remaining).unwrap(),
+            MAX_ARCHIVE_BYTES
+        );
+        assert!(checked_archive_payload_size(assets, remaining + 1).is_err());
+    }
 
     fn test_sanitizer() -> Sanitizer {
         Sanitizer::new(&SanitizeConfig::default()).unwrap()
