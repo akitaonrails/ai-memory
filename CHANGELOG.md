@@ -57,6 +57,12 @@ version in [`docs/changelog/`](docs/changelog/):
   SessionStart also skips handoff lookups in the temporary workspace.
   (#2718, #2720)
 
+- Bounded native `PostToolUse` (and multi-MiB `PreToolUse`) tool-output and bulk
+  body fields to scrubbed 4 KiB excerpts before writing local hook-spool files,
+  preserving structured harness output shapes, failure outcomes, file-path
+  indexing, and `bashEditDiff` path exclusions instead of writing multi-MiB
+  spool entries or dropping >10 MiB tool observations. (#2735)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
