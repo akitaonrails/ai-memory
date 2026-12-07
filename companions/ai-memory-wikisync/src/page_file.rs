@@ -154,7 +154,8 @@ fn trim_eol(line: &str) -> &str {
 }
 
 fn scalar(key: &str, value: &str) -> Result<String> {
-    let parsed = if value.starts_with('"') {
+    let quoted = value.starts_with('"');
+    let parsed = if quoted {
         match serde_json::from_str::<Value>(value) {
             Ok(Value::String(text)) => text,
             _ => bail!("frontmatter `{key}` is not a valid double-quoted string: {value}"),
@@ -164,8 +165,13 @@ fn scalar(key: &str, value: &str) -> Result<String> {
     } else {
         value.to_owned()
     };
-    if parsed.trim().is_empty() || parsed.contains(['\n', '\r']) {
-        bail!("frontmatter `{key}` must be one non-empty line");
+    if parsed.trim().is_empty() {
+        bail!("frontmatter `{key}` must be non-empty");
+    }
+    // A stored title can contain line breaks. The exporter escapes them in a
+    // JSON string, so accepting them here keeps that file editable.
+    if !(key == "title" && quoted) && parsed.contains(['\n', '\r']) {
+        bail!("frontmatter `{key}` must be one line");
     }
     Ok(parsed)
 }
@@ -260,8 +266,10 @@ mod tests {
                 "---\ntitle: 'single'\n---\n",
                 "plain text or a double-quoted",
             ),
-            ("---\ntitle: \"\"\n---\n", "non-empty line"),
-            ("---\ntitle: \"a\\nb\"\n---\n", "non-empty line"),
+            ("---\ntitle: \"\"\n---\n", "non-empty"),
+            ("---\ntitle: \"\\n\"\n---\n", "non-empty"),
+            ("---\ntitle: a\rb\n---\n", "one line"),
+            ("---\ntier: \"a\\nb\"\n---\n", "one line"),
         ] {
             let err = parse(file.as_bytes()).unwrap_err().to_string();
             assert!(err.contains(needle), "{file:?}: {err}");

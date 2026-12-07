@@ -2168,6 +2168,18 @@ where
     W: std::io::Write,
     S: FnOnce(&Path, Option<&str>) -> std::io::Result<()>,
 {
+    let agent_kind = AgentKind::from_wire(&args.agent);
+    let mut hook_event = HookEvent::parse(&args.event);
+    // Even an offer-only handoff lookup can create a project for the
+    // provider's temporary workspace. Its child has no interactive recipient.
+    if !args.check_capture
+        && runtime_env
+            .var_os("AI_MEMORY_INTERNAL_PROVIDER")
+            .is_some_and(|provider| provider == "cursor")
+    {
+        write_success_response(stdout, agent_kind, hook_event)?;
+        return Ok(());
+    }
     let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
     let spool_policy =
         Config::load_with_runtime_env(Some(&dd.join("config.toml")), Some(dd), runtime_env.clone())
@@ -2179,8 +2191,6 @@ where
     if args.server_url.trim().is_empty() {
         args.server_url.clone_from(&spool_policy.server_url);
     }
-    let agent_kind = AgentKind::from_wire(&args.agent);
-    let mut hook_event = HookEvent::parse(&args.event);
     // As in the script hooks, an execution's explicit id bypasses the shared
     // fallback slot; a native payload id remains authoritative.
     let session_id_pin = runtime_env
@@ -2577,6 +2587,8 @@ where
     // Read before a metadata-only rewrite drops the payload's own fields.
     let subagent_payload = payload_is_subagent(&json);
     let native_tool_key = native_tool_ingest_key(agent_kind, hook_event, &json);
+    let mut metadata_only = false;
+    let mut payload_dirty = false;
     if let Some(decision) = decision {
         match decision.protocol().disposition() {
             CaptureDisposition::Drop => {
@@ -2590,6 +2602,7 @@ where
                     &decision,
                 );
                 payload = serde_json::to_string(&json)?;
+                metadata_only = true;
             }
             CaptureDisposition::Keep => {
                 let claim = decision.protocol().policy_state() != PolicyState::Inactive;
@@ -2612,7 +2625,7 @@ where
                     if let Some(file) = file {
                         object.insert(FILE_FIELD_KEY.into(), file);
                     }
-                    payload = serde_json::to_string(&json)?;
+                    payload_dirty = true;
                 }
             }
         }
@@ -2684,7 +2697,7 @@ where
                 "_ai_memory_usage_calls".into(),
                 serde_json::to_value(&batch.calls)?,
             );
-            payload = serde_json::to_string(&json)?;
+            payload_dirty = true;
         }
     }
 
@@ -2861,6 +2874,23 @@ where
             }
         }
         if !antigravity_turn_only {
+            if !metadata_only
+                && matches!(hook_event, HookEvent::PostToolUse | HookEvent::PreToolUse)
+            {
+                let client_sanitizer = ai_memory_core::Sanitizer::new(&spool_policy.sanitize)
+                    .unwrap_or_else(|_| ai_memory_core::Sanitizer::builtin());
+                if ai_memory_hooks::compact_tool_payload_for_client(
+                    &mut json,
+                    agent_kind,
+                    hook_event,
+                    &client_sanitizer,
+                ) {
+                    payload_dirty = true;
+                }
+            }
+            if payload_dirty {
+                payload = serde_json::to_string(&json)?;
+            }
             let ingest_key =
                 native_tool_key.unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
             let event_url = format!(
@@ -14281,7 +14311,8 @@ mod tests {
                     skip_wiki_checkpoints: true,
                     index_file_paths: false,
                 };
-                let app = hook_router(hook_state);
+                let app = hook_router(hook_state)
+                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("http://{}", listener.local_addr().unwrap());
                 let handle = tokio::spawn(async move {
@@ -14714,6 +14745,535 @@ mod tests {
             ))
             .last_reply_step,
             Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_12_mib_post_tool_use_spools_compactly_matches_direct_hook_and_scrubs_straddling_secrets()
+     {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet, hook_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"spool-compact-app\"\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+        )
+        .unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let start_server = || {
+            let server_dir = tmp
+                .path()
+                .join(format!("srv-{}", uuid::Uuid::new_v4().simple()));
+            let home_for_state = home.clone();
+            async move {
+                std::fs::create_dir_all(&server_dir).unwrap();
+                let store = ai_memory_store::Store::open(&server_dir).unwrap();
+                let ws = store
+                    .writer
+                    .get_or_create_workspace("default".to_owned())
+                    .await
+                    .unwrap();
+                let proj = store
+                    .writer
+                    .get_or_create_project(ws, "spool-compact-app", None)
+                    .await
+                    .unwrap();
+                let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone()).unwrap();
+                let ingest_metrics = Arc::new(ai_memory_core::IngestMetrics::default());
+                let hook_state = HookState {
+                    ingest_metrics: ingest_metrics.clone(),
+                    workspace_id: ws,
+                    project_id: proj,
+                    writer: store.writer.clone(),
+                    reader: store.reader.clone(),
+                    wiki,
+                    consolidator: None,
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
+                    project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+                    active_project: ai_memory_core::ActiveProject::new(),
+                    ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+                    )),
+                    ingest_gates: IngestGates::default(),
+                    session_agents: SessionAgents::default(),
+                    project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+                    cwd_probes: CwdProbes::default(),
+                    consolidate_on_session_end: false,
+                    session_consolidation_notify: None,
+                    profile_notify: None,
+                    capture_assistant_enabled: false,
+                    assistant_excerpt_max_bytes: 2_000,
+                    claim_handoff_on_session_start: false,
+                    deliver_handoff_on_session_start: false,
+                    deliver_recovery_on_session_start: false,
+                    create_handoff_on_session_end: false,
+                    per_user_slots: false,
+                    subagent_sessions: Arc::new(tokio::sync::Mutex::new(
+                        SubagentSessionSet::default(),
+                    )),
+                    ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(
+                        0.0, 1.0,
+                    ))),
+                    home_dir: Some(home_for_state.to_string_lossy().into_owned()),
+                    trusted_proxy_identity: false,
+                    mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+                    profile: ai_memory_core::profile::ProfileSettings::default(),
+                    ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+                    record_tool_names: false,
+                    skip_wiki_checkpoints: true,
+                    index_file_paths: true,
+                };
+                let app = hook_router(hook_state)
+                    .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}", listener.local_addr().unwrap());
+                let handle = tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                (store, ingest_metrics, url, handle)
+            }
+        };
+
+        let (spool_store, spool_metrics, spool_url, _srv1) = start_server().await;
+        let (direct_store, direct_metrics, direct_url, _srv2) = start_server().await;
+
+        let api_secret_core = "K9j8H7g6F5d4S3a2Q1w0E9r8T7y6U5i4O3p2";
+        let api_key = format!("sk-ant-api03-{api_secret_core}");
+        let pem_body = "MIIEpAIBAAKCAQEA9StraddlingPemSecretBodyAt4KiBCut0123456789abcdef";
+        let pem_block =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----");
+        let mut straddling_12m = "L".repeat(1_930);
+        straddling_12m.push(' ');
+        straddling_12m.push_str(&api_key);
+        straddling_12m.push(' ');
+        let pad = 4_084usize.saturating_sub(straddling_12m.len());
+        straddling_12m.push_str(&"M".repeat(pad));
+        straddling_12m.push('\n');
+        straddling_12m.push_str(&pem_block);
+        straddling_12m.push_str(&"\nN".repeat(6 * 1024 * 1024));
+
+        let plain_12m = "output-line-0123456789abcdef\n".repeat(440_000); // > 12 MiB
+        assert!(plain_12m.len() > 12 * 1024 * 1024);
+
+        let sample_file = format!("{repo_str}/src/sample.json");
+        let pdf_file = format!("{repo_str}/src/spec.pdf");
+        let gen_file = format!("{repo_str}/src/generated.rs");
+        let secret_file = format!("{repo_str}/secrets/prod.env");
+        let kiro_file = format!("{repo_str}/src/kiro.txt");
+
+        // Excluded bashEditDiff path must still be dropped before reaching spool!
+        let excluded_data = tmp.path().join("client-excluded");
+        let excluded_bash = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess-excluded",
+            "tool_use_id": "toolu_excl",
+            "cwd": repo_str,
+            "tool_name": "Bash",
+            "tool_input": {"command": "make generate"},
+            "tool_response": {
+                "stdout": plain_12m,
+                "stderr": "",
+                "bashEditDiff": {
+                    "changedFiles": [secret_file],
+                    "files": [{"filePath": secret_file, "hunks": [{"lines": ["+TOKEN=1"]}]}],
+                }
+            }
+        });
+        let mut stdout = Vec::new();
+        run_with_payload_in_home(
+            Some(excluded_data.clone()),
+            HookArgs {
+                event: "post-tool-use".into(),
+                agent: "claude-code".into(),
+                server_url: spool_url.clone(),
+                auth_token: None,
+                project_strategy: None,
+                capture_assistant: false,
+                capture_mode: None,
+                check_capture: false,
+                expected_profile: None,
+                chain_command_b64: None,
+            },
+            excluded_bash.to_string(),
+            &mut stdout,
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&excluded_data)),
+            0,
+            "excluded bashEditDiff path must drop before spooling"
+        );
+
+        // `direct_json` carries the exact same prefix and structure within
+        // Axum's 2 MiB single-request Json extractor limit (1.5 MiB >> 4 KiB
+        // and > 1 MiB) so live `POST /hook` commits the reference SQLite
+        // observation row, while the native hook client receives the full >12 MiB
+        // payload!
+        let straddling_ref = &straddling_12m[..1_500_000];
+        let plain_ref = &plain_12m[..1_500_000];
+        let b64_12m = "B".repeat(12 * 1024 * 1024 + 1024);
+        let b64_ref = &b64_12m[..1_500_000];
+
+        let cases: Vec<(&str, &str, serde_json::Value, serde_json::Value)> = vec![
+            (
+                "claude-code",
+                "sess-claude-read-text",
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-read-text",
+                    "tool_use_id": "toolu_read_straddle",
+                    "cwd": repo_str,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": sample_file},
+                    "tool_response": {
+                        "type": "text",
+                        "file": {"filePath": sample_file, "content": straddling_12m}
+                    }
+                }),
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-read-text",
+                    "tool_use_id": "toolu_read_straddle",
+                    "cwd": repo_str,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": sample_file},
+                    "tool_response": {
+                        "type": "text",
+                        "file": {"filePath": sample_file, "content": straddling_ref}
+                    }
+                }),
+            ),
+            (
+                "claude-code",
+                "sess-claude-read-pdf",
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-read-pdf",
+                    "tool_use_id": "toolu_read_pdf",
+                    "cwd": repo_str,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": pdf_file},
+                    "tool_response": {
+                        "type": "pdf",
+                        "file": {"filePath": pdf_file, "base64": b64_12m}
+                    }
+                }),
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-read-pdf",
+                    "tool_use_id": "toolu_read_pdf",
+                    "cwd": repo_str,
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": pdf_file},
+                    "tool_response": {
+                        "type": "pdf",
+                        "file": {"filePath": pdf_file, "base64": b64_ref}
+                    }
+                }),
+            ),
+            (
+                "claude-code",
+                "sess-claude-bash-ok",
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-bash-ok",
+                    "tool_use_id": "toolu_bash_ok",
+                    "cwd": repo_str,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "make generate"},
+                    "tool_response": {
+                        "stdout": plain_12m,
+                        "stderr": "",
+                        "bashEditDiff": {
+                            "changedFiles": [gen_file],
+                            "files": [{"filePath": gen_file, "hunks": [{"lines": ["+fn gen() {}".repeat(100_000)]}]}],
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "sess-claude-bash-ok",
+                    "tool_use_id": "toolu_bash_ok",
+                    "cwd": repo_str,
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "make generate"},
+                    "tool_response": {
+                        "stdout": plain_ref,
+                        "stderr": "",
+                        "bashEditDiff": {
+                            "changedFiles": [gen_file],
+                            "files": [{"filePath": gen_file, "hunks": [{"lines": ["+fn gen() {}".repeat(10_000)]}]}],
+                        }
+                    }
+                }),
+            ),
+            (
+                "gemini-cli",
+                "sess-gemini-after-tool",
+                serde_json::json!({
+                    "session_id": "sess-gemini-after-tool",
+                    "cwd": repo_str,
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "cargo test"},
+                    "tool_response": {
+                        "llmContent": plain_12m,
+                        "returnDisplay": {"diff": "D".repeat(4 * 1024 * 1024)},
+                        "error": {"message": "command failed", "type": "EXECUTION_FAILED"}
+                    }
+                }),
+                serde_json::json!({
+                    "session_id": "sess-gemini-after-tool",
+                    "cwd": repo_str,
+                    "tool_name": "run_shell_command",
+                    "tool_input": {"command": "cargo test"},
+                    "tool_response": {
+                        "llmContent": plain_ref,
+                        "returnDisplay": {"diff": "D".repeat(256 * 1024)},
+                        "error": {"message": "command failed", "type": "EXECUTION_FAILED"}
+                    }
+                }),
+            ),
+            (
+                "cline",
+                "sess-cline-fail",
+                serde_json::json!({
+                    "taskId": "sess-cline-fail",
+                    "workspaceRoots": [repo_str],
+                    "tool_result": {
+                        "name": "execute_command",
+                        "id": "cline_call_7",
+                        "input": {"command": "npm test"},
+                        "output": "",
+                        "error": format!("FAIL: {plain_12m}")
+                    }
+                }),
+                serde_json::json!({
+                    "taskId": "sess-cline-fail",
+                    "workspaceRoots": [repo_str],
+                    "tool_result": {
+                        "name": "execute_command",
+                        "id": "cline_call_7",
+                        "input": {"command": "npm test"},
+                        "output": "",
+                        "error": format!("FAIL: {plain_ref}")
+                    }
+                }),
+            ),
+            (
+                "kiro-cli",
+                "sess-kiro-generic-obj",
+                serde_json::json!({
+                    "session_id": "sess-kiro-generic-obj",
+                    "cwd": repo_str,
+                    "tool_name": "fs_read",
+                    "tool_input": {"path": kiro_file},
+                    "tool_response": {
+                        "success": false,
+                        "raw_dump": plain_12m
+                    }
+                }),
+                serde_json::json!({
+                    "session_id": "sess-kiro-generic-obj",
+                    "cwd": repo_str,
+                    "tool_name": "fs_read",
+                    "tool_input": {"path": kiro_file},
+                    "tool_response": {
+                        "success": false,
+                        "raw_dump": plain_ref
+                    }
+                }),
+            ),
+        ];
+
+        let http = reqwest::Client::new();
+        for (idx, (agent, native_sid, raw_12m, mut direct_json)) in cases.into_iter().enumerate() {
+            assert!(
+                raw_12m.to_string().len() > 12 * 1024 * 1024,
+                "fixture {agent}/{native_sid} must exceed 12 MiB"
+            );
+            let client_data = tmp.path().join(format!("client-{idx}"));
+            let mut out = Vec::new();
+            run_with_payload_in_home(
+                Some(client_data.clone()),
+                HookArgs {
+                    event: "post-tool-use".into(),
+                    agent: agent.into(),
+                    server_url: spool_url.clone(),
+                    auth_token: None,
+                    project_strategy: None,
+                    capture_assistant: false,
+                    capture_mode: None,
+                    check_capture: false,
+                    expected_profile: None,
+                    chain_command_b64: None,
+                },
+                raw_12m.to_string(),
+                &mut out,
+                |_, _| Ok(()),
+                Some(home.clone()),
+                RuntimeEnv::default(),
+            )
+            .await
+            .unwrap();
+
+            let spool_path = hook_spool::spool_dir(&client_data);
+            let spooled_files: Vec<_> = std::fs::read_dir(&spool_path)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+                .collect();
+            assert_eq!(
+                spooled_files.len(),
+                1,
+                "case {agent}/{native_sid} must spool 1 entry"
+            );
+            let spool_bytes = std::fs::read(spooled_files[0].path()).unwrap();
+            assert!(
+                spool_bytes.len() < 32 * 1024,
+                "case {agent}/{native_sid} spool entry must be < 32 KiB, got {} B",
+                spool_bytes.len()
+            );
+            let spool_text = String::from_utf8_lossy(&spool_bytes);
+            assert!(
+                !spool_text.contains(api_secret_core)
+                    && !spool_text.contains("sk-ant-api03-")
+                    && !spool_text.contains(pem_body)
+                    && !spool_text.contains("BEGIN RSA PRIVATE KEY"),
+                "spool file leaked straddling secret in {agent}/{native_sid}"
+            );
+
+            // Build the direct-POST equivalent with the same client-attached
+            // `_ai_memory_capture` and `_ai_memory_file` metadata fields, but
+            // with the full uncompacted >12 MiB tool_response!
+            let spooled_entry: hook_spool::SpoolEntry =
+                serde_json::from_slice(&spool_bytes).unwrap();
+            let spooled_json: serde_json::Value =
+                serde_json::from_str(&spooled_entry.body).unwrap();
+            if native_sid == "sess-claude-read-text" {
+                assert_eq!(
+                    spooled_json
+                        .get(FILE_FIELD_KEY)
+                        .and_then(|v| v.get("path"))
+                        .and_then(|v| v.as_str()),
+                    Some("src/sample.json"),
+                    "_ai_memory_file must survive compaction"
+                );
+            }
+            for meta_key in ["_ai_memory_capture", FILE_FIELD_KEY] {
+                if let Some(v) = spooled_json.get(meta_key) {
+                    direct_json[meta_key] = v.clone();
+                }
+            }
+            let query_part = spooled_entry
+                .url
+                .split_once("/hook?")
+                .map(|(_, q)| q)
+                .unwrap();
+            let direct_resp = http
+                .post(format!("{direct_url}/hook?{query_part}"))
+                .header(ai_memory_hooks::CLIENT_MARKER_HEADER, "test")
+                .json(&direct_json)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(direct_resp.status(), reqwest::StatusCode::ACCEPTED);
+
+            // Drain spooled entry via `/hook/batch` to the normal 10-MiB-limit server.
+            let drain_outcome = hook_spool::drain_until_quiescent(
+                &spool_path,
+                &client_data,
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                hook_spool::DrainLockWait::Bounded(Duration::from_secs(5)),
+                hook_spool::MaxAttempts::new(3),
+            )
+            .await
+            .unwrap();
+            match drain_outcome {
+                hook_spool::LockedDrainResult::Drained(res) => {
+                    assert_eq!(res.sent, 1, "case {agent}/{native_sid}");
+                    assert_eq!(res.remaining, 0, "case {agent}/{native_sid}");
+                    assert_eq!(res.dropped, 0, "case {agent}/{native_sid}");
+                }
+                other => panic!("unexpected drain outcome: {other:?}"),
+            }
+
+            // Wait briefly for the async single-route direct `/hook` insert to commit.
+            let canonical_sid = ai_memory_core::SessionId::from_native(native_sid);
+            let direct_obs = {
+                let mut found = Vec::new();
+                for _ in 0..50 {
+                    found = direct_store
+                        .reader
+                        .observations_for_session(canonical_sid)
+                        .await
+                        .unwrap_or_default();
+                    if !found.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(found.len(), 1, "direct obs missing for {native_sid}");
+                found.remove(0)
+            };
+            let spooled_obs = {
+                let mut found = spool_store
+                    .reader
+                    .observations_for_session(canonical_sid)
+                    .await
+                    .unwrap();
+                assert_eq!(found.len(), 1, "spooled obs missing for {native_sid}");
+                found.remove(0)
+            };
+
+            assert_eq!(spooled_obs.title, direct_obs.title, "{agent}/{native_sid}");
+            assert_eq!(spooled_obs.kind, direct_obs.kind, "{agent}/{native_sid}");
+            assert_eq!(spooled_obs.body, direct_obs.body, "{agent}/{native_sid}");
+            assert!(
+                !spooled_obs.body.contains(api_secret_core)
+                    && !spooled_obs.body.contains("sk-ant-api03-")
+                    && !spooled_obs.body.contains(pem_body)
+                    && !spooled_obs.body.contains("BEGIN RSA PRIVATE KEY"),
+                "SQLite observation body leaked straddling secret in {agent}/{native_sid}"
+            );
+            if matches!(
+                native_sid,
+                "sess-gemini-after-tool" | "sess-cline-fail" | "sess-kiro-generic-obj"
+            ) {
+                assert!(
+                    spooled_obs.body.contains("outcome: error"),
+                    "expected error outcome in {}: {}",
+                    native_sid,
+                    spooled_obs.body
+                );
+            }
+            if native_sid == "sess-claude-read-text" {
+                assert!(
+                    spooled_obs
+                        .body
+                        .contains("tool_call_id: toolu_read_straddle")
+                );
+            }
+        }
+        assert_eq!(
+            spool_metrics.snapshot().file_paths(),
+            direct_metrics.snapshot().file_paths(),
+            "file-path indexing outcomes must match direct /hook"
         );
     }
 }

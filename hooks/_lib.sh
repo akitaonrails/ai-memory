@@ -1176,7 +1176,7 @@ ai_memory_post_hook() {
     # drain hang off the result below, so this one check suppresses all three.
     # Delivery is untouched: an explicit ai_memory_drain_spool still ships the
     # backlog. Stdin is drained so the caller's pipe does not take an EPIPE.
-    if ai_memory_capture_owned_externally; then
+    if [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] || ai_memory_capture_owned_externally; then
         cat >/dev/null 2>&1 || true
         return 0
     fi
@@ -1232,6 +1232,8 @@ ai_memory_post_hook() {
 # consume another repository's handoff. Fetch nothing then; the handoff stays
 # open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
+    # Even an offer-only lookup can register the provider's temporary project.
+    [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] && return 0
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
         *'&cwd='*) ;;

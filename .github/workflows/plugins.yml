@@ -46,8 +46,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Pinned harness CLIs: a new release is adopted deliberately, after its
-  # plugin behaviour is re-checked.
-  CLAUDE_CODE_VERSION: "2.1.296"
+  # plugin behaviour is re-checked. 2.1.296 predates the `Interrupt` hook
+  # event (2.1.335), so `claude plugin validate --strict` rejected the
+  # plugin's entry for it as an unknown event.
+  CLAUDE_CODE_VERSION: "2.1.337"
   CODEX_VERSION: "0.162.1"
 
 permissions:
