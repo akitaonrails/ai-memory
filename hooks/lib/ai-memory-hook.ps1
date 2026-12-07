@@ -148,7 +148,7 @@ function Test-AiMemoryMarkerDeclaresSettings {
     }
     if ([regex]::IsMatch($text, '(?m)^\s*aliases\s*=')) { return $true }
     if ([regex]::IsMatch($text, '(?m)^[\s\uFEFF]*server\s*=')) { return $true }
-    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs")) {
+    foreach ($key in @("default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "extra_scopes", "include_extra_scopes", "attach_direct_launches", "lease_idle_secs")) {
         if ([regex]::IsMatch($text, "(?m)^\s*$key\s*=")) { return $true }
     }
     return $false
@@ -536,6 +536,8 @@ function Get-AiMemoryBriefingQuery {
     $budget = Get-AiMemoryTomlFlag -File $marker -Key "max_chars"
     $qs = "&briefing=$([uri]::EscapeDataString($briefing))"
     if ($budget) { $qs += "&briefing_budget=$([uri]::EscapeDataString($budget))" }
+    $includeExtra = Get-AiMemoryTomlFlag -File $marker -Key "include_extra_scopes"
+    if ($includeExtra) { $qs += "&briefing_extra_scopes=$([uri]::EscapeDataString($includeExtra))" }
     return $qs
 }
 
@@ -690,6 +692,7 @@ function Get-AiMemoryMarkerQuery {
     $identityStyle = $null
     $profileContribute = $null
     $profileConsume = $null
+    $extraScopes = $null
     $handoffValue = $null
     $recoveryValue = $null
     $aliases = $null
@@ -732,6 +735,11 @@ function Get-AiMemoryMarkerQuery {
         # what it stored.
         $profileContribute = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "contribute")
         $profileConsume = ConvertTo-AiMemoryProfileFlag (Get-AiMemoryTomlFlag -File $marker -Key "consume")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        $extraScopes = Get-AiMemoryTomlFlag -File $marker -Key "extra_scopes"
+        if ($null -eq $extraScopes) { $extraScopes = "" }
         # The delivery key is independent in [handoff] and [recovery].
         $handoffRaw = Get-AiMemoryTomlScopedFlag -File $marker -Section "recovery" -Key "deliver_on_session_start" -Exclude
         if ($handoffRaw) { $handoffValue = ConvertTo-AiMemoryProfileFlag $handoffRaw }
@@ -770,6 +778,7 @@ function Get-AiMemoryMarkerQuery {
     if ($defaultGlobal) { $qs += "&default_global=$([uri]::EscapeDataString($defaultGlobal))" }
     if ($profileContribute) { $qs += "&profile_contribute=$([uri]::EscapeDataString($profileContribute))" }
     if ($profileConsume) { $qs += "&profile_consume=$([uri]::EscapeDataString($profileConsume))" }
+    if ($null -ne $extraScopes) { $qs += "&extra_scopes=$([uri]::EscapeDataString($extraScopes))" }
     if ($handoffValue) { $qs += "&handoff=$handoffValue" }
     if ($recoveryValue) { $qs += "&recovery=$recoveryValue" }
     return $qs

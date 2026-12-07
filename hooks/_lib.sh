@@ -157,7 +157,7 @@ ai_memory_marker_declares_settings() {
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance attach_direct_launches lease_idle_secs; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance extra_scopes include_extra_scopes attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -882,6 +882,8 @@ ai_memory_marker_qs() {
     isty=""
     pcon=""
     pcons=""
+    xs=""
+    xs_set=""
     hoff=""
     roff=""
     aliases=""
@@ -931,6 +933,11 @@ ai_memory_marker_qs() {
         # what it stored.
         pcon=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" contribute)")
         pcons=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" consume)")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        xs=$(ai_memory_parse_toml_flag "$marker" extra_scopes)
+        xs_set=1
         # The delivery key is independent in [handoff] and [recovery].
         _hoff_raw=$(ai_memory_parse_toml_flag_outside_section "$marker" recovery deliver_on_session_start)
         [ -n "$_hoff_raw" ] && hoff=$(ai_memory_profile_flag "$_hoff_raw")
@@ -981,6 +988,7 @@ ai_memory_marker_qs() {
     [ -n "$dg" ] && qs="${qs}&default_global=$(ai_memory_url_encode "$dg")"
     [ -n "$pcon" ] && qs="${qs}&profile_contribute=$(ai_memory_url_encode "$pcon")"
     [ -n "$pcons" ] && qs="${qs}&profile_consume=$(ai_memory_url_encode "$pcons")"
+    [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
     qs="${qs}$(ai_memory_managed_qs)"
@@ -1013,6 +1021,8 @@ ai_memory_briefing_qs() {
     budget=$(ai_memory_parse_toml_flag "$marker" max_chars)
     qs="&briefing=$(ai_memory_url_encode "$briefing")"
     [ -n "$budget" ] && qs="${qs}&briefing_budget=$(ai_memory_url_encode "$budget")"
+    _amxs=$(ai_memory_parse_toml_flag "$marker" include_extra_scopes)
+    [ -n "$_amxs" ] && qs="${qs}&briefing_extra_scopes=$(ai_memory_url_encode "$_amxs")"
     printf '%s' "$qs"
 }
 
