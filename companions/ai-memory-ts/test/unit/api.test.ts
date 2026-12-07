@@ -229,3 +229,16 @@ describe("base path", () => {
     assert.ok(server.requests.some((r) => r.url === "https://memory.example.com/wiki/mcp"));
   });
 });
+
+describe("api handoff receipts", () => {
+  it("sends only scope/session/cursor and decodes metadata", async () => {
+    const {server,memory}=setup();
+    server.routes.set(`GET ${BASE}/handoff-receipts`,request=>{
+      assert.equal(request.query.get("session_id"),"native");
+      assert.equal(request.query.get("after"),"7");
+      return json({schema_version:1,source:"ai-memory/handoff-acceptance-receipts/v1",workspace:"demo",project:"app",session_id:"canonical",receipts:[],next_cursor:null,complete:true,body:"planted"});
+    });
+    const result=await memory.api.handoffReceipts({sessionId:"native",after:"7"});
+    assert.equal(result.sessionId,"canonical"); assert.equal(JSON.stringify(result).includes("planted"),false);
+  });
+});

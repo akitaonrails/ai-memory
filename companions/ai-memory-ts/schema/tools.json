@@ -403,6 +403,40 @@
     },
     "required": []
   },
+  "memory_handoff_receipts": {
+    "properties": {
+      "after": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "limit": {
+        "type": [
+          "integer",
+          "null"
+        ]
+      },
+      "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "session_id": {
+        "type": "string"
+      },
+      "workspace": {
+        "type": [
+          "null",
+          "string"
+        ]
+      }
+    },
+    "required": [
+      "session_id"
+    ]
+  },
   "memory_install_self_routing": {
     "properties": {
       "compact": {

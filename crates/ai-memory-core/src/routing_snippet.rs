@@ -52,6 +52,9 @@ This rule applies only to project-scoped calls. For cross-project retrieval,
 `global=true` must omit `workspace`, `project`, and `scopes`. For a standing
 preference written with `scope: "global"`, omit `workspace` and `project`.
 
+Read `memory_handoff_receipts` for committed metadata-only acceptance events.
+It resolves the registered session, never the active project; legacy rows have no receipts.
+
 ### Continue across harnesses
 
 When the user asks to "continue", "resume", or "pick up where we left off"

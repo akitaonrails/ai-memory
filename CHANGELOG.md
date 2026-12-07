@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added atomic, body-free handoff acceptance receipts, registered-session lookup
+  over MCP and `/api/v1`, and SDK readers. Legacy claims were not backfilled;
+  trusted session provenance is required for explicit MCP receipt creation
+  (#2733).
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session

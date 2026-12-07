@@ -50,3 +50,5 @@ mod trust_class;
 mod wal_bounds;
 mod workstream_provenance;
 mod writer_immediate;
+
+mod handoff_receipts;

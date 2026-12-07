@@ -919,6 +919,7 @@ export interface AcceptHandoffArgs extends ScopedArgs {
 
 /** Result of {@link HandoffsNamespace.accept}. A handoff is claimed once. */
 export type AcceptHandoffResult =
+  | { readonly status: "already_accepted"; readonly handoff: null; readonly receipt: HandoffReceipt; readonly raw: Raw; }
   | {
       /** This call claimed the handoff. */
       readonly status: "claimed";
@@ -1311,4 +1312,32 @@ export interface ApiObservationsArgs extends ScopedArgs {
   query?: string;
   /** Per-body cap (200..16384, default 4000). */
   bodyMaxChars?: number;
+}
+
+/** A durable metadata-only acceptance event. No raw handoff body is retained. */
+export interface HandoffReceipt {
+  readonly receiptId: string;
+  readonly handoffId: string;
+  readonly fromSessionId: string | null;
+  readonly acceptedBySession: string;
+  readonly acceptedBy: string;
+  readonly acceptedAt: string;
+  readonly state: "accepted";
+}
+/** Explicit scope is optional: absent means resolve the registered session only. */
+export interface HandoffReceiptsArgs extends ScopedArgs {
+  sessionId: string;
+  after?: string;
+  limit?: number;
+}
+/** Page completeness applies to this read, not to legacy events or a snapshot. */
+export interface HandoffReceiptsResult {
+  readonly schemaVersion: 1;
+  readonly source: "ai-memory/handoff-acceptance-receipts/v1";
+  readonly workspace: string;
+  readonly project: string;
+  readonly sessionId: string;
+  readonly receipts: readonly HandoffReceipt[];
+  readonly nextCursor: string | null;
+  readonly complete: boolean;
 }

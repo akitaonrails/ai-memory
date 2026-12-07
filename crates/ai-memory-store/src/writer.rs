@@ -403,6 +403,11 @@ pub(crate) enum WriteCmd {
         handoff: NewHandoff,
         reply: oneshot::Sender<StoreResult<Option<HandoffId>>>,
     },
+    AcceptHandoffWithReceipt {
+        acceptance: HandoffAcceptance,
+        session: SessionId,
+        reply: oneshot::Sender<StoreResult<(bool, Option<crate::HandoffAcceptanceReceipt>)>>,
+    },
     AcceptHandoff {
         acceptance: HandoffAcceptance,
         reply: oneshot::Sender<StoreResult<bool>>,
@@ -2329,6 +2334,27 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AcceptHandoff {
             acceptance,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Claim and atomically return a durable receipt for a registered receiver.
+    /// A retry returns the same receipt with `false`, never the body twice.
+    /// `accepting_session` must be `None`: this is the explicit-accept path;
+    /// SessionStart uses `accept_handoff` and records its receipt there.
+    /// # Errors
+    /// Refuses a mismatched receiver and propagates storage failures.
+    pub async fn accept_handoff_with_receipt(
+        &self,
+        acceptance: HandoffAcceptance,
+        session: SessionId,
+    ) -> StoreResult<(bool, Option<crate::HandoffAcceptanceReceipt>)> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::AcceptHandoffWithReceipt {
+            acceptance,
+            session,
             reply: tx,
         })
         .await?;
@@ -5384,6 +5410,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::CheckpointSessionHandoff { handoff, reply } => {
                 let result = ops::checkpoint_session_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "checkpoint_session_handoff");
+            }
+            WriteCmd::AcceptHandoffWithReceipt {
+                acceptance,
+                session,
+                reply,
+            } => {
+                let result = crate::handoff_receipts::claim(&mut conn, &acceptance, session);
+                send_or_warn(reply, result, "accept_handoff_with_receipt");
             }
             WriteCmd::AcceptHandoff { acceptance, reply } => {
                 let result = ops::accept_handoff(&mut conn, &acceptance);

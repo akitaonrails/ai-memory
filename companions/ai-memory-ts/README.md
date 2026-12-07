@@ -145,6 +145,7 @@ scope. Arguments are the server's wire names in camelCase
 | `query` | `memory_query` |
 | `status` | `memory_status` |
 | `handoffs.begin` | `memory_handoff_begin` |
+| `handoffs.receipts` | `memory_handoff_receipts` |
 | `handoffs.list` | `memory_handoff_list` |
 | `handoffs.accept` | `memory_handoff_accept` |
 | `handoffs.cancel` | `memory_handoff_cancel` |
@@ -254,3 +255,14 @@ wrapper, its types, tests and docs in the same change.
 ## License
 
 MIT, like ai-memory.
+
+### Durable receipt metadata
+
+`memory.handoffs.receipts({ sessionId })` resolves that registered session on the
+server, deliberately ignoring the client's default project. Supply `scope` to
+constrain the lookup. `memory.api.handoffReceipts({ sessionId, scope })` reads the
+HTTP equivalent. Both return metadata only, with no raw payload retained; follow
+`nextCursor` while `complete` is false. Missing tools remain unsupported errors.
+Only newly committed, verified acceptance events have receipts, so an empty page
+does not establish that legacy acceptance never occurred. Raw native-session
+headers alone do not qualify an explicit MCP accept for receipt creation.

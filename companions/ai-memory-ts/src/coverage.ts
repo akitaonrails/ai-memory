@@ -120,6 +120,10 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
     phase: 1,
     sends: [...SCOPE, "summary", "open_questions", "next_steps", "files_touched", "shared"],
   },
+  memory_handoff_receipts: {
+    status: "wrapped", methods: ["handoffs.receipts"], phase: 2,
+    sends: [...SCOPE, "session_id", "limit", "after"],
+  },
   memory_handoff_list: {
     status: "wrapped",
     methods: ["handoffs.list"],

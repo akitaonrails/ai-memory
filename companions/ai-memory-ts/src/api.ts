@@ -11,6 +11,7 @@ import { MINIMUM_SERVER_VERSION } from "./capabilities.js";
 import { argsObject, type Core, requireText } from "./core.js";
 import {
   apiHandoff,
+  handoffReceipts,
   apiPage,
   apiSearchHit,
   array,
@@ -28,6 +29,8 @@ import { validateScopes, type Scope } from "./scope.js";
 import type { CallOptions } from "./transport.js";
 import type {
   ApiHandoff,
+  HandoffReceiptsArgs,
+  HandoffReceiptsResult,
   ApiHandoffsArgs,
   ApiObservationsArgs,
   ApiPageArgs,
@@ -285,6 +288,18 @@ export class ApiNamespace {
       options,
     );
     return requiredList(record(body, path), "handoffs", path, apiHandoff);
+  }
+
+  /** Read receipt metadata in an explicit API scope. Legacy history is not backfilled. */
+  async handoffReceipts(args: HandoffReceiptsArgs, options?: CallOptions): Promise<HandoffReceiptsResult> {
+    const where="api.handoffReceipts";
+    const a=argsObject(args,where);
+    requireText(a.sessionId,"sessionId",where);
+    const scope=this.#core.scope(a.scope,where);
+    const path=`${projectPath(scope,where)}/handoff-receipts`;
+    const result=handoffReceipts(await this.#get(path,{session_id:a.sessionId,after:a.after,limit:numberParam(a.limit)},options),where);
+    if(result.workspace!==scope.workspace || result.project!==scope.project) throw new ProtocolError(`${where}: scope mismatch`);
+    return result;
   }
 
   /** Sessions that touched a project, newest first. `GET .../sessions`. */

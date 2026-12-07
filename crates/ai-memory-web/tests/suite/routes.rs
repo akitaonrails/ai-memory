@@ -7814,3 +7814,82 @@ async fn web_pages_refuse_browser_caching() {
         "a static asset keeps its own caching"
     );
 }
+
+#[tokio::test]
+async fn api_handoff_receipts_are_metadata_only_and_scope_checked() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("receipt-api")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "project", None)
+        .await
+        .unwrap();
+    let session = SessionId::from_native("api-receipt-session");
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: ws,
+            project_id: project,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let id = store
+        .writer
+        .insert_manual_handoff(NewHandoff {
+            workspace_id: ws,
+            project_id: project,
+            from_session_id: None,
+            from_agent: AgentKind::ClaudeCode,
+            to_agent: None,
+            cwd: None,
+            summary: "synthetic-private-body".into(),
+            open_questions: vec![],
+            next_steps: vec![],
+            files_touched: vec![],
+            owner_user: None,
+        })
+        .await
+        .unwrap();
+    store
+        .writer
+        .accept_handoff_with_receipt(
+            ai_memory_core::HandoffAcceptance {
+                handoff_id: id,
+                workspace_id: ws,
+                project_id: project,
+                accepting_agent: AgentKind::Codex,
+                accepting_session: None,
+                accepting_user: None,
+                owner_filter: ai_memory_core::OwnerFilter::Unattributed,
+                receiving_cwd: None,
+            },
+            session,
+        )
+        .await
+        .unwrap();
+    let app = api_router(store.reader.clone(), wiki);
+    let response=app.clone().oneshot(Request::builder().uri("/workspaces/receipt-api/projects/project/handoff-receipts?session_id=api-receipt-session").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 100_000)
+        .await
+        .unwrap();
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        page["receipts"][0]["accepted_by_session"],
+        session.to_string()
+    );
+    assert_eq!(page["complete"], true);
+    assert!(!page.to_string().contains("synthetic-private-body"));
+    let wrong=app.oneshot(Request::builder().uri("/workspaces/receipt-api/projects/project/handoff-receipts?session_id=foreign-session").body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(wrong.status(), StatusCode::NOT_FOUND);
+}
