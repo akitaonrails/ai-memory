@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept the selected versions and page of the history listing when comparing
+  versions from different pages. (#2740)
+
 - Updated `serde_json` to 1.0.157 in the root and all five Rust companion
   lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
 
