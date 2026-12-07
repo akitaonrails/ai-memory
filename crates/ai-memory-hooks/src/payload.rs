@@ -27,6 +27,27 @@ pub const NOTIFICATION_EXCERPT_MAX_BYTES: usize = 2_000;
 /// (tool results, extension bodies, Stop assistant excerpts).
 pub const TOOL_EXCERPT_MAX_BYTES: usize = 2_000;
 
+/// Client-side spool ceiling for individual tool-output and bulk file-body
+/// fields (`>= 2 * TOOL_EXCERPT_MAX_BYTES`), applied after scrubbing so secrets
+/// straddling the 4 KiB cut are redacted before disk write (#2735).
+pub const CLIENT_TOOL_OUTPUT_MAX_BYTES: usize = 4_096;
+const _: () = assert!(CLIENT_TOOL_OUTPUT_MAX_BYTES >= TOOL_EXCERPT_MAX_BYTES * 2);
+
+/// Extra bytes past [`CLIENT_TOOL_OUTPUT_MAX_BYTES`] passed to
+/// [`Sanitizer::scrub`] when `[sanitize].extra_patterns` is empty, matching the
+/// server's 64 KiB overlap in `router::durable_body` (#1114, #2452).
+const CLIENT_TOOL_SCRUB_OVERLAP_BYTES: usize = 64 * 1024;
+
+/// Bounded pre-scrub window when operator `[sanitize].extra_patterns` are
+/// configured on the client (`GHSA-qxwf-7hw8-qw28`), keeping multi-MiB hooks
+/// inside the hook latency budget (invariant #5).
+const CLIENT_TOOL_EXTRA_PATTERNS_WINDOW_BYTES: usize = 512 * 1024;
+
+/// Serialized-payload threshold above which bulk file-body fields in
+/// `tool_input` / `args` are also scrubbed and capped to
+/// [`CLIENT_TOOL_OUTPUT_MAX_BYTES`], leaving all path and command keys intact.
+const CLIENT_TOOL_INPUT_COMPACT_THRESHOLD_BYTES: usize = 1024 * 1024;
+
 /// The extension label backfilled non-user events (assistant/tool) are recorded
 /// under, mirroring the companion importer's replay-through-`/hook` mechanism.
 pub const BACKFILL_EXTENSION: &str = "ai-memory-backfill";
@@ -371,8 +392,12 @@ pub(crate) fn body_is_subagent(agent: AgentKind, raw: &serde_json::Value) -> boo
 ///   Kimi Code sends `error_type` and `error_message`
 ///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L424-L435>,
 ///   delivered in snake case).
-/// - `Interrupt` runs instead of `Stop` when the user cuts the turn short. Kimi
-///   Code adds a `reason`
+/// - `Interrupt` runs instead of `Stop` when the turn is cut short. Claude
+///   Code sends `source` (`user`, `session` or `system`: who stopped it) and
+///   `reason` (`stop`, `permission_denied`, `rewind` or `other`: what ended
+///   it), with an optional `via`
+///   (<https://code.claude.com/docs/en/changelog>, v2.1.335); Kimi Code sends
+///   a `reason`
 ///   (<https://github.com/MoonshotAI/kimi-code/blob/6a8493df3e1d796a63f7c7ca0de76c1e690cd943/packages/agent-core-v2/src/features/externalHooks/agent/agentExternalHooksService.ts#L419-L421>);
 ///   Codex sends only the common fields
 ///   (<https://github.com/openai/codex/blob/d32063f96c2dff1dc96af839b3952abb6acfeda4/codex-rs/hooks/src/schema.rs#L628-L639>).
@@ -387,8 +412,12 @@ pub(crate) enum AbnormalTurnEnd {
         error: Option<String>,
         details: Option<String>,
     },
-    /// The user interrupted the turn, with the harness's reason when sent.
-    Interrupted { reason: Option<String> },
+    /// The turn was interrupted, with the harness's reason and who stopped it,
+    /// when sent.
+    Interrupted {
+        reason: Option<String>,
+        source: Option<String>,
+    },
 }
 
 /// The abnormal end a `Stop`-shaped payload reports, `None` for a normal turn
@@ -407,10 +436,14 @@ pub(crate) fn abnormal_turn_end(
         }),
         Some("Interrupt") => Some(AbnormalTurnEnd::Interrupted {
             reason: extract_string(raw, &["reason"]).and_then(first_line),
+            source: extract_string(raw, &["source"]).and_then(first_line),
         }),
         _ if agent == AgentKind::Cursor => {
             match raw.get("status").and_then(serde_json::Value::as_str) {
-                Some("aborted") => Some(AbnormalTurnEnd::Interrupted { reason: None }),
+                Some("aborted") => Some(AbnormalTurnEnd::Interrupted {
+                    reason: None,
+                    source: None,
+                }),
                 Some("error") => Some(AbnormalTurnEnd::Failed {
                     error: None,
                     details: None,
@@ -1891,8 +1924,15 @@ fn best_body_excerpt(
                 .collect();
                 (!lines.is_empty()).then(|| lines.join("\n"))
             }
-            AbnormalTurnEnd::Interrupted { reason } => {
-                reason.map(|reason| format!("reason: {reason}"))
+            AbnormalTurnEnd::Interrupted { reason, source } => {
+                let lines: Vec<String> = [
+                    reason.map(|reason| format!("reason: {reason}")),
+                    source.map(|source| format!("source: {source}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                (!lines.is_empty()).then(|| lines.join("\n"))
             }
         }),
         _ => None,
@@ -2017,6 +2057,1017 @@ fn cap_object_fields(
             let scrubbed = Sanitizer::builtin().scrub(&text);
             *field = serde_json::Value::String(truncate(&scrubbed, max_bytes));
             changed = true;
+        }
+    }
+    changed
+}
+
+/// Scrub and bound oversized tool output (and, past 1 MiB, bulk `tool_input`
+/// body fields) before the native hook writes a local spool entry (#2735).
+///
+/// Preserves every harness's structured identity, outcome, file-path, and
+/// `bashEditDiff` metadata so server-side `inspect_capture_envelope`,
+/// `tool_observation_outcome`, and excerpt extraction produce the exact same
+/// stored observation as a direct `POST /hook`.
+pub fn compact_tool_payload_for_client(
+    raw: &mut serde_json::Value,
+    agent: AgentKind,
+    event: HookEvent,
+    sanitizer: &Sanitizer,
+) -> bool {
+    if !matches!(event, HookEvent::PostToolUse | HookEvent::PreToolUse) {
+        return false;
+    }
+    let mut changed = false;
+    if event == HookEvent::PostToolUse {
+        changed |= compact_post_tool_output(raw, agent, sanitizer);
+    }
+    if json_exceeds_bytes(raw, CLIENT_TOOL_INPUT_COMPACT_THRESHOLD_BYTES) {
+        changed |= compact_oversized_tool_inputs(raw, sanitizer);
+    }
+    changed
+}
+
+fn client_tool_scrub_window_bytes(sanitizer: &Sanitizer) -> usize {
+    if sanitizer.has_extra_patterns() {
+        CLIENT_TOOL_EXTRA_PATTERNS_WINDOW_BYTES
+    } else {
+        CLIENT_TOOL_OUTPUT_MAX_BYTES.saturating_add(CLIENT_TOOL_SCRUB_OVERLAP_BYTES)
+    }
+}
+
+fn scrub_and_cap_tool_str(text: &str, sanitizer: &Sanitizer) -> Option<String> {
+    if text.len() <= CLIENT_TOOL_OUTPUT_MAX_BYTES {
+        return None;
+    }
+    let window = client_tool_scrub_window_bytes(sanitizer);
+    let slice = if text.len() <= window {
+        text
+    } else {
+        &text[..text.floor_char_boundary(window)]
+    };
+    let scrubbed = sanitizer.scrub(slice);
+    Some(truncate_utf8_bytes(&scrubbed, CLIENT_TOOL_OUTPUT_MAX_BYTES))
+}
+
+struct BoundedJsonPrefixWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl BoundedJsonPrefixWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(8 * 1024)),
+            limit,
+            truncated: false,
+        }
+    }
+}
+
+impl std::io::Write for BoundedJsonPrefixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if remaining == 0 {
+            self.truncated = true;
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "limit"));
+        }
+        if data.len() > remaining {
+            self.buf.extend_from_slice(&data[..remaining]);
+            self.truncated = true;
+            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_exceeds_bytes(value: &serde_json::Value, max_bytes: usize) -> bool {
+    if let serde_json::Value::String(s) = value {
+        return s.len() > max_bytes;
+    }
+    let mut writer = BoundedJsonPrefixWriter::new(max_bytes.saturating_add(1));
+    let _ = serde_json::to_writer(&mut writer, value);
+    writer.buf.len() > max_bytes || writer.truncated
+}
+
+fn json_prefix_string(value: &serde_json::Value, max_bytes: usize) -> String {
+    let mut writer = BoundedJsonPrefixWriter::new(max_bytes);
+    let _ = serde_json::to_writer(&mut writer, value);
+    let valid_len = match std::str::from_utf8(&writer.buf) {
+        Ok(_) => writer.buf.len(),
+        Err(err) => err.valid_up_to(),
+    };
+    writer.buf.truncate(valid_len);
+    String::from_utf8(writer.buf).unwrap_or_default()
+}
+
+fn bounded_value_to_text(value: &serde_json::Value, limit: usize) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => (!s.is_empty()).then(|| {
+            if s.len() <= limit {
+                s.clone()
+            } else {
+                s[..s.floor_char_boundary(limit)].to_owned()
+            }
+        }),
+        serde_json::Value::Array(items) => {
+            let mut joined = String::new();
+            for item in items {
+                let remaining = limit.saturating_sub(joined.len());
+                let Some(part) = bounded_value_to_text(item, remaining.max(1)) else {
+                    continue;
+                };
+                if !joined.is_empty() {
+                    if joined.len() >= limit {
+                        break;
+                    }
+                    joined.push('\n');
+                }
+                let remaining = limit.saturating_sub(joined.len());
+                if part.len() <= remaining {
+                    joined.push_str(&part);
+                } else {
+                    joined.push_str(&part[..part.floor_char_boundary(remaining)]);
+                    break;
+                }
+                if joined.len() >= limit {
+                    break;
+                }
+            }
+            (!joined.is_empty()).then_some(joined)
+        }
+        serde_json::Value::Object(_) => value
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| {
+                if s.len() <= limit {
+                    s.to_owned()
+                } else {
+                    s[..s.floor_char_boundary(limit)].to_owned()
+                }
+            })
+            .or_else(|| {
+                value
+                    .get("content")
+                    .and_then(|c| bounded_value_to_text(c, limit))
+            })
+            .or_else(|| {
+                let s = json_prefix_string(value, limit);
+                (!matches!(s.as_str(), "{}" | "null" | "")).then_some(s)
+            }),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Null => None,
+    }
+}
+
+fn compact_value_as_text(
+    field: &mut serde_json::Value,
+    preserve_non_empty_error: bool,
+    sanitizer: &Sanitizer,
+) -> bool {
+    match field {
+        serde_json::Value::String(s) => {
+            let was_non_empty = !s.is_empty();
+            let Some(mut capped) = scrub_and_cap_tool_str(s, sanitizer) else {
+                return false;
+            };
+            if preserve_non_empty_error && was_non_empty && capped.is_empty() {
+                capped = "[REDACTED]".to_owned();
+            }
+            *field = serde_json::Value::String(capped);
+            true
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            if !json_exceeds_bytes(field, CLIENT_TOOL_OUTPUT_MAX_BYTES) {
+                return false;
+            }
+            let window = client_tool_scrub_window_bytes(sanitizer);
+            let mut capped = bounded_value_to_text(field, window)
+                .map(|text| {
+                    let scrubbed = sanitizer.scrub(&text);
+                    truncate_utf8_bytes(&scrubbed, CLIENT_TOOL_OUTPUT_MAX_BYTES)
+                })
+                .unwrap_or_default();
+            if preserve_non_empty_error && capped.is_empty() {
+                capped = "[REDACTED]".to_owned();
+            }
+            *field = serde_json::Value::String(capped);
+            true
+        }
+        _ => false,
+    }
+}
+
+const PRESERVED_TOOL_OBJECT_KEYS: &[&str] = &[
+    "tool",
+    "toolName",
+    "tool_name",
+    "name",
+    "id",
+    "tool_call_id",
+    "tool_use_id",
+    "callID",
+    "parameters",
+    "input",
+    "success",
+    "is_error",
+    "isError",
+    "tool_error",
+    "result_type",
+    "status",
+    "outcome",
+    "exit_code",
+    "exitCode",
+    "failure_type",
+    "is_interrupt",
+    "timedOut",
+    "interrupted",
+];
+
+fn compact_oversized_output_object(field: &mut serde_json::Value, sanitizer: &Sanitizer) -> bool {
+    if !field.is_object() || !json_exceeds_bytes(field, CLIENT_TOOL_OUTPUT_MAX_BYTES) {
+        return false;
+    }
+    let window = client_tool_scrub_window_bytes(sanitizer);
+    let capped = bounded_value_to_text(field, window)
+        .map(|text| {
+            let scrubbed = sanitizer.scrub(&text);
+            truncate_utf8_bytes(&scrubbed, CLIENT_TOOL_OUTPUT_MAX_BYTES)
+        })
+        .unwrap_or_default();
+    let Some(old) = field.as_object_mut() else {
+        return false;
+    };
+    let mut rebuilt = serde_json::Map::new();
+    for key in PRESERVED_TOOL_OBJECT_KEYS {
+        if let Some(val) = old.remove(*key)
+            && !json_exceeds_bytes(&val, CLIENT_TOOL_OUTPUT_MAX_BYTES)
+        {
+            rebuilt.insert((*key).to_owned(), val);
+        }
+    }
+    rebuilt.insert("text".into(), serde_json::Value::String(capped));
+    *field = serde_json::Value::Object(rebuilt);
+    true
+}
+
+fn prune_oversized_extra_keys(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    keep: &[&str],
+) -> bool {
+    let mut remove_keys = Vec::new();
+    for (k, v) in map.iter() {
+        if !keep.contains(&k.as_str()) && json_exceeds_bytes(v, CLIENT_TOOL_OUTPUT_MAX_BYTES) {
+            remove_keys.push(k.clone());
+        }
+    }
+    let changed = !remove_keys.is_empty();
+    for k in remove_keys {
+        map.remove(&k);
+    }
+    changed
+}
+
+fn compact_structured_patch(
+    response: &mut serde_json::Map<String, serde_json::Value>,
+    sanitizer: &Sanitizer,
+) -> bool {
+    let Some(patch_value) = response.get("structuredPatch") else {
+        return false;
+    };
+    let Some(hunks) = patch_value.as_array() else {
+        return false;
+    };
+    if !json_exceeds_bytes(patch_value, CLIENT_TOOL_OUTPUT_MAX_BYTES) {
+        return false;
+    }
+    let window = client_tool_scrub_window_bytes(sanitizer);
+    let mut rendered = String::new();
+    let mut push_line = |line: &str| -> bool {
+        if !rendered.is_empty() {
+            rendered.push('\n');
+        }
+        let remaining = window.saturating_sub(rendered.len());
+        if line.len() <= remaining {
+            rendered.push_str(line);
+            rendered.len() < window
+        } else {
+            rendered.push_str(&line[..line.floor_char_boundary(remaining)]);
+            false
+        }
+    };
+    'outer: for hunk in hunks {
+        let number = |key: &str| hunk.get(key).and_then(serde_json::Value::as_u64);
+        if let (Some(old_start), Some(old_lines), Some(new_start), Some(new_lines)) = (
+            number("oldStart"),
+            number("oldLines"),
+            number("newStart"),
+            number("newLines"),
+        ) && !push_line(&format!(
+            "@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"
+        )) {
+            break 'outer;
+        }
+        let hunk_lines = hunk.get("lines").and_then(serde_json::Value::as_array);
+        for line in hunk_lines.into_iter().flatten() {
+            if let Some(line) = line.as_str()
+                && !push_line(line)
+            {
+                break 'outer;
+            }
+        }
+    }
+    if rendered.is_empty() {
+        response.insert("structuredPatch".into(), serde_json::json!([]));
+        return true;
+    }
+    let scrubbed = sanitizer.scrub(&rendered);
+    let capped = truncate_utf8_bytes(&scrubbed, CLIENT_TOOL_OUTPUT_MAX_BYTES);
+    response.insert(
+        "structuredPatch".into(),
+        serde_json::json!([{ "lines": [capped] }]),
+    );
+    true
+}
+
+fn structured_patch_has_output(response: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let Some(hunks) = response
+        .get("structuredPatch")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    for hunk in hunks {
+        let number = |key: &str| hunk.get(key).and_then(serde_json::Value::as_u64);
+        if number("oldStart").is_some()
+            && number("oldLines").is_some()
+            && number("newStart").is_some()
+            && number("newLines").is_some()
+        {
+            return true;
+        }
+        if hunk
+            .get("lines")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|lines| lines.iter().any(serde_json::Value::is_string))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn compact_string_lines_array(field: &mut serde_json::Value, sanitizer: &Sanitizer) -> bool {
+    let Some(items) = field.as_array() else {
+        return false;
+    };
+    if !json_exceeds_bytes(field, CLIENT_TOOL_OUTPUT_MAX_BYTES) {
+        return false;
+    }
+    let window = client_tool_scrub_window_bytes(sanitizer);
+    let mut joined = String::new();
+    for item in items.iter().filter_map(serde_json::Value::as_str) {
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        let remaining = window.saturating_sub(joined.len());
+        if item.len() <= remaining {
+            joined.push_str(item);
+            if joined.len() >= window {
+                break;
+            }
+        } else {
+            joined.push_str(&item[..item.floor_char_boundary(remaining)]);
+            break;
+        }
+    }
+    if joined.is_empty() {
+        *field = serde_json::json!([]);
+        return true;
+    }
+    let scrubbed = sanitizer.scrub(&joined);
+    let capped = truncate_utf8_bytes(&scrubbed, CLIENT_TOOL_OUTPUT_MAX_BYTES);
+    let lines: Vec<serde_json::Value> = capped
+        .split('\n')
+        .map(|line| serde_json::Value::String(line.to_owned()))
+        .collect();
+    *field = serde_json::Value::Array(lines);
+    true
+}
+
+fn compact_bash_edit_diff(diff_val: &mut serde_json::Value) -> bool {
+    let Some(diff) = diff_val.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    let extra: Vec<String> = diff
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "changedFiles" | "files"))
+        .cloned()
+        .collect();
+    for k in extra {
+        diff.remove(&k);
+        changed = true;
+    }
+    if let Some(serde_json::Value::Array(files)) = diff.get_mut("files") {
+        for item in files {
+            if let Some(obj) = item.as_object_mut() {
+                let drop_keys: Vec<String> = obj
+                    .keys()
+                    .filter(|k| k.as_str() != "filePath")
+                    .cloned()
+                    .collect();
+                for k in drop_keys {
+                    obj.remove(&k);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn compact_claude_code_tool_response(
+    tool_name: &str,
+    response: &mut serde_json::Map<String, serde_json::Value>,
+    sanitizer: &Sanitizer,
+) -> (bool, bool) {
+    let mut changed = false;
+    match tool_name {
+        "Bash" | "PowerShell" => {
+            if !response
+                .get("stdout")
+                .is_some_and(serde_json::Value::is_string)
+            {
+                return (false, false);
+            }
+            if response.get("isImage") == Some(&serde_json::Value::Bool(true)) {
+                for key in ["stdout", "stderr"] {
+                    if let Some(serde_json::Value::String(s)) = response.get_mut(key)
+                        && !s.is_empty()
+                    {
+                        s.clear();
+                        changed = true;
+                    }
+                }
+            } else {
+                for key in ["stdout", "stderr"] {
+                    if let Some(serde_json::Value::String(s)) = response.get_mut(key)
+                        && let Some(capped) = scrub_and_cap_tool_str(s, sanitizer)
+                    {
+                        *s = capped;
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(diff) = response.get_mut("bashEditDiff") {
+                changed |= compact_bash_edit_diff(diff);
+            }
+            changed |= prune_oversized_extra_keys(
+                response,
+                &[
+                    "stdout",
+                    "stderr",
+                    "isImage",
+                    "interrupted",
+                    "noOutputExpected",
+                    "bashEditDiff",
+                ],
+            );
+            (changed, true)
+        }
+        "Read" => {
+            let Some(kind) = response
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+            else {
+                return (false, false);
+            };
+            if !response
+                .get("file")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                return (false, false);
+            }
+            match kind.as_str() {
+                "text" => {
+                    let Some(file) = response
+                        .get_mut("file")
+                        .and_then(serde_json::Value::as_object_mut)
+                    else {
+                        return (false, false);
+                    };
+                    let Some(content) = file.get("content").and_then(serde_json::Value::as_str)
+                    else {
+                        return (false, false);
+                    };
+                    if let Some(capped) = scrub_and_cap_tool_str(content, sanitizer) {
+                        file.insert("content".into(), serde_json::Value::String(capped));
+                        changed = true;
+                    }
+                    changed |= prune_oversized_extra_keys(
+                        file,
+                        &["filePath", "content", "numLines", "startLine", "totalLines"],
+                    );
+                    changed |= prune_oversized_extra_keys(response, &["type", "file"]);
+                    (changed, true)
+                }
+                "image" | "pdf" | "parts" | "file_unchanged" => {
+                    if let Some(file) = response
+                        .get_mut("file")
+                        .and_then(serde_json::Value::as_object_mut)
+                        && !file.is_empty()
+                    {
+                        file.clear();
+                        changed = true;
+                    }
+                    let extra: Vec<String> = response
+                        .keys()
+                        .filter(|k| !matches!(k.as_str(), "type" | "file"))
+                        .cloned()
+                        .collect();
+                    for k in extra {
+                        response.remove(&k);
+                        changed = true;
+                    }
+                    (changed, true)
+                }
+                _ => (false, false),
+            }
+        }
+        "Edit" => {
+            for bulk in ["originalFile", "oldString", "newString", "gitDiff"] {
+                if response.remove(bulk).is_some() {
+                    changed = true;
+                }
+            }
+            if response
+                .get("structuredPatch")
+                .is_some_and(serde_json::Value::is_array)
+            {
+                changed |= compact_structured_patch(response, sanitizer);
+                changed |= prune_oversized_extra_keys(
+                    response,
+                    &[
+                        "filePath",
+                        "type",
+                        "structuredPatch",
+                        "userModified",
+                        "replaceAll",
+                    ],
+                );
+                (changed, true)
+            } else {
+                if let Some(content) = response.get_mut("content") {
+                    changed |= compact_value_as_text(content, false, sanitizer);
+                }
+                (changed, false)
+            }
+        }
+        "Write" => {
+            for bulk in ["originalFile", "oldString", "newString", "gitDiff"] {
+                if response.remove(bulk).is_some() {
+                    changed = true;
+                }
+            }
+            match response.get("type").and_then(serde_json::Value::as_str) {
+                Some("update") => {
+                    if !response
+                        .get("structuredPatch")
+                        .is_some_and(serde_json::Value::is_array)
+                    {
+                        return (changed, false);
+                    }
+                    if structured_patch_has_output(response) {
+                        changed |= compact_structured_patch(response, sanitizer);
+                        if response.remove("content").is_some() {
+                            changed = true;
+                        }
+                    } else if let Some(content) = response.get_mut("content") {
+                        changed |= compact_value_as_text(content, false, sanitizer);
+                    }
+                    changed |= prune_oversized_extra_keys(
+                        response,
+                        &["type", "filePath", "structuredPatch", "content"],
+                    );
+                    (changed, true)
+                }
+                Some("create") => {
+                    if let Some(content) = response.get_mut("content") {
+                        changed |= compact_value_as_text(content, false, sanitizer);
+                    }
+                    if let Some(patch) = response.get_mut("structuredPatch")
+                        && json_exceeds_bytes(patch, CLIENT_TOOL_OUTPUT_MAX_BYTES)
+                    {
+                        *patch = serde_json::json!([]);
+                        changed = true;
+                    }
+                    changed |= prune_oversized_extra_keys(
+                        response,
+                        &["type", "filePath", "content", "structuredPatch"],
+                    );
+                    (changed, true)
+                }
+                _ => (changed, false),
+            }
+        }
+        "NotebookEdit" => {
+            if !response
+                .get("new_source")
+                .is_some_and(serde_json::Value::is_string)
+            {
+                return (false, false);
+            }
+            for bulk in ["original_file", "updated_file", "old_source"] {
+                if response.remove(bulk).is_some() {
+                    changed = true;
+                }
+            }
+            for key in ["new_source", "error"] {
+                if let Some(serde_json::Value::String(s)) = response.get_mut(key)
+                    && let Some(capped) = scrub_and_cap_tool_str(s, sanitizer)
+                {
+                    *s = capped;
+                    changed = true;
+                }
+            }
+            changed |= prune_oversized_extra_keys(
+                response,
+                &[
+                    "new_source",
+                    "error",
+                    "cell_id",
+                    "cell_type",
+                    "language",
+                    "edit_mode",
+                    "notebook_path",
+                ],
+            );
+            (changed, true)
+        }
+        "Grep" => {
+            if !response
+                .get("filenames")
+                .is_some_and(serde_json::Value::is_array)
+            {
+                return (false, false);
+            }
+            let has_content = response
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_content {
+                if let Some(serde_json::Value::String(s)) = response.get_mut("content")
+                    && let Some(capped) = scrub_and_cap_tool_str(s, sanitizer)
+                {
+                    *s = capped;
+                    changed = true;
+                }
+                if let Some(filenames) = response.get_mut("filenames")
+                    && json_exceeds_bytes(filenames, CLIENT_TOOL_OUTPUT_MAX_BYTES)
+                {
+                    *filenames = serde_json::json!([]);
+                    changed = true;
+                }
+            } else if let Some(filenames) = response.get_mut("filenames") {
+                changed |= compact_string_lines_array(filenames, sanitizer);
+            }
+            changed |= prune_oversized_extra_keys(
+                response,
+                &[
+                    "content",
+                    "filenames",
+                    "mode",
+                    "numFiles",
+                    "numLines",
+                    "numMatches",
+                ],
+            );
+            (changed, true)
+        }
+        "Glob" => {
+            if !response
+                .get("filenames")
+                .is_some_and(serde_json::Value::is_array)
+            {
+                return (false, false);
+            }
+            if let Some(filenames) = response.get_mut("filenames") {
+                changed |= compact_string_lines_array(filenames, sanitizer);
+            }
+            changed |= prune_oversized_extra_keys(
+                response,
+                &["filenames", "numFiles", "durationMs", "truncated"],
+            );
+            (changed, true)
+        }
+        _ => (false, false),
+    }
+}
+
+const GENERIC_TOOL_OUTPUT_KEYS: &[&str] = &[
+    "tool_response",
+    "tool_output",
+    "output",
+    "result",
+    "response",
+    "content",
+    "text",
+    "text_result_for_llm",
+    "error",
+    "error_message",
+    "error_details",
+];
+
+fn compact_generic_output_map(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    skip_tool_response: bool,
+    sanitizer: &Sanitizer,
+) -> bool {
+    let mut changed = false;
+    for key in GENERIC_TOOL_OUTPUT_KEYS {
+        if skip_tool_response && *key == "tool_response" {
+            continue;
+        }
+        let Some(field) = object.get_mut(*key) else {
+            continue;
+        };
+        let is_error_key = matches!(*key, "error" | "error_message" | "error_details");
+        if field.is_object() {
+            changed |= compact_oversized_output_object(field, sanitizer);
+        } else {
+            changed |= compact_value_as_text(field, is_error_key, sanitizer);
+        }
+    }
+    changed
+}
+
+fn compact_generic_candidate_group(
+    value: &mut serde_json::Value,
+    skip_top_tool_response: bool,
+    sanitizer: &Sanitizer,
+) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let mut changed = compact_generic_output_map(object, skip_top_tool_response, sanitizer);
+    if let Some(properties) = object
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        changed |= compact_generic_output_map(properties, false, sanitizer);
+        if let Some(info) = properties
+            .get_mut("info")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            changed |= compact_generic_output_map(info, false, sanitizer);
+        }
+    }
+    if let Some(info) = object
+        .get_mut("info")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        changed |= compact_generic_output_map(info, false, sanitizer);
+    }
+    changed
+}
+
+fn compact_post_tool_output(
+    raw: &mut serde_json::Value,
+    agent: AgentKind,
+    sanitizer: &Sanitizer,
+) -> bool {
+    let mut changed = false;
+    let mut skip_top_tool_response = false;
+
+    if agent == AgentKind::ClaudeCode {
+        let tool_name = raw
+            .get("tool_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        if let (Some(name), Some(serde_json::Value::Object(response))) =
+            (tool_name.as_deref(), raw.get_mut("tool_response"))
+        {
+            let (claude_changed, handled) =
+                compact_claude_code_tool_response(name, response, sanitizer);
+            changed |= claude_changed;
+            skip_top_tool_response = handled;
+        }
+    } else if agent == AgentKind::GeminiCli {
+        if let Some(serde_json::Value::Object(response)) = raw.get_mut("tool_response") {
+            if response.remove("returnDisplay").is_some() {
+                changed = true;
+            }
+            if let Some(llm_content) = response.get_mut("llmContent") {
+                changed |= compact_value_as_text(llm_content, false, sanitizer);
+            }
+            if let Some(err_val) = response.get_mut("error") {
+                match err_val {
+                    serde_json::Value::Object(err_obj) => {
+                        if let Some(msg) = err_obj.get_mut("message") {
+                            changed |= compact_value_as_text(msg, true, sanitizer);
+                        }
+                        changed |=
+                            prune_oversized_extra_keys(err_obj, &["message", "type", "code"]);
+                    }
+                    _ => {
+                        changed |= compact_value_as_text(err_val, true, sanitizer);
+                    }
+                }
+            }
+            changed |= prune_oversized_extra_keys(response, &["llmContent", "error"]);
+            skip_top_tool_response = true;
+        }
+    } else if agent == AgentKind::Devin
+        && let Some(serde_json::Value::Object(response)) = raw.get_mut("tool_response")
+    {
+        if let Some(output) = response.get_mut("output") {
+            changed |= compact_value_as_text(output, false, sanitizer);
+        }
+        if let Some(err) = response.get_mut("error") {
+            changed |= compact_value_as_text(err, true, sanitizer);
+        }
+        changed |= prune_oversized_extra_keys(response, &["success", "output", "error"]);
+        skip_top_tool_response = true;
+    }
+
+    if agent == AgentKind::CopilotCli
+        && let Some(serde_json::Value::Object(tool_result)) = raw.get_mut("tool_result")
+    {
+        for key in ["text_result_for_llm", "output", "result"] {
+            if let Some(field) = tool_result.get_mut(key) {
+                changed |= compact_value_as_text(field, false, sanitizer);
+            }
+        }
+        if let Some(err) = tool_result.get_mut("error") {
+            changed |= compact_value_as_text(err, true, sanitizer);
+        }
+        changed |= prune_oversized_extra_keys(
+            tool_result,
+            &[
+                "result_type",
+                "text_result_for_llm",
+                "output",
+                "result",
+                "error",
+            ],
+        );
+    }
+
+    if agent == AgentKind::Cline {
+        if let Some(serde_json::Value::Object(tool_result)) = raw.get_mut("tool_result") {
+            if let Some(output) = tool_result.get_mut("output") {
+                changed |= compact_value_as_text(output, false, sanitizer);
+            }
+            if let Some(err) = tool_result.get_mut("error") {
+                if err.is_object() {
+                    changed |= compact_oversized_output_object(err, sanitizer);
+                } else {
+                    changed |= compact_value_as_text(err, true, sanitizer);
+                }
+            }
+            changed |= prune_oversized_extra_keys(
+                tool_result,
+                &["name", "id", "input", "output", "error"],
+            );
+        }
+        if let Some(serde_json::Value::Object(post_tool)) = raw.get_mut("postToolUse") {
+            if let Some(result) = post_tool.get_mut("result") {
+                changed |= compact_value_as_text(result, false, sanitizer);
+            }
+            if let Some(err) = post_tool.get_mut("error") {
+                changed |= compact_value_as_text(err, true, sanitizer);
+            }
+            changed |= prune_oversized_extra_keys(
+                post_tool,
+                &[
+                    "toolName",
+                    "tool",
+                    "parameters",
+                    "success",
+                    "result",
+                    "error",
+                ],
+            );
+        }
+    }
+
+    if agent == AgentKind::Hermes
+        && let Some(serde_json::Value::Object(extra)) = raw.get_mut("extra")
+    {
+        for key in ["result", "output"] {
+            if let Some(field) = extra.get_mut(key) {
+                changed |= compact_value_as_text(field, false, sanitizer);
+            }
+        }
+        for key in ["error_message", "error"] {
+            if let Some(field) = extra.get_mut(key) {
+                changed |= compact_value_as_text(field, true, sanitizer);
+            }
+        }
+        changed |= prune_oversized_extra_keys(
+            extra,
+            &[
+                "tool_call_id",
+                "status",
+                "result",
+                "output",
+                "error_message",
+                "error",
+            ],
+        );
+    }
+
+    if agent == AgentKind::AntigravityCli
+        && let Some(args) = raw.pointer_mut("/toolCall/args")
+    {
+        changed |= compact_input_body_map(args, sanitizer);
+    }
+
+    changed |= compact_generic_candidate_group(raw, skip_top_tool_response, sanitizer);
+    for container in ["payload", "event"] {
+        if let Some(nested) = raw.get_mut(container) {
+            changed |= compact_generic_candidate_group(nested, false, sanitizer);
+        }
+    }
+    changed
+}
+
+const BULK_TOOL_INPUT_KEYS: &[&str] = &[
+    "content",
+    "old_string",
+    "new_string",
+    "new_source",
+    "oldString",
+    "newString",
+    "file_text",
+    "ReplacementContent",
+    "CodeContent",
+    "ReplacementChunks",
+    "Replacement",
+    "Content",
+];
+
+fn compact_input_body_map(value: &mut serde_json::Value, sanitizer: &Sanitizer) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in BULK_TOOL_INPUT_KEYS {
+        if let Some(field) = object.get_mut(*key) {
+            changed |= compact_value_as_text(field, false, sanitizer);
+        }
+    }
+    for list_key in ["edits", "replacements"] {
+        if let Some(serde_json::Value::Array(items)) = object.get_mut(list_key) {
+            for item in items {
+                if let Some(entry) = item.as_object_mut() {
+                    for key in [
+                        "old_string",
+                        "new_string",
+                        "oldString",
+                        "newString",
+                        "ReplacementContent",
+                        "TargetContent",
+                    ] {
+                        if let Some(field) = entry.get_mut(key) {
+                            changed |= compact_value_as_text(field, false, sanitizer);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn compact_oversized_tool_inputs(raw: &mut serde_json::Value, sanitizer: &Sanitizer) -> bool {
+    let mut changed = false;
+    for path in [
+        "/tool_input",
+        "/args",
+        "/parameters",
+        "/input",
+        "/toolCall/args",
+        "/tool_call/input",
+        "/tool_result/input",
+        "/preToolUse/parameters",
+        "/postToolUse/parameters",
+        "/payload/tool_input",
+        "/payload/args",
+        "/event/tool_input",
+        "/event/args",
+    ] {
+        if let Some(target) = raw.pointer_mut(path) {
+            changed |= compact_input_body_map(target, sanitizer);
         }
     }
     changed
@@ -2529,8 +3580,8 @@ mod tests {
     }
 
     /// `StopFailure` (Claude Code 2.1.78, Qwen Code, Kimi Code) and
-    /// `Interrupt` (Kimi Code, Codex) fire instead of `Stop`, so they end the
-    /// turn like it.
+    /// `Interrupt` (Claude Code 2.1.335, Kimi Code, Codex) fire instead of
+    /// `Stop`, so they end the turn like it.
     #[test]
     fn parses_abnormal_turn_ends_as_stop() {
         for name in [
@@ -2605,6 +3656,18 @@ mod tests {
                 }),
                 Some("interrupt"),
                 Some("reason: cancelled"),
+            ),
+            (
+                "claude-code",
+                serde_json::json!({
+                    "session_id": "s",
+                    "hook_event_name": "Interrupt",
+                    "source": "session",
+                    "reason": "stop",
+                    "via": "terminal",
+                }),
+                Some("interrupt"),
+                Some("reason: stop\nsource: session"),
             ),
             (
                 "codex",
@@ -6920,5 +7983,287 @@ outcome: unknown
             assert!(!is_safe_tool_title(not_ours), "{not_ours}");
             assert_eq!(tool_family_from_title(not_ours), None, "{not_ours}");
         }
+    }
+
+    #[test]
+    fn compact_tool_payload_preserves_shapes_and_server_excerpts() {
+        let sanitizer = Sanitizer::builtin();
+        let big = "line-of-tool-output-0123456789abcdef\n".repeat(350_000); // > 12 MiB
+        assert!(big.len() > 12 * 1024 * 1024);
+
+        // 1. Claude Code Read (text and pdf)
+        let mut read_text = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-read",
+            "tool_use_id": "toolu_read_1",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/sample.json"},
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": "/repo/sample.json",
+                    "content": big,
+                }
+            }
+        });
+        let direct_read = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            read_text.clone(),
+        );
+        assert!(compact_tool_payload_for_client(
+            &mut read_text,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        let serialized_read = serde_json::to_string(&read_text).unwrap();
+        assert!(
+            serialized_read.len() < 32 * 1024,
+            "{}",
+            serialized_read.len()
+        );
+        let compacted_read = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("claude-code".into()),
+                ..Default::default()
+            },
+            read_text,
+        );
+        assert_eq!(compacted_read.title_hint, direct_read.title_hint);
+        assert_eq!(
+            truncate_utf8_bytes(
+                &sanitizer.scrub(compacted_read.body_excerpt.as_deref().unwrap()),
+                TOOL_EXCERPT_MAX_BYTES,
+            ),
+            truncate_utf8_bytes(
+                &sanitizer.scrub(direct_read.body_excerpt.as_deref().unwrap()),
+                TOOL_EXCERPT_MAX_BYTES,
+            )
+        );
+
+        let mut read_pdf = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-pdf",
+            "tool_use_id": "toolu_pdf_1",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/spec.pdf"},
+            "tool_response": {
+                "type": "pdf",
+                "file": {
+                    "filePath": "/repo/spec.pdf",
+                    "base64": "A".repeat(12 * 1024 * 1024 + 512),
+                    "originalSize": 9_000_000,
+                }
+            }
+        });
+        assert!(compact_tool_payload_for_client(
+            &mut read_pdf,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        assert!(serde_json::to_string(&read_pdf).unwrap().len() < 2 * 1024);
+        assert_eq!(read_pdf["tool_response"]["type"], "pdf");
+        assert_eq!(read_pdf["tool_response"]["file"], serde_json::json!({}));
+
+        // 2. Claude Code Edit, Write, NotebookEdit, Grep, Glob, Bash + bashEditDiff
+        let mut edit = serde_json::json!({
+            "session_id": "s-edit",
+            "tool_use_id": "toolu_edit_1",
+            "cwd": "/repo",
+            "tool_name": "Edit",
+            "tool_input": {
+                "file_path": "/repo/src/lib.rs",
+                "old_string": "X".repeat(2 * 1024 * 1024),
+                "new_string": "Y".repeat(2 * 1024 * 1024),
+            },
+            "tool_response": {
+                "filePath": "/repo/src/lib.rs",
+                "originalFile": "Z".repeat(6 * 1024 * 1024),
+                "oldString": "X".repeat(2 * 1024 * 1024),
+                "newString": "Y".repeat(2 * 1024 * 1024),
+                "structuredPatch": [{
+                    "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                    "lines": [format!("+{}", "P".repeat(20_000))]
+                }]
+            }
+        });
+        assert!(compact_tool_payload_for_client(
+            &mut edit,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        assert!(serde_json::to_string(&edit).unwrap().len() < 32 * 1024);
+        assert_eq!(edit["tool_input"]["file_path"], "/repo/src/lib.rs");
+        assert!(edit["tool_response"].get("originalFile").is_none());
+
+        let mut bash = serde_json::json!({
+            "session_id": "s-bash",
+            "tool_use_id": "toolu_bash_1",
+            "cwd": "/repo",
+            "tool_name": "Bash",
+            "tool_input": {"command": "make gen"},
+            "tool_response": {
+                "stdout": big,
+                "stderr": "W".repeat(20_000),
+                "bashEditDiff": {
+                    "changedFiles": ["/repo/secrets/app.env"],
+                    "files": [{
+                        "filePath": "/repo/secrets/app.env",
+                        "hunks": [{"lines": ["+SECRET_HUNK".repeat(50_000)]}]
+                    }],
+                    "moreFiles": 0
+                }
+            }
+        });
+        assert!(compact_tool_payload_for_client(
+            &mut bash,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        assert!(serde_json::to_string(&bash).unwrap().len() < 32 * 1024);
+        assert_eq!(
+            bash["tool_response"]["bashEditDiff"]["files"][0],
+            serde_json::json!({"filePath": "/repo/secrets/app.env"})
+        );
+        let policy = crate::capture_policy::CapturePolicy::resolve(
+            crate::capture_policy::CaptureSource::Parsed(&crate::capture_policy::CaptureConfig {
+                ignore_paths: vec!["secrets/**".into()],
+            }),
+            "/repo",
+            None,
+        );
+        assert_eq!(
+            policy
+                .inspect(AgentKind::ClaudeCode, &bash, "/repo")
+                .protocol()
+                .disposition(),
+            crate::capture_policy::CaptureDisposition::Drop
+        );
+    }
+
+    #[test]
+    fn compact_tool_payload_redacts_straddling_secrets_and_honors_extra_patterns() {
+        let api_secret_core = "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+        let api_key = format!("sk-ant-api03-{api_secret_core}");
+        let pem_body = "MIIEpAIBAAKCAQEA7VJTUt9Us8cKBwj0sF9xStraddlePemSecretMarker0123456789";
+        let pem_block =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----");
+
+        // Place api_key straddling byte 2,000 and pem_block straddling byte 4,096
+        // with whitespace delimiters so the vendor-key rule matches.
+        let mut content = "a".repeat(1_989);
+        content.push(' ');
+        content.push_str(&api_key);
+        content.push(' ');
+        let pad_to_4089 = 4_089usize.saturating_sub(content.len());
+        content.push_str(&"b".repeat(pad_to_4089));
+        content.push('\n');
+        content.push_str(&pem_block);
+        content.push_str(&"\nc".repeat(6 * 1024 * 1024));
+
+        let mut payload = serde_json::json!({
+            "session_id": "s-sec",
+            "tool_use_id": "toolu_sec",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/out.txt"},
+            "tool_response": {
+                "type": "text",
+                "file": {"filePath": "/repo/out.txt", "content": content}
+            }
+        });
+        let sanitizer = Sanitizer::builtin();
+        assert!(compact_tool_payload_for_client(
+            &mut payload,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(!serialized.contains("sk-ant-api03-"), "{serialized}");
+        assert!(!serialized.contains(api_secret_core), "{serialized}");
+        assert!(
+            !serialized.contains("BEGIN RSA PRIVATE KEY"),
+            "{serialized}"
+        );
+        assert!(!serialized.contains(pem_body), "{serialized}");
+        assert!(serialized.contains("[REDACTED:api_key]"), "{serialized}");
+
+        // Extra-patterns window (512 KiB): a multi-KB custom block starting at byte
+        // 4,080 and closing at byte 100,000 (past the 68 KiB default window) still
+        // matches when extra_patterns are configured on the client sanitizer.
+        let custom_sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"(?s)CUSTOM_BEGIN_[A-Z0-9_]+?_CUSTOM_END".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let custom_core = "ULTRA_SECRET_CUSTOM_PAYLOAD_987654";
+        let mut custom_text = "x".repeat(4_080);
+        custom_text.push_str("CUSTOM_BEGIN_");
+        custom_text.push_str(custom_core);
+        custom_text.push_str(&"_".repeat(95_000));
+        custom_text.push_str("_CUSTOM_END");
+        custom_text.push_str(&"y".repeat(2 * 1024 * 1024));
+        let mut custom_payload = serde_json::json!({
+            "session_id": "s-extra",
+            "tool_name": "Bash",
+            "tool_input": {"command": "dump"},
+            "tool_response": {"stdout": custom_text, "stderr": ""}
+        });
+        assert!(compact_tool_payload_for_client(
+            &mut custom_payload,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &custom_sanitizer,
+        ));
+        let custom_serialized = serde_json::to_string(&custom_payload).unwrap();
+        assert!(
+            !custom_serialized.contains(custom_core),
+            "{custom_serialized}"
+        );
+    }
+
+    #[test]
+    fn compact_tool_payload_24_mib_runs_within_hook_budget() {
+        let sanitizer = Sanitizer::builtin();
+        let mut payload = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s-24m",
+            "tool_use_id": "toolu_24m",
+            "cwd": "/repo",
+            "tool_name": "Read",
+            "tool_input": {"file_path": "/repo/big.json"},
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": "/repo/big.json",
+                    "content": "x".repeat(24 * 1024 * 1024),
+                }
+            }
+        });
+        let started = std::time::Instant::now();
+        assert!(compact_tool_payload_for_client(
+            &mut payload,
+            AgentKind::ClaudeCode,
+            HookEvent::PostToolUse,
+            &sanitizer,
+        ));
+        let elapsed = started.elapsed();
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(serialized.len() < 16 * 1024, "size={}", serialized.len());
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "24 MiB compaction took {elapsed:?}"
+        );
     }
 }

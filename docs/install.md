@@ -349,10 +349,10 @@ configure ai-memory@ai-memory`:
   15 for `SessionEnd`, and 10 for the tool, turn-end, and subagent events.
 - Folderless sessions (a desktop scratch workspace with no project folder)
   are not captured through the plugin.
-- Eleven events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+- Twelve events are wired: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
-  `SessionEnd`, `SubagentStart` and `SubagentStop`. Claude Code fires
-  `PostToolUseFailure` *instead of* `PostToolUse` when a tool fails (a
+  `Interrupt`, `SessionEnd`, `SubagentStart` and `SubagentStop`. Claude Code
+  fires `PostToolUseFailure` *instead of* `PostToolUse` when a tool fails (a
   non-zero exit, a thrown error, an MCP error result). The observation records
   `outcome: error` and the error text, bounded like any tool excerpt and never
   the tool's arguments; the session page counts failed calls and quotes the
@@ -361,9 +361,13 @@ configure ai-memory@ai-memory`:
   rate limit, an exhausted balance, an overloaded server); that turn end is
   stored as `stop failure: <error>` with the error and its details, and the
   error text Claude Code puts in `last_assistant_message` is never captured as
-  a reply. An install made before these fixes has nine or ten events; re-run
-  `ai-memory install-hooks --agent claude-code --apply` (or `ai-memory setup`)
-  to add the rest. `ai-memory upgrade` refreshes the hooks the same way.
+  a reply. It fires `Interrupt` *instead of* `Stop` when the turn is
+  interrupted, which `Stop` does not run for (Claude Code 2.1.335 and later);
+  that turn end is stored as `interrupt` with what ended it (`reason`) and who
+  stopped it (`source`: `user`, `session` or `system`). An install made before
+  these fixes has nine, ten or eleven events; re-run `ai-memory install-hooks
+  --agent claude-code --apply` (or `ai-memory setup`) to add the rest.
+  `ai-memory upgrade` refreshes the hooks the same way.
 - Factory Droid can install this plugin through its Claude marketplace
   fallback. Its events are recorded as `droid`, and when `install-hooks
   --agent droid` hooks deliver the same event (`~/.factory/hooks.json`, or
@@ -2088,8 +2092,8 @@ The events are configured with PascalCase names (`SessionStart`,
 `PreToolUse`, …), which makes Copilot send the VS Code/Claude-compatible
 snake_case payload (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_result`), so ai-memory's existing extraction applies and native commands
-enforce `[capture] ignore_paths`. Ten events are wired, the same as Claude
-Code's, including `PostToolUseFailure`, which Copilot fires instead of
+enforce `[capture] ignore_paths`. Ten events are wired (Claude Code's twelve
+minus `StopFailure` and `Interrupt`), including `PostToolUseFailure`, which Copilot fires instead of
 `PostToolUse` when a tool errors. Entries sit directly in each event array with no `matcher`: Copilot
 rejects `matcher` on `SessionStart`, `Stop`, `SessionEnd`, and the subagent
 events, and omitting it elsewhere means "every invocation". Tool output is
@@ -2654,15 +2658,17 @@ unions to `"type": "integer"` plus `nullable: true` for every client, or append
 either way. Gemini CLI and Antigravity CLI normalize schemas client-side and
 need neither.
 
-**For tight context budgets, select the compact 8-tool `core` MCP profile.**
+**For tight context budgets, select the compact 12-tool `core` MCP profile.**
 Default `/mcp` exposes all 27 tools. Pass `--tool-profile core` to
 `ai-memory install-mcp` (which appends `?profile=core` on HTTP URLs, composes
 with `?flavor=`, and passes `--profile core` on `mcp-bridge` entries), run
 `ai-memory mcp-bridge --profile core`, or set a server-wide floor with
 `ai-memory serve --mcp-tool-profile core`. The `core` profile lists and permits
 only `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
-`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`, and
-`memory_feedback`; calling any other tool or passing an unknown `?profile=`
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`,
+`memory_feedback`, `memory_message_list`, `memory_message_pop`,
+`memory_message_send`, and `memory_message_cancel`; calling any other tool or
+passing an unknown `?profile=`
 value fails closed with JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
