@@ -647,6 +647,12 @@ quanto o híbrido aplicam o mesmo ajuste delimitado de autoridade de página ap�
 de candidatos; os embeddings melhoram o recall de relevância, mas não decidem qual fonte
 é canônica.
 
+Quando uma chave fica sem crédito ou atinge o limite de taxa, o embedder pode passar
+para chaves reserva do mesmo provedor: liste os nomes das variáveis de ambiente delas em
+`embedding_fallback_api_key_envs`. Os vetores mantêm a mesma identidade
+`{provider, model, dim}`, então nada é reprocessado. Veja
+[Fallback de chave de API dos embeddings](llm-provider-fallback.md#fallback-de-chave-de-api-dos-embeddings).
+
 Modelos de embedding assimétricos, treinados com uma instrução diferente para
 consultas e para o texto que está sendo indexado, precisam que essa instrução seja adicionada ao
 próprio texto; o formato de rede de `/v1/embeddings` compatível com a OpenAI não possui campo
