@@ -63,6 +63,10 @@ version in [`docs/changelog/`](docs/changelog/):
   indexing, and `bashEditDiff` path exclusions instead of writing multi-MiB
   spool entries or dropping >10 MiB tool observations. (#2735)
 
+- Documented using `AI_MEMORY_CAPTURE_OWNER` in automated harness launchers to
+  skip lifecycle capture across reinstalls without consuming pending interactive
+  handoffs. (#2737)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
