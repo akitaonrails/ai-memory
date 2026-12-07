@@ -127,3 +127,6 @@ windows-registry = "0.100.0"
 # corresponding Windows APIs are still unstable at our minimum Rust version.
 # Pinned exact: a new 0.1.x is vetted before it ships in a release.
 win-custody = "=0.1.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }

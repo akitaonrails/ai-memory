@@ -411,6 +411,8 @@ pub enum Command {
     /// Remove ai-memory's wiring (hooks, MCP, instructions, and default-root
     /// managed skills) from all detected agents. Dry-run unless `--apply`.
     Uninstall(UninstallArgs),
+    /// Disconnect standalone wiring in one exclusive relocated Claude profile.
+    DisconnectProfile(DisconnectProfileArgs),
     /// Upgrade a GitHub-release native install: download the matching
     /// release asset, verify its `.sha256`, atomically replace this
     /// binary (and sibling `hooks/` when present), then re-stage hooks
@@ -6455,4 +6457,30 @@ mod tests {
             );
         }
     }
+}
+
+/// Arguments for a scoped, offline profile disconnect.
+#[derive(Debug, Args)]
+pub struct DisconnectProfileArgs {
+    /// Agent whose relocated profile is selected.
+    #[arg(long, value_parser = ["claude-code"])]
+    pub agent: String,
+    /// Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback.
+    #[arg(long)]
+    pub config_dir: std::path::PathBuf,
+    /// MCP endpoint installed in this profile.
+    #[arg(long, default_value = "http://127.0.0.1:49374/mcp")]
+    pub mcp_url: String,
+    /// Emit the versioned machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply the confirmed preview; otherwise inspect without writing.
+    #[arg(long, requires_all = ["yes", "expected_plan_digest"])]
+    pub apply: bool,
+    /// Confirm removal of persisted wiring for future sessions.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Digest returned by the preview; changed profiles are refused.
+    #[arg(long, requires = "apply")]
+    pub expected_plan_digest: Option<String>,
 }

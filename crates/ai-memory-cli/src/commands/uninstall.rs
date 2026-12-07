@@ -2262,6 +2262,28 @@ fn strip_mcp_toml(content: &str, name: Option<&str>, url: &str) -> Result<(Strin
     Ok((new_content, removed))
 }
 
+/// Pure transforms shared with the scoped disconnect, without global discovery.
+pub(super) fn disconnect_profile_content(
+    path: &str,
+    content: &str,
+    mcp_url: &str,
+) -> Result<Option<String>> {
+    let (next, changed) = match path {
+        "settings.json" => {
+            let result = strip_ai_memory_hooks(content)?;
+            (result.new_content, !result.removed_events.is_empty())
+        }
+        ".claude.json" => {
+            let (next, hits) =
+                strip_mcp_json_client(content, McpClient::ClaudeCode, None, mcp_url)?;
+            (next, !hits.is_empty())
+        }
+        "CLAUDE.md" => strip_instructions_block(content),
+        _ => return Ok(None),
+    };
+    Ok(Some(if changed { next } else { content.to_string() }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
