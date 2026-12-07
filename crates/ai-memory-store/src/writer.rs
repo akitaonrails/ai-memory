@@ -93,6 +93,11 @@ pub(crate) enum WriteCmd {
         criteria: crate::RetrievalCriteria,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    SetProjectExtraScopes {
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     RecordProfileHarvest {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1275,6 +1280,28 @@ impl WriterHandle {
         self.send(WriteCmd::SetProjectRetrievalCriteria {
             project_id,
             criteria,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Persist a project's `[recall] extra_scopes` list (forwarded from its
+    /// marker at session start, #2696). Passing an empty list clears the column
+    /// back to `NULL`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
+    /// propagates the SQL error.
+    pub async fn set_project_extra_scopes(
+        &self,
+        project_id: ProjectId,
+        scopes: Vec<crate::ScopeName>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::SetProjectExtraScopes {
+            project_id,
+            scopes,
             reply: tx,
         })
         .await?;
@@ -4789,6 +4816,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     &conn, project_id, criteria,
                 );
                 send_or_warn(reply, result, "set_project_retrieval_criteria");
+            }
+            WriteCmd::SetProjectExtraScopes {
+                project_id,
+                scopes,
+                reply,
+            } => {
+                let result =
+                    crate::retrieval_criteria::set_project_extra_scopes(&conn, project_id, &scopes);
+                send_or_warn(reply, result, "set_project_extra_scopes");
             }
             WriteCmd::RecordProfileHarvest {
                 workspace_id,

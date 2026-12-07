@@ -335,7 +335,11 @@ Tool index (each tool's full routing follows):\n\
   project is left implicit or named explicitly with `workspace`+`project` \
   — also return `global_scope_hits`: standing user/team preferences from \
   the reserved `_global` scope; treat them as context that applies to \
-  every project. Only an explicit multi-`scopes` set opts out. Expired pages are hidden by default; use \
+  every project. Only an explicit multi-`scopes` set opts out. When the \
+  repository's marker sets `[recall] extra_scopes`, single-project hits also \
+  include ranked pages from those shared projects you may read, marked \
+  `scope: \"extra\"` with their `workspace` and `project`; read one with \
+  that pair. Expired pages are hidden by default; use \
   `include_expired=true` only when the user explicitly wants to inspect \
   expired historical memory. Superseded (older) page versions are hidden \
   by default; pass `include_superseded=true` when the user wants a page's \
@@ -824,7 +828,7 @@ pub struct AiMemoryServer {
     tool_router: ToolRouter<Self>,
 }
 
-const MAX_QUERY_SCOPES: usize = 25;
+use ai_memory_store::MAX_QUERY_SCOPES;
 const MAX_QUERY_PATH_PREFIX_LEN: usize = 1_024;
 const MAX_QUERY_TAG_LEN: usize = 128;
 /// Bound on concurrently remembered read-after-query pairs (#1941). Old
@@ -1038,6 +1042,10 @@ struct StatusArgs {
     #[serde(default)]
     workspace: Option<String>,
 }
+
+/// `QueryHit::scope` for a hit from the project's `[recall] extra_scopes`
+/// (#2696); such a hit also names its `workspace` and `project`.
+const EXTRA_SCOPE_HIT: &str = "extra";
 
 /// One `memory_query` hit; serializes exactly like a bare
 /// [`ai_memory_store::PageHit`] unless `explain=true` attached
@@ -3181,6 +3189,61 @@ impl AiMemoryServer {
             .map_err(Self::scope_error)
     }
 
+    /// The project's stored `[recall] extra_scopes` (#2696) that `caller` may
+    /// read, as `(ids, workspace name, project name)`, never the project
+    /// itself or the reserved `_global` scope (unioned separately). A missing,
+    /// ambiguous or refused name is skipped without a trace, and any store
+    /// failure degrades to no extra scopes: a stale or hostile marker can
+    /// neither fail the query nor tell a forbidden project from an absent one.
+    async fn readable_extra_scopes(
+        &self,
+        ws: WorkspaceId,
+        proj: ProjectId,
+        caller: ai_memory_store::ScopeCaller,
+    ) -> Vec<((WorkspaceId, ProjectId), String, String)> {
+        let names = match self.reader.project_extra_scopes(ws, proj).await {
+            Ok(names) if !names.is_empty() => names,
+            Ok(_) => return Vec::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read [recall] extra_scopes; skipping them");
+                return Vec::new();
+            }
+        };
+        let scopes = match ai_memory_store::resolve_extra_read_scopes_for_caller(
+            &self.reader,
+            ai_memory_store::ResolvedScope {
+                workspace_id: ws,
+                project_id: proj,
+            },
+            &names,
+            MAX_QUERY_SCOPES,
+            caller,
+        )
+        .await
+        {
+            Ok(scopes) => scopes,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not resolve [recall] extra_scopes; skipping them");
+                return Vec::new();
+            }
+        };
+        let global = ai_memory_store::lookup_global_scope(&self.reader)
+            .await
+            .ok()
+            .flatten()
+            .map(ai_memory_store::ResolvedScope::as_tuple);
+        let mut out = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let ids = scope.as_tuple();
+            if Some(ids) == global {
+                continue;
+            }
+            let (workspace, project) = self.scope_names(ids.0, ids.1).await;
+            out.push((ids, workspace, project));
+        }
+        out
+    }
+
     /// Human-readable `workspace/project` label for a resolved scope. Makes
     /// not-found errors diagnosable — especially under cross-project
     /// scope-bleed, where a scoped-implicit read resolves to a different
@@ -3900,6 +3963,18 @@ impl AiMemoryServer {
                 None,
             ));
         }
+        // `[recall] extra_scopes` (#2696): a single-project query (implicit
+        // or named) also reads the shared projects the repository's marker
+        // lists, through the same fused ranking. Explicit `scopes`, `global`
+        // and `as_of` never reach here with a single project, so they turn it
+        // off. Only scopes this caller may read are added.
+        let extra_scopes = match single_project {
+            Some((ws, proj)) => {
+                self.readable_extra_scopes(ws, proj, Self::caller_from_parts(Some(&parts)))
+                    .await
+            }
+            None => Vec::new(),
+        };
         let query_vec = self.embed_query(&args.query).await;
         let candidate_limit = self.rerank_fetch_limit(limit);
         let resolved_scopes = if args.scopes.is_empty() {
@@ -3933,6 +4008,9 @@ impl AiMemoryServer {
             filter,
         };
         let mut query_signal_scope = None;
+        // Which returned page came from an extra scope, and that scope's names.
+        let mut extra_hit_scopes: std::collections::HashMap<PageId, (String, String)> =
+            std::collections::HashMap::new();
         let hits = if let Some(scopes) = &resolved_scopes {
             self.search_scopes(scopes, options).await
         } else {
@@ -3940,11 +4018,25 @@ impl AiMemoryServer {
             let (ws, proj) =
                 single_project.expect("single_project is Some whenever scopes is empty");
             query_signal_scope = Some((ws, proj));
-            self.search_project(ws, proj, options).await
+            if extra_scopes.is_empty() {
+                self.search_project(ws, proj, options).await
+            } else {
+                let all: Vec<_> = std::iter::once((ws, proj))
+                    .chain(extra_scopes.iter().map(|(ids, _, _)| *ids))
+                    .collect();
+                self.search_scopes(&all, options).await
+            }
         }
         .map(|outcome| {
             timings = outcome.timings;
             lexical_match = outcome.lexical_match;
+            for (id, ids) in &outcome.hit_scopes {
+                if let Some((_, workspace, project)) =
+                    extra_scopes.iter().find(|(extra, _, _)| extra == ids)
+                {
+                    extra_hit_scopes.insert(*id, (workspace.clone(), project.clone()));
+                }
+            }
             outcome.hits
         });
         let hits = hits.map_err(|e| McpError::internal_error(e.to_string(), None))?;
@@ -4211,13 +4303,16 @@ impl AiMemoryServer {
         let streams_active = explain.then(|| active_streams.clone());
         let hits: Vec<QueryHit> = hits
             .into_iter()
-            .map(|(hit, score_details)| QueryHit {
-                hit,
-                score_details: score_details.filter(|_| explain),
-                workspace: None,
-                project: None,
-                scope: None,
-                evidence: None,
+            .map(|(hit, score_details)| {
+                let extra = extra_hit_scopes.get(&hit.id).cloned();
+                QueryHit {
+                    hit,
+                    score_details: score_details.filter(|_| explain),
+                    scope: extra.is_some().then_some(EXTRA_SCOPE_HIT),
+                    workspace: extra.as_ref().map(|(workspace, _)| workspace.clone()),
+                    project: extra.map(|(_, project)| project),
+                    evidence: None,
+                }
             })
             .collect();
         // Pin before search: when the caller opts in AND this is a
@@ -4260,7 +4355,10 @@ impl AiMemoryServer {
                 &args.query,
                 ws,
                 proj,
-                hits.iter().map(|hit| hit.hit.id).collect(),
+                hits.iter()
+                    .filter(|hit| hit.scope != Some(EXTRA_SCOPE_HIT))
+                    .map(|hit| hit.hit.id)
+                    .collect(),
             );
         }
         // Opt-in dialectic answer (off by default). Only when the caller set
@@ -4392,9 +4490,12 @@ impl AiMemoryServer {
                 .take(ai_memory_store::RETRIEVAL_HISTORY_QUERY_MAX_CHARS)
                 .collect();
             if !query.trim().is_empty() {
+                // Extra-scope hits (#2696) belong to other projects, so a
+                // history row keyed to this one records only its own pages.
                 let hits = response
                     .hits
                     .iter()
+                    .filter(|qh| qh.scope != Some(EXTRA_SCOPE_HIT))
                     .map(|qh| ai_memory_store::NewRetrievalHistoryHit {
                         page_path: qh.hit.path.to_string(),
                         page_version: Some(qh.hit.id.to_string()),

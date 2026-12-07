@@ -964,6 +964,65 @@ pub async fn resolve_many_existing_scopes_guarded(
     .await
 }
 
+/// Resolve a project's `[recall] extra_scopes` list against `caller`'s
+/// [`ProjectAccess::Read`] grants (#2696).
+///
+/// Unlike [`resolve_many_existing_scopes_guarded_for_caller`], `extra_scopes`
+/// are configured on a repository marker rather than requested explicitly on
+/// one call: entries equal to `primary`, missing (`NotFound`), ambiguous, or
+/// unauthorized (`Forbidden`) for `caller` are **silently skipped** so a stale
+/// marker never breaks `memory_query` or `SessionStart` AND an ungranted caller
+/// cannot distinguish an absent project from a restricted one (zero cross-tenant
+/// existence oracle). Only genuine underlying store failures propagate.
+///
+/// The returned list contains only the authorized extra scopes (excluding
+/// `primary`), deduplicated in declaration order and capped so
+/// `1 + returned.len() <= max_total`.
+///
+/// # Errors
+/// Propagates [`ScopeResolutionError::Store`] on underlying database errors.
+pub async fn resolve_extra_read_scopes_for_caller(
+    reader: &ReaderPool,
+    primary: ResolvedScope,
+    extra: &[ScopeName],
+    max_total: usize,
+    caller: ScopeCaller,
+) -> Result<Vec<ResolvedScope>, ScopeResolutionError> {
+    if max_total <= 1 || extra.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen = HashSet::from([primary]);
+    let mut resolved = Vec::new();
+    for scope in extra {
+        if 1 + resolved.len() >= max_total {
+            break;
+        }
+        let (Some(workspace), Some(project)) = (
+            trimmed_opt(Some(&scope.workspace)),
+            trimmed_opt(Some(&scope.project)),
+        ) else {
+            continue;
+        };
+        let ids = match lookup_existing_scope(reader, workspace, project).await {
+            Ok(ids) => ids,
+            Err(ScopeResolutionError::Store(e)) => return Err(ScopeResolutionError::Store(e)),
+            Err(_) => continue,
+        };
+        if seen.contains(&ids) {
+            continue;
+        }
+        match authorize_scope_for_caller(reader, None, ids, caller, ProjectAccess::Read).await {
+            Ok(_) => {
+                seen.insert(ids);
+                resolved.push(ids);
+            }
+            Err(ScopeResolutionError::Store(e)) => return Err(ScopeResolutionError::Store(e)),
+            Err(_) => continue,
+        }
+    }
+    Ok(resolved)
+}
+
 /// Look up the reserved global preferences scope
 /// ([`ai_memory_core::GLOBAL_SCOPE_PROJECT`] in the default workspace)
 /// without creating it. Returns `Ok(None)` when it doesn't exist yet — the
