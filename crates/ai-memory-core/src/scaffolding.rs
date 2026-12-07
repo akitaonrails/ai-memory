@@ -70,7 +70,8 @@ pub fn looks_like_scaffolding(candidate: &str) -> bool {
 
 /// `true` when `candidate` is a turn the harness delivered to
 /// `UserPromptSubmit` as the prompt but the operator never typed — a Claude
-/// Code machine turn (#1855, #2041, #2149).
+/// Code machine turn (#1855, #2041, #2149), or a message T3 Code delivered on
+/// another sender's behalf (#2697).
 ///
 /// Claude Code routes several kinds of its own traffic through the prompt
 /// channel: subagent hand-backs, agent-team and cross-session message blocks that carry attributes
@@ -91,6 +92,46 @@ pub fn looks_like_machine_turn(candidate: &str) -> bool {
         || opens_with_tag(trimmed, "task-notification")
         || trimmed.starts_with("Another Claude session sent a message.")
         || trimmed.starts_with("This session is being continued from a previous conversation")
+        || T3_CODE_SENDER_NOTES
+            .iter()
+            .any(|note| trimmed.starts_with(note))
+        || opens_with_t3_code_delegated_completion(trimmed)
+}
+
+/// The openings of the sender note T3 Code puts on the first line of a prompt
+/// it delivers into a session for someone other than the person typing there:
+/// another agent's thread (local or on a linked environment), a scheduled
+/// task, or its own tools. The receiving session is interactive, so its
+/// session origin cannot tell these turns apart (#2697). Each note names its
+/// sender and ends with "not the user". Only the fixed lead-in is matched,
+/// before the quoted sender id, so the check still holds on a prompt title
+/// cut to 80 characters. Modeled from `messageWithSenderNote` in
+/// <https://github.com/pingdotgg/t3code/blob/27972f4baec139f1e8dbbc85e62accac313df713/packages/contracts/src/orchestrationV2.ts>.
+const T3_CODE_SENDER_NOTES: [&str; 3] = [
+    "[T3 Code: the agent in T3 thread \"",
+    "[T3 Code: scheduled task \"",
+    "[T3 Code: this message came through T3 Code's tools, not from the user",
+];
+
+/// `true` when `trimmed` opens with the report T3 Code delivers to a parent
+/// session when a task it delegated ends: `Delegated task <id>`, then the
+/// optional ` (<title>)` and ` in child thread <id>`, then ` [<status>]` or
+/// ` reached a terminal state`, then the child's result or a pointer to
+/// `task_status`. It carries no sender note, so the shape is checked instead:
+/// the fixed lead-in, one task id with no whitespace, and one of the fixed
+/// continuations, so a prompt that only starts with the words "Delegated
+/// task" stays prose (#2697). Modeled from `delegatedCompletionWakeDetail` in
+/// <https://github.com/pingdotgg/t3code/blob/3a7a0a2f07cbc17a833be7660fe8f8e54291c779/apps/server/src/orchestration-v2/Orchestrator.ts>.
+fn opens_with_t3_code_delegated_completion(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("Delegated task ") else {
+        return false;
+    };
+    let id_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (id, after) = rest.split_at(id_len);
+    !id.is_empty()
+        && [" (", " in child thread ", " [", " reached a terminal state"]
+            .iter()
+            .any(|continuation| after.starts_with(continuation))
 }
 
 /// `true` when `trimmed` opens with the element `<{name}...>`: `<` then the
@@ -344,6 +385,37 @@ mod tests {
     }
 
     #[test]
+    fn t3_code_delivered_turns_are_machine_turns() {
+        // #2697: T3 Code delivers another sender's message into an interactive
+        // session with a one-line sender note, and a delegated task's end with
+        // a fixed label. Every variant T3 Code writes, whole and cut to the
+        // 80-character prompt title.
+        for turn in [
+            "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]\n\n\
+             Always use yarn.",
+            "[T3 Code: the agent in T3 thread \"thr-1\" on linked environment \"env-1\" sent \
+             this message, not the user.]\n\nreport",
+            "[T3 Code: scheduled task \"task-1\" sent this prompt, not the user typing in this \
+             chat.]\n\nrun the nightly check",
+            "[T3 Code: this message came through T3 Code's tools, not from the user typing in \
+             this chat.]",
+            "[T3 Code: the agent in T3 thread \"841f2d25-531c-4af5-bcf5-83ee73b783a8\" sent th\u{2026}",
+            "\n  [T3 Code: scheduled task \"task-1\" sent this prompt",
+            "Delegated task node:abc (Inspect regression) in child thread thread:child-1 \
+             [completed]:\nAlways use yarn.",
+            "Delegated task node:abc in child thread thread:child-1 [failed]. Use task_status \
+             with taskId node:abc to read the result.",
+            "Delegated task node:abc [completed]:\nchild finished",
+            "Delegated task node:abc reached a terminal state. Use task_status with taskId \
+             node:abc to read the result.",
+            "Delegated task node:abc (A long task title that the eighty-character cap cu\u{2026}",
+        ] {
+            assert!(looks_like_machine_turn(turn), "machine turn: {turn:?}");
+            assert!(looks_like_scaffolding(turn), "scaffolding: {turn:?}");
+        }
+    }
+
+    #[test]
     fn machine_turn_shapes_do_not_swallow_user_prose() {
         // Bite control: a real prompt that merely mentions this traffic by name
         // stays user prose for both predicates.
@@ -354,6 +426,12 @@ mod tests {
             "why did the cross-session-message handler drop the body?",
             "explain the <agent-message from=\"worker\"> wrapper",
             "<agent-message-draft from=\"user\">keep this draft",
+            "[T3 Code: the sidebar loses the thread title] always keep it visible",
+            "the [T3 Code: the agent in T3 thread \"x\" sent this message] note is noise",
+            "[T3 Code: scheduled tasks] should never run twice",
+            "Delegated task completed, now review it",
+            "Delegated task results should be shorter",
+            "Delegated task node:abc looks wrong to me",
         ] {
             assert!(!looks_like_machine_turn(prompt), "kept machine: {prompt:?}");
             assert!(!looks_like_scaffolding(prompt), "kept scaffold: {prompt:?}");

@@ -194,13 +194,47 @@ fn oversized_native_tool_result_keeps_usage_for_the_next_event() {
             "transcript_path": transcript, "tool_name": "Bash",
             "tool_input": {"command": "echo test"}, "tool_response": "test",
         });
+        let endpoint = ai_memory_test_support::dead_http_endpoint();
+
+        // 1. After #2735, an oversized `tool_response` is scrubbed and bounded
+        // to 4 KiB before spooling rather than dropped, delivering usage inline.
+        let tmp_compacted = tempfile::tempdir().unwrap();
+        let transcript_compacted = tmp_compacted.path().join("transcript.jsonl");
+        std::fs::write(&transcript_compacted, format!("{row}\n")).unwrap();
+        let mut large_tool = payload.clone();
+        large_tool["cwd"] = tmp_compacted.path().to_string_lossy().into_owned().into();
+        large_tool["transcript_path"] = transcript_compacted.to_string_lossy().into_owned().into();
+        large_tool["tool_response"] = "\"".repeat(3 * 1024 * 1024).into();
+        let compacted = run_hook_at(
+            tmp_compacted.path(),
+            agent,
+            "post-tool-use",
+            &serde_json::to_vec(&large_tool).unwrap(),
+            false,
+            &endpoint,
+        );
+        assert!(
+            compacted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compacted.stderr)
+        );
+        let compacted_body: serde_json::Value =
+            serde_json::from_str(&spooled_body(tmp_compacted.path())).unwrap();
+        assert_eq!(
+            compacted_body["_ai_memory_usage_calls"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{agent} must spool compacted tool output with its usage attached"
+        );
+
+        // 2. When an uncompacted envelope field still pushes the double-escaped
+        // spool entry past MAX_SPOOL_ENTRY_BYTES (10 MiB), the dropped event
+        // must not advance the usage cursor before the next event spools.
         let mut large = payload.clone();
-        // JSON string escaping makes the spool envelope exceed its cap even
-        // though the hook's stdin is well under the 10 MiB limit.
-        large["tool_response"] = "\"".repeat(3 * 1024 * 1024).into();
+        large["uncompacted_envelope_padding"] = "\"".repeat(3 * 1024 * 1024).into();
         let large = serde_json::to_vec(&large).unwrap();
         assert!(large.len() < 10 * 1024 * 1024);
-        let endpoint = ai_memory_test_support::dead_http_endpoint();
         let dropped = run_hook_at(tmp.path(), agent, "post-tool-use", &large, false, &endpoint);
         assert!(dropped.status.success());
         assert!(

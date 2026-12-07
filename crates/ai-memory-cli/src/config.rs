@@ -4653,6 +4653,21 @@ fn validate_auth_settings(auth: &AuthSettings) -> Result<()> {
     if let Some(v) = non_empty_secret(auth.initial_root_password.as_ref()) {
         named.push(("[auth].initial_root_password", v));
     }
+    // A credential copied from a template is a published string:
+    // `docker/.env.production.example` ships
+    // `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN` uncommented, so a deploy that
+    // never edited that line authenticates with a value anyone can read — and
+    // the exposure check in `serve` sees a token and stays quiet. Refuse it by
+    // key name, never echoing the value.
+    if let Some((key, _)) = named
+        .iter()
+        .find(|(_, value)| ai_memory_core::user::is_placeholder_secret(value))
+    {
+        anyhow::bail!(
+            "{key} still holds the placeholder from the shipped template; run \
+             `ai-memory generate-auth-token` and set the real value, or remove the line"
+        );
+    }
     for i in 0..named.len() {
         for j in (i + 1)..named.len() {
             if named[i].1 == named[j].1 {
@@ -5200,6 +5215,47 @@ mod tests {
         };
         let err = validate_auth_settings(&auth).unwrap_err();
         assert!(err.to_string().contains("must differ"), "{err:#}");
+    }
+
+    /// `docker/.env.production.example` ships the root bearer uncommented as
+    /// `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN`. A homelab deploy that
+    /// copies the template and never edits that line would accept a credential
+    /// published in this repository as its root bearer, and the startup
+    /// exposure check sees a token and stays quiet.
+    #[test]
+    fn validate_auth_settings_rejects_a_placeholder_bearer_token() {
+        let placeholder = "REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN";
+        let auth = AuthSettings {
+            bearer_token: Some(placeholder.into()),
+            ..AuthSettings::default()
+        };
+        let err = validate_auth_settings(&auth).unwrap_err();
+        assert!(err.to_string().contains("[auth].bearer_token"), "{err:#}");
+        assert!(!err.to_string().contains(placeholder), "{err:#}");
+    }
+
+    #[test]
+    fn validate_auth_settings_rejects_a_placeholder_proxy_bearer_token() {
+        let auth = AuthSettings {
+            actor_proxy_bearer_token: Some("changeme".into()),
+            ..AuthSettings::default()
+        };
+        let err = validate_auth_settings(&auth).unwrap_err();
+        assert!(
+            err.to_string().contains("[auth].actor_proxy_bearer_token"),
+            "{err:#}"
+        );
+        assert!(!err.to_string().contains("changeme"), "{err:#}");
+    }
+
+    /// Control: the token `ai-memory generate-auth-token` mints still passes.
+    #[test]
+    fn validate_auth_settings_accepts_a_generated_bearer_token() {
+        let auth = AuthSettings {
+            bearer_token: Some("9f".repeat(32)),
+            ..AuthSettings::default()
+        };
+        validate_auth_settings(&auth).unwrap();
     }
 
     #[test]

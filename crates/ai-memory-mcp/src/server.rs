@@ -775,7 +775,7 @@ pub struct AiMemoryServer {
     /// every dialect.
     schema_dialect: SchemaDialect,
     /// Operator-configured floor for the exposed MCP tool surface (`full` by
-    /// default, `core` for the compact 8-tool daily coding surface). Per-request
+    /// default, `core` for the compact 12-tool daily coding surface). Per-request
     /// `?profile=` markers combine with [`Ord::max`], so a request can narrow
     /// `full` to `core`, never widen a `core` server floor back to `full`.
     tool_profile: McpToolProfile,
@@ -3090,6 +3090,22 @@ impl AiMemoryServer {
     ) -> Result<ai_memory_store::ResolvedWriteScope, McpError> {
         self.scope_resolver_as(caller)
             .resolve_write_args(explicit_workspace, explicit_project, actor)
+            .await
+            .map_err(Self::scope_error)
+    }
+
+    /// Resolve a write target, letting a fully unscoped write resolve its `cwd`
+    /// to an existing project before the active-project pointer (#2680).
+    async fn resolve_write_target_with_actor_cwd(
+        &self,
+        explicit_workspace: Option<&str>,
+        explicit_project: Option<&str>,
+        actor: &ai_memory_core::ActorKey,
+        caller: ai_memory_store::ScopeCaller,
+        cwd: Option<&str>,
+    ) -> Result<ai_memory_store::ResolvedWriteScope, McpError> {
+        self.scope_resolver_as(caller)
+            .resolve_write_args_with_cwd(explicit_workspace, explicit_project, actor, cwd)
             .await
             .map_err(Self::scope_error)
     }
@@ -6656,6 +6672,27 @@ impl AiMemoryServer {
             .get("pinned")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        // A patched session page is a manual correction: stamp it agent-owned
+        // so SessionEnd, compaction and queued consolidation keep it (#2700).
+        // Only when the session still exists — an orphan session page (its
+        // session row gone) is never regenerated, so skip the stamp rather than
+        // refuse an otherwise valid patch.
+        let mut frontmatter = page.frontmatter;
+        if let Some(session_id) = path
+            .as_str()
+            .strip_prefix("sessions/")
+            .and_then(|rest| rest.strip_suffix(".md"))
+            .and_then(|id| id.parse::<SessionId>().ok())
+            && self
+                .reader
+                .session_agent_kind(session_id)
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .is_some()
+            && let Some(fm) = frontmatter.as_object_mut()
+        {
+            self.stamp_session_page(fm, session_id).await?;
+        }
         let actor = crate::actor::actor_from_parts(&parts);
         let author_id = crate::actor::author_id_from_parts(&parts);
         let skip_webhooks = crate::actor::skip_webhooks_from_parts(&parts);
@@ -6674,7 +6711,7 @@ impl AiMemoryServer {
                     workspace_id,
                     project_id,
                     path: path.clone(),
-                    frontmatter: page.frontmatter,
+                    frontmatter,
                     body,
                     tier,
                     pinned,
@@ -7744,12 +7781,17 @@ impl AiMemoryServer {
         // the project-only `effective_ids_with_actor` here dropped the
         // workspace arg, so a cross-workspace handoff landed in whatever project
         // the contaminable active-project slot pointed at (the scope-bleed bug).
+        // #2680: when the caller passes no workspace/project (a static client
+        // after a /clear), resolve `cwd` to the project it belongs to before the
+        // active-project pointer, so the baton lands where the repo's own
+        // SessionStart will look for it instead of a stale pointer's project.
         let resolved_scope = self
-            .resolve_write_target_with_actor(
+            .resolve_write_target_with_actor_cwd(
                 args.workspace.as_deref(),
                 args.project.as_deref(),
                 &aps_actor,
                 Self::caller_from_parts(Some(&parts)),
+                args.cwd.as_deref(),
             )
             .await?;
         let (ws, proj) = resolved_scope.scope.as_tuple();
@@ -9280,8 +9322,8 @@ impl ServerHandler for AiMemoryServer {
     }
 }
 
-/// Compact 8-tool daily agent surface enabled by [`McpToolProfile::Core`].
-pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
+/// Compact 12-tool daily agent surface enabled by [`McpToolProfile::Core`].
+pub const CORE_MCP_TOOL_NAMES: [&str; 12] = [
     "memory_query",
     "memory_read_page",
     "memory_recent",
@@ -9290,6 +9332,10 @@ pub const CORE_MCP_TOOL_NAMES: [&str; 8] = [
     "memory_handoff_list",
     "memory_handoff_accept",
     "memory_feedback",
+    "memory_message_list",
+    "memory_message_pop",
+    "memory_message_send",
+    "memory_message_cancel",
 ];
 
 /// Exposed MCP tool surface profile.
@@ -9302,7 +9348,7 @@ pub enum McpToolProfile {
     /// Default 27-tool surface.
     #[default]
     Full,
-    /// Compact 8-tool daily agent surface (~70%+ lower tool-schema context).
+    /// Compact 12-tool daily agent surface (recall, page writes, handoffs, feedback, and messaging).
     Core,
 }
 
@@ -18695,8 +18741,17 @@ mod tests {
             assert!(McpToolProfile::Core.allows_tool(name));
             assert!(McpToolProfile::Full.allows_tool(name));
         }
-        assert_eq!(unique_core.len(), 8);
+        assert_eq!(unique_core.len(), 12);
+        for msg_tool in [
+            "memory_message_list",
+            "memory_message_pop",
+            "memory_message_send",
+            "memory_message_cancel",
+        ] {
+            assert!(McpToolProfile::Core.allows_tool(msg_tool), "{msg_tool}");
+        }
         assert!(!McpToolProfile::Core.allows_tool("memory_delete_page"));
+        assert!(!McpToolProfile::Core.allows_tool("memory_handoff_begin"));
         assert!(McpToolProfile::Full.allows_tool("memory_delete_page"));
         assert!(McpToolProfile::Full < McpToolProfile::Core);
         assert_eq!(
@@ -23233,6 +23288,165 @@ mod tests {
                 "expected invalid path error for {bad:?}, got: {err}"
             );
         }
+    }
+
+    /// #2700: a patched rule-based session page must read as agent-owned, so
+    /// the SessionEnd/compaction checkpoint and queued consolidation keep the
+    /// correction. A patched non-session page is the control.
+    #[tokio::test]
+    async fn memory_patch_page_stamps_session_page_agent_owned() {
+        let (tmp, store, _server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let llm: Arc<dyn LlmProvider> = Arc::new(PreflightMustNotCallLlm);
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            llm.clone(),
+            ws,
+            proj,
+        ));
+        let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+            .with_consolidator_arc(wiki.clone(), llm, consolidator.clone());
+        let session = seed_session_observations(
+            &store,
+            ws,
+            proj,
+            true,
+            &[(ObservationKind::UserPrompt, "work", "did things")],
+        )
+        .await;
+        let write = |path: PagePath, frontmatter: serde_json::Value| {
+            let wiki = wiki.clone();
+            async move {
+                wiki.write_page(WritePageRequest {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path,
+                    frontmatter,
+                    body: "# Summary\n## Log\nwrong\n".into(),
+                    tier: Tier::Episodic,
+                    pinned: false,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap()
+            }
+        };
+        let session_path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let note_path = PagePath::new("notes/plain.md").unwrap();
+        let session_page_id = write(
+            session_path.clone(),
+            serde_json::json!({ "session_id": session.to_string(), "consolidated": true }),
+        )
+        .await;
+        let note_page_id = write(note_path.clone(), serde_json::json!({ "kind": "fact" })).await;
+        assert!(
+            !wiki
+                .session_page_written_by_agent(ws, proj, session)
+                .unwrap()
+        );
+
+        for (path, page_id) in [(&session_path, session_page_id), (&note_path, note_page_id)] {
+            let page = wiki.read_page(ws, proj, path).unwrap();
+            let section_sha256 = crate::page_patch::section_hashes(&page.body)
+                .0
+                .into_iter()
+                .find(|section| section.anchor == "Log")
+                .unwrap()
+                .sha256;
+            server
+                .memory_patch_page(
+                    Parameters(PatchPageArgs {
+                        path: path.to_string(),
+                        expected_page_id: page_id.to_string(),
+                        edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                            anchor: "Log".into(),
+                            section_sha256,
+                            content: "corrected".into(),
+                        }],
+                        project: None,
+                        workspace: None,
+                        scope: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let stored = wiki.read_page(ws, proj, &session_path).unwrap();
+        assert_eq!(stored.body, "# Summary\n## Log\ncorrected\n");
+        assert_eq!(stored.frontmatter["consolidated_by"], "agent");
+        assert!(
+            wiki.session_page_written_by_agent(ws, proj, session)
+                .unwrap()
+        );
+        let note = wiki.read_page(ws, proj, &note_path).unwrap();
+        assert_eq!(note.body, "# Summary\n## Log\ncorrected\n");
+        assert!(note.frontmatter.get("consolidated_by").is_none());
+        assert!(note.frontmatter.get("session_id").is_none());
+
+        // The queued LLM path must back off; the stub LLM panics if called.
+        let outcome = consolidator
+            .consolidate_session_keeping_agent_page(session, ActorContext::anonymous())
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ai_memory_consolidate::SessionPageConsolidation::AgentPageKept
+        ));
+        assert_eq!(
+            wiki.read_page(ws, proj, &session_path).unwrap().body,
+            "# Summary\n## Log\ncorrected\n"
+        );
+
+        // #2700 control: patching an orphan session page (its session row gone)
+        // must still succeed, unstamped — it is never regenerated, so the stamp
+        // is skipped rather than refusing an otherwise valid patch.
+        let orphan = ai_memory_core::SessionId::from_native("orphan-no-session-row");
+        let orphan_path = PagePath::new(format!("sessions/{orphan}.md")).unwrap();
+        let orphan_page_id = write(
+            orphan_path.clone(),
+            serde_json::json!({ "session_id": orphan.to_string(), "consolidated": true }),
+        )
+        .await;
+        let orphan_section = crate::page_patch::section_hashes(
+            &wiki.read_page(ws, proj, &orphan_path).unwrap().body,
+        )
+        .0
+        .into_iter()
+        .find(|section| section.anchor == "Log")
+        .unwrap()
+        .sha256;
+        server
+            .memory_patch_page(
+                Parameters(PatchPageArgs {
+                    path: orphan_path.to_string(),
+                    expected_page_id: orphan_page_id.to_string(),
+                    edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                        anchor: "Log".into(),
+                        section_sha256: orphan_section,
+                        content: "corrected".into(),
+                    }],
+                    project: None,
+                    workspace: None,
+                    scope: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .expect("patching an orphan session page must not be refused");
+        let orphan_stored = wiki.read_page(ws, proj, &orphan_path).unwrap();
+        assert_eq!(orphan_stored.body, "# Summary\n## Log\ncorrected\n");
+        assert_eq!(orphan_stored.frontmatter.get("consolidated_by"), None);
     }
 
     #[tokio::test]

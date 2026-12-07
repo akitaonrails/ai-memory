@@ -861,6 +861,180 @@ async fn two_operators_promote_two_clone_keys_to_one_uuid_without_moving_active_
     assert!(shared.body.contains("alice wrote after promotion"));
 }
 
+/// #2680: an unscoped write carrying a `cwd` must land in the project that
+/// cwd belongs to, not in whatever project the actor's active-project pointer
+/// last resolved to. A static client (Claude Code after a `/clear`) forwards no
+/// lifecycle session id, so the pointer can still name a stale `/tmp` project;
+/// before this fix the manual `memory_handoff_begin` baton landed there and the
+/// repo's own SessionStart, which lists handoffs per project, never saw it.
+#[tokio::test]
+async fn an_unscoped_write_with_cwd_lands_in_the_cwds_project_not_a_stale_pointer() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{ActiveProject, ActiveProjectMode, ActorKey};
+    use ai_memory_store::ScopeResolver;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("acme".to_string())
+        .await
+        .unwrap();
+    let make = |ident: &'static str, name: &'static str, repo: &'static str| {
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .resolve_project_by_identity(
+                    ws,
+                    RepositoryIdentity {
+                        identity: ident.into(),
+                        source: IdentitySource::GitRemote,
+                    },
+                    IdentityStyle::HostPath,
+                    name,
+                    Some(repo.into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    // The stale pointer target and the project the cwd actually belongs to.
+    let stale = make("github.com/acme/scratch", "scratch", "/work/scratch").await;
+    let repo_b = make("github.com/acme/repo-b", "repo-b", "/work/repo-b").await;
+
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+    let actor = ActorKey {
+        user: Some("user:cleared".into()),
+        session_id: None,
+    };
+    // Pointer resolves to the stale scratch project (the /clear hazard).
+    active.set_for(&actor, ws, stale, false);
+
+    let resolver = || {
+        ScopeResolver::new(&store.reader, ws, stale)
+            .with_writer(&store.writer)
+            .with_active_project(&active)
+    };
+
+    // cwd inside repo-b wins over the stale pointer.
+    let resolved = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/work/repo-b/src"))
+        .await
+        .unwrap();
+    assert_eq!(
+        resolved.scope.project_id, repo_b,
+        "an unscoped write with a repo-b cwd must land in repo-b, not the stale pointer"
+    );
+
+    // Control: with no cwd, the pointer still decides (behaviour unchanged).
+    let pointer_only = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pointer_only.scope.project_id, stale,
+        "without a cwd the active-project pointer still resolves the write"
+    );
+
+    // A cwd that matches no project's repo_path falls back to the pointer.
+    let unmatched = resolver()
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/elsewhere/none"))
+        .await
+        .unwrap();
+    assert_eq!(
+        unmatched.scope.project_id, stale,
+        "a cwd matching no repo_path falls back to the pointer"
+    );
+}
+
+/// #2680 fail-closed: a `cwd` that resolves to two distinct scopes (the same
+/// path checked out as a project in two workspaces) must refuse rather than
+/// silently pick one, so the unscoped-write cwd path can never cross a project
+/// boundary by guessing.
+#[tokio::test]
+async fn an_unscoped_write_cwd_matching_two_scopes_fails_closed() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{ActiveProject, ActiveProjectMode, ActorKey};
+    use ai_memory_store::{ScopeResolutionError, ScopeResolver};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("acme".to_string())
+        .await
+        .unwrap();
+    let other_ws = store
+        .writer
+        .get_or_create_workspace("beta".to_string())
+        .await
+        .unwrap();
+    let mk = |ws, ident: &'static str, name: &'static str, repo: &'static str| {
+        let writer = store.writer.clone();
+        async move {
+            writer
+                .resolve_project_by_identity(
+                    ws,
+                    RepositoryIdentity {
+                        identity: ident.into(),
+                        source: IdentitySource::GitRemote,
+                    },
+                    IdentityStyle::HostPath,
+                    name,
+                    Some(repo.into()),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    // Same checkout path, two workspaces: a genuinely ambiguous cwd.
+    let in_default = mk(
+        default_ws,
+        "github.com/acme/shared",
+        "shared",
+        "/work/shared",
+    )
+    .await;
+    let in_other = mk(other_ws, "github.com/beta/shared", "shared", "/work/shared").await;
+    assert_ne!(in_default, in_other);
+
+    let active = ActiveProject::with_config(
+        ActiveProjectMode::PerActor,
+        Duration::from_secs(60),
+        ai_memory_core::DEFAULT_MAX_ENTRIES,
+    );
+    let actor = ActorKey {
+        user: Some("user:ambiguous".into()),
+        session_id: None,
+    };
+    // Pointer in the OTHER workspace, so both it and the default are searched.
+    active.set_for(&actor, other_ws, in_other, false);
+
+    let err = ScopeResolver::new(&store.reader, default_ws, in_default)
+        .with_writer(&store.writer)
+        .with_active_project(&active)
+        .resolve_write_args_with_cwd(None, None, &actor, Some("/work/shared/pkg"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ScopeResolutionError::AmbiguousUnscopedWrite,
+        "a cwd resolving to two scopes must fail closed"
+    );
+}
+
 /// The collaboration guarantee, and the reason a team can use one server:
 /// what Alice writes, Carol reads.
 ///

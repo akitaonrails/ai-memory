@@ -1367,9 +1367,83 @@ impl<'a> ScopeResolver<'a> {
         explicit_project: Option<&str>,
         actor: &ActorKey,
     ) -> Result<ResolvedWriteScope, ScopeResolutionError> {
+        self.resolve_write_args_with_cwd(explicit_workspace, explicit_project, actor, None)
+            .await
+    }
+
+    /// Resolve `cwd` to an existing project by `repo_path` prefix, for the
+    /// unscoped-write path (#2680). Searches the default workspace and, when the
+    /// actor's active-project pointer resolves to a different one, that
+    /// workspace too — matching only on `repo_path`, never trusting the
+    /// pointer's project. Returns the unique match, `None` when nothing matches
+    /// (the caller then falls back to the pointer), or
+    /// [`ScopeResolutionError::AmbiguousUnscopedWrite`] when the cwd resolves to
+    /// two distinct scopes, so an ambiguous cwd fails closed rather than guessing.
+    async fn resolve_existing_scope_from_cwd(
+        &self,
+        cwd: &str,
+        actor: &ActorKey,
+    ) -> Result<Option<ResolvedScope>, ScopeResolutionError> {
+        let mut workspaces = vec![self.default_workspace_id];
+        if let Some((ws, _)) = self.active_project.and_then(|a| a.get_for(actor))
+            && ws != self.default_workspace_id
+        {
+            workspaces.push(ws);
+        }
+        let mut found: Option<ResolvedScope> = None;
+        for workspace_id in workspaces {
+            if let Some((project_id, _name)) = self
+                .reader
+                .find_project_by_cwd_prefix(workspace_id, cwd.to_owned(), None)
+                .await?
+            {
+                let scope = ResolvedScope {
+                    workspace_id,
+                    project_id,
+                };
+                match found {
+                    None => found = Some(scope),
+                    Some(existing) if existing.as_tuple() == scope.as_tuple() => {}
+                    Some(_) => return Err(ScopeResolutionError::AmbiguousUnscopedWrite),
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Like [`Self::resolve_write_args`], but for a fully unscoped write it
+    /// first resolves the caller's `cwd` to an existing project by `repo_path`
+    /// prefix, before falling back to the active-project pointer. A static MCP
+    /// client (one that forwards no lifecycle session id, e.g. Claude Code after
+    /// a `/clear`) sends an unscoped `memory_handoff_begin` carrying only `cwd`;
+    /// without this the baton landed in whatever project the actor's
+    /// active-project pointer last pointed at — a stale `/tmp` project — so the
+    /// repo's own SessionStart, which lists handoffs per project, never saw it
+    /// (#2680). Resolution is `repo_path`-prefix only, so a remote checkout with
+    /// no `repo_path` keeps the pointer behaviour unchanged.
+    pub async fn resolve_write_args_with_cwd(
+        &self,
+        explicit_workspace: Option<&str>,
+        explicit_project: Option<&str>,
+        actor: &ActorKey,
+        cwd: Option<&str>,
+    ) -> Result<ResolvedWriteScope, ScopeResolutionError> {
         let Some(project) = trimmed_opt(explicit_project) else {
             if trimmed_opt(explicit_workspace).is_some() {
                 return Err(ScopeResolutionError::WorkspaceProjectPairRequired);
+            }
+            // #2680: before the active-project pointer, resolve the caller's cwd
+            // to an existing project by repo_path prefix, so an unscoped write
+            // lands in the project the cwd belongs to rather than the pointer's
+            // (possibly stale) one. Only the repo_path match is trusted.
+            if let Some(cwd) = trimmed_opt(cwd)
+                && let Some(scope) = self.resolve_existing_scope_from_cwd(cwd, actor).await?
+            {
+                self.authorize_scope(scope, ProjectAccess::Write).await?;
+                return Ok(ResolvedWriteScope {
+                    scope,
+                    promoted_from: None,
+                });
             }
             // #564: a caller carrying a coordinate that resolves to nothing is not
             // asking for the server default — it is a mismatch, and the page it

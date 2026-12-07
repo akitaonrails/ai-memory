@@ -1,0 +1,2 @@
+# Load the full canonical instructions in AGENTS.md.
+project_doc_max_bytes = 65536
