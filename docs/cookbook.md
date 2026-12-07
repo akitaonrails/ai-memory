@@ -723,6 +723,30 @@ installer warns when the file is not git-ignored, and `ai-memory uninstall
 --only hooks --apply` from inside the checkout removes the entries again.
 Claude Code only; other harnesses keep their user-level hook files.
 
+## Recipe: skip hook capture on automated runs
+
+When a script or orchestrator runs `claude`, `codex`, or another wired harness
+in batch jobs or temporary worktrees, set `AI_MEMORY_CAPTURE_OWNER` in the
+launcher's child environment to any non-whitespace label:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Summarize the failing test"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Verify the schema diff"
+```
+
+All four hook front doors (native `ai-memory hook`, POSIX shell scripts,
+PowerShell scripts, and generated OpenCode, OpenCode 2, OMP, Pi, and OpenClaw
+plugins) check this variable at runtime. Because no custom shell prefix is added
+to `~/.claude/settings.json` or `~/.codex/hooks.json`, the setting survives
+`ai-memory install-hooks --apply`, `ai-memory setup`, and upgrades.
+
+Automated child processes record no sessions, observations, spool files, or
+consolidation jobs. MCP recall stays active, and startup handoff requests pass
+`claim=0` so open handoffs left for your next interactive session are never
+consumed. Export the variable only for the automated child process so normal
+interactive terminals keep capturing. Full contract:
+[`external-lifecycle.md`](external-lifecycle.md#skip-hook-capture-on-automated-runs).
+
 ## Recipe: send different repositories to different servers
 
 One machine, several organisations, each with its own ai-memory server.

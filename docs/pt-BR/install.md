@@ -346,9 +346,9 @@ configure ai-memory@ai-memory`:
   `install-mcp`, `install-skills`) para adicioná-los de qualquer maneira.
 - Sessões sem pasta (um espaço de trabalho temporário no desktop sem pasta de projeto)
   não são capturadas através do plugin.
-- Onze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+- Doze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
-  `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
+  `Interrupt`, `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
   `PostToolUseFailure` *em vez de* `PostToolUse` quando uma ferramenta falha (saída
   diferente de zero, erro disparado, resultado de erro MCP). A observação registra
   `outcome: error` e o texto do erro, delimitado como qualquer trecho de ferramenta e
@@ -357,10 +357,14 @@ configure ai-memory@ai-memory`:
   dispara `StopFailure` *em vez de* `Stop` quando um erro de API encerra o turno (limite
   de taxa, saldo esgotado, servidor sobrecarregado); esse fim de turno é armazenado como
   `stop failure: <error>` com o erro e seus detalhes, e o texto de erro que o Claude Code
-  coloca em `last_assistant_message` nunca é capturado como resposta. Uma instalação feita
-  antes dessas correções tem nove ou dez eventos; reexecute
-  `ai-memory install-hooks --agent claude-code --apply` (ou `ai-memory setup`) para
-  adicionar os demais. O `ai-memory upgrade` atualiza os hooks da mesma forma.
+  coloca em `last_assistant_message` nunca é capturado como resposta. Ele dispara
+  `Interrupt` *em vez de* `Stop` quando o turno é interrompido, para o qual o `Stop` não
+  roda (Claude Code 2.1.335 e posterior); esse fim de turno é armazenado como
+  `interrupt` com o que o encerrou (`reason`) e quem o parou (`source`: `user`,
+  `session` ou `system`). Uma instalação feita antes dessas correções tem nove, dez ou
+  onze eventos; reexecute `ai-memory install-hooks --agent claude-code --apply` (ou
+  `ai-memory setup`) para adicionar os demais. O `ai-memory upgrade` atualiza os hooks
+  da mesma forma.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou

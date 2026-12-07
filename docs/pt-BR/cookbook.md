@@ -720,6 +720,33 @@ instalador avisa quando o arquivo não está no gitignore, e `ai-memory uninstal
 --only hooks --apply` a partir do checkout remove as entradas novamente.
 Apenas Claude Code; outros harnesses mantêm seus arquivos de hooks de nível de usuário.
 
+## Receita: pular a captura de hooks em execuções automatizadas
+
+Quando um script ou orquestrador executa `claude`, `codex` ou outro harness
+conectado em tarefas em lote ou worktrees temporárias, defina
+`AI_MEMORY_CAPTURE_OWNER` no ambiente do processo filho com qualquer rótulo que
+não seja espaço em branco:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Summarize the failing test"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Verify the schema diff"
+```
+
+As quatro portas de entrada de hooks (`ai-memory hook` nativo, scripts POSIX
+shell, scripts PowerShell e plugins gerados para OpenCode, OpenCode 2, OMP, Pi
+e OpenClaw) verificam essa variável em tempo de execução. Como nenhum prefixo
+personalizado é inserido em `~/.claude/settings.json` ou `~/.codex/hooks.json`,
+o comportamento sobrevive a `ai-memory install-hooks --apply`,
+`ai-memory setup` e atualizações.
+
+Os processos filhos automatizados não gravam sessões, observações, arquivos de
+spool nem tarefas de consolidação. A consulta via MCP continua ativa, e as
+solicitações iniciais de handoff enviam `claim=0` para que handoffs abertos da
+sua próxima sessão interativa nunca sejam consumidos. Exporte a variável apenas
+para o processo automatizado para que terminais interativos normais continuem
+capturando. Contrato completo:
+[`external-lifecycle.md`](external-lifecycle.md#pular-a-captura-de-hooks-em-execuções-automatizadas).
+
 ## Receita: enviar repositórios diferentes para servidores diferentes
 
 Uma máquina, várias organizações, cada uma com seu próprio servidor ai-memory.

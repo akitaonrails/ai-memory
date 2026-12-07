@@ -72,8 +72,60 @@ version in [`docs/changelog/`](docs/changelog/):
   `serve --mcp-tool-profile core`), so inbox notices and MCP initialization
   instructions no longer point `core` sessions at tools that profile refuses.
   (#2722)
+
 - Updated `serde_json` to 1.0.157 in the root and all five Rust companion
   lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
+
+- Checked that the server supports every planned Wikisync mutation before
+  applying the batch, so an unavailable MCP tool leaves pages and the
+  sync baseline unchanged. (#2739)
+
+- Preserved multiline page titles in Wikisync when importing repository edits
+  to previously exported pages. (#2708)
+
+- Fixed relative tarball and log paths in the scheduled backup example so it
+  writes and rotates files in the directories selected by the operator. (#2738)
+
+- Kept XLSX values under their headers when an imported row starts with cells
+  that omit their addresses and later supplies an explicit column reference
+  (follow-up to #2463). (#2711)
+
+- Recorded Claude Code `Interrupt` events as turn ends. Claude Code fires
+  `Interrupt` instead of `Stop` when a turn is interrupted (since v2.1.335),
+  and `Stop` does not run then, so such a turn never reached the stop handler:
+  no turn-end row and no turn-end drain. `install-hooks --agent claude-code`
+  and the Claude Code marketplace plugin now wire `Interrupt` to the stop
+  handler, storing the turn end as `interrupt` with `reason` and `source`
+  (`user`, `session`, or `system`). Claude Code older than v2.1.335 ignores the
+  event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
+  to add the entry. (#2717)
+
+- Discovered alternate harnesses in the managed-run exit menu from the launch
+  search path, including overrides from run profiles, `--env-file`, and `--env`.
+  (#2710)
+
+- Restricted the Windows wrapper (`bin/ai-memory.ps1`) host copy of the volume's
+  root bearer to the current account only, matching the POSIX wrapper's `0600`
+  copy and the native writers' `restrict_to_owner`. A read grant inherited from
+  a folder above `%LOCALAPPDATA%` no longer reaches a bearer that spooled hook
+  entries carry, and the copy is written only after the restriction succeeds.
+  (#2723)
+
+- Stopped the Cursor LLM provider's own calls from creating projects and
+  sessions through ai-memory hooks or queuing more consolidation work.
+  Upgrade the native hook binary and refresh any copied script hooks so
+  SessionStart also skips handoff lookups in the temporary workspace.
+  (#2718, #2720)
+
+- Bounded native `PostToolUse` (and multi-MiB `PreToolUse`) tool-output and bulk
+  body fields to scrubbed 4 KiB excerpts before writing local hook-spool files,
+  preserving structured harness output shapes, failure outcomes, file-path
+  indexing, and `bashEditDiff` path exclusions instead of writing multi-MiB
+  spool entries or dropping >10 MiB tool observations. (#2735)
+
+- Documented using `AI_MEMORY_CAPTURE_OWNER` in automated harness launchers to
+  skip lifecycle capture across reinstalls without consuming pending interactive
+  handoffs. (#2737)
 
 ## [3.7.3] - 2026-12-05
 
