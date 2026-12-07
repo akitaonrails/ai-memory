@@ -115,21 +115,28 @@ impl McpClient {
         })
     }
 
-    /// Refuse a server that predates conditional writes. It would accept
-    /// `expected_page_id` as an unknown argument and ignore it, turning every
-    /// guarded write into an unconditional one.
-    pub async fn ensure_conditional_writes(&self) -> Result<()> {
+    /// Check the tools and precondition arguments needed by the sync plan
+    /// before sending any mutations.
+    pub async fn ensure_conditional_tools(&self, required: &[(&str, &str)]) -> Result<()> {
         let result = self.request("tools/list", json!({})).await?;
-        let supported = result
+        let tools = result
             .get("tools")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some("memory_write_page"))
-            .and_then(|tool| tool.pointer("/inputSchema/properties/expected_page_id"))
-            .is_some();
-        if !supported {
-            bail!(server_too_old());
+            .ok_or_else(|| anyhow!("MCP tools/list response is missing the tool list"))?;
+        for &(name, argument) in required {
+            let Some(tool) = tools
+                .iter()
+                .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+            else {
+                bail!("{name} is unavailable on this server; check the MCP tool profile");
+            };
+            if tool
+                .pointer("/inputSchema/properties")
+                .and_then(|properties| properties.get(argument))
+                .is_none()
+            {
+                bail!("{}; {name} does not advertise {argument}", server_too_old());
+            }
         }
         Ok(())
     }
