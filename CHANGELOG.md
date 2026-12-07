@@ -17,7 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
   brief over the read-only `/api/v1` API, turn and lifecycle capture over
-  `POST /hook`. Its one dependency is `httpx`. (#2183)
+  `POST /hook`. Its one dependency is `httpx`. Install the plugin from the
+  source tree with `python -m pip install ./companions/ai-memory-hermes`. (#2183, #2673)
 
 - `ai-memory doctor` now reports installed Claude Code settings hooks that
   carry no bounded timeout. An install made before `install-hooks` wrote one
