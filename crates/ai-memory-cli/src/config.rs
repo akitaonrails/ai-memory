@@ -763,6 +763,14 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
+    /// Names of environment variables holding reserve API keys for the
+    /// configured embedding provider, tried in order after its own key
+    /// when that key reports exhausted credit or quota, a rate limit, or a
+    /// rejected credential. Every key embeds with the same provider, model
+    /// and dimension, so stored vectors stay valid. Empty (the default)
+    /// keeps the single-key embedder. See
+    /// `docs/llm-provider-fallback.md#embedding-api-key-fallback`.
+    pub embedding_fallback_api_key_envs: Vec<String>,
     /// M8 retention-sweep parameters. The defaults give an ~80-day
     /// "survival floor" for unused episodic content (above the cold
     /// threshold), followed by ~180 days of tombstone grace before permanent
@@ -1766,6 +1774,7 @@ impl Default for Config {
             embedding_base_url: None,
             embedding_query_prefix: None,
             embedding_document_prefix: None,
+            embedding_fallback_api_key_envs: Vec::new(),
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
             sessions: SessionsSettings::default(),
@@ -4005,6 +4014,64 @@ impl Config {
             query_prefix,
             document_prefix,
         }))
+    }
+
+    /// Build the embedder `cfg` describes, with the reserve keys named by
+    /// `embedding_fallback_api_key_envs` behind its own key. A reserve key
+    /// reporting exhausted credit stays out for `llm_quota_cooldown_secs`,
+    /// the same window the LLM chains use.
+    ///
+    /// # Errors
+    /// Names a listed variable that is missing or empty, refuses reserve keys
+    /// for a provider that takes no API key, and propagates construction
+    /// errors from `build_embedder`.
+    pub fn build_embedder_with_fallback_keys(
+        &self,
+        cfg: EmbedderConfig,
+    ) -> LlmResult<Arc<dyn ai_memory_llm::Embedder>> {
+        let fallback_api_keys = self.embedding_fallback_api_keys(cfg.provider)?;
+        ai_memory_llm::build_embedder_with_key_fallbacks(
+            cfg,
+            fallback_api_keys,
+            self.llm_quota_cooldown(),
+        )
+    }
+
+    fn embedding_fallback_api_keys(
+        &self,
+        provider: EmbedderChoice,
+    ) -> LlmResult<Vec<SecretString>> {
+        if self.embedding_fallback_api_key_envs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(provider, EmbedderChoice::Local | EmbedderChoice::Copilot) {
+            return Err(LlmError::NotConfigured(format!(
+                "embedding_fallback_api_key_envs is set, but embedding provider {} takes no API key",
+                provider.name()
+            )));
+        }
+        self.embedding_fallback_api_key_envs
+            .iter()
+            .map(|name| self.resolve_embedding_fallback_key(name))
+            .collect()
+    }
+
+    /// Read once from the environment snapshot taken by `Config::load`, like
+    /// `[[llm_fallbacks]].api_key_env`; a listed name that resolves to
+    /// nothing fails startup instead of silently shortening the chain.
+    fn resolve_embedding_fallback_key(&self, name: &str) -> LlmResult<SecretString> {
+        let value = self
+            .runtime_env
+            .var_os(name)
+            .and_then(|v| v.into_string().ok());
+        non_empty(value.as_deref())
+            .map(|value| SecretString::from(value.to_string()))
+            .ok_or_else(|| {
+                LlmError::NotConfigured(format!(
+                    "embedding_fallback_api_key_envs names {name}, but that environment \
+                     variable is missing or empty"
+                ))
+            })
     }
 
     /// Resolve an API key for an explicit `llm-test` provider choice.
@@ -8457,6 +8524,71 @@ input_token_safety_margin = {margin}
         };
         let embedder = cfg.embedder_config().unwrap().unwrap();
         assert_eq!(embedder.api_key.expose_secret(), "sk-embed-key");
+    }
+
+    fn google_embedding_config_with_reserves(
+        envs: &[&str],
+        process_env: &[(&str, &str)],
+    ) -> Config {
+        Config {
+            embedding_provider: Some("google".into()),
+            embedding_fallback_api_key_envs: envs.iter().map(|name| (*name).to_string()).collect(),
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("primary-key")),
+                ..RuntimeEnv::with_process_env_for_tests(process_env)
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_resolve_in_declared_order() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_B", "RESERVE_A"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_B", "key-b")],
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-b", "key-a"]);
+
+        let embedder = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(embedder.provider(), "google");
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_env_that_is_unset_names_the_variable() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_A", "RESERVE_MISSING"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_EMPTY", " ")],
+        );
+        let err = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .err()
+            .expect("an unset reserve key must stop startup");
+        assert!(err.to_string().contains("RESERVE_MISSING"), "{err}");
+
+        let empty =
+            google_embedding_config_with_reserves(&["RESERVE_EMPTY"], &[("RESERVE_EMPTY", " ")]);
+        assert!(
+            empty
+                .embedding_fallback_api_keys(EmbedderChoice::Google)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_are_refused_for_keyless_providers() {
+        let cfg = google_embedding_config_with_reserves(&["RESERVE_A"], &[("RESERVE_A", "key-a")]);
+        for provider in [EmbedderChoice::Local, EmbedderChoice::Copilot] {
+            let err = cfg.embedding_fallback_api_keys(provider).unwrap_err();
+            assert!(err.to_string().contains(provider.name()), "{err}");
+        }
     }
 
     #[test]

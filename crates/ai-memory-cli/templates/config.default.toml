@@ -395,6 +395,13 @@ log_level = "info"
 #   embedding_query_prefix    = "query: "
 #   embedding_document_prefix = "passage: "
 
+# Reserve API keys for the embedding provider above, by environment-variable
+# name. When a key reports exhausted credit, quota or a rate limit, the next one
+# embeds with the same provider, model and dimension, so stored vectors stay
+# valid. A listed variable that is unset stops `serve`. Not for `local` or
+# `copilot`. See docs/llm-provider-fallback.md#embedding-api-key-fallback.
+#   embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+
 # --- Session lifecycle (server-side) --------------------------------------
 # [sessions] idle_end_after_hours = N (default 0 = off): the maintenance
 # tick ends open sessions whose last activity is older than N hours

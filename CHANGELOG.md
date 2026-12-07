@@ -39,6 +39,13 @@ version in [`docs/changelog/`](docs/changelog/):
   `--no-consolidate` and consolidate once by running without it. The flag is
   additive and off by default. (#2672)
 
+- `embedding_fallback_api_key_envs` lists environment variables with reserve
+  API keys for the configured embedding provider. When a key reports exhausted
+  credit, quota or a rate limit, the next key embeds with the same provider,
+  model and dimension, so stored vectors stay valid and a depleted key no
+  longer leaves new pages without a vector. A set-aside key is probed again
+  after `llm_quota_cooldown_secs`. The list is empty by default. (#2746)
+
 - Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
   to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
   `x86_64`), each with a `.sha256` checksum, so a cron/timer host no longer

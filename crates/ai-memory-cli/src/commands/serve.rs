@@ -18,7 +18,7 @@ use ai_memory_hooks::{
 };
 use ai_memory_llm::{
     Embedder, EmbeddingCapacity, LlmProvider, LlmProviders, LlmWorkload, ProviderAuth,
-    ProviderChoice, ProviderHealth, build_embedder, local_capacity,
+    ProviderChoice, ProviderHealth, local_capacity,
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 use ai_memory_mcp::{
@@ -3448,7 +3448,7 @@ async fn configure_embedder(
                 )?;
         }
     }
-    let embedder = match build_embedder(cfg) {
+    let embedder = match config.build_embedder_with_fallback_keys(cfg) {
         Ok(e) => e,
         Err(e) if defaulted => {
             tracing::warn!(
