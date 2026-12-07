@@ -16,6 +16,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Updated `serde_json` to 1.0.157 in the root and all five Rust companion
   lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
 
+- Checked that the server supports every planned Wikisync mutation before
+  applying the batch, so an unavailable MCP tool leaves pages and the
+  sync baseline unchanged. (#2739)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
