@@ -40,6 +40,10 @@ version in [`docs/changelog/`](docs/changelog/):
   event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
   to add the entry. (#2717)
 
+- Discovered alternate harnesses in the managed-run exit menu from the launch
+  search path, including overrides from run profiles, `--env-file`, and `--env`.
+  (#2710)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
