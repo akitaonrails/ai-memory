@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Preserved valid peer `_meta.md` scope manifests in a shared wiki when a peer
+  still tracks the project under its pre-promotion legacy folder name or a
+  different host-local `repo_path`, preventing restart and first-write manifest
+  churn across peers while still repairing conflicted or renamed scopes. (#2724)
+
 - Restored empty workspaces from their wiki manifests during reindex,
   preserving their names and UUIDs. (#2744)
 

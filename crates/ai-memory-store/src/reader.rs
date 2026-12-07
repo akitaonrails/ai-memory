@@ -14941,6 +14941,47 @@ impl ReaderPool {
         .await
     }
 
+    /// Check whether another project UUID in `workspace` already claims `name`
+    /// or `repository` (for example after `adopt_project_identity`), so a stale
+    /// peer manifest on an archived UUID is repaired rather than preserved.
+    pub async fn project_manifest_conflicts(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        name: String,
+        repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            let identity = repository
+                .as_ref()
+                .map_or("", |repo| repo.identity.as_str());
+            let canonical = repository
+                .as_ref()
+                .and_then(ai_memory_core::repository_identity::path_style_name)
+                .unwrap_or_default();
+            let conflict: bool = conn.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM projects \
+                     WHERE workspace_id = ?1 AND id <> ?2 \
+                       AND (name = ?3 \
+                            OR (canonical_name <> '' AND canonical_name = ?3) \
+                            OR (?4 <> '' AND identity <> '' AND identity = ?4) \
+                            OR (?5 <> '' AND (name = ?5 OR (canonical_name <> '' AND canonical_name = ?5)))) \
+                 )",
+                params![
+                    workspace.as_bytes(),
+                    project.as_bytes(),
+                    name,
+                    identity,
+                    canonical,
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(conflict)
+        })
+        .await
+    }
+
     /// Bounded coordinate candidates for an explicitly authorized picker.
     /// These are internal rows: callers must authorize each before disclosure.
     pub async fn project_coordinate_candidates(
