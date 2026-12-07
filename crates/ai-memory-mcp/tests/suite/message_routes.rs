@@ -438,6 +438,7 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
                 cwd: None,
                 actor_user: Some(owner.into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

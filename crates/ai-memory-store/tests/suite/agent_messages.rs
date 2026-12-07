@@ -217,6 +217,7 @@ async fn session(store: &Store, at: (WorkspaceId, ProjectId), agent: AgentKind) 
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
