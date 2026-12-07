@@ -2276,10 +2276,14 @@ mod tests {
             <row><c><v>1</v></c><c r="C1"><v>3</v></c></row>
             <row><c/><c><v>2</v></c><c r="C2"><v>3</v></c></row>
             <row><c r="B3"><v>2</v></c><c/><c r="D3"><v>4</v></c></row>
+            <row><c r="AZ4"><v>1</v></c><c><v>2</v></c><c r="BC4"><v>4</v></c></row>
         </sheetData></worksheet>"#;
         let mut output = String::new();
         extract_xlsx_sheet(sheet, &[], &mut 0, &mut output).unwrap();
-        assert_eq!(output, "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n");
+        assert_eq!(
+            output,
+            "    1\t\t3\n    \t2\t3\n    \t2\t\t4\n    1\t2\t\t4\n"
+        );
     }
 
     #[test]
