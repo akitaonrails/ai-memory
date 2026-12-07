@@ -75,9 +75,10 @@ pub use idle_end::{
 };
 pub use json_repair::replace_lone_surrogate_escapes;
 pub use payload::{
-    AttachParams, AttachSelect, HookEnvelope, HookEvent, NOTIFICATION_EXCERPT_MAX_BYTES,
-    POST_COMPACTION_EXCERPT_MAX_BYTES, USER_PROMPT_EXCERPT_MAX_BYTES, agent_from_payload,
-    cap_lifecycle_body_for_client, hook_payload_context, user_prompt_text,
+    AttachParams, AttachSelect, CLIENT_TOOL_OUTPUT_MAX_BYTES, HookEnvelope, HookEvent,
+    NOTIFICATION_EXCERPT_MAX_BYTES, POST_COMPACTION_EXCERPT_MAX_BYTES,
+    USER_PROMPT_EXCERPT_MAX_BYTES, agent_from_payload, cap_lifecycle_body_for_client,
+    compact_tool_payload_for_client, hook_payload_context, user_prompt_text,
     user_prompt_text_for_agent,
 };
 pub use recap::RECAP_BUDGET_MIN;

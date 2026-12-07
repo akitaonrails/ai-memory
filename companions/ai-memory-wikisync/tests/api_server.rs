@@ -88,6 +88,8 @@ struct Fixture {
     /// A server older than 3.0: no `expected_page_id` in the tool schema, no
     /// `id` on pages, and preconditions silently ignored.
     old_server: bool,
+    /// The compact MCP profile omits deletes but keeps writes.
+    delete_available: bool,
     /// Pre-incremental `recent` returns at most 100 rows without a cursor.
     legacy_listing: bool,
     full_listing_status: Option<StatusCode>,
@@ -131,6 +133,7 @@ impl Fixture {
             redact: None,
             edit_before_mcp: None,
             old_server: false,
+            delete_available: true,
             legacy_listing: false,
             full_listing_status: None,
             any_project: false,
@@ -490,14 +493,20 @@ async fn mcp_handler(
             properties["expected_page_id"] = json!({"type": "string"});
             properties["create_only"] = json!({"type": "boolean"});
         }
-        return rpc_result(
-            id,
-            json!({"tools": [
-                {"name": "memory_read_page", "inputSchema": {"type": "object"}},
-                {"name": "memory_write_page",
-                 "inputSchema": {"type": "object", "properties": properties}},
-            ]}),
-        );
+        let mut tools = vec![
+            json!({"name": "memory_read_page", "inputSchema": {"type": "object"}}),
+            json!({"name": "memory_write_page",
+                   "inputSchema": {"type": "object", "properties": properties}}),
+        ];
+        if fixture.delete_available {
+            let mut properties = json!({"path": {"type": "string"}});
+            if !fixture.old_server {
+                properties["expected_page_id"] = json!({"type": "string"});
+            }
+            tools.push(json!({"name": "memory_delete_page",
+                "inputSchema": {"type": "object", "properties": properties}}));
+        }
+        return rpc_result(id, json!({"tools": tools}));
     }
     let name = request["params"]["name"].as_str().unwrap_or_default();
     let args = &request["params"]["arguments"];
@@ -512,6 +521,13 @@ async fn mcp_handler(
         "name": name,
         "arguments": args,
     }));
+    if name == "memory_delete_page" && !fixture.delete_available {
+        return Json(json!({"jsonrpc": "2.0", "id": id, "error": {
+            "code": -32602,
+            "message": "memory_delete_page is unavailable in the core profile",
+        }}))
+        .into_response();
+    }
     let path = args["path"].as_str().unwrap_or_default().to_string();
     if fixture.edit_before_mcp == Some(path.as_str()) && fixture.page(&path).is_some() {
         fixture.update(&path, |page| page.body.push_str("edited concurrently\n"));
@@ -1309,6 +1325,28 @@ async fn sync_exports_metadata_and_round_trips_without_writes() {
 }
 
 #[tokio::test]
+async fn sync_imports_body_edits_without_losing_an_exported_multiline_title() {
+    const TITLE: &str = "Database choice\nAn evaluation";
+    let mut page = decision();
+    page.title = TITLE.to_string();
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("export");
+    let file = dest.join("decisions/db.md");
+    let exported = fs::read_to_string(&file).unwrap();
+    assert!(exported.contains("title: \"Database choice\\nAn evaluation\"\n"));
+    let edited = exported.replace("Use Postgres.", "Use SQLite.");
+    fs::write(&file, &edited).unwrap();
+
+    sync(addr, &dest).await.expect("import");
+    let page = fixture.page("decisions/db.md").unwrap();
+    assert_eq!(page.title, TITLE);
+    assert_eq!(page.body, "# DB\nUse SQLite.\n");
+    assert_eq!(fs::read_to_string(file).unwrap(), edited);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn sync_imports_a_repo_edit_with_its_metadata() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
@@ -1737,6 +1775,51 @@ async fn sync_apply_checks_the_tool_schema_before_a_create() {
     assert!(format!("{err:#}").contains("ai-memory >= 3.0"), "{err:#}");
     assert!(fixture.page("decisions/new.md").is_none());
     assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sync_apply_checks_planned_deletes_before_importing() {
+    let mut other = decision();
+    other.path = "decisions/other.md".to_string();
+    other.pinned = false;
+    let restricted = Fixture {
+        delete_available: false,
+        ..Fixture::with_pages(vec![decision(), other])
+    };
+    let (addr, fixture) = serve(restricted).await;
+    let (_tmp, dest) = temp_dest();
+    sync(addr, &dest).await.expect("first sync");
+    let before = fs::read(state::state_path(&dest)).unwrap();
+    let original = fixture.page("decisions/db.md").unwrap();
+    let updated = DECISION_FILE.replace("Use Postgres.", "Use SQLite.");
+    fs::write(dest.join("decisions/db.md"), &updated).unwrap();
+    fs::remove_file(dest.join("decisions/other.md")).unwrap();
+
+    let error = bidi::run(&deleting_args(addr, &dest, None), SyncMode::Apply)
+        .await
+        .expect_err("the advertised tools cannot complete the batch");
+    assert!(
+        fixture.mcp_calls.lock().unwrap().is_empty(),
+        "the sync must check all required tools before calling the first one"
+    );
+    assert!(format!("{error:#}").contains("memory_delete_page"));
+    assert!(format!("{error:#}").contains("nothing was written"));
+    assert_eq!(fixture.page("decisions/db.md").unwrap().id, original.id);
+    assert!(fixture.page("decisions/other.md").is_some());
+    assert_eq!(fs::read(state::state_path(&dest)).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(dest.join("decisions/db.md")).unwrap(),
+        updated
+    );
+
+    sync(addr, &dest)
+        .await
+        .expect("a write-only plan still works");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.page("decisions/db.md").unwrap().body,
+        "# DB\nUse SQLite.\n"
+    );
 }
 
 #[tokio::test]
@@ -2459,7 +2542,10 @@ async fn api_client_does_not_follow_a_redirect() {
 async fn mcp_client_does_not_follow_a_redirect() {
     let (server, contacted) = redirect_pair().await;
     let client = ai_memory_wikisync::mcp::McpClient::new(&server, Some("secret".into())).unwrap();
-    let error = client.ensure_conditional_writes().await.unwrap_err();
+    let error = client
+        .ensure_conditional_tools(&[("memory_write_page", "expected_page_id")])
+        .await
+        .unwrap_err();
     assert!(
         format!("{error:#}").contains("redirect"),
         "unexpected error: {error:#}"

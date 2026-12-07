@@ -51,7 +51,11 @@ function Invoke-WebRequest {
     return [pscustomobject]@{ Content = 'HANDOFF FROM SERVER'; StatusCode = 200 }
 }
 
-Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
+if ($env:AI_MEMORY_TEST_SESSION_START_ENVELOPE -eq '1') {
+    Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff -SessionStartEnvelope
+} else {
+    Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
+}
 "#;
 
     struct Run {
@@ -69,7 +73,15 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
     }
 
     /// Run the helper once under `owner`. `None` leaves the variable unset.
-    fn run(owner: Option<&str>) -> Run {
+    fn run(owner: Option<&str>, internal_provider: bool) -> Run {
+        run_with_envelope(owner, internal_provider, false)
+    }
+
+    fn run_with_envelope(
+        owner: Option<&str>,
+        internal_provider: bool,
+        session_start_envelope: bool,
+    ) -> Run {
         let sandbox = tempfile::tempdir().unwrap();
         let tmp = sandbox.path().to_path_buf();
         let driver = tmp.join("driver.ps1");
@@ -109,7 +121,12 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
         if let Some(owner) = owner {
             command.env("AI_MEMORY_CAPTURE_OWNER", owner);
         }
-
+        if internal_provider {
+            command.env("AI_MEMORY_INTERNAL_PROVIDER", "cursor");
+        }
+        if session_start_envelope {
+            command.env("AI_MEMORY_TEST_SESSION_START_ENVELOPE", "1");
+        }
         let mut child = command.spawn().expect("spawn PowerShell");
         // Read-AiMemoryStdin only reads when stdin is redirected, which a pipe
         // makes true. The payload carries the sandbox as cwd, so the marker
@@ -145,7 +162,7 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
 
     #[test]
     fn capture_owner_suppresses_the_post_and_still_delivers_the_handoff() {
-        let run = run(Some("orchestrator-a"));
+        let run = run(Some("orchestrator-a"), false);
         assert_eq!(
             run.methods(),
             vec!["GET"],
@@ -172,10 +189,21 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
     }
 
     #[test]
+    fn internal_provider_start_makes_no_request() {
+        let run = run(Some("ai-memory-cursor-provider"), true);
+        assert!(run.requests.is_empty(), "{:?}", run.requests);
+        assert!(run.stdout.trim().is_empty(), "{:?}", run.stdout);
+
+        let envelope = run_with_envelope(None, true, true);
+        assert!(envelope.requests.is_empty(), "{:?}", envelope.requests);
+        assert_eq!(envelope.stdout.trim(), "{}");
+    }
+
+    #[test]
     fn every_request_carries_the_client_marker() {
         // An unauthenticated server reached by a LAN name refuses a handoff
         // fetch without it; the event POST rides the same header table.
-        let run = run(None);
+        let run = run(None, false);
         assert_eq!(run.methods(), vec!["POST", "GET"], "{:?}", run.requests);
         for request in &run.requests {
             assert!(
@@ -195,7 +223,7 @@ Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff
         // An empty value may reach the child as "unset" on Windows; either way
         // the contract is the same, so both spellings assert the same thing.
         for owner in [None, Some(""), Some("  \t  ")] {
-            let run = run(owner);
+            let run = run(owner, false);
             assert_eq!(
                 run.methods(),
                 vec!["POST", "GET"],

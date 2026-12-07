@@ -350,6 +350,47 @@ pub fn validate_human_password(
     Ok(())
 }
 
+/// Recognise the credential placeholders this project and its templates ship,
+/// so a copied-but-unedited deployment is refused instead of authenticating
+/// with a string anyone can read. `docker/.env.production.example` ships
+/// `REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN` as the root bearer.
+///
+/// The match is shape-based rather than a single literal: a generated 64-hex
+/// token never matches, and an operator's own token that merely contains a
+/// word like "replace" still passes.
+#[must_use]
+pub fn is_placeholder_secret(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if matches!(
+        lower.as_str(),
+        "placeholder" | "changeme" | "change_me" | "change-me" | "replace_me" | "replace-me"
+    ) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "replace_with_",
+        "replace-with-",
+        "insert_your_",
+        "insert-your-",
+        "your_token",
+        "your-token",
+        "your_secret",
+        "your-secret",
+    ];
+    if PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+        return true;
+    }
+    // `{"sk-or-v1" | "ghu_or_github_pat"}-REPLACE_ME`, and `…_TOKEN_HERE`.
+    if lower.ends_with("replace_me") || lower.ends_with("replace-me") {
+        return true;
+    }
+    (lower.ends_with("_here") || lower.ends_with("-here"))
+        && (lower.contains("token") || lower.contains("secret"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +612,54 @@ mod tests {
         assert!(UserRole::parse("admin").is_err());
         assert_eq!(UserRole::Root.as_str(), "root");
         assert_eq!(UserRole::default(), UserRole::User);
+    }
+
+    // ── placeholder credentials ───────────────────────────────────
+
+    #[test]
+    fn placeholder_secret_matches_the_shipped_templates() {
+        for value in [
+            "REPLACE_WITH_OUTPUT_OF_GENERATE_AUTH_TOKEN",
+            "  replace_with_output_of_generate_auth_token  ",
+            "changeme",
+            "ChangeMe",
+            "change-me",
+            "replace_me",
+            "your_token_here",
+            "insert_your_token_here",
+            "sk-or-v1-REPLACE_ME",
+            "ghu_or_github_pat_REPLACE_ME",
+            "placeholder",
+            "MY_TOKEN_HERE",
+        ] {
+            assert!(is_placeholder_secret(value), "{value:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn placeholder_secret_accepts_real_credentials() {
+        let generated = "9f".repeat(32);
+        for value in [
+            generated.as_str(),
+            "twelve chars!!",
+            // Contains the word but is not shaped like a placeholder.
+            "replace-me-please-9f27",
+            "monkeybusiness_2026",
+            "amos_v2_local_instance",
+            // Recovery/API key prefixes the repo mints.
+            "ams_2f8a1c",
+            "aim_5d0e9b",
+            "amk_77aa11",
+            // Weak but real tokens an operator or test may hold: the guard
+            // rejects shipped template shapes, not short or generic values.
+            "secret",
+            "token",
+            "password",
+            "root-bearer",
+        ] {
+            assert!(!is_placeholder_secret(value), "{value:?} must be accepted");
+        }
+        assert!(!is_placeholder_secret(""));
+        assert!(!is_placeholder_secret("   "));
     }
 }

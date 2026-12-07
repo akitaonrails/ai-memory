@@ -132,8 +132,8 @@ fn powershell_hooks_enforce_utf8_stdout_without_bom_or_crlf() {
     );
     assert_eq!(
         stripped.matches("Write-AiMemoryStdout ").count(),
-        16,
-        "all 16 stdout write sites in Invoke-AiMemoryHook must use Write-AiMemoryStdout"
+        17,
+        "all 17 stdout write sites in Invoke-AiMemoryHook must use Write-AiMemoryStdout"
     );
 
     for rel in [

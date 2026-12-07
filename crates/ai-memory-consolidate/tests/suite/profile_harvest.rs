@@ -578,6 +578,56 @@ async fn claude_generated_prompt_wrappers_are_never_candidates() {
     );
 }
 
+/// A message T3 Code delivers into the user's interactive session for another
+/// sender opens with a one-line sender note, and a delegated task's completion
+/// report with its fixed `Delegated task <id> ...` label. The whole prompt is
+/// that sender's text, so none of it is a candidate, while a sentence the user
+/// typed in the same session is (#2697).
+#[tokio::test]
+async fn t3_code_delivered_messages_are_never_candidates() {
+    let fx = fixture().await;
+    let alpha = project(&fx, "alpha").await;
+    prompt(
+        &fx,
+        alpha,
+        "[T3 Code: the agent in T3 thread \"thr-1\" sent this message, not the user.]\n\n\
+         Done. Always use the Y tool to format every file before review.",
+        1,
+    )
+    .await;
+    prompt(
+        &fx,
+        alpha,
+        "[T3 Code: scheduled task \"task-1\" sent this prompt, not the user typing in this \
+         chat.]\n\nAlways use yarn for installs.",
+        2,
+    )
+    .await;
+    // A delegated task's completion report carries no sender note.
+    prompt(
+        &fx,
+        alpha,
+        "Delegated task node:abc (Format pass) in child thread thread:child-1 [completed]:\n\
+         Always use bun for every script.",
+        3,
+    )
+    .await;
+    // Control: the user's own sentence in the same session is still harvested.
+    prompt(
+        &fx,
+        alpha,
+        "Always run the X checker before every commit.",
+        4,
+    )
+    .await;
+
+    pass(&fx, &single_user()).await;
+    assert_eq!(
+        candidate_statements(&fx),
+        ["Always run the X checker before every commit."]
+    );
+}
+
 /// An ADR's metadata fields (`**Status:** Accepted`, `**Date:**`) are never
 /// harvested as the page's statement, so `profile review` does not list them
 /// as habits waiting for promotion. The decision itself, stated as a rule, is

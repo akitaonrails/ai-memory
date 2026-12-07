@@ -26,6 +26,8 @@ on macOS, or `$XDG_DATA_HOME/ai-memory` on Linux and WSL when `XDG_DATA_HOME`
 is absolute. The Linux and WSL fallback is `~/.local/share/ai-memory`. If the
 server uses `--data-dir` or a custom directory in its config, set `DATA_SRC`
 to the server's directory in the scheduled job's environment.
+Relative `TARBALL_DIR` and `LOG_DIR` paths are resolved from the script's
+starting directory.
 
 ## Quickstart
 

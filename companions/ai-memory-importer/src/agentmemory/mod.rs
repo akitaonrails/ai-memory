@@ -183,19 +183,94 @@ pub(crate) fn tags_from<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<Strin
     tags
 }
 
-/// Rewrite `[[target]]` and `[[target|alias]]` wikilinks. A target `resolve`
-/// knows becomes a link to its imported path; any other target becomes plain
-/// text (the alias when there is one), so no link points at a page the
-/// import did not create.
-pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Active code fence delimiter and its opening run length (CommonMark §4.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodeFence {
+    glyph: char,
+    len: usize,
+}
+
+impl CodeFence {
+    fn step(current: Option<Self>, line: &str) -> (Option<Self>, bool) {
+        let in_fence = current.is_some();
+        let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+        if leading_spaces > 3 {
+            return (current, in_fence);
+        }
+        let trimmed = &line[leading_spaces..];
+        let glyph = match trimmed.chars().next() {
+            Some(c @ ('`' | '~')) => c,
+            _ => return (current, in_fence),
+        };
+        let count = trimmed.chars().take_while(|&c| c == glyph).count();
+        if count < 3 {
+            return (current, in_fence);
+        }
+        let info = &trimmed[count..];
+        match current {
+            None if glyph == '`' && info.contains('`') => (None, false),
+            None => (Some(CodeFence { glyph, len: count }), true),
+            Some(fence) if fence.glyph == glyph && count >= fence.len && info.trim().is_empty() => {
+                (None, true)
+            }
+            Some(fence) => (Some(fence), true),
+        }
+    }
+}
+
+/// Byte ranges of inline code spans in `line` (CommonMark §6.1).
+fn inline_code_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    if !line.contains('`') {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let run_at = |i: usize| bytes[i..].iter().take_while(|&&b| b == b'`').count();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let open = run_at(i);
+        let mut j = i + open;
+        let close = loop {
+            if j >= bytes.len() {
+                break None;
+            }
+            if bytes[j] == b'`' {
+                let run = run_at(j);
+                if run == open {
+                    break Some(j + run);
+                }
+                j += run;
+            } else {
+                j += 1;
+            }
+        };
+        match close {
+            Some(end) => {
+                spans.push(i..end);
+                i = end;
+            }
+            None => i += open,
+        }
+    }
+    spans
+}
+
+fn rewrite_wikilinks_segment(
+    text: &str,
+    resolve: &impl Fn(&str) -> Option<String>,
+    out: &mut String,
+) {
     let mut rest = text;
     while let Some(start) = rest.find("[[") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         let Some(end) = after.find("]]") else {
             out.push_str(&rest[start..]);
-            return out;
+            return;
         };
         let inner = &after[..end];
         if inner.contains('\n') || inner.contains("[[") {
@@ -222,6 +297,55 @@ pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<Str
         rest = &after[end + 2..];
     }
     out.push_str(rest);
+}
+
+/// Pre-3.7.4 wikilink rewriter that did not skip Markdown code blocks or inline
+/// code spans; retained solely to recognize untouched earlier `agentmemory-vault`
+/// output during an idempotent upgrade rerun (#2748).
+pub(crate) fn rewrite_wikilinks_legacy(
+    text: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    rewrite_wikilinks_segment(text, &resolve, &mut out);
+    out
+}
+
+/// Rewrite `[[target]]` and `[[target|alias]]` wikilinks outside fenced code
+/// blocks and inline code spans. A target `resolve` knows becomes a link to its
+/// imported path; any other target becomes plain text (the alias when there is
+/// one), so no link points at a page the import did not create.
+pub(crate) fn rewrite_wikilinks(text: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<CodeFence> = None;
+    for raw_line in text.split_inclusive('\n') {
+        let (line, eol) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+        let (next_fence, is_fence_or_code) = CodeFence::step(fence, line);
+        fence = next_fence;
+        if is_fence_or_code {
+            out.push_str(raw_line);
+            continue;
+        }
+        let spans = inline_code_spans(line);
+        if spans.is_empty() {
+            rewrite_wikilinks_segment(line, &resolve, &mut out);
+        } else {
+            let mut copied = 0;
+            for span in spans {
+                rewrite_wikilinks_segment(&line[copied..span.start], &resolve, &mut out);
+                out.push_str(&line[span.clone()]);
+                copied = span.end;
+            }
+            rewrite_wikilinks_segment(&line[copied..], &resolve, &mut out);
+        }
+        out.push_str(eol);
+    }
     out
 }
 
@@ -737,6 +861,13 @@ async fn apply_page(
                     .rposition(|version| current.body == version.body)
                     .filter(|found| *found >= index)
                 else {
+                    if current.page_id.is_some()
+                        && latest != current.page_id
+                        && page.versions[index].previous_bodies.contains(&current.body)
+                    {
+                        latest = current.page_id;
+                        continue;
+                    }
                     let entry = &mut manifest.pages[page_index].versions[index];
                     entry.status = VersionStatus::Failed;
                     entry.error = Some("destination page was not written by this import".into());
@@ -895,6 +1026,33 @@ mod tests {
         assert_eq!(
             rewrite_wikilinks("open [[ never closed", resolve),
             "open [[ never closed"
+        );
+        let with_code = concat!(
+            "See [[mem_a|Alpha]] and [[missing|fallback]].\n",
+            "```bash\n",
+            "if [[ -f \"$file\" ]]; then echo \"[[mem_a|Alpha]]\"; fi\n",
+            "    ```\n",
+            "```\n",
+            "~~~json\n",
+            "[[1,2],[3,4]]\n",
+            "~~~\n",
+            "Use `[[ -z \"$var\" ]]` and `` `[[mem_a]]` `` for emptiness.\n",
+            "After [[mem_a]].",
+        );
+        assert_eq!(
+            rewrite_wikilinks(with_code, resolve),
+            concat!(
+                "See [[imported/agentmemory/memories/mem-a|Alpha]] and fallback.\n",
+                "```bash\n",
+                "if [[ -f \"$file\" ]]; then echo \"[[mem_a|Alpha]]\"; fi\n",
+                "    ```\n",
+                "```\n",
+                "~~~json\n",
+                "[[1,2],[3,4]]\n",
+                "~~~\n",
+                "Use `[[ -z \"$var\" ]]` and `` `[[mem_a]]` `` for emptiness.\n",
+                "After [[imported/agentmemory/memories/mem-a]].",
+            )
         );
     }
 
