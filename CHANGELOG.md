@@ -140,6 +140,9 @@ version in [`docs/changelog/`](docs/changelog/):
   forget sweep has yet to remove the summary. The dry run now excludes those
   observations from the prune count. (#2752)
 
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose. (#2754)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
