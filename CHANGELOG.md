@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Checked that the server supports every planned Wikisync mutation before
+  applying the batch, so an unavailable MCP tool leaves pages and the
+  sync baseline unchanged.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
