@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Security
+
+- Updated `serde_json` to 1.0.157 in the root and all five Rust companion
+  lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
