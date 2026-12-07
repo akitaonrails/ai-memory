@@ -21,7 +21,7 @@ use ai_memory_mcp::AiMemoryServer;
 use ai_memory_mcp::launch_scope::{
     FALLBACK_PROJECT_HEADER, FALLBACK_WORKSPACE_HEADER, encode_header_value,
 };
-use ai_memory_store::{AccessMode, Store};
+use ai_memory_store::{AccessMode, GrantLevel, Store};
 use ai_memory_wiki::Wiki;
 use axum::Router;
 use axum::body::Body;
@@ -39,6 +39,7 @@ struct Harness {
     active: ActiveProject,
     api: ProjectId,
     web: ProjectId,
+    alice: UserId,
     ingest: Arc<tokio::sync::Semaphore>,
     _tmp: TempDir,
 }
@@ -197,6 +198,7 @@ async fn harness() -> Harness {
         active: active_project,
         api,
         web,
+        alice,
         ingest,
         _tmp: tmp,
     }
@@ -559,5 +561,84 @@ async fn page_writes_use_the_callers_checkout_before_the_active_project() {
                     .is_none()
             );
         }
+    }
+}
+
+/// A `cwd` is only a way to name a destination, never a grant (#2705). Alice,
+/// a database user, points both page-write tools at a directory inside a
+/// restricted checkout: without a grant, and with only a read grant, the call
+/// is refused and nothing lands there or falls back to another project. The
+/// control grants her write and the same calls succeed in that project.
+#[tokio::test]
+async fn a_checkout_cwd_never_writes_into_a_project_the_caller_cannot_write() {
+    let h = harness().await;
+    let vault = h
+        .store
+        .writer
+        .get_or_create_project(h.workspace, "vault", Some("/work/vault".into()))
+        .await
+        .unwrap();
+    h.store
+        .writer
+        .set_access_mode(vault, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let scratch = h
+        .store
+        .reader
+        .find_project(h.workspace, "scratch".into())
+        .await
+        .unwrap()
+        .expect("the baked project exists");
+    let write = |tool: &'static str, path: String| {
+        let h = &h;
+        async move {
+            let page = json!({"path": path, "body": "# Vault", "create_only": true});
+            let mut target = json!({"cwd": "/work/vault/src"});
+            if tool == "memory_write_pages_batch" {
+                target["pages"] = json!([page]);
+            } else {
+                target
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(page.as_object().unwrap().clone());
+            }
+            h.call("", None, tool, target).await
+        }
+    };
+    let tools = ["memory_write_page", "memory_write_pages_batch"];
+
+    for (grant, label) in [(None, "no grant"), (Some(GrantLevel::Read), "read grant")] {
+        if let Some(level) = grant {
+            h.store
+                .writer
+                .grant_memory(h.alice, vault, level, None)
+                .await
+                .unwrap();
+        }
+        for tool in tools {
+            let path = format!("notes/refused-{tool}.md");
+            let (text, failed) = write(tool, path.clone()).await;
+            assert!(failed, "{label}: {tool} wrote through a cwd: {text}");
+            for project in [vault, scratch, h.api, h.web] {
+                assert!(
+                    !h.page_in(project, &path).await,
+                    "{label}: {tool} left a page behind"
+                );
+            }
+        }
+    }
+
+    h.store
+        .writer
+        .grant_memory(h.alice, vault, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    for tool in tools {
+        let path = format!("notes/granted-{tool}.md");
+        let (text, failed) = write(tool, path.clone()).await;
+        assert!(!failed, "write grant: {tool}: {text}");
+        assert!(h.page_in(vault, &path).await, "write grant: {tool}");
+        assert!(!h.page_in(scratch, &path).await, "write grant: {tool}");
     }
 }

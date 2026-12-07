@@ -274,7 +274,7 @@ Long-term memory for the current project.\n\
 **Core routing and trust contract.** Session-aware MCP clients that forward the \
 real lifecycle-hook session id should omit `workspace`, `project`, and `cwd` for \
 the current repository. Static MCP clients must pass `workspace` and `project` together \
-on every project-scoped call that needs an exact destination: take the exact names \
+on every project-scoped call, even ones about 'this project': take the exact names \
 from the nearest `.ai-memory.toml`, else derive the project from normalized \
 `upstream`, then `origin` (the full repository path minus its host), else the \
 folder basename. Never rely on the server's last active project. For \
@@ -509,9 +509,11 @@ should be proposed from a completed session, or at explicit wrap-up \
   returned as `expected_page_id` (or `create_only: true` for a new page); \
   a stale one fails with `precondition_failed` and writes nothing.\n\
 - `memory_write_pages_batch` — only for a bounded bulk import that must land \
-  several complete pages atomically. Both page-write tools can take a checkout `cwd` \
-  in place of project coordinates; an unmatched path falls back to the active project. \
-  Every item requires `create_only` or \
+  several complete pages atomically. Both page-write tools also accept a checkout \
+  `cwd`: when a write names no destination, a `cwd` inside a registered checkout \
+  picks that project before the active project, and an unmatched path falls back \
+  to it. This does not relax the static-client rule above; pass `workspace` and \
+  `project` anyway. Every item requires `create_only` or \
   `expected_page_id`; do not use this for routine notes.\n\
 - `memory_resolve_write_target` — before a bulk importer writes, validate an \
   exact existing destination and write access without creating anything.\n\
@@ -2310,12 +2312,15 @@ struct WritePageArgs {
     #[serde(default)]
     pinned: bool,
     /// Working directory inside a registered checkout. With no explicit destination,
-    /// the server matches its repository path before consulting the active project.
+    /// the server matches its repository path before consulting the active project,
+    /// and authorizes the matched project like a named one. A safety net, not a
+    /// replacement: static MCP clients still pass `workspace` and `project`.
     #[serde(default)]
     cwd: Option<String>,
     /// Project to write into. Session-aware clients may omit it for the current
-    /// project. Static MCP clients must pass it together with `workspace` to select
-    /// a destination by name. For checkout lookup, omit both and pass `cwd`. Omit it when `scope: "global"`. When set to a
+    /// project. Static MCP clients must pass it together with `workspace` for
+    /// every project-scoped call; it takes precedence over `cwd`. Omit it when
+    /// `scope: "global"`. When set to a
     /// name that doesn't exist yet, the project is **created**.
     #[serde(default)]
     project: Option<String>,
@@ -2325,8 +2330,8 @@ struct WritePageArgs {
     project_id: Option<String>,
     /// Workspace to write into. Only honoured together with an explicit
     /// `project`; created if it doesn't exist. Session-aware clients may omit
-    /// both for the current project. Omit both for checkout lookup by `cwd` or
-    /// a write with `scope: "global"`.
+    /// both for the current project; static MCP clients must pass both. Omit
+    /// both when `scope: "global"`.
     #[serde(default)]
     workspace: Option<String>,
     /// Set to `"profile"` to add a standing preference to the cross-project
@@ -2402,15 +2407,16 @@ struct BatchWritePageEntry {
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 struct BatchWritePagesArgs {
     /// Working directory used when no workspace, project, or project id is supplied.
-    /// The whole batch uses the same checkout lookup as a single page write.
+    /// The whole batch uses the same checkout lookup and write authorization as a
+    /// single page write. Static MCP clients still pass `workspace` and `project`.
     #[serde(default)]
     cwd: Option<String>,
-    /// Existing destination workspace. May be omitted with a nonblank `cwd`.
+    /// Existing destination workspace. Static MCP clients must pass it; only a
+    /// call that names no destination may omit it and rely on a nonblank `cwd`.
     #[serde(default)]
     workspace: Option<String>,
     /// Existing destination project name. Static MCP clients must pass it together
-    /// with `workspace` to select a destination by name. Omit both for checkout
-    /// lookup by `cwd`. Mutually exclusive with `project_id`.
+    /// with `workspace`. Mutually exclusive with `project_id`.
     #[serde(default)]
     project: Option<String>,
     /// Stable id of an existing project in `workspace`. Mutually exclusive
@@ -6318,7 +6324,7 @@ impl AiMemoryServer {
             idempotent_hint = false,
             open_world_hint = false
         ),
-        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. A top-level `cwd` can replace both coordinates and uses the same lookup and active-project fallback as `memory_write_page`. The response preserves request order and returns one page id per item."
+        description = "Write 1-100 complete page versions atomically into one existing project. Every page must carry exactly one precondition: `create_only: true` or `expected_page_id`. If any precondition fails, admission rejects a page, or persistence fails, no page version is written. Duplicate paths are refused. Each body is capped at 1 MiB and all bodies together at 8 MiB. The destination may be selected by existing `workspace` + `project`, or by `workspace` + stable `project_id`; neither form creates a project. When the call names no destination, a top-level `cwd` uses the same checkout lookup, write authorization and active-project fallback as `memory_write_page`; static MCP clients still pass `workspace` + `project`. The response preserves request order and returns one page id per item."
     )]
     async fn memory_write_pages_batch(
         &self,

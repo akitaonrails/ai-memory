@@ -25,11 +25,11 @@ A call with no scope, half a scope or an empty name fails with `ScopeError`
 before any request. The typed methods never send `cwd`, read `.ai-memory.toml`,
 or rely on the server's notion of a current project.
 
-When using raw `callTool` to route a page write by working directory, check
-that `(await memory.capabilities()).tools[tool]?.properties` includes `cwd`
-for `memory_write_page` or `memory_write_pages_batch` before sending it. An
-older server can ignore an unrecognized argument and write a page to its
-active project.
+A 3.8 server also accepts `cwd` on `memory_write_page` and
+`memory_write_pages_batch`, but only as a fallback for a write that names no
+destination. It does not replace a scope: the SDK is a static client, so a raw
+`callTool` page write should still send `workspace` and `project`. An older
+server ignores an unrecognized `cwd` and writes to its active project.
 
 Writes and `handoffs.begin` create a missing workspace or project. Reads never
 do: reading a project that does not exist yet fails with `InvalidParamsError`.
