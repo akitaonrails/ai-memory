@@ -1314,7 +1314,7 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
             return output;
         };
         let candidate = &after_start[..end];
-        if !is_transcript_tag(candidate) {
+        if !is_transcript_tag(candidate, webvtt) {
             output.push('<');
             rest = after_start;
             continue;
@@ -1325,8 +1325,18 @@ fn clean_transcript_markup(line: &str, webvtt: bool) -> String {
     output
 }
 
-fn is_transcript_tag(value: &str) -> bool {
+fn is_transcript_tag(value: &str, webvtt: bool) -> bool {
     let value = value.trim_start_matches('/');
+    // SubRip uses font tags for text styling and allows HTML-like attributes.
+    // Match the complete tag name so literal text such as `<font-size>` stays.
+    if !webvtt
+        && value
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("font"))
+    {
+        return true;
+    }
     let name = value
         .split(|ch: char| ch.is_whitespace() || ch == '.' || ch == ':')
         .next()
@@ -2623,6 +2633,28 @@ mod tests {
         assert_eq!(
             extract_transcript(input, false).unwrap().trim(),
             "AT&amp;T &lt;b&gt;literal&lt;/b&gt; &#65;"
+        );
+    }
+
+    #[test]
+    fn srt_strips_font_formatting_from_the_document_plan() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("captions.srt");
+        fs::write(
+            &file,
+            concat!(
+                "1\n00:00:01,000 --> 00:00:02,000\n",
+                "<font color=\"#ff0000\"><b>Proceed now.</b></font>\n\n",
+                "2\n00:00:03,000 --> 00:00:04,000\n",
+                "<FONT FACE=\"Courier New\" SIZE=\"18\">Ready.</FONT> <font-size> 1 < 2\n",
+            ),
+        )
+        .unwrap();
+
+        let plan = plan_document(&file, "w", "p", DEFAULT_DEST_PREFIX, None).unwrap();
+        assert!(
+            plan.body
+                .contains("Proceed now.\n\nReady. <font-size> 1 < 2")
         );
     }
 
