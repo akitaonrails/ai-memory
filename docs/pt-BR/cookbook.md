@@ -84,16 +84,25 @@ em um hook ou em um teste.
 Seu agente pode passar `source_files` para `memory_write_page`: os arquivos
 do repositório que a página descreve, cada um com o commit em relação ao qual foi verificado
 (`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, até 16). Antes de abrir um PR ou após um
-refactor, execute `ai-memory check-diff` (por exemplo, `ai-memory check-diff origin/main...HEAD`)
-para cruzar os arquivos alterados no git com `GET /api/v1/source-files` (correspondências em
-`_rules/`, `decisions/` e `gotchas/` aparecem primeiro), ou `ai-memory lint` para listar
-ocorrências `code_stale` quando um item de `source_files` foi removido ou modificado desde o
-commit registrado. Contra um servidor remoto sem acesso ao checkout, você também pode verificar
-manualmente:
+refactor, execute estes comandos a partir do seu checkout Git local. O servidor
+deve expor a [API de arquivos de origem](programmatic-memory.md#leia-vínculos-de-arquivos-de-origem)
+por meio de `serve --enable-api` ou `serve --enable-web`. O servidor pode rodar
+remotamente porque a CLI verifica o histórico Git localmente.
 
 ```bash
-ai-memory check-diff origin/main...HEAD
+ai-memory check-diff --base origin/main...HEAD
 ai-memory lint
+```
+
+`check-diff` lista páginas vinculadas a arquivos alterados na sua branch desde
+que ela divergiu de `origin/main`. Correspondências em `_rules/`, `decisions/`
+e `gotchas/` aparecem primeiro. `lint` reporta `code_stale` quando um arquivo
+vinculado foi removido ou modificado desde o commit registrado.
+
+Para uma verificação manual a partir do checkout, substitua o commit registrado
+e o caminho do arquivo de origem da página.
+
+```bash
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 

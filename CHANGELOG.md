@@ -127,6 +127,10 @@ version in [`docs/changelog/`](docs/changelog/):
   skip lifecycle capture across reinstalls without consuming pending interactive
   handoffs. (#2737)
 
+- Corrected the cookbook's `check-diff` example to pass the Git range as
+  `--base` and documented the API setting needed to report source-file
+  drift. (#2750)
+
 ## [3.7.3] - 2026-12-05
 
 ### Fixed
