@@ -15,7 +15,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Added `disconnect-profile` for confirmed, digest-bound removal of standalone
   wiring from one exclusive relocated Claude profile on macOS and Linux, with
-  private recovery files and no service, credential, or memory-data cleanup.
+  private recovery files and no service, credential, or memory-data cleanup. (#2736)
 
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
