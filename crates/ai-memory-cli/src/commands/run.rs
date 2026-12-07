@@ -10572,7 +10572,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut config = Config::load(None, Some(home.path().to_path_buf())).unwrap();
+        let (_parent_bin, parent_env) = path_with_fake_executables(&["grok"]);
+        let parent_path = parent_env.get("PATH").unwrap().to_str().unwrap();
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[
+            ("PATH", parent_path),
+            ("HOME", home.path().to_str().unwrap()),
+        ]);
+        let mut config =
+            Config::load_with_runtime_env(None, Some(home.path().to_path_buf()), runtime_env)
+                .unwrap();
         config.data_dir = data.path().to_path_buf();
         config.home_dir = Some(home.path().to_string_lossy().into_owned());
         config.server_url = format!("http://{address}");
