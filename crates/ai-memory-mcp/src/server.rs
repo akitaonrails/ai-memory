@@ -22557,6 +22557,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_write_page_does_not_take_allow_text() {
+        // The one-write redaction exemption (#2704) belongs to the operator's
+        // `/admin/write-page` alone: an agent, or text injected into one, cannot
+        // ask MCP to skip redaction.
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());
+        let payload = serde_json::json!({
+            "path": "notes/reviewed.md",
+            "body": "before a merge, run the check script (git credential = keychain helper, read-only)",
+            "allow_text": ["credential = keychain"],
+        });
+        server
+            .memory_write_page(
+                Parameters(serde_json::from_value(payload).unwrap()),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let path = PagePath::new("notes/reviewed.md").unwrap();
+        let md = server
+            .wiki
+            .as_ref()
+            .unwrap()
+            .read_page(ws, proj, &path)
+            .unwrap();
+        assert!(
+            md.body.contains("git [REDACTED:auth_header] helper"),
+            "{}",
+            md.body
+        );
+    }
+
+    #[tokio::test]
     async fn memory_write_page_metadata_preserves_scope_author_and_sanitization() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
         let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());

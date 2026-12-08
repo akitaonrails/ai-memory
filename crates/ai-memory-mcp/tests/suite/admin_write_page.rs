@@ -793,3 +793,196 @@ async fn write_page_sets_profile_fields_and_refuses_them_elsewhere() {
         );
     }
 }
+
+/// The note from #2704: `credential = keychain` reads as an auth header,
+/// though it names no secret.
+const REVIEWED_NOTE: &str =
+    "before a merge, run the check script (git credential = keychain helper, read-only)";
+
+/// A short fake key body, under the length the secret scanner flags.
+const FAKE_KEY: &str =
+    "-----BEGIN PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END PRIVATE KEY-----";
+
+async fn page_body(state: &AdminState, path: &str) -> String {
+    let ws = state
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = state
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let path = ai_memory_core::PagePath::new(path).unwrap();
+    state.wiki.read_page(ws, proj, &path).unwrap().body
+}
+
+#[tokio::test]
+async fn write_page_allow_text_keeps_reviewed_text_for_one_write() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(&tmp).await;
+
+    let resp = post_json(
+        state.clone(),
+        "/admin/write-page",
+        json!({
+            "workspace": "default", "project": "scratch", "path": "notes/reviewed.md",
+            "body": REVIEWED_NOTE, "allow_text": ["credential = keychain"],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_json(resp).await;
+    assert_eq!(
+        body["kept_redactions"],
+        json!([{"kind": "auth_header", "count": 1}]),
+        "{body}"
+    );
+    let stored = page_body(&state, "notes/reviewed.md").await;
+    assert!(
+        stored.contains("git credential = keychain helper"),
+        "{stored}"
+    );
+    // Page history records that the text skipped redaction on purpose.
+    let last = state.wiki.git().recent_checkpoints(1).unwrap();
+    assert!(
+        last[0]
+            .summary
+            .contains("(--allow-text kept: auth_header x1)"),
+        "{}",
+        last[0].summary
+    );
+
+    // The exemption ended with that write: the next one is redacted as usual
+    // and its response says nothing about allow_text.
+    let resp = post_json(
+        state.clone(),
+        "/admin/write-page",
+        json!({
+            "workspace": "default", "project": "scratch", "path": "notes/plain.md",
+            "body": REVIEWED_NOTE,
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_json(resp).await.get("kept_redactions").is_none());
+    let stored = page_body(&state, "notes/plain.md").await;
+    assert!(
+        stored.contains("git [REDACTED:auth_header] helper"),
+        "{stored}"
+    );
+}
+
+#[tokio::test]
+async fn write_page_allow_text_refuses_blank_unmatched_and_private_key_values() {
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(&tmp).await;
+    let body = format!("{REVIEWED_NOTE}\n\n{FAKE_KEY}");
+    for allow_text in [
+        json!([""]),
+        json!(["   "]),
+        json!(["not in this page"]),
+        // A private key is never exempted, so this keeps nothing and refuses
+        // the write even next to a value that would apply.
+        json!(["credential = keychain", "b3Bl"]),
+    ] {
+        let resp = post_json(
+            state.clone(),
+            "/admin/write-page",
+            json!({
+                "workspace": "invalid", "project": "invalid", "path": "notes/key.md",
+                "body": body, "allow_text": allow_text,
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{allow_text}"
+        );
+        assert!(
+            state
+                .reader
+                .find_workspace("invalid".into())
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused exemption must create no scope: {allow_text}"
+        );
+    }
+
+    // Control: the applicable value alone is accepted, and the key stays redacted.
+    let resp = post_json(
+        state.clone(),
+        "/admin/write-page",
+        json!({
+            "workspace": "default", "project": "scratch", "path": "notes/key.md",
+            "body": body, "allow_text": ["credential = keychain"],
+        }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let stored = page_body(&state, "notes/key.md").await;
+    assert!(stored.contains("credential = keychain"), "{stored}");
+    assert!(stored.contains("[REDACTED:private_key]"), "{stored}");
+    assert!(!stored.contains("b3BlbnNzaC1rZXktdjEAAAAA"), "{stored}");
+}
+
+#[tokio::test]
+async fn write_page_allow_text_stays_root_only() {
+    use ai_memory_core::{ActorContext, AuthLevel, NewUser, UserRole};
+    let tmp = TempDir::new().unwrap();
+    let state = make_state(&tmp).await;
+    // With a DB user on the server, `/admin/*` is root-only.
+    state
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let payload = json!({
+        "workspace": "default", "project": "scratch", "path": "notes/reviewed.md",
+        "body": REVIEWED_NOTE, "allow_text": ["credential = keychain"],
+    });
+    for (level, expected) in [
+        (AuthLevel::Anonymous, StatusCode::UNAUTHORIZED),
+        (AuthLevel::User, StatusCode::FORBIDDEN),
+        (AuthLevel::Root, StatusCode::OK),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/admin/write-page")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        request.extensions_mut().insert(level);
+        request.extensions_mut().insert(ActorContext {
+            user: Some("root".into()),
+            ..Default::default()
+        });
+        let resp = admin_router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(resp.status(), expected, "{level:?}");
+        if level != AuthLevel::Root {
+            assert!(
+                state
+                    .reader
+                    .page_meta("default", "scratch", "notes/reviewed.md")
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{level:?} must not write"
+            );
+        }
+    }
+    let stored = page_body(&state, "notes/reviewed.md").await;
+    assert!(stored.contains("credential = keychain"), "{stored}");
+}

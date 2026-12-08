@@ -535,6 +535,33 @@ without blocking the write. See
 [Change a page only if nobody else has](programmatic-memory.md#change-a-page-only-if-nobody-else-has)
 for conditional writes.
 
+### Keeping reviewed text from redaction for one write
+
+The sanitizer sometimes hides text that is not a secret. A note that says
+`git credential = keychain helper` matches the auth-header pattern and is
+stored as `git [REDACTED:auth_header] helper`. After reviewing such a page,
+the operator can keep that text for this one write:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` can repeat. Each value works like a `[sanitize].allowlist`
+  entry, so a match that contains it is kept, but only while this request is
+  sanitized. Nothing is written to `config.toml`, and the next write is
+  redacted as usual.
+- Only the operator's write path takes it: the CLI and the `allow_text` field
+  of `POST /admin/write-page`, which is root-only once the server has DB
+  users. `memory_write_page` and the hook ingress have no such field.
+- A private key is never exempted.
+- A blank value, or one that keeps no redaction in the page (a typo, text the
+  global allowlist already keeps, or part of a private key), refuses the write
+  and creates nothing.
+- The response lists what was kept by kind (`kept_redactions`), the CLI
+  prints it, and the page's checkpoint in history ends with
+  `(--allow-text kept: auth_header x1)`. A later reader can tell the text was
+  reviewed rather than missed.
+
 ### Patching a section without replacing the page
 
 `memory_read_page` returns at most 100 parsed Markdown headings in `sections`,

@@ -796,6 +796,7 @@ struct SanitizerInner {
     escapes: Regex,
 }
 
+#[derive(Clone)]
 struct Pattern {
     re: Regex,
     label: &'static str,
@@ -815,6 +816,16 @@ impl std::fmt::Debug for Sanitizer {
             .field("allowlist", &self.inner.allowlist.len())
             .finish()
     }
+}
+
+/// What a one-write exemption changes, from [`Sanitizer::exemption_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExemptionReport {
+    /// Entries that keep no redaction on their own, in the order given.
+    pub unmatched: Vec<String>,
+    /// Redaction kinds the entries keep, with how many of each, in pattern
+    /// order.
+    pub kept: Vec<(&'static str, usize)>,
 }
 
 /// User-tunable sanitizer settings. Mirrors the `[sanitize]` section
@@ -890,6 +901,69 @@ impl Sanitizer {
     #[must_use]
     pub fn has_extra_patterns(&self) -> bool {
         self.inner.patterns.len() > BUILTIN_PATTERNS.len()
+    }
+
+    /// A copy of this sanitizer that also exempts `entries`, for one reviewed
+    /// operator write (`write-page --allow-text`, #2704). An entry works like
+    /// a `[sanitize].allowlist` entry: a match that contains it is kept. Blank
+    /// entries are dropped and a private key is still never exempted. `self`
+    /// is unchanged, so the exemption ends with the write that uses the copy.
+    #[must_use]
+    pub fn with_extra_allowlist(&self, entries: &[String]) -> Self {
+        let mut allowlist = self.inner.allowlist.clone();
+        allowlist.extend(
+            entries
+                .iter()
+                .filter(|entry| !entry.trim().is_empty())
+                .cloned(),
+        );
+        Self {
+            inner: Arc::new(SanitizerInner {
+                patterns: self.inner.patterns.clone(),
+                allowlist,
+                escapes: self.inner.escapes.clone(),
+            }),
+        }
+    }
+
+    /// What exempting `entries` changes when `texts` are scrubbed: the entries
+    /// that keep no redaction on their own, and how many redactions of each
+    /// kind all of them keep together. It compares whole scrubs, so it reports
+    /// exactly what a write through [`Self::with_extra_allowlist`] stores.
+    #[must_use]
+    pub fn exemption_report(&self, entries: &[String], texts: &[&str]) -> ExemptionReport {
+        let base: Vec<String> = texts.iter().map(|text| self.scrub(text)).collect();
+        let unmatched = entries
+            .iter()
+            .filter(|entry| {
+                let alone = self.with_extra_allowlist(std::slice::from_ref(*entry));
+                texts
+                    .iter()
+                    .zip(&base)
+                    .all(|(text, scrubbed)| alone.scrub(text) == *scrubbed)
+            })
+            .cloned()
+            .collect();
+        let exempt = self.with_extra_allowlist(entries);
+        let exempted: Vec<String> = texts.iter().map(|text| exempt.scrub(text)).collect();
+        let mut labels: Vec<&'static str> = Vec::new();
+        for pattern in &self.inner.patterns {
+            if !labels.contains(&pattern.label) {
+                labels.push(pattern.label);
+            }
+        }
+        let kept = labels
+            .into_iter()
+            .filter_map(|label| {
+                let marker = format!("[REDACTED:{label}]");
+                let count = |outputs: &[String]| -> usize {
+                    outputs.iter().map(|out| out.matches(&marker).count()).sum()
+                };
+                let (before, after) = (count(&base), count(&exempted));
+                (before > after).then_some((label, before - after))
+            })
+            .collect();
+        ExemptionReport { unmatched, kept }
     }
 
     /// Scrub a single string. Each match is replaced with
@@ -2516,6 +2590,58 @@ mod tests {
         assert_eq!(sn.scrub(&complete), "[REDACTED:private_key]");
         let unterminated = format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n");
         assert_eq!(sn.scrub(&unterminated), "[REDACTED:private_key]\n");
+    }
+
+    /// The issue's example (#2704): `credential = keychain` reads as an
+    /// auth header, though the note names no secret.
+    const REVIEWED_NOTE: &str =
+        "before a merge, run the check script (git credential = keychain helper, read-only)";
+
+    #[test]
+    fn extra_allowlist_keeps_reviewed_text_for_that_copy_only() {
+        let base = Sanitizer::builtin();
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+
+        let exempt = base.with_extra_allowlist(&["credential = keychain".to_string()]);
+        assert_eq!(exempt.scrub(REVIEWED_NOTE), REVIEWED_NOTE);
+        // The copy leaves the sanitizer it came from as it was.
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+        // An unrelated secret in the same text is still redacted.
+        let token = "token=ghp_FAKEfakeFAKEfakeFAKEfake012345678";
+        assert_eq!(exempt.scrub(token), "token=[REDACTED:github_token]");
+    }
+
+    #[test]
+    fn extra_allowlist_drops_blank_entries_and_never_exempts_a_private_key() {
+        let base = Sanitizer::builtin();
+        let blank = base.with_extra_allowlist(&[String::new(), "  ".to_string()]);
+        assert_eq!(blank.scrub(REVIEWED_NOTE), base.scrub(REVIEWED_NOTE));
+
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let exempt = base.with_extra_allowlist(&["b3Bl".to_string()]);
+        assert_eq!(exempt.scrub(&key), "[REDACTED:private_key]");
+    }
+
+    #[test]
+    fn exemption_report_counts_kept_kinds_and_names_unmatched_entries() {
+        let base = Sanitizer::builtin();
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let texts = [REVIEWED_NOTE, key.as_str(), "plain title"];
+        let entries = [
+            "credential = keychain".to_string(),
+            "b3Bl".to_string(),
+            "not in any text".to_string(),
+        ];
+        let report = base.exemption_report(&entries, &texts);
+        assert_eq!(report.kept, vec![("auth_header", 1)]);
+        // A private key cannot be exempted, so its entry keeps nothing.
+        assert_eq!(report.unmatched, vec!["b3Bl", "not in any text"]);
+
+        let none = base.exemption_report(&["credential = keychain".to_string()], &["no match"]);
+        assert!(none.kept.is_empty());
+        assert_eq!(none.unmatched, vec!["credential = keychain"]);
     }
 
     #[test]

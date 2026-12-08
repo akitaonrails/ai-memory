@@ -9423,6 +9423,12 @@ struct WritePageAdminRequest {
     /// Pin the page so the decay sweep skips it.
     #[serde(default)]
     pinned: bool,
+    /// Reviewed text to keep from redaction in this write only (#2704). Each
+    /// entry works like a `[sanitize].allowlist` entry. A blank entry, or one
+    /// that keeps no redaction, refuses the write. Only this operator route
+    /// takes it: `memory_write_page` and the hook ingress have no such field.
+    #[serde(default)]
+    allow_text: Vec<String>,
 }
 
 fn default_write_tier() -> String {
@@ -9442,6 +9448,45 @@ struct WritePageResponse {
     /// Non-fatal committed promotion manifest/checkpoint failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest_warning: Option<ai_memory_core::repository_identity::ManifestWarning>,
+    /// Redactions `allow_text` kept, by kind. Present whenever the request
+    /// carried `allow_text`, so a client can tell an older server that
+    /// ignored the field from one that applied it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kept_redactions: Option<Vec<KeptRedaction>>,
+}
+
+/// One redaction kind a `write-page` exemption kept, with how many.
+#[derive(Serialize)]
+struct KeptRedaction {
+    kind: &'static str,
+    count: usize,
+}
+
+/// Every string a write-page request has the wiki sanitize, for the
+/// exemption report: body, title, kind, tags and metadata values.
+fn write_page_texts<'a>(
+    body: &'a str,
+    title: Option<&'a str>,
+    kind: Option<&'a str>,
+    tags: &'a [String],
+    metadata: &'a serde_json::Map<String, serde_json::Value>,
+) -> Vec<&'a str> {
+    fn strings<'v>(value: &'v serde_json::Value, out: &mut Vec<&'v str>) {
+        match value {
+            serde_json::Value::String(text) => out.push(text),
+            serde_json::Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+            _ => {}
+        }
+    }
+    let mut texts = vec![body];
+    texts.extend(title);
+    texts.extend(kind);
+    texts.extend(tags.iter().map(String::as_str));
+    metadata
+        .values()
+        .for_each(|value| strings(value, &mut texts));
+    texts
 }
 
 async fn handle_write_page(
@@ -9490,6 +9535,40 @@ async fn handle_write_page(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
     })?;
+
+    // A reviewed exemption from redaction, for this write only (#2704).
+    // Checked before the scope exists, so a refused value creates nothing.
+    let exemption = if req.allow_text.is_empty() {
+        None
+    } else {
+        if req.allow_text.iter().any(|entry| entry.trim().is_empty()) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({ "error": "allow_text entries must not be blank" })),
+            ));
+        }
+        let texts = write_page_texts(
+            &req.body,
+            req.title.as_deref(),
+            req.kind.as_deref(),
+            &req.tags,
+            &metadata,
+        );
+        let sanitizer = state.wiki.sanitizer();
+        let report = sanitizer.exemption_report(&req.allow_text, &texts);
+        if !report.unmatched.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": format!(
+                        "allow_text keeps no redaction in this page: {}",
+                        report.unmatched.join(", ")
+                    )
+                })),
+            ));
+        }
+        Some((sanitizer.with_extra_allowlist(&req.allow_text), report.kept))
+    };
 
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
     let (ws, proj) = target.scope.as_tuple();
@@ -9540,8 +9619,17 @@ async fn handle_write_page(
         None
     };
 
-    let page_id = state
-        .wiki
+    // The exemption rides on a copy of the wiki that shares its locks, writer
+    // and git checkout; `state.wiki` keeps sanitizing every other write.
+    let exempt_wiki;
+    let wiki = match &exemption {
+        Some((sanitizer, _)) => {
+            exempt_wiki = state.wiki.clone().with_sanitizer(sanitizer.clone());
+            &exempt_wiki
+        }
+        None => &state.wiki,
+    };
+    let page_id = wiki
         .write_page(WritePageRequest {
             workspace_id: ws,
             project_id: proj,
@@ -9561,15 +9649,31 @@ async fn handle_write_page(
         .map_err(|e| {
             with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
         })?;
-    let checkpoint = checkpoint_or_warn(
-        &state.wiki,
-        format!(
-            "write-page {}/{}: {}",
-            req.workspace,
-            req.project,
-            path.as_str()
-        ),
+    let kept_redactions = exemption.map(|(_, kept)| {
+        kept.into_iter()
+            .map(|(kind, count)| KeptRedaction { kind, count })
+            .collect::<Vec<_>>()
+    });
+    let mut message = format!(
+        "write-page {}/{}: {}",
+        req.workspace,
+        req.project,
+        path.as_str()
     );
+    // Page history records that reviewed text skipped redaction, so a later
+    // reader knows it was kept on purpose rather than missed.
+    if let Some(kept) = &kept_redactions {
+        let kinds: Vec<String> = kept
+            .iter()
+            .map(|k| format!("{} x{}", k.kind, k.count))
+            .collect();
+        if kinds.is_empty() {
+            message.push_str(" (--allow-text)");
+        } else {
+            message.push_str(&format!(" (--allow-text kept: {})", kinds.join(", ")));
+        }
+    }
+    let checkpoint = checkpoint_or_warn(&state.wiki, message);
 
     Ok((
         StatusCode::OK,
@@ -9579,6 +9683,7 @@ async fn handle_write_page(
                 path: path.to_string(),
                 checkpoint,
                 manifest_warning,
+                kept_redactions,
             })
             .unwrap_or_else(|_| serde_json::json!({})),
         ),

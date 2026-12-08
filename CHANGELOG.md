@@ -46,6 +46,16 @@ version in [`docs/changelog/`](docs/changelog/):
   bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
   `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
 
+- `ai-memory write-page --allow-text <text>` keeps reviewed text from
+  redaction for that one write, such as a note that says
+  `git credential = keychain helper`, which the auth-header pattern would
+  otherwise store as `[REDACTED:auth_header]`. Each value works like a
+  `[sanitize].allowlist` entry, but only while that request is sanitized, so
+  later writes are redacted as before. A private key is never exempted, a
+  blank value or one that keeps no redaction refuses the write, and the page's
+  checkpoint records what was kept. Only the CLI and `POST /admin/write-page`
+  (`allow_text`) accept it; MCP tools and hooks do not. (#2704)
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

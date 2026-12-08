@@ -535,6 +535,34 @@ semelhantes no mesmo projeto, sem bloquear a gravação. Veja
 [Alterar uma página apenas se ninguém mais o fez](programmatic-memory.md#altere-uma-página-apenas-se-ninguém-mais-a-tiver-alterado)
 para gravações condicionais.
 
+### Mantendo texto revisado sem ocultar em uma gravação
+
+O sanitizador às vezes oculta texto que não é segredo. Uma nota que diz
+`git credential = keychain helper` casa com o padrão de cabeçalho de
+autenticação e é gravada como `git [REDACTED:auth_header] helper`. Depois de
+revisar uma página assim, o operador pode manter esse texto nesta gravação:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` pode se repetir. Cada valor funciona como uma entrada de
+  `[sanitize].allowlist`: um trecho que o contém é mantido, mas só enquanto
+  esta requisição é sanitizada. Nada é gravado no `config.toml`, e na próxima
+  gravação o texto volta a ser ocultado como de costume.
+- Só o caminho de gravação do operador aceita a opção: a CLI e o campo
+  `allow_text` de `POST /admin/write-page`, que passa a ser exclusivo do root
+  assim que o servidor tem usuários no banco. `memory_write_page` e a entrada
+  de hooks não têm esse campo.
+- Uma chave privada nunca é isenta.
+- Um valor em branco, ou que não evita nenhuma ocultação na página (um erro de
+  digitação, um texto que a allowlist global já mantém ou parte de uma chave
+  privada), recusa a gravação e não cria nada.
+- A resposta lista o que foi mantido, por tipo (`kept_redactions`), a CLI
+  mostra isso, e o checkpoint da página no histórico termina com
+  `(--allow-text kept: auth_header x1)`. Quem ler depois sabe que o texto foi
+  revisado, e não deixado passar.
+
 ### Aplicando patch em uma seção sem substituir a página
 
 `memory_read_page` retorna no máximo 100 títulos Markdown analisados em `sections`,
