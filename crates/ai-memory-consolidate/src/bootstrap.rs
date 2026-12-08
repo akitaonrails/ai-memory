@@ -104,6 +104,12 @@ pub enum BootstrapError {
     /// libgit2 error from git_log() reading the commit history.
     #[error(transparent)]
     Git(#[from] git2::Error),
+    /// `--since` is not one of the forms bootstrap can read.
+    #[error(
+        "unsupported --since value {0:?}; use \"N days ago\", \"N weeks ago\", \
+         \"N months ago\", \"N years ago\" or YYYY-MM-DD"
+    )]
+    InvalidSince(String),
 }
 
 /// What kind of source we collected text from.
@@ -1055,25 +1061,29 @@ fn collect_git_commits(
     repo_path: &Path,
     since: Option<&str>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    // Refuse a value we cannot read: skipping the filter would send the
+    // whole history to the LLM, the opposite of what `--since` asked for.
+    let since_epoch = since
+        .map(|raw| {
+            parse_since_to_epoch(raw).ok_or_else(|| BootstrapError::InvalidSince(raw.to_owned()))
+        })
+        .transpose()?;
     let repo = match git2::Repository::open(repo_path) {
         Ok(repo) => repo,
-        Err(err) => return collect_git_commits_fallback(repo_path, since, err),
+        Err(err) => return collect_git_commits_fallback(repo_path, since_epoch, err),
     };
-    collect_git_commits_git2(&repo, since)
+    collect_git_commits_git2(&repo, since_epoch)
 }
 
 fn collect_git_commits_git2(
     repo: &git2::Repository,
-    since: Option<&str>,
+    since_epoch: Option<i64>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     let mut revwalk = repo.revwalk()?;
     revwalk.set_sorting(git2::Sort::TIME)?;
     revwalk.push_head()?;
-    // `since` filtering — best-effort. libgit2's revwalk doesn't have
-    // direct time-since, so we parse commit timestamps + compare to
-    // a target. For simplicity we skip the since-filter when set but
-    // unparsable, rather than failing loudly.
-    let since_epoch = since.and_then(parse_since_to_epoch);
+    // libgit2's revwalk has no time filter, so commit timestamps are
+    // compared with the parsed `--since` cutoff.
 
     let mut out = Vec::new();
     for oid in revwalk {
@@ -1113,7 +1123,7 @@ fn collect_git_commits_git2(
 #[cfg(windows)]
 fn collect_git_commits_fallback(
     repo_path: &Path,
-    since: Option<&str>,
+    since_epoch: Option<i64>,
     original: git2::Error,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     warn!(
@@ -1134,7 +1144,6 @@ fn collect_git_commits_fallback(
         return Err(BootstrapError::Git(original));
     }
 
-    let since_epoch = since.and_then(parse_since_to_epoch);
     let mut out = Vec::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
     for record in stdout.split('\x1e') {
@@ -1191,7 +1200,7 @@ fn git_command() -> std::process::Command {
 #[cfg(not(windows))]
 fn collect_git_commits_fallback(
     _repo_path: &Path,
-    _since: Option<&str>,
+    _since_epoch: Option<i64>,
     original: git2::Error,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     Err(BootstrapError::Git(original))
@@ -2087,6 +2096,21 @@ mod tests {
         assert!(summaries.iter().any(|s| s.contains("initial scaffolding")));
         assert!(summaries.iter().any(|s| s.contains("compile-not-retrieve")));
         assert!(!summaries.iter().any(|s| s.contains("typo")));
+    }
+
+    /// A `--since` outside the supported forms used to turn the filter off,
+    /// so the whole history went to the LLM instead of the recent part.
+    #[test]
+    fn unsupported_since_is_refused_not_ignored() {
+        let tmp = TempDir::new().unwrap();
+        make_repo(tmp.path()).expect("git setup");
+        for since in ["yesterday", "6 hours ago", "2.weeks"] {
+            let err = collect_git_commits(tmp.path(), Some(since))
+                .expect_err("an unsupported --since must not collect the whole history");
+            assert!(err.to_string().contains(since), "{since}: {err}");
+        }
+        let recent = collect_git_commits(tmp.path(), Some("30 days ago")).unwrap();
+        assert_eq!(recent.len(), 2);
     }
 
     #[test]

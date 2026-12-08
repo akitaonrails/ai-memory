@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused an `ai-memory bootstrap --since` value it cannot read, such as
+  `yesterday` or `6 hours ago`. It used to drop the filter silently and send
+  the whole git history to the LLM. (#2783)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be

@@ -4089,7 +4089,8 @@ remote or uses a custom host/port.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)
