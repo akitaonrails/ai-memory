@@ -3155,6 +3155,66 @@ fn pre_push_hook_reinstall_keeps_user_content_and_one_managed_block() {
 }
 
 #[test]
+#[cfg(unix)]
+fn pre_push_hook_extends_an_existing_dash_hook() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dash = Path::new("/bin/dash");
+    if !is_executable_candidate(dash) {
+        if cfg!(target_os = "linux") {
+            let _ = skip_pre_push_tests::<()>("/bin/dash is not installed");
+        }
+        return;
+    }
+    let Some(fixture) = PrePushFixture::new() else {
+        return;
+    };
+    let cargo = Path::new(&fixture.path).join("cargo");
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf 'cargo-test-args:%s\\n' \"$*\"\nexit \"$AI_MEMORY_FIXTURE_CARGO_EXIT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let before = "#!/bin/dash\nprintf 'order-before\\n'\n";
+    std::fs::write(&fixture.hook, before).unwrap();
+    fixture.install_hook();
+    let installed = std::fs::read_to_string(&fixture.hook).unwrap();
+    assert!(installed.starts_with(before));
+    std::fs::write(
+        &fixture.hook,
+        format!("{installed}printf 'order-after\\n'\n"),
+    )
+    .unwrap();
+
+    let run = |status: &str| {
+        let mut command = Command::new(&fixture.git);
+        fixture.isolate(&mut command);
+        command
+            .current_dir(&fixture.hook_repo)
+            .env("AI_MEMORY_FIXTURE_CARGO_EXIT", status)
+            .args(["hook", "run", "pre-push"])
+            .output()
+            .unwrap()
+    };
+
+    let success = run("0");
+    assert!(success.status.success(), "{success:?}");
+    // Git routes the hook's output to stderr for `git hook run`.
+    let output = String::from_utf8_lossy(&success.stderr);
+    let before = output.find("order-before").unwrap();
+    let cargo = output
+        .find("cargo-test-args:test --workspace --all-targets")
+        .unwrap();
+    assert!(before < cargo && cargo < output.find("order-after").unwrap());
+
+    let failed = run("29");
+    assert_eq!(failed.status.code(), Some(29), "{failed:?}");
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("order-after"));
+}
+
+#[test]
 #[cfg(any(unix, windows))]
 fn pre_push_hook_stops_before_cargo_and_user_content_when_the_scrub_fails() {
     let Some(fixture) = PrePushFixture::new() else {
