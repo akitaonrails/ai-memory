@@ -195,7 +195,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved the later cooldown deadline when overlapping embedding requests
   fail on the same API key, so a shorter retry hint does not send traffic
-  back to the key early.
+  back to the key early. (#2776)
 
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
