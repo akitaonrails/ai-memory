@@ -3760,6 +3760,26 @@ lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
 for details. This example configures the LLM only; configure embeddings
 separately.
 
+[Infer](https://infer.flow7.org) is a prepaid OpenAI-compatible API for GPT,
+Claude, Gemini and Grok models and also uses the existing `openai-compat`
+provider. Create a key at https://infer.flow7.org/app#/keys and pass it
+through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Model ids use the `infer/model:route` format, e.g.
+`infer/claude-opus-5-5:low-cost` or `infer/grok-4.7:official`. The suffix
+picks the route: `:low-cost`, `:balanced` and `:stable` are discounted routes,
+and `:official` is the lab's own API. https://infer.flow7.org/models lists the
+current ids and prices. See the [Infer docs](https://infer.flow7.org/docs) for
+details. This example configures the LLM only; configure embeddings
+separately.
+
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
 ```bash

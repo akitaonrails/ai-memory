@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Changed
+
+- Documented Infer as an endpoint for the existing `openai-compat` provider.
+
 ### Fixed
 
 - Expired the older automatic handoff when the next session ended in the
