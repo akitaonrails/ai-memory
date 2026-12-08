@@ -200,7 +200,7 @@ version in [`docs/changelog/`](docs/changelog/):
   adapter does not recognize are reported as ledger losses. The first managed launch auto-wires
   Qwen Code's hooks and MCP, `install-hooks` and `install-mcp` now honor
   `QWEN_HOME`, and `doctor` and transcript backfill scan the local store.
-  Verified against Qwen Code 0.29.6.
+  Verified against Qwen Code 0.29.6. (#2771)
 
 ### Fixed
 
