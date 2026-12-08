@@ -29,6 +29,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
   exit quietly when a pipe reader such as `head` closes early, in both text
   and `--json` output. They previously panicked and exited with code 101. (#2753)
+- Rejected agent backups that exceed the restore size or entry limits before
+  publishing the archive, preserving any previous backup at the destination. (#2756)
 
 ## [3.7.4] - 2026-12-07
 
