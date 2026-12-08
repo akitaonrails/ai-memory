@@ -29,6 +29,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
+- Limited the `memory_lint` similarity scan to reading embeddings for its
+  60 coldest eligible pages. A malformed vector outside that set could
+  suppress valid findings, and large projects loaded every vector
+  (follow-up to #814).
 - Made the read-only reports exit quietly when a pipe reader such as `head`
   closes stdout early, in both text and `--json` output: `checkpoints`,
   `handoffs` listings, `workstreams`, `workstream-search`,

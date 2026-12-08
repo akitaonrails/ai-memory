@@ -8092,6 +8092,56 @@ impl ReaderPool {
         .await
     }
 
+    /// Load matching vectors for a caller-bounded set of latest page IDs.
+    /// Unlike [`Self::load_embeddings`], this never decodes unrelated vectors.
+    ///
+    /// # Errors
+    /// Propagates SQL, pool, and malformed embedding errors.
+    pub async fn embedding_vectors_for_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_ids: Vec<PageId>,
+        provider: String,
+        model: String,
+        dim: u32,
+    ) -> StoreResult<std::collections::HashMap<PageId, Vec<f32>>> {
+        if page_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.with_conn(move |conn| {
+            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
+            sql_params.extend([
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Text(provider),
+                Value::Text(model),
+                Value::Integer(i64::from(dim)),
+            ]);
+            // Drive both primary-key lookups from the small requested set.
+            let sql = format!(
+                "WITH requested(id) AS (VALUES {values_clause}) \
+                 SELECT pages.id, page_embeddings.vector \
+                 FROM requested \
+                 CROSS JOIN pages ON pages.id = requested.id \
+                 CROSS JOIN page_embeddings ON page_embeddings.page_id = pages.id \
+                 WHERE pages.workspace_id = ? AND pages.project_id = ? AND pages.is_latest = 1 \
+                   AND page_embeddings.provider = ? AND page_embeddings.model = ? \
+                   AND page_embeddings.dim = ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
+            let mut out = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let id = PageId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                let vector = bytes_to_f32_vec(&row.get::<_, Vec<u8>>(1)?, dim)?;
+                out.insert(id, vector);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Return page ids that already have a matching embedding row.
     ///
     /// This is cheaper than [`ReaderPool::load_embeddings`] for backfill paths

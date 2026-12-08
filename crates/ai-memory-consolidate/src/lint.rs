@@ -21,7 +21,7 @@ use crate::EmbeddingCoord;
 use crate::cold_cluster::cosine_distance;
 use crate::consolidator::title_collision_key;
 use crate::source_files::{CodeStaleDrift, CodeStaleStatus, inspect_source_files_in_repo};
-use ai_memory_core::{PageId, PagePath, ProjectId, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmOperationId, LlmProvider, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -747,36 +747,32 @@ async fn detected_contradiction_pass(
         return Ok(Vec::new());
     }
 
-    let by_id: std::collections::HashMap<PageId, &DecayCandidate> =
-        eligible.iter().map(|c| (c.id, *c)).collect();
-
-    // One bounded embeddings load (invariant #2). Mismatched-triple rows are
-    // skipped inside the store; a missing embedder yields no rows.
-    let embeddings = reader
-        .load_embeddings(
+    // Select the cold IDs in SQL so unrelated vectors are never decoded.
+    let mut embeddings = reader
+        .embedding_vectors_for_pages(
             workspace_id,
             project_id,
+            eligible.iter().map(|c| c.id).collect(),
             coord.provider.clone(),
             coord.model.clone(),
             coord.dim,
         )
         .await?;
 
-    let mut pages: Vec<BandCandidate> = Vec::new();
-    for e in &embeddings {
-        if let Some(c) = by_id.get(&e.id) {
-            pages.push(BandCandidate {
+    let mut pages: Vec<BandCandidate> = eligible
+        .into_iter()
+        .filter_map(|c| {
+            embeddings.remove(&c.id).map(|vector| BandCandidate {
                 path: c.path.as_str().to_string(),
-                vector: e.vector.clone(),
-            });
-        }
-    }
+                vector,
+            })
+        })
+        .collect();
     // No stored vectors for the cold set ⇒ clean no-op.
     if pages.len() < 2 {
         return Ok(Vec::new());
     }
-    // Deterministic input order regardless of the DB row order load_embeddings
-    // returned, so findings and the cap are reproducible.
+    // Visit pairs in path order so findings and the cap are reproducible.
     pages.sort_by(|a, b| a.path.cmp(&b.path));
 
     Ok(detected_contradiction_findings(
