@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Cleared `AI_MEMORY_AUTH_TOKEN` from the `upgrade-refresh-hooks` subprocess
+  spawned by `ai-memory upgrade`, so a caller-scoped bearer token in the shell
+  cannot overwrite persisted `<data_dir>/auth-token` and `<data_dir>/auth-header`
+  credentials during a post-upgrade hook refresh. (#2762)
+
 ## [3.7.4] - 2026-12-07
 
 ### Fixed

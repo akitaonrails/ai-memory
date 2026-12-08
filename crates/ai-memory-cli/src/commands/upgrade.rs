@@ -148,7 +148,13 @@ fn replacement_refresh_command(exe: &Path, data_dir: &Path, config_path: Option<
     if let Some(path) = config_path {
         command.arg("--config").arg(path);
     }
-    command.arg("upgrade-refresh-hooks").stdin(Stdio::null());
+    // Strip any caller-scoped `AI_MEMORY_AUTH_TOKEN` (such as a root bearer
+    // exported in a supervised admin session) so the replacement hook refresh
+    // cannot inherit and persist it over existing hook credentials.
+    command
+        .arg("upgrade-refresh-hooks")
+        .env_remove("AI_MEMORY_AUTH_TOKEN")
+        .stdin(Stdio::null());
     command
 }
 
@@ -1919,6 +1925,21 @@ mod tests {
                 data.as_os_str(),
                 "upgrade-refresh-hooks".as_ref(),
             ]
+        );
+    }
+
+    #[test]
+    fn replacement_refresh_command_strips_ambient_auth_token() {
+        let exe = Path::new("/opt/ai-memory/bin/ai-memory");
+        let data = Path::new("/srv/memory-data");
+        let command = replacement_refresh_command(exe, data, None);
+
+        let cleared = command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("AI_MEMORY_AUTH_TOKEN") && value.is_none()
+        });
+        assert!(
+            cleared,
+            "replacement refresh command must clear AI_MEMORY_AUTH_TOKEN from its child env"
         );
     }
 
