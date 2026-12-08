@@ -1237,6 +1237,12 @@ impl RuntimeEnv {
         self.auth_token = Some(token.into());
         self
     }
+
+    #[cfg(test)]
+    pub fn with_server_url_for_tests(mut self, url: impl Into<String>) -> Self {
+        self.server_url = Some(url.into());
+        self
+    }
 }
 
 /// Accept `Vec<String>` either as a real sequence (config.toml /
@@ -1276,7 +1282,10 @@ pub struct AuthSettings {
     /// enable` set this to `auth-tokens/default`.
     ///
     /// Read once by [`Config::load`] into [`Self::bearer_token`].
-    /// `AI_MEMORY_AUTH_TOKEN` still wins over it; setting it together with
+    /// `AI_MEMORY_AUTH_TOKEN` still wins over it for the running command,
+    /// but not for credentials that outlive it: `ai-memory run` auto-wiring
+    /// and the post-upgrade hook refresh persist this file's token instead
+    /// (see [`Config::for_persistent_wiring`]). Setting it together with
     /// `bearer_token` is refused as ambiguous. A token read from here is never
     /// written into a harness config (see [`Self::renderable_bearer_token`]).
     pub bearer_token_file: Option<PathBuf>,
@@ -1460,41 +1469,59 @@ impl AuthSettings {
 }
 
 impl Config {
-    /// Return a config whose auth uses `[auth].bearer_token_file` instead of a
-    /// per-session `AI_MEMORY_AUTH_TOKEN` override when `bearer_token_file` is
-    /// configured.
+    /// The config to persist credentials from: the session config, except that
+    /// `[auth].bearer_token_file` replaces an ambient `AI_MEMORY_AUTH_TOKEN`
+    /// (#2763, #2762).
     ///
-    /// Used by `ai-memory run` auto-wiring so an elevated bearer exported for
-    /// one supervised launch cannot overwrite global MCP entries or persisted
-    /// hook credentials (`auth-token` and `auth-header`).
+    /// `AI_MEMORY_AUTH_TOKEN` wins for the commands a session runs, but what
+    /// auto-wiring and the post-upgrade hook refresh write outlives the
+    /// session: global MCP entries and the hook credentials (`auth-token`,
+    /// `auth-header`). An elevated bearer exported for one supervised launch
+    /// must not replace the token the install chose there.
+    ///
+    /// The env token is kept when no token file is configured (an env-only
+    /// install, whose rotated token must still reach the hooks) and when
+    /// `AI_MEMORY_SERVER_URL` came from the environment too: the env URL and
+    /// env token are one pair, and the file's token was not issued for that
+    /// server.
     #[must_use]
     pub(crate) fn for_persistent_wiring(&self) -> std::borrow::Cow<'_, Self> {
-        let Some(raw) = self
-            .auth
-            .bearer_token_file
-            .as_ref()
-            .filter(|path| !path.as_os_str().is_empty())
-        else {
-            return std::borrow::Cow::Borrowed(self);
-        };
-        if self.auth.token_file.is_some() {
+        // `token_file` is set exactly when `Config::load` honored the file, so
+        // it is unset here only when the env token bypassed it.
+        if self.auth.token_file.is_some() || self.runtime_env.server_url().is_some() {
             return std::borrow::Cow::Borrowed(self);
         }
-        let mut cloned = self.clone();
-        let path = if raw.is_absolute() {
-            raw.clone()
-        } else {
-            self.data_dir.join(raw)
+        let Some(raw) = configured_bearer_token_file(&self.auth).map(Path::to_path_buf) else {
+            return std::borrow::Cow::Borrowed(self);
         };
-        let token = read_trimmed_secret(&path);
-        cloned.auth.token_file = Some(ResolvedTokenFile {
-            path,
-            loaded: token.is_some(),
-            discovered: false,
-        });
-        cloned.auth.bearer_token = token;
+        let mut cloned = self.clone();
+        load_bearer_token_file(&mut cloned.auth, &raw, &self.data_dir);
         std::borrow::Cow::Owned(cloned)
     }
+}
+
+/// `[auth].bearer_token_file`, unless unset or empty.
+fn configured_bearer_token_file(auth: &AuthSettings) -> Option<&Path> {
+    auth.bearer_token_file
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
+/// Resolve a `[auth].bearer_token_file` path against the data dir and make
+/// the token it holds the bearer, as a file-sourced token.
+fn load_bearer_token_file(auth: &mut AuthSettings, raw: &Path, data_dir: &Path) {
+    let path = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        data_dir.join(raw)
+    };
+    let token = read_trimmed_secret(&path);
+    auth.token_file = Some(ResolvedTokenFile {
+        path,
+        loaded: token.is_some(),
+        discovered: false,
+    });
+    auth.bearer_token = token;
 }
 
 /// Parse `AI_MEMORY_ADMISSION_WEBHOOKS_JSON`: the same webhook list a
@@ -1541,11 +1568,7 @@ fn apply_bearer_token_file(auth: &mut AuthSettings, ctx: &TokenFileContext<'_>) 
     if ctx.env_token {
         return Ok(());
     }
-    let Some(raw) = auth
-        .bearer_token_file
-        .as_ref()
-        .filter(|path| !path.as_os_str().is_empty())
-    else {
+    let Some(raw) = configured_bearer_token_file(auth).map(Path::to_path_buf) else {
         discover_root_token(auth, ctx);
         return Ok(());
     };
@@ -1554,18 +1577,7 @@ fn apply_bearer_token_file(auth: &mut AuthSettings, ctx: &TokenFileContext<'_>) 
             "[auth].bearer_token and [auth].bearer_token_file are both set; keep only one"
         );
     }
-    let path = if raw.is_absolute() {
-        raw.clone()
-    } else {
-        ctx.data_dir.join(raw)
-    };
-    let token = read_trimmed_secret(&path);
-    auth.token_file = Some(ResolvedTokenFile {
-        path,
-        loaded: token.is_some(),
-        discovered: false,
-    });
-    auth.bearer_token = token;
+    load_bearer_token_file(auth, &raw, ctx.data_dir);
     Ok(())
 }
 
@@ -6257,6 +6269,83 @@ mod tests {
         assert_eq!(config.auth.bearer_token.as_deref(), Some("env-token"));
         assert_eq!(config.auth.renderable_bearer_token(), Some("env-token"));
         assert_eq!(config.auth.token_file_path(), None);
+    }
+
+    /// #2763 / #2762: what persistent wiring (run auto-wiring, the upgrade
+    /// hook refresh) persists. A configured token file replaces an ambient
+    /// env token; an env-only install keeps its env token; and an env server
+    /// URL keeps the env token with it, since the file's token was not issued
+    /// for that server.
+    #[test]
+    fn persistent_wiring_prefers_the_token_file_unless_the_env_names_the_server() {
+        let file = "[auth]\nbearer_token_file = \"auth-tokens/default\"\n";
+        // (toml, env token, env server URL, expected bearer, expected renderable)
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let cases: [Case<'_>; 5] = [
+            (file, Some("env-token"), None, Some("file-token"), None),
+            (file, None, None, Some("file-token"), None),
+            (
+                file,
+                Some("env-token"),
+                Some("https://other.example.invalid"),
+                Some("env-token"),
+                Some("env-token"),
+            ),
+            (
+                "",
+                Some("env-token"),
+                None,
+                Some("env-token"),
+                Some("env-token"),
+            ),
+            (
+                "",
+                Some("env-token"),
+                Some("https://other.example.invalid"),
+                Some("env-token"),
+                Some("env-token"),
+            ),
+        ];
+        for (toml, env_token, env_url, bearer, renderable) in cases {
+            let tmp = TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join("auth-tokens")).unwrap();
+            std::fs::write(tmp.path().join("auth-tokens").join("default"), "file-token").unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(&config_path, toml).unwrap();
+            let config = Config::load_with_runtime_env(
+                Some(&config_path),
+                Some(tmp.path().to_path_buf()),
+                RuntimeEnv {
+                    auth_token: env_token.map(str::to_owned),
+                    server_url: env_url.map(str::to_owned),
+                    ..RuntimeEnv::default()
+                },
+            )
+            .unwrap();
+            let wiring = config.for_persistent_wiring();
+            let case = format!("toml={toml:?} env_token={env_token:?} env_url={env_url:?}");
+            assert_eq!(wiring.auth.bearer_token.as_deref(), bearer, "{case}");
+            assert_eq!(wiring.auth.renderable_bearer_token(), renderable, "{case}");
+            assert_eq!(
+                wiring.auth.token_file_path().is_some(),
+                bearer == Some("file-token"),
+                "{case}"
+            );
+            // The running command itself keeps the env token either way.
+            if let Some(env_token) = env_token {
+                assert_eq!(
+                    config.auth.bearer_token.as_deref(),
+                    Some(env_token),
+                    "{case}"
+                );
+            }
+        }
     }
 
     #[test]
