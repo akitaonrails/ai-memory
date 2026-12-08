@@ -16,6 +16,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - `memory_patch_page` now stops at unnamed Markdown headings such as a
   bare `##`. Replacing the preceding section could delete the text under
   that heading. The unnamed section remains unavailable as an edit target. (#2749)
+- `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest. (#2751)
 
 ## [3.7.4] - 2026-12-07
 
