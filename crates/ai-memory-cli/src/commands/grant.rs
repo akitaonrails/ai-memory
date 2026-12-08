@@ -14,6 +14,7 @@ use super::show::terminal_text;
 use crate::cli::{ProjectGrantsArgs, UserGrantArgs, UserGrantsArgs, UserRevokeArgs};
 use crate::commands::user::url_encode;
 use crate::http_client::{ServerEndpoint, get_json, post_json};
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Serialize)]
 struct GrantRequest<'a> {
@@ -117,30 +118,32 @@ fn print_grants(
         // workspace grants in force the output is an object naming both, so a
         // script cannot read a partial answer as the whole one.
         if list.workspace_grants.is_empty() {
-            println!("{}", serde_json::to_string_pretty(&list.grants)?);
+            outln!("{}", serde_json::to_string_pretty(&list.grants)?)?;
         } else {
-            println!(
+            outln!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "grants": list.grants,
                     "workspace_grants": list.workspace_grants,
                 }))?
-            );
+            )?;
         }
         return Ok(());
     }
     let grants = &table_rows(list)[..];
     if grants.is_empty() {
         // Say what empty means: nothing is lost on an open project.
-        println!("{}", i18n.text("cli-grant-no-grants"));
-        println!(
-            "{}", i18n.text("cli-grant-open-projects-admit-every-user-regardless-a-restricted-project-with-no-grant"));
+        outln!("{}", i18n.text("cli-grant-no-grants"))?;
+        outln!(
+            "{}", i18n.text("cli-grant-open-projects-admit-every-user-regardless-a-restricted-project-with-no-grant"))?;
         return Ok(());
     }
-    // Written through a locked stdout handle rather than `print!` so the table
-    // leaves the process in one write, as `project_init` already does for its
-    // own bulk output.
-    write_grants(i18n, grants, &mut std::io::stdout().lock())
+    // Rendered whole, then written once, as `project_init` does for its own
+    // bulk output.
+    let mut table = Vec::new();
+    write_grants(i18n, grants, &mut table)?;
+    out!("{}", String::from_utf8_lossy(&table))?;
+    Ok(())
 }
 
 /// Lay out the grants table using terminal display-cell widths. Workspace and
