@@ -13930,7 +13930,9 @@ mod tests {
             args.agent = "claude-code".to_string();
             args
         };
-        let env = RuntimeEnv::with_process_env_for_tests(&[]);
+        // This fixture represents a direct launch even when cargo runs inside
+        // a managed workstream. An absent override falls back to the host env.
+        let env = RuntimeEnv::with_process_env_for_tests(&[(MANAGED_RUN_ENV, "")]);
         let session_id = "94e41265-4001-431c-828e-1c54953e596b";
         let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
         let transcript_dir = home.join(".claude/projects").join(bucket);
