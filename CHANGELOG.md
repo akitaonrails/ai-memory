@@ -24,8 +24,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 - Preserved wiki page metadata and body text when the opening and closing
-  Markdown frontmatter fences use different line endings. Run
-  `ai-memory reindex` to re-read pages indexed before the fix. (#2759)
+  Markdown frontmatter fences use different line endings. A page indexed
+  before the fix is re-read the next time it is saved. (#2759)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)

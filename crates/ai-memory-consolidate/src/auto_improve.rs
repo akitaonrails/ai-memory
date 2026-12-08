@@ -2280,6 +2280,11 @@ fn parse_markdown_sections(body: &str) -> Vec<MarkdownSection> {
     let headings = heading_positions(body);
     let mut sections = Vec::new();
     for (idx, (start, level, anchor)) in headings.iter().enumerate() {
+        // An unnamed heading such as a bare `##` ends the section above it but
+        // is never a section of its own: not a target, a duplicate or an H1.
+        if is_unnamed_heading(anchor) {
+            continue;
+        }
         let end = headings[idx + 1..]
             .iter()
             .find(|(_, next_level, _)| next_level <= level)
@@ -2772,9 +2777,6 @@ fn materialize_patch(body: &str, edits: &[AutoImprovePatchEdit]) -> Result<Strin
         let section_end = section.end;
         if section.level == 1 {
             return Err("patch_h1_anchor_unsupported".into());
-        }
-        if is_unnamed_heading(&section.anchor) {
-            return Err("patch_anchor_not_found".into());
         }
         match edit.op.as_str() {
             "append" => {
@@ -5221,6 +5223,17 @@ mod tests {
             .unwrap_err(),
             "add_section_missing_heading"
         );
+        // Bare headings never count as duplicates or as extra H1s, so a page
+        // holding several of them stays patchable.
+        let repeated = "# Release\n\n## Steps\nOne\n\n##\na\n\n##\nb\n\n#\nc\n";
+        assert!(!has_duplicate_headings(repeated));
+        assert_eq!(h1_count(repeated), 1);
+        let steps = parse_markdown_sections(repeated)
+            .into_iter()
+            .find(|s| s.anchor == "## Steps")
+            .unwrap();
+        assert_eq!(&repeated[steps.start..steps.end], "## Steps\nOne\n\n");
+        assert!(materialize_patch(repeated, &[edit("append", "## Steps", "Two", None)]).is_ok());
         // Four spaces of indentation is a code block, not a heading.
         assert_eq!(heading_level("    ## Code"), None);
         assert_eq!(heading_level("#hashtag"), None);
