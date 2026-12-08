@@ -6626,11 +6626,17 @@ fn expire_same_cwd_auto_handoffs(
     keep: Option<&HandoffId>,
     now: i64,
 ) -> StoreResult<()> {
+    // Preserve the original cwd for display. Only drive and UNC paths get
+    // SQLite's ASCII-only NOCASE comparison, matching the reader on any host.
+    let windows_cwd = cwd
+        .map(crate::reader::normalize_cwd)
+        .filter(|path| crate::reader::is_windows_style_path(path));
     let expired = conn.execute(
         "UPDATE handoffs SET state = 'expired' \
          WHERE workspace_id = ?1 AND project_id = ?2 \
            AND state = 'open' AND from_session_id IS NOT NULL AND manual = 0 \
-           AND (cwd = ?3 OR (cwd IS NULL AND ?3 IS NULL)) \
+           AND (cwd IS ?3 OR (?7 IS NOT NULL AND \
+                rtrim(replace(cwd, '\\', '/'), '/') = ?7 COLLATE NOCASE)) \
            AND owner_user IS ?4 AND id IS NOT ?5 \
            AND (from_session_id IS ?6 OR NOT EXISTS ( \
                SELECT 1 FROM sessions s \
@@ -6641,7 +6647,8 @@ fn expire_same_cwd_auto_handoffs(
             cwd,
             h.owner_user.as_deref(),
             keep.map(HandoffId::as_bytes),
-            h.from_session_id.as_ref().map(|s| &s.as_bytes()[..])
+            h.from_session_id.as_ref().map(|s| &s.as_bytes()[..]),
+            windows_cwd.as_deref()
         ],
     )?;
     if expired > 0 {
@@ -17177,6 +17184,49 @@ pub(crate) mod tests {
                 reader_says_substantive, writer_says_substantive,
                 "{kind:?}: reader and writer classify the same single-row session differently"
             );
+        }
+    }
+
+    #[test]
+    fn automatic_handoffs_supersede_only_the_same_normalized_directory() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let insert = |conn: &mut Connection, cwd: &str| {
+            let session = ended_session(conn, ws, proj);
+            insert_handoff(
+                conn,
+                &NewHandoff {
+                    workspace_id: ws,
+                    project_id: proj,
+                    from_session_id: Some(session),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: Some(cwd.into()),
+                    summary: "continue".into(),
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    files_touched: vec![],
+                    owner_user: None,
+                },
+            )
+            .unwrap()
+        };
+        for (first, next, expected) in [
+            (r"C:\Work\Repo", "c:/work/repo", "expired"),
+            (r"\\Host\Share\Repo", "//host/share/repo", "expired"),
+            ("/Work/Repo", "/work/repo", "open"),
+            (r"D:\Repo", "d:/repo/sub", "open"),
+            (r"E:\Repo", "e:/repo-next", "open"),
+        ] {
+            let id = insert(&mut conn, first);
+            insert(&mut conn, next);
+            let state: String = conn
+                .query_row(
+                    "SELECT state FROM handoffs WHERE id = ?1",
+                    params![id.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, expected, "{first} followed by {next}");
         }
     }
 

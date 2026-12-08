@@ -850,6 +850,11 @@ async fn an_owner_name_with_a_quote_filters_like_any_other() {
 /// misdelivery ownership exists to prevent: nothing is delivered at all.
 #[tokio::test]
 async fn automatic_supersession_does_not_reach_across_operators() {
+    check_operator_supersession("/repo", "/repo").await;
+    check_operator_supersession(r"C:\Work\Repo", "c:/work/repo").await;
+}
+
+async fn check_operator_supersession(first: &str, next: &str) {
     use ai_memory_core::{HandoffState, NewSession, SessionId};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -865,6 +870,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
         proj: ProjectId,
         owner: &str,
         summary: &str,
+        cwd: &str,
     ) -> ai_memory_core::HandoffId {
         let session_id = SessionId::new();
         let stamp = owner_stamp(Some(&IdentityKey::User(owner.into())), true);
@@ -876,7 +882,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
                 workspace_id: ws,
                 project_id: proj,
                 agent_kind: AgentKind::ClaudeCode,
-                cwd: Some("/repo".into()),
+                cwd: Some(cwd.into()),
                 actor_user: stamp.clone(),
                 origin: None,
             })
@@ -890,7 +896,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
                 from_session_id: Some(session_id),
                 from_agent: AgentKind::ClaudeCode,
                 to_agent: None,
-                cwd: Some("/repo".into()),
+                cwd: Some(cwd.into()),
                 summary: summary.into(),
                 open_questions: Vec::new(),
                 next_steps: Vec::new(),
@@ -903,11 +909,11 @@ async fn automatic_supersession_does_not_reach_across_operators() {
         id
     }
 
-    let bob = auto_handoff(&store, ws, proj, "bob", "bob's baton").await;
+    let bob = auto_handoff(&store, ws, proj, "bob", "bob's baton", next).await;
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    // Alice ending a session in /repo must not expire Bob's open handoff from
-    // the same directory (`insert_handoff_row`'s same-cwd sweep).
-    let alice_older = auto_handoff(&store, ws, proj, "alice", "alice's older").await;
+    // Alice's SessionEnd must spare Bob's baton even when their spellings
+    // of the same directory differ.
+    let alice_older = auto_handoff(&store, ws, proj, "alice", "alice's older", first).await;
     assert_eq!(
         store
             .reader
@@ -922,7 +928,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
     );
 
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    let alice_newest = auto_handoff(&store, ws, proj, "alice", "alice's newest").await;
+    let alice_newest = auto_handoff(&store, ws, proj, "alice", "alice's newest", next).await;
     assert_eq!(
         store
             .reader
@@ -947,7 +953,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
             proj,
             Some(operator("alice")),
             filter_for("alice"),
-            Some("/repo".into()),
+            Some(next.into()),
         ))
         .await
         .unwrap();
@@ -968,7 +974,7 @@ async fn automatic_supersession_does_not_reach_across_operators() {
     // Bob still receives it, which is the whole point.
     let bobs = store
         .reader
-        .latest_open_handoff(ws, proj, Some("/repo".into()), filter_for("bob"))
+        .latest_open_handoff(ws, proj, Some(next.into()), filter_for("bob"))
         .await
         .unwrap()
         .expect("Bob's baton survives another operator's accept");
