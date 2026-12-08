@@ -21,6 +21,8 @@ version in [`docs/changelog/`](docs/changelog/):
   source page with a JSON manifest. (#2751)
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
+- Preserved wiki page metadata and body text when the opening and closing
+  Markdown frontmatter fences use different line endings. (#2759)
 
 ## [3.7.4] - 2026-12-07
 
