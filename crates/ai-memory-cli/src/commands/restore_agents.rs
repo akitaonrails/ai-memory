@@ -98,6 +98,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
     let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
+    let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
     let overrides = TargetOverrides {
         claude: claude_override.as_deref(),
         codex: codex_override.as_deref(),
@@ -106,6 +107,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         gemini: gemini_override.as_deref(),
         grok: grok_override.as_deref(),
         kiro: kiro_override.as_deref(),
+        qwen: qwen_override.as_deref(),
     };
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
@@ -395,6 +397,8 @@ struct TargetOverrides<'a> {
     grok: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
+    /// `QWEN_HOME`.
+    qwen: Option<&'a Path>,
 }
 
 fn resolve_target(
@@ -480,6 +484,12 @@ fn resolve_target(
     if entry.agent == AgentKind::KiroCli
         && let Some(custom_dir) = overrides.kiro
         && let Some(relative) = entry.target_relative.strip_prefix(".kiro/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::QwenCode
+        && let Some(custom_dir) = overrides.qwen
+        && let Some(relative) = entry.target_relative.strip_prefix(".qwen/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -962,6 +972,7 @@ mod tests {
                 gemini: None,
                 grok: None,
                 kiro: None,
+                qwen: None,
             };
             resolve_target(&entry(scope, target_relative), home, cwd, overrides).unwrap()
         };

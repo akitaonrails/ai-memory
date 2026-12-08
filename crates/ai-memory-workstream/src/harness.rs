@@ -1679,7 +1679,7 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
 /// for the default `~/.qwen/projects`. It follows `Storage.getRuntimeBaseDir()`
 /// in Qwen Code 0.29.6: `QWEN_RUNTIME_DIR`, then `advanced.runtimeOutputDir`
 /// from the merged settings, then `QWEN_HOME`
-/// (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
 /// Each value expands a leading `~` against `home` and resolves a relative
 /// path against the launch `cwd`, as Qwen Code's `Storage.resolvePath` does.
 /// `get` is the launch environment.
@@ -1704,7 +1704,7 @@ fn qwen_session_dir(
 /// `advanced.runtimeOutputDir` from Qwen Code's settings layers, merged in its
 /// order: system defaults, user, workspace, then system settings
 /// (`readSettingsLayers` / `mergeSettings` in Qwen Code 0.29.6,
-/// <https://github.com/QwenLM/qwen-code/blob/main/packages/cli/src/config/settings.ts>).
+/// <https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/cli/src/config/settings.ts>).
 /// The workspace layer counts only while folder trust is off, Qwen Code's
 /// default; with it on, whether this checkout is trusted depends on rules
 /// ai-memory does not model, so the workspace value is not used. An empty
@@ -1794,6 +1794,8 @@ fn qwen_read_settings(path: &Path) -> Option<serde_json::Value> {
 
 /// Replace `//` line and `/* */` block comments outside string literals with
 /// spaces, keeping line breaks.
+// Hand-rolled rather than jsonc-parser: Qwen Code rejects trailing commas,
+// which jsonc-parser would accept, and a file it ignores must read as absent.
 fn strip_json_comments(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -2381,7 +2383,7 @@ fn environment_session_dir_with(
         // Qwen Code's `Storage.getRuntimeBaseDir()` prefers
         // `QWEN_RUNTIME_DIR`, then `QWEN_HOME` (its whole `~/.qwen`), and
         // keeps sessions under `<base>/projects/<sanitized-cwd>/chats/`
-        // (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+        // (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
         ManagedHarness::Qwen => value("QWEN_RUNTIME_DIR")
             .or_else(|| value("QWEN_HOME"))
             .map(|dir| dir.join("projects")),

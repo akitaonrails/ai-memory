@@ -1432,7 +1432,9 @@ bounded losses. Because the record format is not a documented contract, a
 record type or assistant part the adapter does not recognize is also recorded
 as a loss, so a format change in a later Qwen Code shows up in the ledger
 instead of as silently missing history. Qwen Code only appends to the file (a rewind is an appended
-record), so each record keeps its native `uuid` as its id. Context is delivered
+record), so each record keeps its native `uuid` as its id. After a rewind, the
+turns of the abandoned branch stay in the file and are still imported in file
+order, as with Gemini CLI. Context is delivered
 by Qwen Code's existing `SessionStart` hook, and its real `SessionEnd` closes
 the session. The first managed launch wires hooks and MCP into
 `$QWEN_HOME/settings.json` (default `~/.qwen/settings.json`). ai-jail 3.7.1 has

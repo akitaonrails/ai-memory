@@ -1191,7 +1191,7 @@ pub(crate) fn gemini_home_in(env_override: Option<std::ffi::OsString>) -> Result
 /// otherwise `~/.qwen`. Qwen Code's `Storage.getGlobalQwenDir()` uses
 /// `QWEN_HOME` as the whole directory (nothing is appended), and
 /// `settings.json` lives directly in it
-/// (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
 pub(crate) fn qwen_home_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
     if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
         return Ok(dir);
@@ -1199,6 +1199,12 @@ pub(crate) fn qwen_home_in(env_override: Option<std::ffi::OsString>) -> Result<P
     Ok(home_dir()
         .context("could not locate $HOME for ~/.qwen/settings.json")?
         .join(".qwen"))
+}
+
+/// [`qwen_home_in`] for a caller that already resolved the home folder.
+pub(crate) fn qwen_home_at(home: &Path, env_override: Option<std::ffi::OsString>) -> PathBuf {
+    crate::commands::path_util::agent_config_home(env_override)
+        .unwrap_or_else(|| home.join(".qwen"))
 }
 
 /// GitHub Copilot CLI's configuration directory: `$COPILOT_HOME` when set and

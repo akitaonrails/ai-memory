@@ -5339,7 +5339,7 @@ fn gemini_checkout_hashes(cwd: &Path) -> Vec<String> {
 /// own UUID and an absolute checkout; anything else fails closed. Symlinks and
 /// non-regular files are refused. Qwen Code documents no transcript format;
 /// this follows the records 0.29.6 writes
-/// (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/services/chatRecordingService.ts>).
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/services/chatRecordingService.ts>).
 fn qwen_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
         return Ok(None);
@@ -5377,8 +5377,8 @@ fn qwen_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
 /// The project folders Qwen Code can name for `cwd` (raw and canonical path).
 /// Its `sanitizeCwd` replaces every UTF-16 code unit outside `[A-Za-z0-9]`
 /// with `-`, lowercasing first on Windows, and never truncates
-/// (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/utils/paths.ts>, `Storage.getProjectDir` in
-/// <https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/utils/paths.ts>, `Storage.getProjectDir` in
+/// <https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
 fn qwen_project_dir_names(cwd: &Path) -> Vec<String> {
     let mut names = Vec::new();
     let mut push = |path: &Path| {
@@ -13663,6 +13663,65 @@ mod tests {
             session_root(ManagedHarness::Qwen, temp.path(), None),
             temp.path().join(".qwen/projects")
         );
+    }
+
+    /// `--fresh` and missing-link recovery resolve a Qwen session by id through
+    /// `locate_session_file`; every path to a file, including the bucket scan
+    /// for a project folder that does not derive from the cwd, still requires
+    /// the header to name this checkout.
+    #[test]
+    fn qwen_locate_session_file_requires_this_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let foreign = temp.path().join("other-repo");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&foreign).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let foreign = foreign.canonicalize().unwrap();
+        let root = temp.path().join("qwen-projects");
+        let user = json!({
+            "type": "user",
+            "message": {"role": "user", "parts": [{"text": "hi"}]},
+        });
+        let plant = |bucket: &str, id: &str, recorded_cwd: &Path| {
+            let chats = root.join(bucket).join("chats");
+            fs::create_dir_all(&chats).unwrap();
+            let file = chats.join(format!("{id}.jsonl"));
+            fs::write(&file, qwen_record("u1", id, recorded_cwd, user.clone())).unwrap();
+            file
+        };
+        let locate = |cwd: &Path, id: &str| {
+            locate_session_file(ManagedHarness::Qwen, temp.path(), cwd, Some(&root), id).unwrap()
+        };
+        let exists = |cwd: &Path, id: &str| {
+            native_session_exists(ManagedHarness::Qwen, temp.path(), cwd, Some(&root), id).unwrap()
+        };
+
+        let missing = "0b9e8a52-5f6e-4b43-9d0c-0a4a4f1f3c11";
+        assert_eq!(locate(&cwd, missing), None);
+        assert!(!exists(&cwd, missing));
+
+        let exact_id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let exact = plant(&qwen_project_dir_names(&cwd)[0], exact_id, &cwd);
+        assert_eq!(locate(&cwd, exact_id), Some(exact));
+        assert!(exists(&cwd, exact_id));
+
+        // Another checkout's session: refused here, found from its own checkout.
+        let foreign_id = "ba7f2205-7d39-4289-9648-0900c898143d";
+        let foreign_file = plant(&qwen_project_dir_names(&foreign)[0], foreign_id, &foreign);
+        assert_eq!(locate(&cwd, foreign_id), None);
+        assert!(!exists(&cwd, foreign_id));
+        assert_eq!(locate(&foreign, foreign_id), Some(foreign_file));
+
+        // Only the bucket scan reaches these: the folder name is not derived
+        // from either cwd. The header still decides.
+        let scanned_id = "7569e42c-2cdc-4aff-add4-4e3fc430f80a";
+        let scanned = plant("moved-bucket", scanned_id, &cwd);
+        assert_eq!(locate(&cwd, scanned_id), Some(scanned));
+        let scanned_foreign_id = "2d7c603d-a1ce-40ac-a190-7f1d18a1b557";
+        plant("other-bucket", scanned_foreign_id, &foreign);
+        assert_eq!(locate(&cwd, scanned_foreign_id), None);
+        assert!(!exists(&cwd, scanned_foreign_id));
     }
 
     #[test]
