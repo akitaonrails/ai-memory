@@ -411,6 +411,9 @@ fn parse_sections(body: &str) -> Vec<Section> {
     headings
         .iter()
         .enumerate()
+        // An empty ATX heading ends a preceding section of the same or
+        // deeper level, but has no anchor to expose or target on its own.
+        .filter(|(_, (_, _, _, anchor))| !anchor.is_empty())
         .map(|(index, (start, content_start, level, anchor))| {
             let end = headings[index + 1..]
                 .iter()
@@ -491,7 +494,7 @@ fn heading(line: &str) -> Option<(u8, String)> {
     if without_closing.is_empty() || without_closing.ends_with([' ', '\t']) {
         title = without_closing.trim_end().to_owned();
     }
-    (!title.is_empty()).then_some((hashes as u8, title))
+    Some((hashes as u8, title))
 }
 
 fn fence_marker(line: &str) -> Option<(char, usize)> {
@@ -530,7 +533,7 @@ fn parse_single_heading(raw: &str) -> Result<(u8, String), PatchError> {
         return Err(PatchError::InvalidNewHeading);
     }
     let (level, title) = heading(raw).ok_or(PatchError::InvalidNewHeading)?;
-    if level == 1 {
+    if level == 1 || title.is_empty() {
         return Err(PatchError::InvalidNewHeading);
     }
     Ok((level, title))
@@ -539,6 +542,7 @@ fn parse_single_heading(raw: &str) -> Result<(u8, String), PatchError> {
 fn normalize_anchor(raw: &str) -> String {
     let title = heading(raw)
         .map(|(_, title)| title)
+        .filter(|title| !title.is_empty())
         .unwrap_or_else(|| raw.to_owned());
     title
         .split_whitespace()
@@ -814,6 +818,37 @@ mod tests {
             .find(|section| section.anchor == "One")
             .unwrap()
             .sha256
+    }
+
+    #[test]
+    fn unnamed_headings_bound_a_patch_without_becoming_targets() {
+        for separator in ["##", "  ##  ###  ", "#", "##\r"] {
+            let tail = format!("{separator}\nkeep me\n## Next\nlater\n");
+            let body = format!("## One\nold\n{tail}");
+            let patched = apply(
+                &body,
+                &[PagePatchEdit::ReplaceSection {
+                    anchor: "One".into(),
+                    section_sha256: one_hash(&body),
+                    content: "new".into(),
+                }],
+            )
+            .unwrap();
+            assert_eq!(patched, format!("## One\nnew\n{tail}"));
+            assert_eq!(one_hash(&body), hash(b"## One\nold\n"));
+            assert_eq!(section_hashes(&body).0.len(), 2);
+            assert_eq!(
+                parse_single_heading(separator),
+                Err(PatchError::InvalidNewHeading)
+            );
+        }
+    }
+
+    #[test]
+    fn unnamed_subheadings_and_literal_hashes_stay_in_the_parent_section() {
+        let body = "## One\n###\nchild\n```md\n##\n```\n<!--\n##\n-->\n";
+        assert_eq!(one_hash(body), hash(body.as_bytes()));
+        assert_eq!(section_hashes(body).0.len(), 1);
     }
 
     #[test]
