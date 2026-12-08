@@ -247,6 +247,7 @@ collision.
 | `gpu`, `display` | capability | Linux only | off |
 | `pictures`, `tailscale` | capability | always | off |
 | `audio`, `x11`, `host-shm`, `terminal-passthrough`, `update-check`, `mise`, `toolchains` | capability | never (`--jail=` only) | not passed |
+| `protect-git-metadata` (denies writes to `.git/hooks`, `.git/config`, `config.worktree` and `.gitmodules`; objects, refs, `HEAD` and the index stay writable) | restriction | never (`--jail=` only, and only switched on) | not passed |
 
 Why these defaults: every credential is pre-checked when present because a
 user who keeps `gh` or AWS credentials on the machine almost always wants the
@@ -258,6 +259,15 @@ makes `git push` need it. `worktree` is pre-checked in a linked worktree,
 where without its metadata mounted writable the agent cannot commit. The host
 capabilities stay off: they widen the sandbox without being needed for the
 usual task.
+
+`protect-git-metadata` is the one toggle that takes access away, and ai-memory
+only ever switches it on. The checklist and an explicit list both emit `--no-X`
+for the rows they leave off, so a restriction cannot be a row: an unchecked box
+would switch off a protection the user enabled in their own ai-jail config.
+`--jail=protect-git-metadata` passes `--protect-git-metadata`, and
+`--jail=no-protect-git-metadata` is refused like the security switches under
+"Never offered" below. `all` and `none` cover checklist rows only, so neither
+touches it.
 
 **Semantics: an explicit selection is exact.** ai-jail's own config can
 enable toggles too: the trusted global `~/.ai-jail` may turn on, say,
@@ -427,15 +437,17 @@ and treats a toggle as supported only when the exact token `--X` appears
 and `--docker-config` stay distinct). Unsupported toggles are hidden from the
 checklist; one named explicitly in `--jail=` is an error naming the release
 that has it. The credential mounts (`github`, `aws`, `kube`, `gcloud`,
-`docker-config`) and `toolchains` need ai-jail **2.5.0**; the rest are in
-2.4.1.
+`docker-config`) and `toolchains` need ai-jail **2.5.0**,
+`protect-git-metadata` needs **3.8.0**, and the rest are in 2.4.1.
 
 **Never offered.** `--jail=` refuses the security switches and the flags
 ai-memory owns, with "not available through ai-memory; run ai-jail directly":
 `private-home`, `lockdown`, `landlock`, `seccomp`, `rlimits`, `systemd-user`,
 `inherit-env`, `macos-host-ipc`, `browser`, the audit-log flags (each weakens
 or reconfigures the sandbox itself), and `network` / `agent-state` /
-`save-config` (set by ai-memory, §2). Someone who needs one runs ai-jail
+`save-config` (set by ai-memory, §2). The `no-` spelling of a restriction
+(`no-protect-git-metadata`) is refused the same way, since it would weaken the
+sandbox below the user's own ai-jail config. Someone who needs one runs ai-jail
 directly.
 
 **Security notes.**

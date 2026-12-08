@@ -151,6 +151,14 @@ version in [`docs/changelog/`](docs/changelog/):
   PowerShell bundles and the generated TypeScript plugins all forward it;
   migration V121 adds the nullable column (#2702).
 
+- `ai-memory run --jail=protect-git-metadata` passes ai-jail 3.8.0's
+  `--protect-git-metadata`, which stops the agent writing `.git/hooks`,
+  `.git/config`, `config.worktree` and `.gitmodules` while objects, refs and
+  the index stay writable. The toggle only switches the protection on: it is
+  not a checklist row, and `--jail=no-protect-git-metadata` is refused, so a
+  jailed run never turns off a protection the user's own ai-jail config
+  enables. An older ai-jail gets the usual "needs ai-jail 3.8.0" error. (#2761)
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

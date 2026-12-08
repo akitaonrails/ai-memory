@@ -567,6 +567,10 @@ ai-memory run --yolo claude
   de propósito: elas colidiriam com as flags do próprio harness (o Claude
   Code possui `--worktree`). As montagens de credenciais exigem o ai-jail 2.5.0; opções
   que o ai-jail instalado não possuir são ocultadas, e indicar uma constitui erro.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) impede o agente de gravar em
+  `.git/hooks`, `.git/config` e `.gitmodules`, sem tirar a capacidade de commitar.
+  Ela só liga: `no-protect-git-metadata` é recusado, então o ai-memory nunca
+  desliga uma proteção que sua própria configuração do ai-jail ativa.
 - **Conectando de volta ao ai-memory.** O processo isolado recebe automaticamente
   a URL resolvida do servidor e o caminho base da URL, incluindo um servidor remoto do
   `config.toml`. Um token root lido do `config.toml` ou de

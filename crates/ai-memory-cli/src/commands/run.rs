@@ -3323,8 +3323,9 @@ fn read_jail_checklist(
 }
 
 /// The one-line account of what the jailed re-run enables, grouped the way
-/// the risk differs: credentials the agent can use, host capabilities, the
-/// user's own `no-X` entries, and — for an explicit selection — the visible
+/// the risk differs: credentials the agent can use, host capabilities,
+/// restrictions switched on, the user's own `no-X` entries, and — for an
+/// explicit selection — the visible
 /// rows it left out (forced off, summarized rather than spelled out) — and
 /// whether the project `.ai-jail` supplies the rest.
 fn jail_summary(
@@ -3345,6 +3346,7 @@ fn jail_summary(
     for (heading, kind) in [
         ("credentials", JailToggleKind::Credential),
         ("capabilities", JailToggleKind::Capability),
+        ("restrictions", JailToggleKind::Restriction),
     ] {
         let names = labels(kind);
         if !names.is_empty() {
@@ -7575,6 +7577,15 @@ mod tests {
         assert_eq!(
             jail_summary(&[implied_off("docker")], false, &[]),
             "ai-memory: re-running inside ai-jail (everything else in the checklist off)"
+        );
+        assert_eq!(
+            jail_summary(
+                &[choice("gpu", true), choice("protect-git-metadata", true)],
+                false,
+                &[]
+            ),
+            "ai-memory: re-running inside ai-jail (capabilities: GPU devices; \
+             restrictions: Git metadata protection)"
         );
     }
 
