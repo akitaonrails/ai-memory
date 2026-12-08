@@ -32,6 +32,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when an ambient `AI_MEMORY_AUTH_TOKEN` is set for the launch. Global MCP configs continue to route through `mcp-bridge` and persisted hook credentials (`auth-token` and `auth-header`) keep the configured token file instead of being overwritten with a per-session bearer token. (#2763)
+- Cleared `AI_MEMORY_AUTH_TOKEN` from the `upgrade-refresh-hooks` subprocess
+  spawned by `ai-memory upgrade`, so a caller-scoped bearer token in the shell
+  cannot overwrite persisted `<data_dir>/auth-token` and `<data_dir>/auth-header`
+  credentials during a post-upgrade hook refresh. (#2762)
 
 ## [3.7.4] - 2026-12-07
 
