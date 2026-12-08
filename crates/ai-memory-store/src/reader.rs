@@ -17994,7 +17994,7 @@ pub(crate) fn normalize_cwd(p: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn is_windows_style_path(path: &str) -> bool {
+pub(crate) fn is_windows_style_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || path.starts_with("//")

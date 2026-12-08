@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed stale automatic handoffs in `memory_handoff_list` when consecutive
+  sessions reported the same Windows directory with different casing or
+  path separators. (follow-up to #806)
+
 - Stopped `memory_patch_page` sections, and approved auto-improve patches,
   at unnamed Markdown headings such as a bare `##` (auto-improve also at
   indented or tab-separated headings). Replacing the preceding section could
