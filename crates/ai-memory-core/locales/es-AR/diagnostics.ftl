@@ -13,6 +13,9 @@ diag-profile-api-key-unsupported = proveedor no configurado: el proveedor { $pro
 diag-building-llm-provider-chains = armando las cadenas de proveedores de LLM a partir de la configuración
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requiere AI_MEMORY_LLM_PROVIDER o un proveedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requiere OPENAI_API_KEY y llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice con [rerank_endpoint] necesita una url https (o http a una IP de loopback) y, para una url que no sea de loopback, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api necesita una rerank_endpoint.url https (o http a una IP de loopback) y, para una url que no sea de loopback, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requiere [rerank_endpoint] con url y model (y api_key_env para una url que no sea de loopback); no se infiere ningún endpoint ni clave
 diag-aborted-no-input = operación cancelada (sin entrada)
 diag-aborted = operación cancelada
 diag-reading = leyendo { $value0 }

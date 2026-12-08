@@ -338,7 +338,7 @@ Regras:
   servidor tem um embedder), streams de grafo e observação fundidos por RRF, o
   ajuste de autoridade delimitado (incluindo o rebaixamento padrão `trust_weight` em
   páginas `tool_result` via `[retrieval] tool_result_weight = 0.85`) e o
-  reclassificador opcional (`local` `hs-rerank-1`, `llm` ou `decisions-choice`). A mesma consulta
+  reclassificador opcional (`local` `hs-rerank-1`, `llm`, `decisions-choice` ou `rerank-api`). A mesma consulta
   retorna a mesma ordem que `memory_query`; `rank` é a pontuação fundida negada
   e ajustada por autoridade. Vários `scopes` são mesclados pela melhor classificação por
   página.

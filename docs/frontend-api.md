@@ -346,7 +346,8 @@ Rules:
   server has an embedder), graph and observation streams fused by RRF, the
   bounded authority adjustment (including default `trust_weight` demotion on
   `tool_result` pages via `[retrieval] tool_result_weight = 0.85`), and the
-  optional reranker (`local` `hs-rerank-1`, `llm`, or `decisions-choice`). The
+  optional reranker (`local` `hs-rerank-1`, `llm`, `decisions-choice`, or
+  `rerank-api`). The
   same query returns the same order as `memory_query`; `rank` is the negated,
   authority-adjusted fused score. Several `scopes` merge by best rank per
   page.
