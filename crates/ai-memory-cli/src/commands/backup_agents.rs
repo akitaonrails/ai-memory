@@ -30,7 +30,6 @@ pub(super) const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 pub(super) const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub(super) const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const NARROW_SELECTION: &str = "Select fewer assets with --agents or --scope.";
 
 // The Docker wrappers request this private result when they would otherwise
 // require an archive on the host. Keep the code in sync with bin/ai-memory*
@@ -1055,19 +1054,21 @@ fn build_archive(
 ) -> Result<usize> {
     if discovered.len() >= MAX_ARCHIVE_ENTRIES {
         anyhow::bail!(
-            "agent backup would exceed {MAX_ARCHIVE_ENTRIES} entries including manifest.json. {NARROW_SELECTION}"
+            "agent backup would exceed {MAX_ARCHIVE_ENTRIES} entries including manifest.json. \
+             Select fewer assets with --agents or --scope."
         );
     }
-    let encoder = GzEncoder::new(output_file, Compression::default());
-    let mut tar = Builder::new(encoder);
-    tar.mode(tar::HeaderMode::Deterministic);
-    tar.follow_symlinks(false);
-
     let sanitizer = if include_secrets {
         None
     } else {
         Some(Sanitizer::new(&SanitizeConfig::default())?)
     };
+    refuse_oversized_selection(discovered, sanitizer.is_some())?;
+
+    let encoder = GzEncoder::new(output_file, Compression::default());
+    let mut tar = Builder::new(encoder);
+    tar.mode(tar::HeaderMode::Deterministic);
+    tar.follow_symlinks(false);
 
     let mut entries = Vec::with_capacity(discovered.len());
     let mut total_bytes = 0;
@@ -1107,9 +1108,10 @@ fn build_archive(
                 asset.source_path.display()
             );
         }
-        total_bytes = checked_archive_payload_size(total_bytes, size).with_context(|| {
-            format!("agent backup exceeds the restore payload limit. {NARROW_SELECTION}")
-        })?;
+        total_bytes = checked_archive_payload_size(total_bytes, size).context(
+            "agent backup exceeds the restore payload limit. \
+             Select fewer assets with --agents or --scope.",
+        )?;
 
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
@@ -1153,12 +1155,14 @@ fn build_archive(
     let manifest_size = manifest_bytes.len() as u64;
     if manifest_size > MAX_MANIFEST_BYTES {
         anyhow::bail!(
-            "backup manifest exceeds the {MAX_MANIFEST_BYTES} byte limit. {NARROW_SELECTION}"
+            "backup manifest exceeds the {MAX_MANIFEST_BYTES} byte limit. \
+             Select fewer assets with --agents or --scope."
         );
     }
-    checked_archive_payload_size(total_bytes, manifest_size).with_context(|| {
-        format!("agent backup exceeds the restore payload limit. {NARROW_SELECTION}")
-    })?;
+    checked_archive_payload_size(total_bytes, manifest_size).context(
+        "agent backup exceeds the restore payload limit. \
+         Select fewer assets with --agents or --scope.",
+    )?;
 
     let mut manifest_header = Header::new_gnu();
     manifest_header.set_size(manifest_size);
@@ -1177,6 +1181,42 @@ fn build_archive(
     let output = encoder.finish().context("finalising gzip stream")?;
     output.sync_all().context("syncing gzip stream")?;
     Ok(discovered.len())
+}
+
+/// Refuse a selection whose on-disk sizes already prove the archive cannot
+/// fit the restore limits, before any asset is read, hashed or compressed.
+/// Redacted MCP configs can shrink, so they are left out of the sum, and the
+/// manifest counts only the bytes every entry is certain to add. The checks in
+/// [`build_archive`] on the stored bytes remain the authoritative ones.
+fn refuse_oversized_selection(discovered: &[DiscoveredAsset], redacting: bool) -> Result<()> {
+    let mut total_bytes = 0;
+    for asset in discovered {
+        let manifest_floor = (asset.archive_path.len() + asset.target_relative.len() + 64) as u64;
+        let stored_verbatim = !(redacting && matches!(asset.kind, AgentAssetKind::McpConfig));
+        let source_size = if stored_verbatim {
+            let size = fs::symlink_metadata(&asset.source_path)
+                .with_context(|| format!("inspecting {}", asset.source_path.display()))?
+                .len();
+            if size > MAX_ASSET_BYTES {
+                anyhow::bail!(
+                    "refusing to archive {}: {} bytes exceeds the per-asset limit of {}",
+                    asset.source_path.display(),
+                    size,
+                    MAX_ASSET_BYTES
+                );
+            }
+            size
+        } else {
+            0
+        };
+        total_bytes = checked_archive_payload_size(total_bytes, source_size)
+            .and_then(|total| checked_archive_payload_size(total, manifest_floor))
+            .context(
+                "agent backup exceeds the restore payload limit. \
+                 Select fewer assets with --agents or --scope.",
+            )?;
+    }
+    Ok(())
 }
 
 pub(super) fn checked_archive_payload_size(total: u64, entry_size: u64) -> Result<u64> {
@@ -1579,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_payload_limit_counts_the_manifest_bytes() {
+    fn archive_payload_size_accepts_exactly_the_limit_and_refuses_one_byte_more() {
         let remaining = 1024;
         let assets = MAX_ARCHIVE_BYTES - remaining;
         assert_eq!(
@@ -1587,6 +1627,84 @@ mod tests {
             MAX_ARCHIVE_BYTES
         );
         assert!(checked_archive_payload_size(assets, remaining + 1).is_err());
+        assert!(checked_archive_payload_size(u64::MAX, 1).is_err());
+    }
+
+    // The tests below rely on sparse files, which NTFS does not create by
+    // extending a file, so they run where `set_len` stays free.
+    #[cfg(unix)]
+    fn skill_asset(source_path: PathBuf, index: usize) -> DiscoveredAsset {
+        DiscoveredAsset {
+            agent: AgentKind::ClaudeCode,
+            kind: AgentAssetKind::Skill,
+            scope: AgentAssetScope::Project,
+            source_path,
+            target_relative: format!(".claude/skills/{index}/resource.bin"),
+            archive_path: format!("project/claude/skills/{index}/resource.bin"),
+        }
+    }
+
+    /// An oversized selection is refused from its metadata alone. The first
+    /// asset is a directory, which `fs::read` rejects: had the backup started
+    /// reading, the error would name it instead of the payload limit.
+    #[cfg(unix)]
+    #[test]
+    fn oversized_selection_is_refused_before_any_asset_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let unreadable = temp.path().join("not-a-file");
+        fs::create_dir(&unreadable).unwrap();
+        let mut discovered = vec![skill_asset(unreadable, 0)];
+        // Sparse files: each fits the per-asset limit, together they exceed
+        // the payload limit, and nothing is ever written to disk.
+        for index in 1..=5 {
+            let resource = temp.path().join(format!("resource-{index}.bin"));
+            fs::File::create(&resource)
+                .unwrap()
+                .set_len(105 * 1024 * 1024)
+                .unwrap();
+            discovered.push(skill_asset(resource, index));
+        }
+        let output = tempfile::NamedTempFile::new().unwrap();
+
+        let err = build_archive(output.reopen().unwrap(), &discovered, false).unwrap_err();
+
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("restore payload limit"), "{rendered}");
+        assert_eq!(fs::metadata(output.path()).unwrap().len(), 0);
+        let translated =
+            ai_memory_core::i18n::Localizer::new(ai_memory_core::i18n::Language::PortugueseBrazil)
+                .diagnostic(&rendered);
+        assert!(
+            translated.contains("Selecione menos itens com --agents ou --scope.")
+                && translated.contains("o arquivo expande além do limite"),
+            "{translated}"
+        );
+    }
+
+    /// Redaction can shrink an MCP config, so its on-disk size proves nothing
+    /// about the stored payload and must not trip the early refusal.
+    #[cfg(unix)]
+    #[test]
+    fn early_refusal_ignores_mcp_configs_that_redaction_rewrites() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("mcp.json");
+        fs::File::create(&config)
+            .unwrap()
+            .set_len(MAX_ASSET_BYTES)
+            .unwrap();
+        let discovered: Vec<_> = (0..5)
+            .map(|index| DiscoveredAsset {
+                kind: AgentAssetKind::McpConfig,
+                ..skill_asset(config.clone(), index)
+            })
+            .collect();
+
+        refuse_oversized_selection(&discovered, true).unwrap();
+        let err = refuse_oversized_selection(&discovered, false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("restore payload limit"),
+            "{err:#}"
+        );
     }
 
     fn test_sanitizer() -> Sanitizer {
