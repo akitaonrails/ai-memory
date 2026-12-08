@@ -394,6 +394,7 @@ async fn prepare_run(
             | AgentKind::AntigravityCli
             | AgentKind::CopilotCli
             | AgentKind::GeminiCli
+            | AgentKind::QwenCode
     ) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -4021,6 +4022,15 @@ mod tests {
         assert_explicit_only_managed_harness(
             AgentKind::GeminiCli,
             "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn qwen_code_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(
+            AgentKind::QwenCode,
+            "129fb520-b2ec-4e15-abf0-5f066da4c94b",
         )
         .await;
     }

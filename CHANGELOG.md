@@ -180,6 +180,17 @@ version in [`docs/changelog/`](docs/changelog/):
   goes only to `https://api.openai.com` and the response model must match
   `llm_model` (#2765).
 
+- `ai-memory run` accepted `qwen` (aliases `qwen-code`, `qwencode`) and managed
+  Qwen Code as a workstream harness, starting fresh sessions with a generated
+  `--session-id` and resuming returning ones with `--resume <id>`. Prompts as
+  typed, visible assistant text, and tool calls and results were imported
+  read-only from Qwen Code's session store, wherever `QWEN_RUNTIME_DIR`, the
+  settings' `advanced.runtimeOutputDir`, or `QWEN_HOME` put it, limited to the
+  exact checkout. The first managed launch wired Qwen Code's hooks and MCP, and
+  `install-hooks`, `install-mcp`, `setup`, `backup-agents`, `restore-agents`,
+  `doctor`, and transcript backfill followed `QWEN_HOME`. Verified against
+  Qwen Code 0.29.6. (#2771)
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

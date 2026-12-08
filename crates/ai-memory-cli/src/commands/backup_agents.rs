@@ -508,7 +508,7 @@ pub fn discover_assets(
 
     // 4b. Qwen Code
     if filter_agent(AgentKind::QwenCode) {
-        let qwen_dir = home.join(".qwen");
+        let qwen_dir = crate::commands::install_mcp::qwen_home_at(home, env.var_os("QWEN_HOME"));
         if want_global {
             push_if_file(
                 &mut assets,

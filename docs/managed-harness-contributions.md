@@ -3,7 +3,7 @@
 Managed-workstream support is narrower than MCP or lifecycle-hook support. This
 release can manage Claude Code, Codex, OpenCode, Pi, Crush, Kimi Code, Command
 Code, Kiro CLI v2/v3, OMP, Grok Build CLI, Antigravity CLI, GitHub Copilot CLI,
-and Gemini CLI. IBM Bob, Devin CLI, Cursor, and the other integrations in the
+Gemini CLI, and Qwen Code. IBM Bob, Devin CLI, Cursor, and the other integrations in the
 README support matrix do not become managed merely because ai-memory can capture
 their hooks.
 

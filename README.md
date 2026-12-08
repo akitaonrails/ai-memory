@@ -485,6 +485,7 @@ Pass `--require-server` to fail closed instead.
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
 ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)

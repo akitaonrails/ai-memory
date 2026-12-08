@@ -644,6 +644,9 @@ pub enum RunHarnessChoice {
     /// Google Gemini CLI (`gemini`).
     #[value(name = "gemini", alias = "gemini-cli")]
     Gemini,
+    /// Qwen Code (`qwen`).
+    #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
+    Qwen,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every

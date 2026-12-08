@@ -744,13 +744,18 @@ pub(crate) fn ibm_bob_settings_path() -> anyhow::Result<std::path::PathBuf> {
         .join("settings.json"))
 }
 
-/// `~/.qwen/settings.json` — Qwen Code's user settings. MCP servers and
-/// lifecycle hooks share this file (`mcpServers` and `hooks`).
+/// `~/.qwen/settings.json` (or `$QWEN_HOME/settings.json`) — Qwen Code's user
+/// settings. MCP servers and lifecycle hooks share this file (`mcpServers` and
+/// `hooks`).
 pub(crate) fn qwen_code_settings_path() -> anyhow::Result<std::path::PathBuf> {
-    Ok(home_dir()
-        .context("could not locate $HOME for ~/.qwen/settings.json")?
-        .join(".qwen")
-        .join("settings.json"))
+    qwen_code_settings_path_in(std::env::var_os("QWEN_HOME"))
+}
+
+/// [`qwen_code_settings_path`] with the `QWEN_HOME` value passed in.
+fn qwen_code_settings_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(install_mcp::qwen_home_in(env_override)?.join("settings.json"))
 }
 
 /// `~/.qoder/settings.json` shared by Qoder CLI and IDE.
@@ -2472,6 +2477,7 @@ pub(crate) fn hook_config_target_with(
         AgentChoice::AntigravityCli => antigravity_hooks_path(),
         AgentChoice::CopilotCli => copilot_cli_hooks_path_in(env("COPILOT_HOME")),
         AgentChoice::GeminiCli => gemini_settings_path_in(env("GEMINI_CLI_HOME")),
+        AgentChoice::QwenCode => qwen_code_settings_path_in(env("QWEN_HOME")),
         AgentChoice::Cline => cline_hooks_path_in(env("HOME")),
         other => anyhow::bail!(
             "{} is not auto-wired by `ai-memory run`",
