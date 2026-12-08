@@ -1407,6 +1407,7 @@ fn export_jsonl_range(
         )
     };
     let mut codex_turn_cwd: Option<String> = None;
+    let mut qwen_state = QwenParseState::default();
     let (mut reader, start): (Box<dyn BufRead>, u64) = if harness == ManagedHarness::Codex {
         let mut reader = if compressed {
             // A zstd stream cannot seek: decode and drop the bytes before `start`.
@@ -1661,6 +1662,7 @@ fn export_jsonl_range(
                 &value,
                 native_session_id,
                 &record_id,
+                &mut qwen_state,
                 &mut events,
                 &mut losses,
             ),
@@ -5417,6 +5419,7 @@ fn parse_qwen(
     value: &Value,
     session: &str,
     record_id: &str,
+    state: &mut QwenParseState,
     events: &mut Vec<NewWorkstreamEvent>,
     losses: &mut Vec<String>,
 ) {
@@ -5443,22 +5446,53 @@ fn parse_qwen(
                     .push("Qwen Code synthesized user prompts were intentionally excluded".into());
                 return;
             }
-            // `systemPayload.displayText` is what the operator typed. The
-            // message parts can also carry what Qwen Code added before
-            // sending: `@` file contents, hook context, session references.
-            // Mid-turn messages (`subtype: "mid_turn_user_message"`) always
-            // keep both.
-            let display = value
-                .get("systemPayload")
-                .and_then(|payload| payload.get("displayText"))
-                .and_then(Value::as_str)
+            let mid_turn =
+                value.get("subtype").and_then(Value::as_str) == Some("mid_turn_user_message");
+            let payload = value.get("systemPayload");
+            // What the operator typed, in the order Qwen Code's own resume
+            // view picks it (0.29.6 `convertToHistoryItems`): an `@` prompt's
+            // `at_command` text, then `systemPayload.displayText`. The message
+            // parts carry what Qwen Code sent instead: `@` file contents, MCP
+            // notes, hook context. The `at_command` record is matched by
+            // `parentUuid` rather than Qwen Code's queue order, so a failed `@`
+            // that never produced a prompt cannot relabel the next one.
+            let typed = (!mid_turn)
+                .then(|| {
+                    let parent = value.get("parentUuid").and_then(Value::as_str)?;
+                    let index = state
+                        .at_commands
+                        .iter()
+                        .position(|(uuid, _)| uuid == parent)?;
+                    Some(state.at_commands.remove(index).1)
+                })
+                .flatten()
+                .or_else(|| {
+                    payload
+                        .and_then(|payload| payload.get("displayText"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
                 .filter(|text| !text.trim().is_empty());
-            let text = match display {
-                Some(display) => {
+            let text = match typed {
+                Some(typed) => {
                     if parts.iter().any(qwen_binary_part) {
                         losses.push("Qwen Code binary payloads were intentionally excluded".into());
                     }
-                    display.to_owned()
+                    typed
+                }
+                // Qwen Code shows a placeholder here rather than the parts,
+                // which hold the expanded attachments.
+                None if mid_turn
+                    && payload
+                        .and_then(|payload| payload.get("attachmentReferences"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|references| !references.is_empty()) =>
+                {
+                    losses.push(
+                        "Qwen Code mid-turn messages with attachments and no typed text were skipped"
+                            .into(),
+                    );
+                    return;
                 }
                 None => qwen_parts_text(parts, losses),
             };
@@ -5591,6 +5625,19 @@ fn parse_qwen(
             }
         }
         "system" => match value.get("subtype").and_then(Value::as_str) {
+            Some("at_command") => {
+                let uuid = value.get("uuid").and_then(Value::as_str);
+                let typed = value
+                    .get("systemPayload")
+                    .and_then(|payload| payload.get("userText"))
+                    .and_then(Value::as_str);
+                if let (Some(uuid), Some(typed)) = (uuid, typed) {
+                    if state.at_commands.len() == QWEN_PENDING_AT_COMMANDS {
+                        state.at_commands.remove(0);
+                    }
+                    state.at_commands.push((uuid.to_owned(), typed.to_owned()));
+                }
+            }
             Some("rewind") => {
                 losses.push("Qwen Code session rewind records are not replayed".into());
             }
@@ -5610,6 +5657,21 @@ fn parse_qwen(
     }
 }
 
+/// Cross-record state of one Qwen Code export pass.
+#[derive(Default)]
+struct QwenParseState {
+    /// `(uuid, userText)` of `at_command` records whose prompt is not parsed
+    /// yet. A failed `@` leaves one behind with no prompt, hence the cap.
+    at_commands: Vec<(String, String)>,
+}
+
+const QWEN_PENDING_AT_COMMANDS: usize = 16;
+
+/// Qwen Code wraps UserPromptSubmit hook context in these markers (0.29.6
+/// `createUserPromptSubmitContextPart`).
+const QWEN_HOOK_CONTEXT_OPEN: &str = "<qwen:user-prompt-submit-context>";
+const QWEN_HOOK_CONTEXT_CLOSE: &str = "</qwen:user-prompt-submit-context>";
+
 fn qwen_parts_text(parts: &[Value], losses: &mut Vec<String>) -> String {
     let mut texts = Vec::new();
     for part in parts {
@@ -5622,6 +5684,8 @@ fn qwen_parts_text(parts: &[Value], losses: &mut Vec<String>) -> String {
         }
         if let Some(text) = part.get("text").and_then(Value::as_str)
             && !text.is_empty()
+            && !(text.trim_start().starts_with(QWEN_HOOK_CONTEXT_OPEN)
+                && text.trim_end().ends_with(QWEN_HOOK_CONTEXT_CLOSE))
         {
             texts.push(text.to_owned());
         }
@@ -13920,6 +13984,102 @@ mod tests {
                 .losses
                 .iter()
                 .any(|loss| loss.contains("binary payloads"))
+        );
+    }
+
+    /// An `@` prompt carries no display text: Qwen Code records what was typed
+    /// in a `system/at_command` record written just before the user record
+    /// (its parent), and the user record holds the expanded request (0.29.6
+    /// `handleAtCommand`, `convertToHistoryItems`). Shapes are from a live
+    /// 0.29.6 session.
+    #[test]
+    fn qwen_at_prompts_import_the_typed_text_not_the_file_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_path_buf();
+        let id = "7c14f67e-21ba-470e-8dd5-c6991731505b";
+        let path = temp.path().join(format!("{id}.jsonl"));
+        let at_command = |uuid: &str, typed: &str| {
+            qwen_record(
+                uuid,
+                id,
+                &cwd,
+                json!({
+                    "type": "system",
+                    "subtype": "at_command",
+                    "systemPayload": {"filesRead": ["a.txt"], "status": "success", "userText": typed}
+                }),
+            )
+        };
+        let user = |uuid: &str, parent: &str, parts: Value| {
+            qwen_record(
+                uuid,
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "parentUuid": parent,
+                    "provenance": "real_user",
+                    "message": {"role": "user", "parts": parts}
+                }),
+            )
+        };
+        let records = [
+            at_command("a1", "read @a.txt"),
+            user(
+                "u1",
+                "a1",
+                json!([
+                    {"text": "read @a.txt"},
+                    {"text": "\n--- Content from referenced files ---"},
+                    {"text": "\nContent from a.txt:\n"},
+                    {"text": "private file body\n"},
+                    {"text": "\n--- End of content ---"}
+                ]),
+            ),
+            // A failed `@` records its text but sends no prompt; the next
+            // prompt is not its child and keeps its own text.
+            at_command("a2", "read @missing.txt"),
+            user(
+                "u2",
+                "a2-unrelated",
+                json!([
+                    {"text": "plain prompt"},
+                    {"text": "<qwen:user-prompt-submit-context>\nprivate hook context\n</qwen:user-prompt-submit-context>"}
+                ]),
+            ),
+            qwen_record(
+                "m1",
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "subtype": "mid_turn_user_message",
+                    "provenance": "real_user",
+                    "message": {"role": "user", "parts": [{"text": "private attachment body"}]},
+                    "systemPayload": {"attachmentReferences": [{"path": "b.txt"}]}
+                }),
+            ),
+        ];
+        fs::write(&path, records.concat()).unwrap();
+
+        let export = export_jsonl(ManagedHarness::Qwen, &path, id, None).unwrap();
+        let contents: Vec<_> = export
+            .events
+            .iter()
+            .map(|event| (event.role.as_deref(), event.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (Some("user"), "read @a.txt"),
+                (Some("user"), "plain prompt")
+            ]
+        );
+        assert!(
+            export
+                .losses
+                .iter()
+                .any(|loss| loss.contains("attachments and no typed text"))
         );
     }
 

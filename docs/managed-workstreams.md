@@ -1419,9 +1419,13 @@ checkout path with every character outside `[A-Za-z0-9]` turned into `-`. Discov
 records' `sessionId`, and their absolute `cwd` to name the exact current
 checkout. Export imports real user prompts, visible assistant text, function
 calls, and their `tool_result` responses. A prompt, including one sent in the
-middle of a turn, is imported as the operator typed it
-(`systemPayload.displayText`), not as the request Qwen Code built from it with
-`@` file contents and hook context. Hidden reasoning (`thought` parts),
+middle of a turn, is imported as the operator typed it, not as the request
+Qwen Code built from it with `@` file contents and hook context. The typed text
+comes from the `system/at_command` record that precedes an `@` prompt (matched
+by `parentUuid`), else from `systemPayload.displayText`, else from the message
+parts without the wrapped hook context; a mid-turn message with attachments and
+no typed text is a bounded loss, as Qwen Code itself shows only a placeholder
+for it. Hidden reasoning (`thought` parts),
 system and telemetry records, synthesized prompts (goal runtime, mods), and
 binary parts are excluded; rewind and chat-compression records are noted as
 bounded losses. Because the record format is not a documented contract, a
