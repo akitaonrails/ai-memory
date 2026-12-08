@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the systemd user service failing to start with `218/CAPABILITIES` on
+  systemd 259, which made `ai-memory setup` fail its self-check. The user unit
+  no longer sets `ProtectKernelModules=` or `ProtectKernelLogs=`. Re-run
+  `ai-memory setup` to rewrite an installed unit. (#2781)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
