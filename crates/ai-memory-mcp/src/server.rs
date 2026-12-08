@@ -4670,7 +4670,7 @@ impl AiMemoryServer {
                     filters: retrieval_filters_json(&args, include_expired, include_superseded),
                     duration_us: i64::try_from(query_started.elapsed().as_micros())
                         .unwrap_or(i64::MAX),
-                    result_count: u32::try_from(response.hits.len()).unwrap_or(u32::MAX),
+                    result_count: u32::try_from(hits.len()).unwrap_or(u32::MAX),
                     notice: response.relevance_filter_unavailable.clone(),
                     hits,
                 };
