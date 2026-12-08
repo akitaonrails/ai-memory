@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped the OMP extension from freezing OMP's screen for up to half a
+  second on hooks: it ran `git config` for the repository remote on every
+  event and now reads it once per directory. It also no longer registers
+  `session_before_compact`, which kept OMP from preparing compaction in the
+  background; `session.compacting` still records the pre-compact event. (#2785)
+
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be

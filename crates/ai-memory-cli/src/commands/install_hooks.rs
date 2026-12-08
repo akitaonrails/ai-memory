@@ -5776,8 +5776,17 @@ function identityStyleParam(style: string | undefined): "path" | "host_path" {
   return style?.trim() === "host_path" ? "host_path" : "path";
 }
 
+const remoteIdentityCache = new Map<string, string | undefined>();
+
 function discoverRemoteIdentity(cwd: string | undefined): string | undefined {
   if (!cwd) return undefined;
+  if (remoteIdentityCache.has(cwd)) return remoteIdentityCache.get(cwd);
+  const identity = gitRemoteIdentity(cwd);
+  remoteIdentityCache.set(cwd, identity);
+  return identity;
+}
+
+function gitRemoteIdentity(cwd: string): string | undefined {
   for (const name of ["upstream", "origin"]) {
     try {
       const remote = execFileSync("git", ["-C", cwd, "config", "--get", `remote.${name}.url`], {
@@ -7169,13 +7178,20 @@ fn build_pi_extension_with_options(
             "postHook(\"session-end\", sessionPayload(ctx));",
             "postHook(\"session-end\", piSessionPayload(ctx));",
         )
+        // Pi has no `session.compacting`; its pre-compact event is
+        // `session_before_compact`, which OMP's extension leaves out because
+        // OMP skips speculative compaction while it is registered.
         .replace(
             r#"
   api.on("session.compacting", (_event: any, ctx: any) => {
     postPreCompact(ctx);
   });
 "#,
-            "\n",
+            r#"
+  api.on("session_before_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });
+"#,
         )
         .replace(
             "export default function AiMemoryExtension(api: any): void {",
@@ -7840,10 +7856,6 @@ export default function AiMemoryExtension(api: any): void {{
       details: event?.details,
       isError: event?.isError,
     }});
-  }});
-
-  api.on("session_before_compact", (_event: any, ctx: any) => {{
-    postPreCompact(ctx);
   }});
 
   api.on("session_compact", (_event: any, ctx: any) => {{
@@ -16496,6 +16508,12 @@ model = "gpt-5"
             !extension.contains("api.on(\"session_shutdown\", (_event: any, ctx: any) => {"),
             "session_shutdown must not regress to the sync fire-and-forget form: {extension}"
         );
+        // OMP skips speculative compaction while any extension registers
+        // `session_before_compact`; `session.compacting` already posts pre-compact.
+        assert!(
+            !extension.contains("api.on(\"session_before_compact\""),
+            "session_before_compact disables OMP speculative compaction: {extension}"
+        );
     }
 
     /// OMP rebinds the extension into every subagent session and reports the
@@ -22148,6 +22166,57 @@ mod identity_parity_tests {
         );
         assert!(query.contains("identity_style=path"), "{query}");
         assert!(query.contains("aliases=%5B%22main%22%5D"), "{query}");
+    }
+
+    /// OMP calls the marker and identity helpers synchronously on every hook,
+    /// so an uncached `git config` spawn per call blocked its UI thread.
+    #[test]
+    fn generated_typescript_caches_remote_identity_per_cwd() {
+        if !Command::new("node")
+            .args(["--experimental-strip-types", "-e", "0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:acme/api.git"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let module = tmp.path().join("remote-identity-cache.ts");
+        let source = format!(
+            "import {{ execFileSync }} from \"node:child_process\";\nimport {{ closeSync, existsSync, openSync, readFileSync, readSync, statSync }} from \"node:fs\";\nimport {{ basename, dirname, join, resolve, sep }} from \"node:path\";\nimport {{ homedir }} from \"node:os\";\nfunction tomlKey(text:string,key:string):string|undefined{{const m=new RegExp(`^\\\\s*${{key}}\\\\s*=\\\\s*\"([^\"]*)\"`,`m`).exec(text);return m?.[1];}}\n{}\n{}\nconst repo={};const first=discoverRemoteIdentity(repo);execFileSync(\"git\",[\"-C\",repo,\"remote\",\"set-url\",\"origin\",\"git@github.com:acme/other.git\"]);process.stdout.write(`${{first}} ${{discoverRemoteIdentity(repo)}}`);",
+            super::TS_REPO_ROOT_PROJECT,
+            super::ts_apply_marker_params(None, true),
+            serde_json::to_string(&repo.to_string_lossy()).unwrap(),
+        );
+        std::fs::write(&module, source).unwrap();
+        let output = Command::new("node")
+            .args(["--experimental-strip-types", "--no-warnings"])
+            .arg(&module)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "github.com/acme/api github.com/acme/api"
+        );
     }
 
     #[test]
