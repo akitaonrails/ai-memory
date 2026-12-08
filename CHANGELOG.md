@@ -13,7 +13,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Changed
 
-- Documented Infer as an endpoint for the existing `openai-compat` provider.
+- Documented Infer as an endpoint for the existing `openai-compat` provider. (#2774)
 
 ### Fixed
 
