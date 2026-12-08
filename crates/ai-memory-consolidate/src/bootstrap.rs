@@ -1236,20 +1236,17 @@ fn parse_since_to_epoch(since: &str) -> Option<i64> {
 
 /// Conventional-commit prefixes worth keeping even when the body
 /// is short — they're explicitly typed as significant by the author.
+/// The spec reads the type case-insensitively and marks a breaking
+/// change with `!` before the colon, so `Fix:` and `feat!:` count too.
 fn is_conventional_substantive(summary: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "feat:",
-        "feat(",
-        "fix:",
-        "fix(",
-        "refactor:",
-        "refactor(",
-        "perf:",
-        "perf(",
-        "design:",
-        "design(",
-    ];
-    PREFIXES.iter().any(|p| summary.starts_with(p))
+    const TYPES: &[&str] = &["feat", "fix", "refactor", "perf", "design"];
+    TYPES.iter().any(|ty| {
+        let Some(head) = summary.get(..ty.len()) else {
+            return false;
+        };
+        let rest = &summary[ty.len()..];
+        head.eq_ignore_ascii_case(ty) && (rest.starts_with([':', '(']) || rest.starts_with("!:"))
+    })
 }
 
 fn collect_readme(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError> {
@@ -2087,6 +2084,31 @@ mod tests {
         assert!(summaries.iter().any(|s| s.contains("initial scaffolding")));
         assert!(summaries.iter().any(|s| s.contains("compile-not-retrieve")));
         assert!(!summaries.iter().any(|s| s.contains("typo")));
+    }
+
+    /// Conventional Commits marks a breaking change with `!` before the
+    /// colon and reads the type case-insensitively, so a short `feat!:` or
+    /// `Fix:` commit is as significant as a short `feat:` one.
+    #[test]
+    fn breaking_and_capitalised_conventional_commits_are_kept() {
+        for summary in [
+            "feat!: drop the v1 wire format",
+            "refactor!: split the writer",
+            "Fix: retry on 429",
+            "PERF: skip the extra scan",
+            "fix(api)!: reject empty ids",
+        ] {
+            assert!(is_conventional_substantive(summary), "{summary}");
+        }
+        for summary in [
+            "typo",
+            "Fix typo",
+            "fixup! wip",
+            "fix! everything",
+            "feature: x",
+        ] {
+            assert!(!is_conventional_substantive(summary), "{summary}");
+        }
     }
 
     #[test]

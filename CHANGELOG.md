@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept short breaking-change commits (`feat!:`) and capitalised types
+  (`Fix:`) in `ai-memory bootstrap`, like other conventional commits. It
+  dropped them as trivial. (#2784)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
