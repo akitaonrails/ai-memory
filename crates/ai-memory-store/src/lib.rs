@@ -7576,34 +7576,6 @@ mod tests {
         expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
         store.writer.upsert_page(expired).await.unwrap();
 
-        let probe = |project: &'static str, prefix: &'static str| {
-            store
-                .reader
-                .has_unexpired_page_under_prefix("default", project, prefix)
-        };
-        // Control: a namespace with live pages.
-        assert!(
-            probe("scratch", "notes/").await.unwrap(),
-            "notes/ holds a live page"
-        );
-        assert!(!probe("scratch", "missing/").await.unwrap());
-        // A namespace whose only page expired is not a namespace.
-        assert!(!probe("scratch", "stale/").await.unwrap());
-        // A sibling namespace answers for itself, not for `notes/`.
-        assert!(probe("scratch", "notes_deep/").await.unwrap());
-        // `_` is a LIKE wildcard, so an unescaped pattern would treat
-        // `notes_2026/` as a match for `notesX2026/z.md`.
-        assert!(
-            !probe("scratch", "notes_2026/").await.unwrap(),
-            "the underscore in a namespace name is a literal, not a wildcard"
-        );
-        // Another project's namespace does not answer for this one, and the
-        // owning project still does.
-        assert!(!probe("scratch", "sibling/").await.unwrap());
-        assert!(probe("other", "sibling/").await.unwrap());
-        // Same project name, different workspace.
-        assert!(!probe("scratch", "solo/").await.unwrap());
-
         let list = |namespace: &'static str| {
             store
                 .reader
@@ -7616,6 +7588,25 @@ mod tests {
             ["notes/a.md", "notes/nested/report.md"]
         );
         assert_eq!(paths(list("café_%").await.unwrap()), ["café_%/literal.md"]);
+        // A sibling namespace answers for itself, not for `notes`.
+        assert_eq!(
+            paths(list("notes_deep").await.unwrap()),
+            ["notes_deep/b.md"]
+        );
+        // `_` would be a LIKE wildcard; the range read treats it literally, so
+        // `notes_2026` does not match `notesX2026/z.md`.
+        assert!(list("notes_2026").await.unwrap().is_empty());
+        // The owning project still sees its namespace.
+        assert_eq!(
+            paths(
+                store
+                    .reader
+                    .list_unexpired_namespace_pages("default", "other", "sibling")
+                    .await
+                    .unwrap()
+            ),
+            ["sibling/c.md"]
+        );
         for empty in ["missing", "stale", "sibling", "solo"] {
             assert!(list(empty).await.unwrap().is_empty(), "{empty}");
         }
