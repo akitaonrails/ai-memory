@@ -137,10 +137,18 @@ impl EmbeddingKeyFallback {
     }
 
     fn set_aside(&self, position: usize, cooldown: Duration, err: &LlmError) {
-        *self.entries[position]
-            .cooling_until
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + cooldown);
+        let now = Instant::now();
+        let deadline = now + cooldown;
+        let until = {
+            let mut current = self.entries[position]
+                .cooling_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // An overlapping failure can extend the hold, but must not end it early.
+            let until = current.map_or(deadline, |current| current.max(deadline));
+            *current = Some(until);
+            until
+        };
         // Redacted fields only: a provider error's `Display` carries the
         // upstream body. The key itself is never logged, only its position.
         warn!(
@@ -148,7 +156,7 @@ impl EmbeddingKeyFallback {
             key_position = position,
             error_class = err.class(),
             error_status = ?err.http_status(),
-            cooldown_secs = cooldown.as_secs(),
+            cooldown_secs = until.duration_since(now).as_secs(),
             "embedding API key set aside; trying the next configured key"
         );
     }
@@ -400,6 +408,66 @@ mod tests {
 
         assert!(chain.embed("text").await.is_ok());
         assert_eq!(reserve.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn overlapping_rate_limits_keep_the_later_cooldown() {
+        #[derive(Default)]
+        struct ConcurrentPrimary {
+            first_started: tokio::sync::Notify,
+            finish_first: tokio::sync::Notify,
+        }
+
+        #[async_trait]
+        impl Embedder for ConcurrentPrimary {
+            fn provider(&self) -> &'static str {
+                "google"
+            }
+            fn model(&self) -> &str {
+                "gemini-embedding-2-preview"
+            }
+            fn dim(&self) -> u32 {
+                2
+            }
+            async fn embed(&self, text: &str) -> LlmResult<Vec<f32>> {
+                let retry_after = if text == "first" {
+                    self.first_started.notify_one();
+                    self.finish_first.notified().await;
+                    None
+                } else {
+                    Some(Duration::from_secs(1_800))
+                };
+                Err(LlmError::Provider {
+                    status: 429,
+                    body: "{}".into(),
+                    retry_after,
+                })
+            }
+        }
+
+        let primary = Arc::new(ConcurrentPrimary::default());
+        let reserve = ScriptedKeyEmbedder::answering();
+        let chain = EmbeddingKeyFallback::new(
+            vec![primary.clone(), reserve.clone()],
+            Duration::from_secs(900),
+        )
+        .unwrap();
+        let deadline = || chain.entries[0].cooling_until.lock().unwrap().unwrap();
+        let (first, long_deadline) = tokio::join!(chain.embed("first"), async {
+            primary.first_started.notified().await;
+            chain.embed("second").await.unwrap();
+            let long_deadline = deadline();
+            primary.finish_first.notify_one();
+            long_deadline
+        });
+        first.unwrap();
+
+        assert_eq!(reserve.calls(), 2);
+        assert_eq!(
+            deadline(),
+            long_deadline,
+            "the short hold replaced the long one"
+        );
     }
 
     #[tokio::test]
