@@ -619,6 +619,7 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Antigravity => RunHarnessChoice::Antigravity,
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
         ManagedHarness::Gemini => RunHarnessChoice::Gemini,
+        ManagedHarness::Qwen => RunHarnessChoice::Qwen,
     }
 }
 
@@ -5295,6 +5296,7 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::AntigravityCli => &[ManagedHarness::Antigravity],
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
         AgentKind::GeminiCli => &[ManagedHarness::Gemini],
+        AgentKind::QwenCode => &[ManagedHarness::Qwen],
         _ => &[],
     }
 }
@@ -6355,6 +6357,7 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Antigravity => ManagedHarness::Antigravity,
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
         RunHarnessChoice::Gemini => ManagedHarness::Gemini,
+        RunHarnessChoice::Qwen => ManagedHarness::Qwen,
     }
 }
 
@@ -6381,6 +6384,7 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::AntigravityCli => Some(ManagedHarness::Antigravity),
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
         AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
+        AgentKind::QwenCode => Some(ManagedHarness::Qwen),
         _ => None,
     }
 }
@@ -6406,6 +6410,7 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "antigravity" => Some(ManagedHarness::Antigravity),
         "copilot" => Some(ManagedHarness::Copilot),
         "gemini" => Some(ManagedHarness::Gemini),
+        "qwen" => Some(ManagedHarness::Qwen),
         _ => None,
     }
 }
@@ -6465,6 +6470,7 @@ mod tests {
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
+        ManagedHarness::Qwen,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -6489,6 +6495,7 @@ mod tests {
             ManagedHarness::Antigravity => "antigravity",
             ManagedHarness::Copilot => "copilot",
             ManagedHarness::Gemini => "gemini",
+            ManagedHarness::Qwen => "qwen",
         }
     }
 
@@ -9731,6 +9738,39 @@ mod tests {
         assert_eq!(
             managed_harness_from_agent(AgentKind::GeminiCli),
             Some(ManagedHarness::Gemini)
+        );
+    }
+
+    #[test]
+    fn qwen_aliases_select_the_managed_adapter() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("-m"),
+                OsStr::new("qwen3"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Qwen, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Qwen);
+            assert_eq!(run_harness_choice(ManagedHarness::Qwen), choice);
+            assert_eq!(
+                args.native_args,
+                ["-m", "qwen3"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::QwenCode),
+            Some(ManagedHarness::Qwen)
+        );
+        assert_eq!(
+            previous_harness_candidates(AgentKind::QwenCode),
+            [ManagedHarness::Qwen]
         );
     }
 

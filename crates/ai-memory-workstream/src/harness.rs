@@ -157,6 +157,8 @@ pub enum ManagedHarness {
     Copilot,
     /// Google Gemini CLI (`gemini`).
     Gemini,
+    /// Qwen Code (`qwen`).
+    Qwen,
 }
 
 impl ManagedHarness {
@@ -178,6 +180,7 @@ impl ManagedHarness {
             "antigravity" | "antigravity-cli" | "agy" => Some(Self::Antigravity),
             "copilot" | "copilot-cli" => Some(Self::Copilot),
             "gemini" | "gemini-cli" => Some(Self::Gemini),
+            "qwen" | "qwen-code" | "qwencode" => Some(Self::Qwen),
             _ => None,
         }
     }
@@ -218,6 +221,7 @@ impl ManagedHarness {
             Self::Antigravity => AgentKind::AntigravityCli,
             Self::Copilot => AgentKind::CopilotCli,
             Self::Gemini => AgentKind::GeminiCli,
+            Self::Qwen => AgentKind::QwenCode,
         }
     }
 
@@ -245,6 +249,7 @@ impl ManagedHarness {
             Self::Antigravity => "agy",
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
         }
     }
 
@@ -267,6 +272,7 @@ impl ManagedHarness {
             Self::Antigravity => "antigravity",
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
         }
     }
 }
@@ -447,8 +453,9 @@ pub fn build_launch_plan_with_env_lookup(
     for id in expected.as_deref().into_iter().chain(linked_session_id) {
         ai_memory_core::NativeSessionIdentity::parse(id, &ai_memory_core::Sanitizer::builtin())?;
     }
-    // Command Code, Copilot, and Gemini also resolve a session name, index, or
-    // keyword (`latest`) on `--resume`; only an exact UUID identifies the
+    // Command Code, Copilot, Gemini, and Qwen also resolve a session name,
+    // index, or keyword (`latest`) on `--resume`, or open a picker for a bare
+    // one; only an exact UUID identifies the
     // session before launch. Claude's `--resume` also takes a session name or a
     // transcript path, while its `--session-id` names the id itself and stays
     // subject to the identity check in `run`.
@@ -457,7 +464,10 @@ pub fn build_launch_plan_with_env_lookup(
     if claude_resume
         || matches!(
             harness,
-            ManagedHarness::CommandCode | ManagedHarness::Copilot | ManagedHarness::Gemini
+            ManagedHarness::CommandCode
+                | ManagedHarness::Copilot
+                | ManagedHarness::Gemini
+                | ManagedHarness::Qwen
         )
     {
         expected = expected.filter(|value| Uuid::parse_str(value).is_ok());
@@ -616,6 +626,22 @@ pub fn build_launch_plan_with_env_lookup(
                 args.extend([OsString::from(selector), OsString::from(&id)]);
                 expected = Some(id);
             }
+            ManagedHarness::Qwen => {
+                // Qwen Code takes a caller-chosen id on `--session-id` for a
+                // fresh session (an id that already exists is an error) and
+                // appends to an existing one with `--resume <id>` (verified on
+                // 0.29.6).
+                let id = linked_session_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let selector = if linked_session_id.is_some() {
+                    "--resume"
+                } else {
+                    "--session-id"
+                };
+                args.extend([OsString::from(selector), OsString::from(&id)]);
+                expected = Some(id);
+            }
         }
     }
 
@@ -647,6 +673,7 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
         ManagedHarness::Antigravity => Some("--dangerously-skip-permissions"),
         ManagedHarness::Copilot => Some("--yolo"),
         ManagedHarness::Gemini => Some("--yolo"),
+        ManagedHarness::Qwen => Some("--yolo"),
     };
     if let Some(flag) = flag {
         // Kimi's `--yolo` has hidden aliases (`--yes`, `--auto-approve`) and
@@ -663,6 +690,9 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
             // Gemini documents `-y` as the short alias of `--yolo` and
             // `--approval-mode` as the explicit approval-mode selector.
             ManagedHarness::Gemini => &["--yolo", "-y", "--approval-mode"],
+            // Qwen Code has the same `-y` alias and `--approval-mode`
+            // selector; an explicit narrower mode is never widened.
+            ManagedHarness::Qwen => &["--yolo", "-y", "--approval-mode"],
             _ => &[flag],
         };
         if !has_flag(args, present) {
@@ -803,6 +833,15 @@ fn noninteractive_invocation(harness: ManagedHarness, args: &[OsString]) -> bool
         ManagedHarness::Copilot => has_flag(args, &["--prompt", "-p"]),
         // `-i`/`--prompt-interactive` seeds a prompt and keeps the session open.
         ManagedHarness::Gemini => has_flag(args, &["--prompt", "-p"]),
+        // A positional query is one-shot unless `-i`/`--prompt-interactive`
+        // keeps the session open (`qwen --help`, 0.29.6). Structured stdin
+        // (`--input-format stream-json`) is a headless SDK channel.
+        ManagedHarness::Qwen => {
+            has_flag(args, &["--prompt", "-p"])
+                || flag_value(args, &["--input-format"]).as_deref() == Some("stream-json")
+                || qwen_root_positional(args).is_some()
+                    && !has_flag(args, &["--prompt-interactive", "-i"])
+        }
     }
 }
 
@@ -838,6 +877,9 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             ],
         )
     {
+        return LaunchMode::Passthrough;
+    }
+    if harness == ManagedHarness::Qwen && qwen_runs_outside_managed_session(args) {
         return LaunchMode::Passthrough;
     }
     if matches!(harness, ManagedHarness::Kiro | ManagedHarness::KiroV3) {
@@ -1117,10 +1159,13 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "gemma",
         ]
         .as_slice(),
+        // Every root command in Qwen Code 0.29.6 (`qwen --help`).
+        ManagedHarness::Qwen => QWEN_ROOT_COMMANDS,
     };
     let first = match harness {
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => kiro_root_subcommand(args),
         ManagedHarness::Gemini => gemini_root_subcommand(args),
+        ManagedHarness::Qwen => qwen_root_positional(args),
         _ => args.first().and_then(|arg| arg.to_str()),
     };
     if first.is_some_and(|value| utility.contains(&value)) {
@@ -1226,6 +1271,20 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
         ManagedHarness::Gemini => {
             has_flag(args, &["--resume", "-r", "--session-id", "--session-file"])
         }
+        // A bare `--resume` opens Qwen Code's session picker and `--continue`
+        // resumes the newest session of the project; `--fork-session` only
+        // modifies one of those. All are explicit user choices.
+        ManagedHarness::Qwen => has_flag(
+            args,
+            &[
+                "--resume",
+                "-r",
+                "--continue",
+                "-c",
+                "--session-id",
+                "--fork-session",
+            ],
+        ),
     }
 }
 
@@ -1259,6 +1318,15 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         ManagedHarness::Antigravity => flag_value(args, &["--conversation", "--resume", "-r"]),
         ManagedHarness::Copilot => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Gemini => flag_value(args, &["--resume", "-r", "--session-id"]),
+        // `--fork-session` writes a new session, so the resumed id is not
+        // the one the run produces.
+        ManagedHarness::Qwen => {
+            if has_flag(args, &["--fork-session"]) {
+                None
+            } else {
+                flag_value(args, &["--resume", "-r", "--session-id"])
+            }
+        }
     }
 }
 
@@ -1303,6 +1371,146 @@ fn kiro_root_positional(args: &[OsString]) -> Option<usize> {
         return Some(index);
     }
     None
+}
+
+/// Every root command of Qwen Code 0.29.6 (`qwen --help`). None starts a
+/// managed conversation, so all pass through.
+const QWEN_ROOT_COMMANDS: &[&str] = &[
+    "agents",
+    "attach",
+    "autofix-pr",
+    "auth",
+    "batch",
+    "board",
+    "channel",
+    "daemon",
+    "extensions",
+    "hooks",
+    "mcp",
+    "memory",
+    "review",
+    "sandbox",
+    "serve",
+    "sessions",
+    "update",
+];
+
+/// Qwen Code root options that take one value (`qwen --help`, 0.29.6).
+/// `--resume` and `--worktree` take an optional one, which yargs still binds
+/// to a following non-option argument.
+const QWEN_VALUE_OPTIONS: &[&str] = &[
+    "--telemetry-target",
+    "--telemetry-otlp-endpoint",
+    "--telemetry-otlp-protocol",
+    "--telemetry-outfile",
+    "--proxy",
+    "--model",
+    "-m",
+    "--advisor",
+    "--workflow-mode",
+    "--prompt",
+    "-p",
+    "--prompt-interactive",
+    "-i",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--output-style",
+    "--sandbox",
+    "-s",
+    "--sandbox-image",
+    "--approval-mode",
+    "--channel",
+    "--mcp-config",
+    "--openai-logging-dir",
+    "--openai-api-key",
+    "--openai-base-url",
+    "--input-format",
+    "--output-format",
+    "-o",
+    "--json-fd",
+    "--json-file",
+    "--json-schema",
+    "--input-file",
+    "--resume",
+    "-r",
+    "--session-id",
+    "--worktree",
+    "--max-session-turns",
+    "--max-wall-time",
+    "--max-tool-calls",
+    "--max-subagent-depth",
+    "--auth-type",
+];
+
+/// Qwen Code array options: yargs binds every following non-option argument.
+const QWEN_ARRAY_OPTIONS: &[&str] = &[
+    "--fallback-model",
+    "--allowed-mcp-server-names",
+    "--disable-mcp-server",
+    "--allowed-tools",
+    "--extensions",
+    "-e",
+    "--include-directories",
+    "--add-dir",
+    "--core-tools",
+    "--exclude-tools",
+    "--disabled-slash-commands",
+];
+
+/// The first root positional of a Qwen Code invocation: a utility command or
+/// the one-shot query. Option values are skipped the way yargs binds them, and
+/// a boolean option may carry an explicit `true`/`false`. An argument that is
+/// not UTF-8 counts as the positional.
+fn qwen_root_positional(args: &[OsString]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            return Some("");
+        };
+        index += 1;
+        if text == "--" {
+            return args.get(index).map(|arg| arg.to_str().unwrap_or(""));
+        }
+        if !text.starts_with('-') || text == "-" {
+            return Some(text);
+        }
+        if text.contains('=') {
+            continue;
+        }
+        let next_is_value = |index: usize| {
+            args.get(index)
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|value| !value.starts_with('-'))
+        };
+        if QWEN_VALUE_OPTIONS.contains(&text) {
+            if next_is_value(index) {
+                index += 1;
+            }
+        } else if QWEN_ARRAY_OPTIONS.contains(&text) {
+            while next_is_value(index) {
+                index += 1;
+            }
+        } else if args
+            .get(index)
+            .is_some_and(|value| value == "true" || value == "false")
+        {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Qwen Code invocations that never produce a transcript of this checkout:
+/// listing extensions, ACP mode (the ACP client owns the sessions), chat
+/// recording turned off, and `--worktree`, whose session lives in another
+/// checkout.
+fn qwen_runs_outside_managed_session(args: &[OsString]) -> bool {
+    has_flag(args, &["--list-extensions", "-l", "--acp", "--worktree"])
+        || args.iter().any(|arg| arg == "--chat-recording=false")
+        || args
+            .windows(2)
+            .any(|pair| pair[0] == "--chat-recording" && pair[1] == "false")
+        || has_flag(args, &["--no-chat-recording"])
 }
 
 /// Gemini accepts its global debug option before a utility command. Leave
@@ -1457,6 +1665,7 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
         ManagedHarness::Grok => &["GROK_HOME"],
         ManagedHarness::Copilot => &["COPILOT_HOME"],
         ManagedHarness::Gemini => &["GEMINI_CLI_HOME"],
+        ManagedHarness::Qwen => &["QWEN_RUNTIME_DIR", "QWEN_HOME"],
         ManagedHarness::Crush | ManagedHarness::CommandCode | ManagedHarness::Antigravity => &[],
     }
 }
@@ -1945,6 +2154,13 @@ fn environment_session_dir_with(
         // `GEMINI_CLI_HOME` overrides `os.homedir()`, so sessions live under
         // `<GEMINI_CLI_HOME>/.gemini/tmp/<project>/chats/`.
         ManagedHarness::Gemini => value("GEMINI_CLI_HOME").map(|dir| dir.join(".gemini/tmp")),
+        // Qwen Code's `Storage.getRuntimeBaseDir()` prefers
+        // `QWEN_RUNTIME_DIR`, then `QWEN_HOME` (its whole `~/.qwen`), and
+        // keeps sessions under `<base>/projects/<sanitized-cwd>/chats/`
+        // (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+        ManagedHarness::Qwen => value("QWEN_RUNTIME_DIR")
+            .or_else(|| value("QWEN_HOME"))
+            .map(|dir| dir.join("projects")),
     }
 }
 
@@ -4257,6 +4473,7 @@ mod tests {
             ManagedHarness::Grok,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
         ]
         .into_iter()
         .chain(hookless)
@@ -4544,6 +4761,216 @@ mod tests {
         assert_eq!(
             environment_session_dir_with(ManagedHarness::Gemini, None, None, get).as_deref(),
             Some(std::path::Path::new("/stores/g/.gemini/tmp"))
+        );
+    }
+
+    fn qwen_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn qwen_fresh_and_linked_resume_inject_native_selectors() {
+        let fresh = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["-m", "qwen3"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fresh.mode, LaunchMode::Session);
+        let generated = fresh.expected_session_id.as_deref().unwrap();
+        assert!(Uuid::parse_str(generated).is_ok());
+        assert_eq!(
+            strings(&fresh.args),
+            ["-m", "qwen3", "--session-id", generated]
+        );
+
+        let linked = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let resumed = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["-m", "qwen3"]),
+            Some(linked),
+        )
+        .unwrap();
+        assert_eq!(resumed.mode, LaunchMode::Session);
+        assert_eq!(resumed.expected_session_id.as_deref(), Some(linked));
+        assert_eq!(strings(&resumed.args), ["-m", "qwen3", "--resume", linked]);
+    }
+
+    #[test]
+    fn qwen_explicit_selectors_always_win_over_linked_session() {
+        let exact = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let resume_eq = format!("--resume={exact}");
+        for (native, expected) in [
+            (vec!["--resume", exact], Some(exact)),
+            (vec!["-r", exact], Some(exact)),
+            (vec![resume_eq.as_str()], Some(exact)),
+            (vec!["--session-id", exact], Some(exact)),
+            // A bare `--resume` opens the picker; `--continue` names no id.
+            (vec!["--resume"], None),
+            (vec!["--continue"], None),
+            (vec!["-c"], None),
+            // A fork writes a new session, so the resumed id is not the one
+            // the run produces.
+            (vec!["--resume", exact, "--fork-session"], None),
+            (vec!["-c", "--fork-session"], None),
+        ] {
+            let native = qwen_args(&native);
+            let plan = build_launch_plan(
+                ManagedHarness::Qwen,
+                None,
+                native.clone(),
+                Some("linked-id"),
+            )
+            .unwrap();
+            assert_eq!(plan.args, native, "{native:?} must stay byte-identical");
+            assert_eq!(plan.expected_session_id.as_deref(), expected, "{native:?}");
+            assert!(!allows_native_session_adoption(
+                ManagedHarness::Qwen,
+                &native
+            ));
+        }
+    }
+
+    #[test]
+    fn qwen_utility_commands_and_flags_are_passed_through() {
+        for utility in QWEN_ROOT_COMMANDS {
+            for args in [
+                vec![*utility, "list"],
+                vec!["--debug", utility],
+                vec!["-d", "true", utility],
+            ] {
+                let native = qwen_args(&args);
+                let plan =
+                    build_launch_plan(ManagedHarness::Qwen, None, native.clone(), Some("linked"))
+                        .unwrap();
+                assert_eq!(plan.mode, LaunchMode::Passthrough, "{args:?}");
+                assert_eq!(plan.args, native);
+            }
+        }
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--version"],
+            &["-v"],
+            &["--list-extensions"],
+            &["-l"],
+            &["--acp"],
+            &["--worktree"],
+            &["--worktree", "feature"],
+            &["--worktree=#12"],
+            &["--chat-recording", "false"],
+            &["--chat-recording=false"],
+            &["--no-chat-recording"],
+        ] {
+            let plan =
+                build_launch_plan(ManagedHarness::Qwen, None, qwen_args(args), None).unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{args:?}");
+            assert_eq!(strings(&plan.args), args);
+        }
+        // Recording explicitly on is an ordinary managed session.
+        let plan = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["--chat-recording", "true"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.mode, LaunchMode::Session);
+    }
+
+    #[test]
+    fn qwen_one_shot_queries_block_adoption_but_interactive_seed_does_not() {
+        for args in [
+            &["-p", "summarize"][..],
+            &["--prompt=summarize"],
+            &["summarize the repo"],
+            &["-m", "qwen3", "summarize"],
+            &["--allowed-tools", "a", "b", "--", "summarize"],
+            &["--debug", "false", "summarize"],
+            &["--input-format", "stream-json"],
+        ] {
+            let native = qwen_args(args);
+            assert!(
+                !allows_native_session_adoption(ManagedHarness::Qwen, &native),
+                "{args:?}"
+            );
+            assert!(!is_interactive_session_invocation(
+                ManagedHarness::Qwen,
+                &native
+            ));
+            let plan = build_launch_plan(ManagedHarness::Qwen, None, native, None).unwrap();
+            assert_eq!(plan.mode, LaunchMode::Session, "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["-i", "summarize"],
+            &["--prompt-interactive", "summarize"],
+            &["summarize", "-i", "first"],
+            // Option values and array values are not queries.
+            &["-m", "qwen3"],
+            &["--model", "qwen3", "--approval-mode", "auto-edit"],
+            &["--allowed-tools", "run_shell_command", "read_file"],
+            &["--yolo", "true"],
+        ] {
+            let native = qwen_args(args);
+            assert!(
+                allows_native_session_adoption(ManagedHarness::Qwen, &native),
+                "{args:?}"
+            );
+            assert!(is_interactive_session_invocation(
+                ManagedHarness::Qwen,
+                &native
+            ));
+        }
+    }
+
+    #[test]
+    fn qwen_yolo_avoids_duplicating_short_flag_or_approval_mode() {
+        let mut plain = qwen_args(&["-m", "qwen3"]);
+        apply_yolo(ManagedHarness::Qwen, &mut plain);
+        assert_eq!(strings(&plain), ["-m", "qwen3", "--yolo"]);
+
+        for already in [
+            vec!["--yolo"],
+            vec!["-y"],
+            vec!["--approval-mode", "auto-edit"],
+            vec!["--approval-mode=plan"],
+        ] {
+            let mut args = qwen_args(&already);
+            apply_yolo(ManagedHarness::Qwen, &mut args);
+            assert_eq!(strings(&args), already, "{already:?} must not duplicate");
+        }
+    }
+
+    #[test]
+    fn qwen_names_and_store_overrides_are_wired() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            assert_eq!(ManagedHarness::from_name(name), Some(ManagedHarness::Qwen));
+        }
+        assert_eq!(ManagedHarness::Qwen.agent_kind(), AgentKind::QwenCode);
+        assert_eq!(ManagedHarness::Qwen.executable(), "qwen");
+        assert_eq!(ManagedHarness::Qwen.as_str(), "qwen");
+        assert!(!ManagedHarness::Qwen.lacks_session_end_hook());
+        assert_eq!(
+            store_override_vars(ManagedHarness::Qwen),
+            ["QWEN_RUNTIME_DIR", "QWEN_HOME"]
+        );
+        let home_only = |name: &str| (name == "QWEN_HOME").then(|| OsString::from("/stores/q"));
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Qwen, None, None, home_only).as_deref(),
+            Some(std::path::Path::new("/stores/q/projects"))
+        );
+        // `QWEN_RUNTIME_DIR` outranks `QWEN_HOME`, as in Qwen Code's storage.
+        let both = |name: &str| match name {
+            "QWEN_HOME" => Some(OsString::from("/stores/q")),
+            "QWEN_RUNTIME_DIR" => Some(OsString::from("/runtime/q")),
+            _ => None,
+        };
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Qwen, None, None, both).as_deref(),
+            Some(std::path::Path::new("/runtime/q/projects"))
         );
     }
 }

@@ -180,6 +180,25 @@ version in [`docs/changelog/`](docs/changelog/):
   goes only to `https://api.openai.com` and the response model must match
   `llm_model` (#2765).
 
+- `ai-memory run` accepts `qwen` (aliases `qwen-code`, `qwencode`) and manages
+  Qwen Code as a workstream harness. A fresh session gets a generated
+  `--session-id`, a returning one is resumed with `--resume <id>`, and explicit
+  selectors (`--resume`, `-r`, `--continue`, `-c`, `--session-id`,
+  `--fork-session`) win. Every root command, help/version, `--list-extensions`,
+  `--acp`, `--chat-recording false`, and `--worktree` pass through. A positional
+  query, `-p`/`--prompt`, or `--input-format stream-json` blocks first-use
+  adoption, since Qwen Code runs a positional query one-shot unless `-i` is
+  given. `--yolo` maps to Qwen Code's `--yolo` without duplicating `-y` or
+  `--approval-mode`. Real user prompts, visible assistant text, function calls,
+  and tool results are imported read-only from
+  `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl` (`$QWEN_RUNTIME_DIR`,
+  else `$QWEN_HOME`, else `~/.qwen`) with exact-checkout `cwd` isolation and
+  symlink refusal. Hidden reasoning, system and telemetry records, synthesized
+  prompts, and binary parts are excluded. The first managed launch auto-wires
+  Qwen Code's hooks and MCP, `install-hooks` and `install-mcp` now honor
+  `QWEN_HOME`, and `doctor` and transcript backfill scan the local store.
+  Verified against Qwen Code 0.29.6.
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

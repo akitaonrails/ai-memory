@@ -986,10 +986,13 @@ two events to an existing install.
 
 ## Qwen Code
 
-**Status:** MCP and lifecycle hooks are supported. Managed workstreams and
-transcript backfill are not claimed.
+**Status:** MCP and lifecycle hooks are supported. ✅ Managed workstreams
+supported via `ai-memory run qwen` (aliases `qwen-code`, `qwencode`; see
+[`docs/managed-workstreams.md`](managed-workstreams.md)), including transcript
+backfill.
 
-**Config file:** `~/.qwen/settings.json` (user). Qwen also accepts a
+**Config file:** `~/.qwen/settings.json` (user; `$QWEN_HOME/settings.json`
+when `QWEN_HOME` is set). Qwen also accepts a
 project-level `.qwen/settings.json`; pass that path with `--config-file`
 when wanted. MCP servers live under the root `mcpServers` map; hooks live
 under the root `hooks` object of the same file.

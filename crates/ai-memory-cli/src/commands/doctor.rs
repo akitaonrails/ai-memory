@@ -63,6 +63,7 @@ pub(crate) const SCANNED_HARNESSES: &[ManagedHarness] = &[
     ManagedHarness::Antigravity,
     ManagedHarness::Copilot,
     ManagedHarness::Gemini,
+    ManagedHarness::Qwen,
 ];
 
 /// Cap the per-harness enumeration. A project with more local sessions than
