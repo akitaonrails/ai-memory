@@ -31,6 +31,7 @@ version in [`docs/changelog/`](docs/changelog/):
   and `--json` output. They previously panicked and exited with code 101. (#2753)
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when an ambient `AI_MEMORY_AUTH_TOKEN` is set for the launch. Global MCP configs continue to route through `mcp-bridge` and persisted hook credentials (`auth-token` and `auth-header`) keep the configured token file instead of being overwritten with a per-session bearer token. (#2763)
 
 ## [3.7.4] - 2026-12-07
 
