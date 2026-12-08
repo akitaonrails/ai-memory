@@ -1015,7 +1015,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
 | GitHub Copilot CLI | generated `--session-id` | `--resume=<id>` | `$COPILOT_HOME/session-state/<uuid>/events.jsonl` (`COPILOT_HOME` defaults to `~/.copilot`) |
 | Gemini CLI | generated `--session-id` | `--resume <id>` | `$GEMINI_CLI_HOME/.gemini/tmp/<project>/chats/session-*.jsonl` (`GEMINI_CLI_HOME` defaults to `$HOME`) |
-| Qwen Code | generated `--session-id` | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, where `<base>` is `$QWEN_RUNTIME_DIR`, else `$QWEN_HOME`, else `~/.qwen` |
+| Qwen Code | generated `--session-id` | `--resume <id>` | `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`, where `<base>` is `$QWEN_RUNTIME_DIR`, else the settings' `advanced.runtimeOutputDir`, else `$QWEN_HOME`, else `~/.qwen` |
 
 OMP's agent directory is `~/.omp/agent` for the default profile and
 `~/.omp/profiles/<name>/agent` for a named profile. `PI_CONFIG_DIR` changes the
@@ -1405,17 +1405,29 @@ turned off (`--chat-recording false`), and `--worktree`, whose session belongs
 to another checkout. Unlike Gemini CLI, a positional query is one-shot in Qwen
 Code unless `-i`/`--prompt-interactive` is given, so a positional query,
 `-p`/`--prompt`, and `--input-format stream-json` all block first-use adoption.
-Sessions are read read-only from `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`
-(`<base>` is `$QWEN_RUNTIME_DIR`, else `$QWEN_HOME`, else `~/.qwen`; the folder
-name is the checkout path with every character outside `[A-Za-z0-9]` turned
-into `-`). Discovery refuses symlinks and non-regular files, ignores the
+Sessions are read read-only from `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl`.
+`<base>` follows Qwen Code's own order: `$QWEN_RUNTIME_DIR`, then
+`advanced.runtimeOutputDir` from its merged settings (system defaults, user
+`settings.json`, the checkout's `.qwen/settings.json`, then system settings;
+comments allowed, `$VAR` expanded, `~` and relative paths resolved against the
+checkout), then `$QWEN_HOME`, then `~/.qwen`. With Qwen Code's folder trust
+turned on, the checkout's own settings file is not read, because whether
+Qwen Code trusts that folder depends on rules ai-memory does not model; set
+`QWEN_RUNTIME_DIR` to name the store in that case. The folder name is the
+checkout path with every character outside `[A-Za-z0-9]` turned into `-`. Discovery refuses symlinks and non-regular files, ignores the
 `.title.json` and `.prompt-time.json` sidecars, and requires the file name, the
 records' `sessionId`, and their absolute `cwd` to name the exact current
 checkout. Export imports real user prompts, visible assistant text, function
-calls, and their `tool_result` responses. Hidden reasoning (`thought` parts),
+calls, and their `tool_result` responses. A prompt, including one sent in the
+middle of a turn, is imported as the operator typed it
+(`systemPayload.displayText`), not as the request Qwen Code built from it with
+`@` file contents and hook context. Hidden reasoning (`thought` parts),
 system and telemetry records, synthesized prompts (goal runtime, mods), and
 binary parts are excluded; rewind and chat-compression records are noted as
-bounded losses. Qwen Code only appends to the file (a rewind is an appended
+bounded losses. Because the record format is not a documented contract, a
+record type or assistant part the adapter does not recognize is also recorded
+as a loss, so a format change in a later Qwen Code shows up in the ledger
+instead of as silently missing history. Qwen Code only appends to the file (a rewind is an appended
 record), so each record keeps its native `uuid` as its id. Context is delivered
 by Qwen Code's existing `SessionStart` hook, and its real `SessionEnd` closes
 the session. The first managed launch wires hooks and MCP into

@@ -192,9 +192,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `--approval-mode`. Real user prompts, visible assistant text, function calls,
   and tool results are imported read-only from
   `<base>/projects/<sanitized-cwd>/chats/<uuid>.jsonl` (`$QWEN_RUNTIME_DIR`,
-  else `$QWEN_HOME`, else `~/.qwen`) with exact-checkout `cwd` isolation and
-  symlink refusal. Hidden reasoning, system and telemetry records, synthesized
-  prompts, and binary parts are excluded. The first managed launch auto-wires
+  else the settings' `advanced.runtimeOutputDir`, else `$QWEN_HOME`, else
+  `~/.qwen`) with exact-checkout `cwd` isolation and symlink refusal. Prompts
+  are imported as typed, without the `@` file contents and hook context Qwen
+  Code adds to the request. Hidden reasoning, system and telemetry records,
+  synthesized prompts, and binary parts are excluded, and record types the
+  adapter does not recognize are reported as ledger losses. The first managed launch auto-wires
   Qwen Code's hooks and MCP, `install-hooks` and `install-mcp` now honor
   `QWEN_HOME`, and `doctor` and transcript backfill scan the local store.
   Verified against Qwen Code 0.29.6.

@@ -5410,7 +5410,9 @@ fn qwen_project_dir_names(cwd: &Path) -> Vec<String> {
 /// is itself an appended `system` record). Only real user prompts, visible
 /// assistant text, function calls, and their `tool_result` responses are
 /// imported. Hidden reasoning (`thought` parts), system and telemetry
-/// records, injected context, and binary parts are excluded.
+/// records, injected context, and binary parts are excluded. Qwen Code
+/// documents no record format, so a record type or part this adapter does not
+/// know is reported as a loss instead of vanishing silently.
 fn parse_qwen(
     value: &Value,
     session: &str,
@@ -5419,6 +5421,7 @@ fn parse_qwen(
     losses: &mut Vec<String>,
 ) {
     let Some(record_type) = value.get("type").and_then(Value::as_str) else {
+        losses.push("Qwen Code records without a type were skipped".into());
         return;
     };
     let occurred_at = timestamp(value);
@@ -5440,7 +5443,25 @@ fn parse_qwen(
                     .push("Qwen Code synthesized user prompts were intentionally excluded".into());
                 return;
             }
-            let text = qwen_parts_text(parts, losses);
+            // `systemPayload.displayText` is what the operator typed. The
+            // message parts can also carry what Qwen Code added before
+            // sending: `@` file contents, hook context, session references.
+            // Mid-turn messages (`subtype: "mid_turn_user_message"`) always
+            // keep both.
+            let display = value
+                .get("systemPayload")
+                .and_then(|payload| payload.get("displayText"))
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty());
+            let text = match display {
+                Some(display) => {
+                    if parts.iter().any(qwen_binary_part) {
+                        losses.push("Qwen Code binary payloads were intentionally excluded".into());
+                    }
+                    display.to_owned()
+                }
+                None => qwen_parts_text(parts, losses),
+            };
             push_event(
                 events,
                 AgentKind::QwenCode,
@@ -5509,6 +5530,10 @@ fn parse_qwen(
                 }
                 if let Some(part_text) = part.get("text").and_then(Value::as_str) {
                     text.push(part_text.to_owned());
+                } else {
+                    losses.push(
+                        "Qwen Code assistant parts of an unrecognized kind were skipped".into(),
+                    );
                 }
             }
             flush(&mut text, &mut block_index, events);
@@ -5572,9 +5597,16 @@ fn parse_qwen(
             Some("chat_compression") => {
                 losses.push("Qwen Code chat compression summaries are not replayed".into());
             }
+            // Snapshots, telemetry, titles, and the other bookkeeping
+            // subtypes carry no conversation.
             _ => {}
         },
-        _ => {}
+        other => {
+            let name: String = other.chars().take(64).collect();
+            losses.push(format!(
+                "Qwen Code records of unrecognized type `{name}` were skipped"
+            ));
+        }
     }
 }
 
@@ -13808,6 +13840,187 @@ mod tests {
         }
         // Append-only journal: records keep their native uuid as id.
         assert_eq!(export.events[0].source_record_id.as_deref(), Some("u1"));
+    }
+
+    /// Qwen Code records what the operator typed in `systemPayload.displayText`
+    /// and what it sent in the message parts (`@` file contents, hook context);
+    /// mid-turn messages are recorded the same way (0.29.6
+    /// `recordMidTurnUserMessage`). Only the typed text is imported.
+    #[test]
+    fn qwen_user_prompts_import_the_typed_text_not_the_expanded_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_path_buf();
+        let id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let path = temp.path().join(format!("{id}.jsonl"));
+        let records = [
+            qwen_record(
+                "u1",
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "provenance": "real_user",
+                    "message": {"role": "user", "parts": [
+                        {"text": "summarize @notes.md"},
+                        {"text": "--- Content from referenced files ---\nprivate file body"}
+                    ]},
+                    "systemPayload": {"displayText": "summarize @notes.md", "hookContext": "private hook context"}
+                }),
+            ),
+            qwen_record(
+                "m1",
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "subtype": "mid_turn_user_message",
+                    "provenance": "real_user",
+                    "message": {"role": "user", "parts": [
+                        {"text": "<system-reminder>private injected context</system-reminder>"},
+                        {"text": "also check the tests"},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAAA"}}
+                    ]},
+                    "systemPayload": {"displayText": "also check the tests"}
+                }),
+            ),
+            // An empty display text falls back to the visible parts.
+            qwen_record(
+                "u2",
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "provenance": "real_user",
+                    "message": {"role": "user", "parts": [{"text": "plain prompt"}]},
+                    "systemPayload": {"displayText": "  "}
+                }),
+            ),
+        ];
+        fs::write(&path, records.concat()).unwrap();
+
+        let export = export_jsonl(ManagedHarness::Qwen, &path, id, None).unwrap();
+        let contents: Vec<_> = export
+            .events
+            .iter()
+            .map(|event| (event.role.as_deref(), event.content.as_str()))
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                (Some("user"), "summarize @notes.md"),
+                (Some("user"), "also check the tests"),
+                (Some("user"), "plain prompt"),
+            ]
+        );
+        assert!(export.events.iter().all(|event| {
+            !event.content.contains("private") && !event.content.contains("AAAA")
+        }));
+        assert!(
+            export
+                .losses
+                .iter()
+                .any(|loss| loss.contains("binary payloads"))
+        );
+    }
+
+    /// A format change in a later Qwen Code must surface as a loss in the
+    /// ledger, not as silently missing history.
+    #[test]
+    fn qwen_unrecognized_records_and_parts_are_reported_not_dropped_silently() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_path_buf();
+        let id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let path = temp.path().join(format!("{id}.jsonl"));
+        let long_type = "x".repeat(200);
+        let records = [
+            qwen_record(
+                "u1",
+                id,
+                &cwd,
+                json!({
+                    "type": "user",
+                    "message": {"role": "user", "parts": [{"text": "known prompt"}]}
+                }),
+            ),
+            qwen_record(
+                "n1",
+                id,
+                &cwd,
+                json!({
+                    "type": "model_turn_v2",
+                    "message": {"parts": [{"text": "new-format reply"}]}
+                }),
+            ),
+            qwen_record("n2", id, &cwd, json!({"type": long_type})),
+            qwen_record(
+                "n3",
+                id,
+                &cwd,
+                json!({"message": {"parts": [{"text": "no type"}]}}),
+            ),
+            qwen_record(
+                "a1",
+                id,
+                &cwd,
+                json!({
+                    "type": "assistant",
+                    "message": {"role": "model", "parts": [
+                        {"executableCode": {"code": "print(1)"}},
+                        {"text": "known reply"}
+                    ]}
+                }),
+            ),
+            // Known bookkeeping subtypes stay quiet.
+            qwen_record(
+                "s1",
+                id,
+                &cwd,
+                json!({"type": "system", "subtype": "ui_telemetry"}),
+            ),
+            qwen_record(
+                "s2",
+                id,
+                &cwd,
+                json!({"type": "system", "subtype": "custom_title"}),
+            ),
+        ];
+        fs::write(&path, records.concat()).unwrap();
+
+        let export = export_jsonl(ManagedHarness::Qwen, &path, id, None).unwrap();
+        let contents: Vec<_> = export
+            .events
+            .iter()
+            .map(|event| event.content.as_str())
+            .collect();
+        assert_eq!(contents, ["known prompt", "known reply"]);
+        for expected in [
+            "unrecognized type `model_turn_v2`",
+            "records without a type",
+            "assistant parts of an unrecognized kind",
+        ] {
+            assert!(
+                export.losses.iter().any(|loss| loss.contains(expected)),
+                "missing loss for {expected}: {:?}",
+                export.losses
+            );
+        }
+        // A hostile type name is bounded in the loss text.
+        let bounded = format!("unrecognized type `{}`", "x".repeat(64));
+        assert!(export.losses.iter().any(|loss| loss.contains(&bounded)));
+        assert!(
+            !export
+                .losses
+                .iter()
+                .any(|loss| loss.contains(&"x".repeat(65)))
+        );
+        assert!(
+            !export
+                .losses
+                .iter()
+                .any(|loss| loss.contains("ui_telemetry")),
+            "bookkeeping subtypes must not add noise: {:?}",
+            export.losses
+        );
     }
 
     #[test]

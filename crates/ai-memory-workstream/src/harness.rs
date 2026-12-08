@@ -431,6 +431,11 @@ pub fn build_launch_plan_with_env_lookup(
     let session_dir = match harness {
         ManagedHarness::Pi | ManagedHarness::Omp => flag_path(&args, &["--session-dir"]),
         ManagedHarness::Crush => flag_path(&args, &["--data-dir", "-D"]),
+        // The store can also move through Qwen Code's settings files, which
+        // are read against the launch checkout.
+        ManagedHarness::Qwen => {
+            roots.and_then(|roots| qwen_session_dir(roots.cwd, roots.home, get))
+        }
         _ => None,
     }
     .or_else(|| {
@@ -1667,6 +1672,225 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
         ManagedHarness::Gemini => &["GEMINI_CLI_HOME"],
         ManagedHarness::Qwen => &["QWEN_RUNTIME_DIR", "QWEN_HOME"],
         ManagedHarness::Crush | ManagedHarness::CommandCode | ManagedHarness::Antigravity => &[],
+    }
+}
+
+/// The `projects` folder Qwen Code writes a launch's sessions under, or `None`
+/// for the default `~/.qwen/projects`. It follows `Storage.getRuntimeBaseDir()`
+/// in Qwen Code 0.29.6: `QWEN_RUNTIME_DIR`, then `advanced.runtimeOutputDir`
+/// from the merged settings, then `QWEN_HOME`
+/// (<https://github.com/QwenLM/qwen-code/blob/main/packages/core/src/config/storage.ts>).
+/// Each value expands a leading `~` against `home` and resolves a relative
+/// path against the launch `cwd`, as Qwen Code's `Storage.resolvePath` does.
+/// `get` is the launch environment.
+fn qwen_session_dir(
+    cwd: &Path,
+    home: &Path,
+    get: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Option<PathBuf> {
+    let resolve = |value: &str| qwen_resolve_path(value, cwd, home);
+    let env_text =
+        |name: &str| env_dir_override(get(name)).map(|value| value.to_string_lossy().into_owned());
+    let base = env_text("QWEN_RUNTIME_DIR")
+        .map(|value| resolve(&value))
+        .or_else(|| {
+            qwen_settings_runtime_output_dir(cwd, home, get)
+                .map(|value| resolve(&qwen_expand_env(&value, get)))
+        })
+        .or_else(|| env_text("QWEN_HOME").map(|value| resolve(&value)))?;
+    Some(base.join("projects"))
+}
+
+/// `advanced.runtimeOutputDir` from Qwen Code's settings layers, merged in its
+/// order: system defaults, user, workspace, then system settings
+/// (`readSettingsLayers` / `mergeSettings` in Qwen Code 0.29.6,
+/// <https://github.com/QwenLM/qwen-code/blob/main/packages/cli/src/config/settings.ts>).
+/// The workspace layer counts only while folder trust is off, Qwen Code's
+/// default; with it on, whether this checkout is trusted depends on rules
+/// ai-memory does not model, so the workspace value is not used. An empty
+/// value in the winning layer resets to the default, as `setRuntimeBaseDir`
+/// does.
+fn qwen_settings_runtime_output_dir(
+    cwd: &Path,
+    home: &Path,
+    get: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Option<String> {
+    let env_path = |name: &str| env_dir_override(get(name));
+    let system = env_path("QWEN_CODE_SYSTEM_SETTINGS_PATH").unwrap_or_else(|| {
+        PathBuf::from(if cfg!(target_os = "macos") {
+            "/Library/Application Support/QwenCode/settings.json"
+        } else if cfg!(windows) {
+            "C:\\ProgramData\\qwen-code\\settings.json"
+        } else {
+            "/etc/qwen-code/settings.json"
+        })
+    });
+    let system_defaults = env_path("QWEN_CODE_SYSTEM_DEFAULTS_PATH").unwrap_or_else(|| {
+        system
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join("system-defaults.json")
+    });
+    let user = env_path("QWEN_HOME")
+        .map(|dir| qwen_resolve_path(&dir.to_string_lossy(), cwd, home))
+        .unwrap_or_else(|| home.join(".qwen"))
+        .join("settings.json");
+    let workspace = cwd.join(".qwen").join("settings.json");
+
+    let read = |path: &Path| qwen_read_settings(path).unwrap_or(serde_json::Value::Null);
+    let system = read(&system);
+    let system_defaults = read(&system_defaults);
+    let user_settings = read(&user);
+    let folder_trust = [&system_defaults, &user_settings, &system]
+        .into_iter()
+        .rev()
+        .find_map(|layer| {
+            layer
+                .pointer("/security/folderTrust/enabled")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false);
+    // The workspace file of a launch from the home folder is the user file.
+    let workspace = if folder_trust || same_existing_file(&workspace, &user) {
+        serde_json::Value::Null
+    } else {
+        read(&workspace)
+    };
+    [&system_defaults, &user_settings, &workspace, &system]
+        .into_iter()
+        .rev()
+        .find_map(|layer| {
+            layer
+                .pointer("/advanced/runtimeOutputDir")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn same_existing_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// One Qwen Code settings file: JSON with `//` and `/* */` comments and an
+/// optional byte-order mark, as its loader accepts through
+/// `strip-json-comments`. A missing, oversized, or malformed file reads as
+/// absent, as Qwen Code then ignores it too.
+fn qwen_read_settings(path: &Path) -> Option<serde_json::Value> {
+    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str(&strip_json_comments(raw))
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+
+/// Replace `//` line and `/* */` block comments outside string literals with
+/// spaces, keeping line breaks.
+fn strip_json_comments(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            output.push(character);
+            if character == '\\' {
+                if let Some(escaped) = chars.next() {
+                    output.push(escaped);
+                }
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                output.push(character);
+            }
+            ('/', Some('/')) => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        output.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        output.push('\n');
+                    }
+                    if previous == '*' && skipped == '/' {
+                        break;
+                    }
+                    previous = skipped;
+                }
+                output.push(' ');
+            }
+            _ => output.push(character),
+        }
+    }
+    output
+}
+
+/// Qwen Code expands `$NAME` and `${NAME}` in settings strings from the
+/// environment and leaves an unset reference as written.
+fn qwen_expand_env(value: &str, get: impl Fn(&str) -> Option<OsString>) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('$') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let (name, consumed) = if let Some(braced) = after.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], end + 2),
+                None => ("", 0),
+            }
+        } else {
+            let end = after
+                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        match get(name).filter(|_| !name.is_empty()) {
+            Some(found) => output.push_str(&found.to_string_lossy()),
+            None => output.push_str(&rest[start..start + 1 + consumed]),
+        }
+        rest = &rest[start + 1 + consumed..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Qwen Code's `Storage.resolvePath`: a leading `~` is the home folder and a
+/// relative path is taken against `cwd`.
+fn qwen_resolve_path(value: &str, cwd: &Path, home: &Path) -> PathBuf {
+    let path = if value == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        rest.split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .fold(home.to_path_buf(), |path, segment| path.join(segment))
+    } else {
+        PathBuf::from(value)
+    };
+    if path.is_absolute() {
+        clean_path(&path)
+    } else {
+        clean_path(&cwd.join(path))
     }
 }
 
@@ -4971,6 +5195,262 @@ mod tests {
         assert_eq!(
             environment_session_dir_with(ManagedHarness::Qwen, None, None, both).as_deref(),
             Some(std::path::Path::new("/runtime/q/projects"))
+        );
+    }
+
+    /// A hermetic Qwen Code layout: system files live in the temp dir, never
+    /// in the machine's real `/Library` or `/etc`.
+    struct QwenSettingsFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    }
+
+    impl QwenSettingsFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let cwd = root.join("repo");
+            std::fs::create_dir_all(home.join(".qwen")).unwrap();
+            std::fs::create_dir_all(cwd.join(".qwen")).unwrap();
+            let env = vec![
+                (
+                    "QWEN_CODE_SYSTEM_SETTINGS_PATH".to_owned(),
+                    root.join("system/settings.json").display().to_string(),
+                ),
+                (
+                    "QWEN_CODE_SYSTEM_DEFAULTS_PATH".to_owned(),
+                    root.join("system/system-defaults.json")
+                        .display()
+                        .to_string(),
+                ),
+            ];
+            std::fs::create_dir_all(root.join("system")).unwrap();
+            Self {
+                _temp: temp,
+                root,
+                home,
+                cwd,
+                env,
+            }
+        }
+
+        fn write(&self, path: &Path, body: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+
+        /// A settings file that only sets `advanced.runtimeOutputDir`.
+        fn write_dir(&self, path: &Path, dir: &str) {
+            self.write(
+                path,
+                &serde_json::json!({"advanced": {"runtimeOutputDir": dir}}).to_string(),
+            );
+        }
+
+        /// An absolute path under the fixture, valid on every platform.
+        fn abs(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn abs_str(&self, name: &str) -> String {
+            self.abs(name).display().to_string()
+        }
+
+        fn user(&self) -> PathBuf {
+            self.home.join(".qwen/settings.json")
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.cwd.join(".qwen/settings.json")
+        }
+
+        fn system(&self) -> PathBuf {
+            self.root.join("system/settings.json")
+        }
+
+        fn set(&mut self, name: &str, value: &str) {
+            self.env.push((name.to_owned(), value.to_owned()));
+        }
+
+        fn session_dir(&self) -> Option<PathBuf> {
+            let env = self.env.clone();
+            let get = move |name: &str| {
+                env.iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| OsString::from(value))
+            };
+            qwen_session_dir(&self.cwd, &self.home, &get)
+        }
+    }
+
+    #[test]
+    fn qwen_settings_runtime_output_dir_moves_the_session_store() {
+        let mut fixture = QwenSettingsFixture::new();
+        // No override anywhere: the adapter default (`~/.qwen/projects`).
+        assert_eq!(fixture.session_dir(), None);
+
+        // JSONC with a BOM and comments, as Qwen Code accepts it.
+        fixture.write(
+            &fixture.user(),
+            "\u{feff}{\n  // moved by the user\n  \"advanced\": { /* inline */ \"runtimeOutputDir\": \"~/qwen-out\" },\n  \"url\": \"http://a//b\"\n}",
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.home.join("qwen-out/projects"))
+        );
+
+        // A relative value is taken against the launch checkout.
+        fixture.write(
+            &fixture.user(),
+            r#"{"advanced": {"runtimeOutputDir": ".qwen-runtime"}}"#,
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.cwd.join(".qwen-runtime/projects"))
+        );
+
+        // `$NAME` / `${NAME}` expand from the launch environment.
+        let out = fixture.abs_str("var-qwen");
+        fixture.set("QWEN_OUT", &out);
+        fixture.write(
+            &fixture.user(),
+            r#"{"advanced": {"runtimeOutputDir": "${QWEN_OUT}/runs"}}"#,
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("var-qwen").join("runs").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_runtime_dir_precedence_matches_qwen_storage() {
+        let mut fixture = QwenSettingsFixture::new();
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-user"));
+        // The workspace layer overrides the user layer.
+        fixture.write_dir(&fixture.workspace(), &fixture.abs_str("from-workspace"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-workspace").join("projects"))
+        );
+        // System settings override every other layer.
+        fixture.write_dir(&fixture.system(), &fixture.abs_str("from-system"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-system").join("projects"))
+        );
+        // Settings outrank `QWEN_HOME`...
+        let qwen_home = fixture.abs_str("qwen-home");
+        fixture.set("QWEN_HOME", &qwen_home);
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-system").join("projects"))
+        );
+        // ...and `QWEN_RUNTIME_DIR` outranks settings.
+        let runtime = fixture.abs_str("qwen-runtime");
+        fixture.set("QWEN_RUNTIME_DIR", &runtime);
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("qwen-runtime").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_settings_follow_qwen_home_and_empty_values_reset() {
+        let mut fixture = QwenSettingsFixture::new();
+        // With `QWEN_HOME` set, the user layer is `$QWEN_HOME/settings.json`,
+        // not `~/.qwen/settings.json`.
+        let moved = fixture.root.join("moved-home");
+        fixture.write_dir(
+            &moved.join("settings.json"),
+            &fixture.abs_str("from-moved-user"),
+        );
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-default-user"));
+        fixture.set("QWEN_HOME", &moved.display().to_string());
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-moved-user").join("projects"))
+        );
+        // An empty value in a higher layer resets to the default base,
+        // which is `QWEN_HOME` here.
+        fixture.write(
+            &fixture.workspace(),
+            r#"{"advanced": {"runtimeOutputDir": ""}}"#,
+        );
+        assert_eq!(fixture.session_dir(), Some(moved.join("projects")));
+        // Malformed settings read as absent rather than failing the launch.
+        fixture.write(&moved.join("settings.json"), "{ not json");
+        fixture.write(&fixture.workspace(), "[1, 2]");
+        assert_eq!(fixture.session_dir(), Some(moved.join("projects")));
+    }
+
+    #[test]
+    fn qwen_folder_trust_keeps_the_workspace_layer_out() {
+        let fixture = QwenSettingsFixture::new();
+        let user_dir = fixture.abs_str("from-user");
+        fixture.write(
+            &fixture.user(),
+            &serde_json::json!({
+                "security": {"folderTrust": {"enabled": true}},
+                "advanced": {"runtimeOutputDir": user_dir}
+            })
+            .to_string(),
+        );
+        fixture.write_dir(&fixture.workspace(), &fixture.abs_str("from-workspace"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-user").join("projects"))
+        );
+        // Control: with folder trust off (the default) the workspace wins.
+        fixture.write(
+            &fixture.user(),
+            &serde_json::json!({
+                "security": {"folderTrust": {"enabled": false}},
+                "advanced": {"runtimeOutputDir": user_dir}
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-workspace").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_launch_plan_reads_the_settings_store() {
+        let fixture = QwenSettingsFixture::new();
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-user"));
+        let plan = build_launch_plan_with_env(
+            ManagedHarness::Qwen,
+            None,
+            Vec::new(),
+            None,
+            &fixture.env,
+            Some(LaunchRoots {
+                home: &fixture.home,
+                cwd: &fixture.cwd,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.session_dir.as_deref(),
+            Some(fixture.abs("from-user").join("projects").as_path())
+        );
+    }
+
+    #[test]
+    fn json_comment_stripping_leaves_strings_alone() {
+        let input = "{\"a\": \"x // y /* z */\", // c\n \"b\": \"q\\\"//\" /* d\n e */}";
+        let value: serde_json::Value = serde_json::from_str(&strip_json_comments(input)).unwrap();
+        assert_eq!(value["a"], "x // y /* z */");
+        assert_eq!(value["b"], "q\"//");
+        assert_eq!(
+            qwen_expand_env("$UNSET/${ALSO_UNSET}/$", |_| None),
+            "$UNSET/${ALSO_UNSET}/$"
         );
     }
 }
