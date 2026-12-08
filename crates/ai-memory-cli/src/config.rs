@@ -310,6 +310,42 @@ impl std::fmt::Debug for FallbackProfile {
     }
 }
 
+/// `[rerank_endpoint]`: explicit destination for the direct HTTP rerankers.
+///
+/// Env form: `AI_MEMORY_RERANK_ENDPOINT__URL`, `..__MODEL`, `..__API_KEY_ENV`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerankEndpointSettings {
+    /// Full endpoint URL, path included: `https`, or `http` to a loopback IP.
+    pub url: Option<String>,
+    /// Model (or gateway alias) sent with every request.
+    pub model: Option<String>,
+    /// Name of the environment variable holding the bearer credential,
+    /// never the credential itself. Required for a non-loopback URL.
+    pub api_key_env: Option<String>,
+}
+
+impl RerankEndpointSettings {
+    /// Whether any field is set (blank values count as unset).
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        [&self.url, &self.model, &self.api_key_env]
+            .into_iter()
+            .any(|field| non_empty(field.as_deref()).is_some())
+    }
+}
+
+/// `[rerank_endpoint]` after validation, with its credential resolved.
+#[derive(Debug, Clone)]
+pub struct ResolvedRerankEndpoint {
+    /// Endpoint URL as configured; the reranker validates its destination.
+    pub url: String,
+    /// Model sent with every request.
+    pub model: String,
+    /// The explicitly named credential, if any.
+    pub auth: ProviderAuth,
+}
+
 /// Provider and exclusive fallback chain for one LLM workload.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -700,12 +736,19 @@ pub struct Config {
     pub gemini_safe_schemas: bool,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
-    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model; `local`
+    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
+    /// gateway named by `[rerank_endpoint]`; `rerank-api` posts to the
+    /// `/rerank` endpoint `[rerank_endpoint]` names; `local`
     /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
     /// cross-encoder in process with no API key or data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
+    /// `[rerank_endpoint]`: the explicit destination, model and credential
+    /// for `reranker = "rerank-api"`, and the opt-in gateway for
+    /// `reranker = "decisions-choice"`. Unset by default; no field is ever
+    /// inferred from another provider's settings.
+    pub rerank_endpoint: RerankEndpointSettings,
     /// Wall-clock budget, in seconds, for one rerank call before the search
     /// answers from the pre-rerank order. Defaults to
     /// `ai_memory_llm::reranker::RERANK_TIMEOUT` (20s). Raise it when the
@@ -1244,6 +1287,13 @@ impl RuntimeEnv {
             openai_api_key: Some(SecretString::from(api_key.into())),
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_openai_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.openai_api_key = Some(SecretString::from(api_key.into()));
+        self
     }
 }
 
@@ -1808,6 +1858,7 @@ impl Default for Config {
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             cors_allow_origins: Vec::new(),
             admission_webhooks: Vec::new(),
+            rerank_endpoint: RerankEndpointSettings::default(),
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -2860,6 +2911,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score candidates with one request to the `[rerank_endpoint]` API.
+    RerankApi,
     /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
     Local,
 }
@@ -3851,6 +3904,9 @@ impl Config {
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
             }
+            Some(value) if value.eq_ignore_ascii_case("rerank-api") => {
+                Ok(Some(RerankerBackend::RerankApi))
+            }
             Some(value)
                 if value.eq_ignore_ascii_case("local")
                     || value.eq_ignore_ascii_case("hs-rerank-1") =>
@@ -3860,10 +3916,58 @@ impl Config {
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, or `local`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `rerank-api`, or `local`)"
                 )))
             }
         }
+    }
+
+    /// Resolve `[rerank_endpoint]`: `None` when no field is set, otherwise an
+    /// explicit URL, model and (when `api_key_env` names one) credential read
+    /// from the environment captured at load. Nothing is inherited from
+    /// another provider's settings or key.
+    ///
+    /// # Errors
+    /// Returns [`LlmError::NotConfigured`] naming the missing `url` or
+    /// `model`, or an `api_key_env` whose variable is missing or empty.
+    pub fn rerank_endpoint(&self) -> LlmResult<Option<ResolvedRerankEndpoint>> {
+        let settings = &self.rerank_endpoint;
+        if !settings.is_set() {
+            return Ok(None);
+        }
+        let url = non_empty(settings.url.as_deref());
+        let model = non_empty(settings.model.as_deref());
+        let key_env = non_empty(settings.api_key_env.as_deref());
+        let missing = |field: &str| {
+            LlmError::NotConfigured(format!(
+                "[rerank_endpoint] is set but rerank_endpoint.{field} is missing \
+                 (AI_MEMORY_RERANK_ENDPOINT__{})",
+                field.to_ascii_uppercase()
+            ))
+        };
+        let url = url.ok_or_else(|| missing("url"))?.to_string();
+        let model = model.ok_or_else(|| missing("model"))?.to_string();
+        let key = match key_env {
+            None => None,
+            Some(name) => {
+                let value = self
+                    .runtime_env
+                    .var_os(name)
+                    .and_then(|value| value.into_string().ok());
+                let value = non_empty(value.as_deref()).ok_or_else(|| {
+                    LlmError::NotConfigured(format!(
+                        "rerank_endpoint.api_key_env={name} is set but the environment \
+                         variable is missing or empty"
+                    ))
+                })?;
+                Some(SecretString::from(value.to_string()))
+            }
+        };
+        Ok(Some(ResolvedRerankEndpoint {
+            url,
+            model,
+            auth: ProviderAuth::optional_api_key_from_env("rerank_endpoint.api_key_env", key),
+        }))
     }
 
     /// The configured `embedding_model` that the unset-provider default
@@ -8098,16 +8202,120 @@ input_token_safety_margin = {margin}
             };
             assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Local));
         }
-        let cfg = Config {
-            reranker: Some("cross-encoder".into()),
-            ..Config::default()
+        for value in ["rerank-api", "RERANK-API", " Rerank-Api "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::RerankApi)
+            );
+        }
+        for value in ["cross-encoder", "rerank_api", "cohere", "rerank"] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            let err = cfg.reranker_choice().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("AI_MEMORY_RERANKER={value}")),
+                "{err}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("only `llm`, `decisions-choice`, `rerank-api`, or `local`"),
+                "{err}"
+            );
+        }
+    }
+
+    fn rerank_endpoint_config(toml: &str, env: &[(&str, &str)]) -> Config {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let env = RuntimeEnv {
+            process_env: CapturedProcessEnv(
+                env.iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into()))
+                    .collect(),
+            ),
+            openai_api_key: Some(SecretString::from("native-openai-key")),
+            ..RuntimeEnv::default()
         };
-        let err = cfg.reranker_choice().unwrap_err();
-        assert!(err.to_string().contains("AI_MEMORY_RERANKER=cross-encoder"));
+        Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env).unwrap()
+    }
+
+    #[test]
+    fn rerank_endpoint_resolves_only_explicit_fields() {
+        let cfg = rerank_endpoint_config("reranker = 'rerank-api'\n", &[]);
+        assert!(cfg.rerank_endpoint().unwrap().is_none());
+
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'https://api.cohere.com/v2/rerank'\n\
+             model = 'rerank-v3.5'\napi_key_env = 'COHERE_KEY'\n",
+            &[("COHERE_KEY", "cohere-key")],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
+        assert_eq!(endpoint.url, "https://api.cohere.com/v2/rerank");
+        assert_eq!(endpoint.model, "rerank-v3.5");
+        assert_eq!(
+            endpoint.auth.optional_api_key().unwrap().expose_secret(),
+            "cohere-key"
+        );
+        assert!(!format!("{cfg:?}").contains("cohere-key"));
+
+        // A loopback endpoint may omit the credential.
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'http://127.0.0.1:8000/v1/rerank'\nmodel = 'bge'\n",
+            &[],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
+        assert!(endpoint.auth.optional_api_key().is_none());
+    }
+
+    /// Adversarial: no piece of `[rerank_endpoint]` is ever inferred. A
+    /// missing url/model, or a named variable that is absent, refuses
+    /// startup; the ambient OPENAI_API_KEY is never substituted.
+    #[test]
+    fn rerank_endpoint_missing_pieces_refuse_and_never_inherit_openai_key() {
+        for (toml, needle) in [
+            (
+                "[rerank_endpoint]\nmodel = 'm'\napi_key_env = 'K'\n",
+                "rerank_endpoint.url is missing",
+            ),
+            (
+                "[rerank_endpoint]\nurl = 'https://x.example/rerank'\napi_key_env = 'K'\n",
+                "rerank_endpoint.model is missing",
+            ),
+            (
+                "[rerank_endpoint]\napi_key_env = 'K'\n",
+                "rerank_endpoint.url is missing",
+            ),
+            (
+                "[rerank_endpoint]\nurl = 'https://x.example/rerank'\nmodel = 'm'\n\
+                 api_key_env = 'ABSENT_RERANK_KEY'\n",
+                "api_key_env=ABSENT_RERANK_KEY is set but the environment variable is missing",
+            ),
+        ] {
+            let cfg = rerank_endpoint_config(toml, &[("K", "k")]);
+            let err = cfg.rerank_endpoint().unwrap_err().to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'https://x.example/rerank'\nmodel = 'm'\n",
+            &[],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
         assert!(
-            err.to_string()
-                .contains("only `llm`, `decisions-choice`, or `local`"),
-            "{err}"
+            endpoint.auth.optional_api_key().is_none(),
+            "OPENAI_API_KEY must never stand in for an unnamed credential"
+        );
+        assert!(
+            load_with_toml("[rerank_endpoint]\nurl = 'https://x.example'\napi_key = 'inline'\n")
+                .is_err(),
+            "an inline credential field is rejected, not ignored"
         );
     }
 

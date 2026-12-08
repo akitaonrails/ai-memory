@@ -33,11 +33,11 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `pi_tool_overrides` | unset | `AI_MEMORY_PI_TOOL_OVERRIDES` | Optional relative path inside the config directory to a JSON file (max 64 KiB) that shortens declared `description` and/or filters declared `params` for chosen ai-memory tools in the generated Pi extension. Validated offline against the compiled MCP tool catalog. Orthogonal to `pi_tool_exposure` and `pi_direct_tools`. |
 | `strip_root_combinators` | `false` | `AI_MEMORY_STRIP_ROOT_COMBINATORS` | Strip root level `anyOf`, `oneOf` and `allOf` from MCP tool input schemas on every `tools/list`. |
 | `gemini_safe_schemas` | `false` | `AI_MEMORY_GEMINI_SAFE_SCHEMAS` | Serve MCP tool schemas in the subset Vertex and Gemini accept. Implies `strip_root_combinators`. |
-| `reranker` | unset | `AI_MEMORY_RERANKER` | Post-fusion reranker for `memory_query`: `local` (alias `hs-rerank-1`) runs the SHA-256-pinned `hindsight-ai/hs-rerank-1` cross-encoder in process on CPU (~250 MB fetched once into `<data_dir>/models/hs-rerank-1/`, calibrated `[0, 1]` scores, no API key or egress); `llm` needs a generative provider; `decisions-choice` needs `OPENAI_API_KEY` and explicit `llm_model`, without a generative provider (choice probabilities are relative, so leave `min_relevance` unset). Case-insensitive; other values refuse startup. |
+| `reranker` | unset | `AI_MEMORY_RERANKER` | Post-fusion reranker for `memory_query`: `local` (alias `hs-rerank-1`) runs the SHA-256-pinned `hindsight-ai/hs-rerank-1` cross-encoder in process on CPU (~250 MB fetched once into `<data_dir>/models/hs-rerank-1/`, calibrated `[0, 1]` scores, no API key or egress); `llm` needs a generative provider; `decisions-choice` needs `OPENAI_API_KEY` and explicit `llm_model`, without a generative provider (choice probabilities are relative, so leave `min_relevance` unset), or calls the gateway a [`[rerank_endpoint]`](#rerank_endpoint) table names; `rerank-api` posts a Cohere-style `/rerank` request to the `[rerank_endpoint]` URL and needs normalized `[0, 1]` scores. Case-insensitive; other values refuse startup. |
 | `rerank_timeout_secs` | `20` (`ai_memory_llm::reranker::RERANK_TIMEOUT`) | `AI_MEMORY_RERANK_TIMEOUT_SECS` | Seconds one rerank call may take before `memory_query` keeps the pre-rerank order. Must be at least 1. |
 | `llm_provider` | unset | `AI_MEMORY_LLM_PROVIDER` | LLM provider: `anthropic`, `openai`, `gemini`, `openai-compat`, `openai-oauth`, `anthropic-oauth`, `codex`, `copilot`, `opencode`, `cursor` or `vertex`. |
-| `llm_model` | unset | `AI_MEMORY_LLM_MODEL` | Model override for the LLM provider; required explicitly by `decisions-choice`. |
-| `llm_base_url` | unset | `AI_MEMORY_LLM_BASE_URL` | Endpoint override for the LLM provider. Required for `openai-compat`; `decisions-choice` accepts only the canonical OpenAI origin or credential-free HTTP loopback IP origins. |
+| `llm_model` | unset | `AI_MEMORY_LLM_MODEL` | Model override for the LLM provider; required explicitly by `decisions-choice` unless `[rerank_endpoint]` names a gateway. |
+| `llm_base_url` | unset | `AI_MEMORY_LLM_BASE_URL` | Endpoint override for the LLM provider. Required for `openai-compat`; `decisions-choice` accepts only the canonical OpenAI origin or credential-free HTTP loopback IP origins; a gateway goes in `[rerank_endpoint]` instead. |
 | `llm_compat_strict` | `true` | `AI_MEMORY_LLM_COMPAT_STRICT` | Send `response_format=json_schema` (strict) to the `openai-compat` provider. |
 | `llm_compat_disable_thinking` | `false` | `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING` | Send `chat_template_kwargs: {"enable_thinking": false}` on every `openai-compat` chat request. |
 | `llm_compat_stream` | unset | `AI_MEMORY_LLM_COMPAT_STREAM` | Set `false` to request non-streaming JSON from `openai-compat`; `true` is rejected because SSE is unsupported. |
@@ -103,6 +103,18 @@ global fallbacks are not appended. A missing explicitly named credential fails
 compatibility settings and reasoning effort remain global, while global
 `llm_headers` is layered under per-task and per-fallback `headers`. See
 [`llm-provider-fallback.md`](llm-provider-fallback.md) for an example.
+
+## `[rerank_endpoint]`
+
+The explicit destination for `reranker = "rerank-api"`, and the opt-in gateway for `reranker = "decisions-choice"`. Unset by default. The other rerankers ignore it, with a startup warning. Nothing in it is inferred from another provider's settings: a set table without `url` or `model` refuses `ai-memory serve` startup, and a credential is sent only when `api_key_env` names one.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `url` | unset (required once the table is set) | `AI_MEMORY_RERANK_ENDPOINT__URL` | Full endpoint URL, used as written with its path (for example `https://api.cohere.com/v2/rerank`). Must be `https`, or `http` to a loopback IP literal; userinfo, a query or a fragment refuse startup. |
+| `model` | unset (required once the table is set) | `AI_MEMORY_RERANK_ENDPOINT__MODEL` | Model sent with every request. For a `decisions-choice` gateway it may be an alias; a different model name in the response is accepted and logged. |
+| `api_key_env` | unset | `AI_MEMORY_RERANK_ENDPOINT__API_KEY_ENV` | Name of the environment variable holding the bearer credential, never the credential itself. Required unless `url` is a loopback IP. A named variable that is missing or empty refuses startup. |
+
+`rerank-api` sends `{"model", "query", "documents", "top_n"}` and reads `results[].index` and `results[].relevance_score`, the shape of Cohere's v2 rerank API, which Jina, vLLM and OpenRouter's `/api/v1/rerank` also serve. Voyage's own API and Text Embeddings Inference's native `/rerank` use other field names. Scores must lie in `[0, 1]` (Cohere documents them as normalized), so `min_relevance` can use them; a response with raw logits, a missing, duplicate or out-of-range index keeps the fused order.
 
 ## `[[admission_webhooks]]`
 

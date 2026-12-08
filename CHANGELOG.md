@@ -150,6 +150,27 @@ version in [`docs/changelog/`](docs/changelog/):
   PowerShell bundles and the generated TypeScript plugins all forward it;
   migration V121 adds the nullable column (#2702).
 
+- `reranker = "rerank-api"` reranks `memory_query` candidates through any
+  Cohere-style `/rerank` endpoint (Cohere `/v2/rerank`, Jina, vLLM, OpenRouter
+  `/api/v1/rerank`). It sends `model`, `query`, the bounded title and snippet
+  of each candidate as `documents`, and `top_n`, and reads
+  `results[].index` and `relevance_score`. A new `[rerank_endpoint]` table
+  names the `url`, `model` and `api_key_env`; nothing is inferred, and a
+  missing piece refuses `ai-memory serve` startup. The credential goes only
+  over `https` or to a loopback IP over `http`, never through a redirect or
+  an inherited proxy. Scores must lie in `[0, 1]`, so `min_relevance` works
+  with them; raw logits, a missing, duplicate or out-of-range index, a
+  timeout or an HTTP error keep the fused order. Calls share the foreground
+  LLM slots and appear in the `rerank` workload row (#2764).
+
+- `reranker = "decisions-choice"` can now go through a gateway. With a
+  `[rerank_endpoint]` table it posts to that URL, path included, sends only
+  the credential `api_key_env` names, and accepts a response that names a
+  different model than the requested alias, logging the resolved name.
+  Without the table the backend behaves exactly as before: `OPENAI_API_KEY`
+  goes only to `https://api.openai.com` and the response model must match
+  `llm_model` (#2765).
+
 ### Fixed
 
 - A `reindex` that failed partway through (for example on a page with malformed

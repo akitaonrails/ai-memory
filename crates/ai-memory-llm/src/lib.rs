@@ -101,6 +101,7 @@ pub mod openai_compat;
 pub mod openai_oauth;
 pub mod opencode;
 pub mod provider;
+pub mod rerank_api;
 pub mod reranker;
 pub mod routes;
 pub mod scheduler;
@@ -182,6 +183,7 @@ pub use opencode::{
     OPENCODE_DEFAULT_MODEL, OPENCODE_GO_BASE_URL, OPENCODE_SESSION_HEADER, OpenCodeProvider,
 };
 pub use provider::{LlmProvider, complete_structured, complete_structured_with_operation_id};
+pub use rerank_api::RerankApiReranker;
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;

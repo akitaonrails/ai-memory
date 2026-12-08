@@ -3645,15 +3645,66 @@ fn configure_consolidator(
     if let Some(consolidator) = &consolidator {
         server = server.with_consolidator(wiki.clone(), consolidator.clone());
     }
+    let rerank_endpoint = match reranker_backend {
+        Some(RerankerBackend::RerankApi | RerankerBackend::DecisionsChoice) => {
+            config.rerank_endpoint()?
+        }
+        _ => {
+            if config.rerank_endpoint.is_set() {
+                tracing::warn!(
+                    "[rerank_endpoint] is set but reranker is neither `rerank-api` nor \
+                     `decisions-choice`; it is ignored"
+                );
+            }
+            None
+        }
+    };
     if let Some(backend) = reranker_backend {
-        let reranker: Arc<dyn ai_memory_llm::Reranker> = match backend {
-            RerankerBackend::Llm => {
+        let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
+            (RerankerBackend::Llm, _) => {
                 let llm = providers.get(LlmWorkload::Rerank).context(
                     "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider",
                 )?;
                 Arc::new(ai_memory_llm::LlmReranker::new(llm.clone()))
             }
-            RerankerBackend::DecisionsChoice => {
+            (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
+                let adapter = ai_memory_llm::DecisionsReranker::gateway(
+                    endpoint.auth,
+                    endpoint.model,
+                    &endpoint.url,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https \
+                     url (or http to a loopback IP) and, for a non-loopback url, \
+                     rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, Some(endpoint)) => {
+                let adapter = ai_memory_llm::RerankApiReranker::new(
+                    endpoint.auth,
+                    &endpoint.url,
+                    endpoint.model,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http \
+                     to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, None) => anyhow::bail!(
+                "AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model \
+                 (and api_key_env for a non-loopback url); no endpoint or key is inferred"
+            ),
+            (RerankerBackend::DecisionsChoice, None) => {
                 let key = config
                     .provider_api_key(ProviderChoice::OpenAi)
                     .filter(|key| !key.expose_secret().trim().is_empty());
@@ -3683,7 +3734,7 @@ fn configure_consolidator(
                 }
                 Arc::new(adapter)
             }
-            RerankerBackend::Local => {
+            (RerankerBackend::Local, _) => {
                 let models_dir = config.data_dir.join("models");
                 let reranker = ai_memory_llm::LocalReranker::load(&models_dir)
                     .context("loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)")?
