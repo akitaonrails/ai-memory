@@ -18,6 +18,7 @@ use super::show::{terminal_body, terminal_text};
 use crate::cli::{ProfileApplyArgs, ProfileArgs, ProfileCommand, ProfileScopeArgs};
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, ServerResponseError, get_json, post_json};
+use crate::terminal::outln;
 
 /// Dispatch a `profile` subcommand.
 ///
@@ -88,7 +89,7 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
         "single-user"
     };
     match s.effective_share.as_deref() {
-        Some(share) => println!(
+        Some(share) => outln!(
             "{}",
             i18n.format(
                 "cli-profile-profile-on-share-deployment-server",
@@ -97,16 +98,16 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     ("value1", deployment.to_string())
                 ]
             )
-        ),
-        None => println!(
+        )?,
+        None => outln!(
             "{}",
             i18n.format(
                 "cli-profile-profile-off-deployment-server",
                 &[("value0", deployment.to_string())]
             )
-        ),
+        )?,
     }
-    println!(
+    outln!(
         "{}",
         i18n.format(
             "cli-profile-enabled-share",
@@ -115,9 +116,9 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                 ("value1", terminal_text(&s.share))
             ]
         )
-    );
+    )?;
     match &s.scope {
-        Some(names) => println!(
+        Some(names) => outln!(
             "{}",
             i18n.message(
                 "cli-profile-scope-entr-digest-of-bytes",
@@ -130,21 +131,21 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     ("value5", (format!("{}", s.digest_max_bytes)).into())
                 ]
             )
-        ),
+        )?,
         None if s.effective_share.as_deref() == Some("user") && scope.user.is_none() => {
-            println!(
+            outln!(
                 "{}",
                 i18n.text(
                     "cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one"
                 )
-            );
+            )?;
         }
         None if s.effective_share.is_some() => {
-            println!("{}", i18n.text("cli-profile-scope-no-profile-entries-yet"));
+            outln!("{}", i18n.text("cli-profile-scope-no-profile-entries-yet"))?;
         }
         None => {}
     }
-    println!(
+    outln!(
         "{}",
         i18n.format(
             "cli-profile-digest-at-session-start-baseline-for-new-projects-bytes",
@@ -161,8 +162,8 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                 ("value1", format!("{}", s.baseline_max_bytes))
             ]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-profile-min-projects-apply-max-lines-llm",
@@ -172,9 +173,9 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                 ("value2", format!("{}", s.llm))
             ]
         )
-    );
+    )?;
     if let Some(min_sessions) = s.min_sessions {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-profile-min-sessions-do-not-record",
@@ -183,21 +184,21 @@ async fn status(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     ("value1", format!("{}", s.do_not_record.len())),
                 ]
             )
-        );
+        )?;
     }
     if s.contribute_opt_outs.is_empty() {
-        println!("{}", i18n.text("cli-profile-every-project-contributes"));
+        outln!("{}", i18n.text("cli-profile-every-project-contributes"))?;
     } else {
-        println!(
+        outln!(
             "{}",
             i18n.text("cli-profile-projects-that-opted-out-profile-contribute-false")
-        );
+        )?;
         for p in &s.contribute_opt_outs {
-            println!(
+            outln!(
                 "    {}/{}",
                 terminal_text(&p.workspace),
                 terminal_text(&p.project)
-            );
+            )?;
         }
     }
     Ok(())
@@ -223,14 +224,14 @@ async fn list(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
         .await
         .context(i18n.text("cli-profile-listing-the-profile"))?;
     let Some(names) = resp.scope else {
-        println!("{}", i18n.text("cli-profile-no-profile-entries-yet"));
+        outln!("{}", i18n.text("cli-profile-no-profile-entries-yet"))?;
         return Ok(());
     };
-    println!(
+    outln!(
         "{}/{}:",
         terminal_text(&names.workspace),
         terminal_text(&names.project)
-    );
+    )?;
     for entry in &resp.entries {
         let applies = if entry.applies_to.is_empty() {
             String::new()
@@ -242,8 +243,8 @@ async fn list(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
         } else {
             ""
         };
-        println!("  {}{applies}{enforced}", terminal_text(&entry.path));
-        println!("      {}", terminal_text(&entry.statement));
+        outln!("  {}{applies}{enforced}", terminal_text(&entry.path))?;
+        outln!("      {}", terminal_text(&entry.statement))?;
     }
     Ok(())
 }
@@ -325,13 +326,13 @@ async fn resolve_profile_page(
 async fn show(ep: &ServerEndpoint, scope: &ProfileScopeArgs, path: &str) -> Result<()> {
     let names = profile_scope(ep, scope).await?;
     let (_, page) = resolve_profile_page(ep, &names, &profile_path(path)).await?;
-    println!(
+    outln!(
         "# {} ({}/{})\n",
         terminal_text(&page.path),
         terminal_text(&names.workspace),
         terminal_text(&names.project)
-    );
-    println!("{}", terminal_body(&page.body));
+    )?;
+    outln!("{}", terminal_body(&page.body))?;
     Ok(())
 }
 
@@ -428,13 +429,13 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
         .await
         .context(i18n.text("cli-profile-reviewing-the-profile"))?;
     let Some(share) = r.share else {
-        println!(
+        outln!(
             "{}",
             i18n.text("cli-profile-the-profile-is-off-on-this-server")
-        );
+        )?;
         return Ok(());
     };
-    println!(
+    outln!(
         "{}",
         i18n.message(
             "cli-profile-profile-share-entr",
@@ -444,7 +445,7 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                 ("value2", (r.entries.len()).into())
             ]
         )
-    );
+    )?;
     for entry in &r.entries {
         let mut facts = Vec::new();
         if let Some(n) = entry.projects {
@@ -461,8 +462,8 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
         } else {
             "yours (never rewritten)".into()
         });
-        println!("  {}  [{}]", terminal_text(&entry.path), facts.join(", "));
-        println!("      {}", terminal_text(&entry.statement));
+        outln!("  {}  [{}]", terminal_text(&entry.path), facts.join(", "))?;
+        outln!("      {}", terminal_text(&entry.statement))?;
         if let Some(items) = entry.evidence.as_array() {
             for item in items.iter().take(3) {
                 let quote = item
@@ -473,30 +474,30 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     .get("project")
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
-                println!(
+                outln!(
                     "        \"{}\" ({})",
                     terminal_text(quote),
                     terminal_text(project)
-                );
+                )?;
             }
         }
     }
     if !r.pending_updates.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-profile-next-pass-will-update",
                 &[("value0", terminal_text(&r.pending_updates.join(", ")))]
             )
-        );
+        )?;
     }
     if !r.waiting.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.text(
                 "cli-profile-not-in-the-profile-yet-needs-more-projects-or-say-it-as-a-general-rule"
             )
-        );
+        )?;
         for group in &r.waiting {
             let mut extra = String::new();
             if group.sessions_needed > 0 {
@@ -517,7 +518,7 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                     }
                 ));
             }
-            println!(
+            outln!(
                 "{}",
                 i18n.message(
                     "cli-profile-project-more-needed-people",
@@ -529,38 +530,38 @@ async fn review(ep: &ServerEndpoint, scope: &ProfileScopeArgs) -> Result<()> {
                         ("value4", (extra).into())
                     ]
                 )
-            );
+            )?;
         }
     }
     if !r.hand_edited.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-profile-edited-by-hand-left-alone",
                 &[("value0", terminal_text(&r.hand_edited.join(", ")))]
             )
-        );
+        )?;
     }
     if !r.forgotten.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-profile-forgotten-stays-out-until-you-say-it-again",
                 &[("value0", terminal_text(&r.forgotten.join(", ")))]
             )
-        );
+        )?;
     }
     if !r.blocked.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-profile-blocked-by-do-not-record",
                 &[("value0", terminal_text(&r.blocked.join(", ")))]
             )
-        );
+        )?;
     }
-    println!(
-        "{}", i18n.text("cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag"));
+    outln!(
+        "{}", i18n.text("cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag"))?;
     Ok(())
 }
 

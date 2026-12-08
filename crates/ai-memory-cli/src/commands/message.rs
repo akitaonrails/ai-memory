@@ -22,6 +22,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, is_missing_route, post_json};
+use crate::terminal::outln;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct AgentMessage {
@@ -217,12 +218,12 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&response.messages)?);
+        outln!("{}", serde_json::to_string_pretty(&response.messages)?)?;
         return Ok(());
     }
 
     if response.messages.is_empty() {
-        println!(
+        outln!(
             "{}",
             crate::localization::format(
                 i18n,
@@ -233,12 +234,12 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                     ("value2", project.to_string())
                 ]
             )
-        );
+        )?;
         return Ok(());
     }
 
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    println!(
+    outln!(
         "{}",
         crate::localization::format(
             i18n,
@@ -249,7 +250,7 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 ("value2", project.to_string())
             ]
         )
-    );
+    )?;
     for m in &response.messages {
         let age_secs = m
             .created_at
@@ -276,19 +277,19 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 format!("{workspace}/{project}"),
             )
         };
-        println!(
+        outln!(
             "  {}  [{nature}] {subject}",
             i18n.age(age_secs),
             nature = m.nature.as_str(),
-        );
-        println!(
+        )?;
+        outln!(
             "{}",
             i18n.format(
                 "cli-message-id",
                 &[("value0", super::show::terminal_text(&m.id))]
             )
-        );
-        println!("    {from} -> {to}");
+        )?;
+        outln!("    {from} -> {to}")?;
     }
     Ok(())
 }

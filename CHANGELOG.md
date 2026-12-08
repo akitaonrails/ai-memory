@@ -29,9 +29,16 @@ version in [`docs/changelog/`](docs/changelog/):
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
-- `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
-  exit quietly when a pipe reader such as `head` closes early, in both text
-  and `--json` output. They previously panicked and exited with code 101. (#2753)
+- Made the read-only reports exit quietly when a pipe reader such as `head`
+  closes stdout early, in both text and `--json` output: `checkpoints`,
+  `handoffs` listings, `workstreams`, `workstream-search`,
+  `auto-improve-report`, `curator`, `pending-writes list`/`show`/`diff`,
+  `message list`, `audit-contamination`, `call`, `user list`, `user grants`,
+  `project grants`, `api-key list`, `show --json` and `profile`
+  `status`/`list`/`show`/`review`. The summary `handoffs --expire-all` prints
+  after the expiry also exits quietly now. They previously panicked with exit
+  code 101, or for the tables and `show --json` failed with a broken-pipe
+  error. (#2753)
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the

@@ -13,6 +13,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, post_json};
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct CredentialRow {
@@ -89,14 +90,17 @@ async fn list(ep: &ServerEndpoint, args: ApiKeyListArgs) -> Result<()> {
         .await
         .context(i18n.text("cli-api-key-listing-api-credentials"))?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp.credentials)?);
+        outln!("{}", serde_json::to_string_pretty(&resp.credentials)?)?;
         return Ok(());
     }
     if resp.credentials.is_empty() {
-        println!("{}", i18n.text("cli-api-key-no-api-credentials"));
+        outln!("{}", i18n.text("cli-api-key-no-api-credentials"))?;
         return Ok(());
     }
-    write_credentials(i18n, &resp.credentials, &mut io::stdout().lock())
+    let mut table = Vec::new();
+    write_credentials(i18n, &resp.credentials, &mut table)?;
+    out!("{}", String::from_utf8_lossy(&table))?;
+    Ok(())
 }
 
 /// Lay out the credentials table using terminal display-cell widths. Labels

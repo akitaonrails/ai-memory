@@ -18,6 +18,23 @@ pub(crate) fn write_stdout(args: Arguments<'_>) -> io::Result<()> {
     write_report(io::stdout().lock(), args)
 }
 
+/// `print!` through [`write_stdout`], for report output that a reader may cut
+/// short. Unlike `print!`, a closed stdout does not panic.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::terminal::write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// `println!` through [`write_stdout`]; see [`out!`].
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        $crate::terminal::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+pub(crate) use {out, outln};
+
 fn write_report(mut output: impl Write, args: Arguments<'_>) -> io::Result<()> {
     match output.write_fmt(args).and_then(|()| output.flush()) {
         Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),

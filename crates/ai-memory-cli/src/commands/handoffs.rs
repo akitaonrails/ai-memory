@@ -18,6 +18,7 @@ use super::show::terminal_text;
 use crate::cli::HandoffsArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json};
+use crate::terminal::outln;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct OpenHandoff {
@@ -178,7 +179,7 @@ async fn expire(
     .await?;
 
     let expired = report["expired"].as_u64().unwrap_or(0);
-    println!("{}", expire_report(i18n, expired, workspace, project));
+    outln!("{}", expire_report(i18n, expired, workspace, project))?;
     Ok(())
 }
 
