@@ -8955,15 +8955,22 @@ impl AiMemoryServer {
                 &parts,
             )
             .await?;
-        let queued_to_agent = message.to_agent;
+        let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
         let id = self
             .writer
             .insert_message(message)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
-            wiki.describe_queued_message(ctx, id, queued_to_agent, from_ws, from_proj)
-                .await;
+            wiki.describe_queued_message(
+                ctx,
+                id,
+                queued_to_agent,
+                queued_to_session,
+                from_ws,
+                from_proj,
+            )
+            .await;
         }
         self.notify_operation_observers(admission.as_ref());
         let mut result = serde_json::json!({

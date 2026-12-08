@@ -12,7 +12,9 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ai_memory_core::{ActorContext, AgentKind, MessageNature, NewAgentMessage, PagePath};
+use ai_memory_core::{
+    ActorContext, AgentKind, MessageNature, NewAgentMessage, PagePath, SessionId,
+};
 use ai_memory_store::Store;
 use ai_memory_wiki::{
     AdmissionChain, AdmissionContext, AdmissionOp, FailurePolicy, Markdown, WebhookConfig,
@@ -603,6 +605,70 @@ async fn the_web_composer_and_edit_tell_observers_which_message_arrived() {
     }
 }
 
+/// #2760: a policy must be able to tell mail for one session from mail for
+/// any session of a harness, on the first send and on an edit's requeue.
+#[tokio::test]
+async fn session_mail_tells_observers_its_session_and_harness_mail_does_not() {
+    let f = mail_fixture(vec![AdmissionOp::MessageSend]).await;
+    let session = SessionId::from_native("codex-session-a");
+
+    let addressed = f
+        .wiki
+        .send_agent_message(
+            NewAgentMessage {
+                to_session: Some(session),
+                ..mail(&f, Some(AgentKind::Codex))
+            },
+            ActorContext::anonymous(),
+        )
+        .await
+        .unwrap();
+    wait_for(&f.seen, 1).await;
+    assert!(
+        f.wiki
+            .begin_agent_message_edit(f.ws, f.bot, addressed)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.wiki
+            .save_agent_message_edit(
+                f.ws,
+                f.bot,
+                addressed,
+                None,
+                "please deploy the hotfix today".into(),
+                ActorContext::anonymous(),
+            )
+            .await
+            .unwrap()
+    );
+    wait_for(&f.seen, 2).await;
+    let harness_only = f
+        .wiki
+        .send_agent_message(mail(&f, Some(AgentKind::Codex)), ActorContext::anonymous())
+        .await
+        .unwrap();
+    wait_for(&f.seen, 3).await;
+
+    let rec = f.seen.lock().unwrap();
+    assert_eq!(rec.len(), 3);
+    for (_, payload) in &rec[..2] {
+        let ctx = &payload["ctx"];
+        assert_eq!(ctx["message_id"], addressed.to_string());
+        assert_eq!(ctx["to_session"], session.to_string(), "{ctx}");
+        assert_eq!(ctx["to_agent"], "codex");
+    }
+    let ctx = rec[2].1["ctx"].as_object().unwrap();
+    assert_eq!(ctx["message_id"], harness_only.to_string());
+    assert_eq!(ctx["to_agent"], "codex");
+    assert!(
+        !ctx.contains_key("to_session"),
+        "harness mail names no session: {ctx:?}"
+    );
+}
+
 #[tokio::test]
 async fn shared_mail_reports_no_recipient_harness() {
     let f = mail_fixture(vec![AdmissionOp::MessageSend]).await;
@@ -619,6 +685,10 @@ async fn shared_mail_reports_no_recipient_harness() {
     assert!(
         ctx["to_agent"].is_null(),
         "shared mail has no harness: {ctx}"
+    );
+    assert!(
+        ctx["to_session"].is_null(),
+        "shared mail has no session: {ctx}"
     );
 }
 
@@ -655,7 +725,13 @@ async fn other_ops_carry_no_message_fields() {
     assert_eq!(rec.len(), 2);
     for (_, payload) in rec.iter() {
         let ctx = payload["ctx"].as_object().unwrap();
-        for key in ["message_id", "to_agent", "from_workspace", "from_project"] {
+        for key in [
+            "message_id",
+            "to_agent",
+            "to_session",
+            "from_workspace",
+            "from_project",
+        ] {
             assert!(!ctx.contains_key(key), "{key} leaked into {ctx:?}");
         }
     }

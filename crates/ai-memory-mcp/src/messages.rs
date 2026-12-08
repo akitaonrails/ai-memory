@@ -339,7 +339,7 @@ pub(crate) async fn send(
         )
         .await
         .map_err(|e| admission_refused("send", e))?;
-    let queued_to_agent = message.to_agent;
+    let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
     let id = state
         .writer
         .insert_message(message)
@@ -348,7 +348,14 @@ pub(crate) async fn send(
     if let Some(mut ctx) = admission {
         state
             .wiki
-            .describe_queued_message(&mut ctx, id, queued_to_agent, from_ws, from_proj)
+            .describe_queued_message(
+                &mut ctx,
+                id,
+                queued_to_agent,
+                queued_to_session,
+                from_ws,
+                from_proj,
+            )
             .await;
         state.wiki.notify_operation_observers(&ctx);
     }

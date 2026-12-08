@@ -46,8 +46,9 @@ version in [`docs/changelog/`](docs/changelog/):
   client passes `session_id` to `memory_message_pop` (`ai-memory message pop
   --session`). `memory_message_list`, the CLI listing and the `/web` inbox show
   the addressed session, and the inbox notices count only mail the receiving
-  session can claim. Stored as `agent_messages.to_session_id` (V120); mail
-  sent earlier has none and is claimed as before. (#2745)
+  session can claim, and a `message_send` admission webhook receives it as
+  `ctx.to_session`. Stored as `agent_messages.to_session_id` (V120); mail
+  sent earlier has none and is claimed as before. (#2745, #2760)
 
 - A repository can now also read shared projects. Set `[recall] extra_scopes =
   "default/org-context, default/org-deploy"` in `.ai-memory.toml` and every
