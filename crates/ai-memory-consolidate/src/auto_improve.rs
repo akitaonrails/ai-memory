@@ -2312,13 +2312,25 @@ fn heading_positions(body: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
+/// ATX heading level of `line` per CommonMark: up to three spaces of
+/// indentation, one to six `#`, then a space, a tab or the end of the line.
+/// A bare `##` is a heading too, so it still ends the section above it (#2749).
 fn heading_level(line: &str) -> Option<usize> {
-    let hashes = line.chars().take_while(|c| *c == '#').count();
-    if (1..=6).contains(&hashes) && line.as_bytes().get(hashes) == Some(&b' ') {
-        Some(hashes)
-    } else {
-        None
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
+        return None;
     }
+    let hashes = rest.bytes().take_while(|byte| *byte == b'#').count();
+    let separated = rest
+        .as_bytes()
+        .get(hashes)
+        .is_none_or(|byte| matches!(byte, b' ' | b'\t'));
+    ((1..=6).contains(&hashes) && separated).then_some(hashes)
+}
+
+/// Whether a heading line has no title, such as a bare `##` or `## ##`.
+fn is_unnamed_heading(line: &str) -> bool {
+    line.trim().trim_matches('#').trim().is_empty()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -2761,6 +2773,9 @@ fn materialize_patch(body: &str, edits: &[AutoImprovePatchEdit]) -> Result<Strin
         if section.level == 1 {
             return Err("patch_h1_anchor_unsupported".into());
         }
+        if is_unnamed_heading(&section.anchor) {
+            return Err("patch_anchor_not_found".into());
+        }
         match edit.op.as_str() {
             "append" => {
                 let insert =
@@ -2769,6 +2784,7 @@ fn materialize_patch(body: &str, edits: &[AutoImprovePatchEdit]) -> Result<Strin
             }
             "add_section" => {
                 let inserted_level = first_heading_level(&edit.content)
+                    .filter(|_| !first_nonblank_line(&edit.content).is_some_and(is_unnamed_heading))
                     .ok_or_else(|| "add_section_missing_heading".to_string())?;
                 if inserted_level == 1 {
                     return Err("add_section_h1_unsupported".into());
@@ -5159,6 +5175,55 @@ mod tests {
             accepted[0].expected_base_body_sha256.as_deref(),
             Some(sha256_hex(body.as_bytes()).as_str())
         );
+    }
+
+    /// A bare `##` (and an indented or tab-separated heading) bounds the
+    /// section above it, so replacing that section keeps the text under the
+    /// unnamed heading (#2749's page-patch rule, applied to auto-improve).
+    #[test]
+    fn unnamed_and_indented_headings_bound_a_patched_section() {
+        let body = "# Release\n\n## Steps\nOne\n\n##\nkeep me\n\n  ##\tLater\nalso kept\n";
+        let sections = parse_markdown_sections(body);
+        let steps = sections.iter().find(|s| s.anchor == "## Steps").unwrap();
+        assert_eq!(&body[steps.start..steps.end], "## Steps\nOne\n\n");
+        let edit =
+            |op: &str, anchor: &str, content: &str, sha: Option<String>| AutoImprovePatchEdit {
+                op: op.into(),
+                anchor: anchor.into(),
+                content: content.into(),
+                section_sha256: sha,
+                context: None,
+            };
+        let replaced = materialize_patch(
+            body,
+            &[edit(
+                "replace_section",
+                "## Steps",
+                "## Steps\nTwo",
+                Some(steps.sha256.clone()),
+            )],
+        )
+        .unwrap();
+        assert!(replaced.contains("## Steps\nTwo"), "{replaced}");
+        assert!(replaced.contains("##\nkeep me"), "{replaced}");
+        assert!(replaced.contains("also kept"), "{replaced}");
+        // The unnamed heading is a boundary, never a target, and an added
+        // section needs a title.
+        assert_eq!(
+            materialize_patch(body, &[edit("append", "##", "x", None)]).unwrap_err(),
+            "patch_anchor_not_found"
+        );
+        assert_eq!(
+            materialize_patch(
+                body,
+                &[edit("add_section", "## Steps", "##\nUntitled", None)]
+            )
+            .unwrap_err(),
+            "add_section_missing_heading"
+        );
+        // Four spaces of indentation is a code block, not a heading.
+        assert_eq!(heading_level("    ## Code"), None);
+        assert_eq!(heading_level("#hashtag"), None);
     }
 
     #[test]

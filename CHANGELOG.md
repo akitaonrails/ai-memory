@@ -13,16 +13,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- `memory_patch_page` now stops at unnamed Markdown headings such as a
-  bare `##`. Replacing the preceding section could delete the text under
-  that heading. The unnamed section remains unavailable as an edit target. (#2749)
-- `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
+- Stopped `memory_patch_page` sections, and approved auto-improve patches,
+  at unnamed Markdown headings such as a bare `##` (auto-improve also at
+  indented or tab-separated headings). Replacing the preceding section could
+  delete the text under that heading. An unnamed heading is still not an
+  edit target. (#2749)
+- Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
   Markdown page selected for import. Even a dry run could replace that
   source page with a JSON manifest. (#2751)
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 - Preserved wiki page metadata and body text when the opening and closing
-  Markdown frontmatter fences use different line endings. (#2759)
+  Markdown frontmatter fences use different line endings. Run
+  `ai-memory reindex` to re-read pages indexed before the fix. (#2759)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
