@@ -666,9 +666,13 @@ com três consequências em um servidor solo:
 - **Não exporte a chave `aim_` globalmente no shell.** Chaves nativas `aim_`
   sempre autenticam como `AuthLevel::User` (mesmo para um usuário `root`) e
   recebem `403 Forbidden` nos endpoints `/admin/*` restritos ao root. Exportar
-  `AI_MEMORY_AUTH_TOKEN` substitui `bearer_token_file` em todos os comandos da
-  CLI e quebra subcomandos de administração (`api-key`, `profile`, `user`,
-  `move-session`). Injete a chave apenas nas execuções `run` com `--jail` ou
+  `AI_MEMORY_AUTH_TOKEN` faz todos os comandos da CLI autenticarem com ele em
+  vez de `bearer_token_file`, o que quebra subcomandos de administração
+  (`api-key`, `profile`, `user`, `move-session`). Credenciais que duram além do
+  comando (o auto-wire do `run` e a atualização de hooks do `upgrade`)
+  continuam vindo de `bearer_token_file`, a menos que `AI_MEMORY_SERVER_URL`
+  também esteja exportada: aí a URL e o token do ambiente ficam juntos. Injete
+  a chave apenas nas execuções `run` com `--jail` ou
   `--yolo` (sem `--no-jail`) com uma função curta em bash:
 
   ```bash
@@ -701,8 +705,10 @@ com três consequências em um servidor solo:
   continuam usando `bearer_token_file`. Passar `--no-autowire` impede que o
   re-exec dentro do home privado do `ai-jail` (onde
   `<data_dir>/autowire-state` fica oculto) rode o auto-wire novamente a cada
-  execução na jail e sobrescreva entradas MCP HTTP estáticas com a chave `aim_`
-  inline; configure cada harness uma vez fora da `--jail` (ou com
+  execução na jail. O auto-wire grava o token de `bearer_token_file`, não a
+  chave injetada, mas com `AI_MEMORY_SERVER_URL` também exportada ele mantém o
+  par do ambiente e sobrescreveria entradas MCP HTTP estáticas com a chave
+  `aim_` inline. Configure cada harness uma vez fora da `--jail` (ou com
   `ai-memory install-mcp --client <harness> --apply`) para que sessões sem
   jail mantenham acesso root e sessões na jail usem `AI_MEMORY_AUTH_TOKEN`.
 

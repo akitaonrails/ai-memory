@@ -34,11 +34,17 @@ version in [`docs/changelog/`](docs/changelog/):
   and `--json` output. They previously panicked and exited with code 101. (#2753)
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
-- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when an ambient `AI_MEMORY_AUTH_TOKEN` is set for the launch. Global MCP configs continue to route through `mcp-bridge` and persisted hook credentials (`auth-token` and `auth-header`) keep the configured token file instead of being overwritten with a per-session bearer token. (#2763)
-- Cleared `AI_MEMORY_AUTH_TOKEN` from the `upgrade-refresh-hooks` subprocess
-  spawned by `ai-memory upgrade`, so a caller-scoped bearer token in the shell
-  cannot overwrite persisted `<data_dir>/auth-token` and `<data_dir>/auth-header`
-  credentials during a post-upgrade hook refresh. (#2762)
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
+  launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
+  on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
+  keep the token file's token. An install with no token file still wires its
+  env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
+  with that server. (#2763)
+- Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
+  upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
+  a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
+  env token still refreshes with it, so a rotated token reaches the hooks.
+  (#2762)
 
 ## [3.7.4] - 2026-12-07
 

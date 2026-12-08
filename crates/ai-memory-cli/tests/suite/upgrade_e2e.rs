@@ -826,9 +826,35 @@ mod slow {
         server.abort();
     }
 
+    /// #2762: the post-upgrade hook refresh persists `[auth].bearer_token_file`
+    /// even when the upgrading shell exports a different (here root)
+    /// `AI_MEMORY_AUTH_TOKEN`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn native_upgrade_strips_ambient_auth_token_during_hook_refresh() {
+    async fn native_upgrade_keeps_bearer_token_file_over_ambient_auth_token_during_hook_refresh() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::TokenFile).await;
+    }
+
+    /// Control for the test above: an install whose only credential is
+    /// `AI_MEMORY_AUTH_TOKEN` refreshes with the token the upgrading shell
+    /// exports now, so a rotated env token still reaches the hooks.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_upgrade_refreshes_an_env_only_install_with_the_rotated_auth_token() {
+        upgrade_refreshes_hook_credentials(RefreshAuth::EnvOnly).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RefreshAuth {
+        /// `[auth].bearer_token_file` names the hook credential.
+        TokenFile,
+        /// No token in config: `AI_MEMORY_AUTH_TOKEN` is the only credential.
+        EnvOnly,
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn upgrade_refreshes_hook_credentials(auth: RefreshAuth) {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
@@ -862,18 +888,33 @@ mod slow {
             .join("hooks");
         let settings = home.path().join(".claude/settings.json");
 
-        let agent_token_file = data_dir.path().join("agentes.token");
-        fs::write(&agent_token_file, "aim_agent_least_privilege\n").expect("write agent token");
         let config_path = data_dir.path().join("config.toml");
         let remote = "https://memory.example.invalid/team";
-        fs::write(
-            &config_path,
-            format!(
-                "server_url = \"{remote}\"\n\n[auth]\nbearer_token_file = \"{}\"\n",
-                agent_token_file.display()
-            ),
-        )
-        .expect("write config.toml");
+        let (installed_token, ambient_token, expected_token) = match auth {
+            RefreshAuth::TokenFile => {
+                let agent_token_file = data_dir.path().join("agentes.token");
+                fs::write(&agent_token_file, "aim_agent_least_privilege\n")
+                    .expect("write agent token");
+                fs::write(
+                    &config_path,
+                    format!(
+                        "server_url = \"{remote}\"\n\n[auth]\nbearer_token_file = \"{}\"\n",
+                        agent_token_file.display()
+                    ),
+                )
+                .expect("write config.toml");
+                (None, "aim_root_admin_override", "aim_agent_least_privilege")
+            }
+            RefreshAuth::EnvOnly => {
+                fs::write(&config_path, format!("server_url = \"{remote}\"\n"))
+                    .expect("write config.toml");
+                (
+                    Some("aim_env_token_before_rotation"),
+                    "aim_env_token_rotated",
+                    "aim_env_token_rotated",
+                )
+            }
+        };
 
         let mut install = hermetic(exe.to_str().expect("utf-8 exe path"));
         install
@@ -885,6 +926,9 @@ mod slow {
             .arg(&hooks_source)
             .arg("--apply")
             .env("HOME", home.path());
+        if let Some(token) = installed_token {
+            install.env("AI_MEMORY_AUTH_TOKEN", token);
+        }
         let installed = tokio::process::Command::from(install)
             .output()
             .await
@@ -898,7 +942,7 @@ mod slow {
         let header_file = data_dir.path().join("auth-header");
         assert_eq!(
             fs::read_to_string(&token_file).expect("read auth-token"),
-            "aim_agent_least_privilege"
+            installed_token.unwrap_or("aim_agent_least_privilege")
         );
 
         // Corrupt settings so the test proves the post-upgrade refresh actually ran.
@@ -917,7 +961,7 @@ mod slow {
             .arg(&config_path)
             .args(["upgrade", "--version", TAG, "--force"])
             .env("AI_MEMORY_RELEASE_BASE_URL", &base)
-            .env("AI_MEMORY_AUTH_TOKEN", "aim_root_admin_override")
+            .env("AI_MEMORY_AUTH_TOKEN", ambient_token)
             .env("HOME", home.path());
         let output = tokio::process::Command::from(upgrade)
             .output()
@@ -935,13 +979,13 @@ mod slow {
         assert!(refreshed.contains(remote), "{refreshed}");
         assert_eq!(
             fs::read_to_string(&token_file).expect("read auth-token after upgrade"),
-            "aim_agent_least_privilege",
-            "ambient AI_MEMORY_AUTH_TOKEN must not overwrite persisted auth-token during upgrade"
+            expected_token,
+            "the refresh persisted the wrong auth-token"
         );
         assert_eq!(
             fs::read_to_string(&header_file).expect("read auth-header after upgrade"),
-            "Authorization: Bearer aim_agent_least_privilege\n",
-            "ambient AI_MEMORY_AUTH_TOKEN must not overwrite persisted auth-header during upgrade"
+            format!("Authorization: Bearer {expected_token}\n"),
+            "the refresh persisted the wrong auth-header"
         );
         server.abort();
     }
