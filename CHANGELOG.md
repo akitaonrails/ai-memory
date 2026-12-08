@@ -26,6 +26,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved wiki page metadata and body text when the opening and closing
   Markdown frontmatter fences use different line endings. A page indexed
   before the fix is re-read the next time it is saved. (#2759)
+- Fixed the LongMemEval hook replay to keep the first occurrence of each
+  session ID per question, matching page ingest and grep. Repeated turns
+  could otherwise appear under two dates on one session page (found
+  while investigating #1854).
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)

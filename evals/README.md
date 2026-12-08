@@ -362,7 +362,9 @@ haystacks). Nothing is mocked:
 2. each question's haystack replays through `POST /hook/batch` at the
    production hook cadence (`session-start`, `user-prompt-submit` per
    user turn, `stop` with the opt-in assistant excerpt per assistant
-   turn, `session-end`), one project per question;
+   turn, `session-end`), one project per question. When the same session ID
+   occurs twice in a question, only its first occurrence and date are used.
+   The same ID in a different question still gets its own replay;
 3. the question runs through MCP `tools/call memory_query` with
    explicit workspace/project scoping;
 4. results are scored session-level: `hit@k` (any evidence session in
