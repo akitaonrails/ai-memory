@@ -71,13 +71,12 @@ pub async fn run(config: &Config, args: WorkstreamsArgs) -> Result<()> {
         result => result?,
     };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&summaries)?);
+        let json = serde_json::to_string_pretty(&summaries)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
-    print!(
-        "{}",
-        render_human(&config.i18n, &summaries, &workspace, &project)
-    );
+    let text = render_human(&config.i18n, &summaries, &workspace, &project);
+    crate::terminal::write_stdout(format_args!("{text}"))?;
     Ok(())
 }
 

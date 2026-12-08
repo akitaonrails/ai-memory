@@ -699,6 +699,46 @@ async fn page_readers_accept_a_closed_stdout(
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::checkpoints(
+    "/admin/checkpoints",
+    json!([{"oid": "oid", "short_oid": "abc", "time": 0, "summary": "checkpoint"}]),
+    &["checkpoints"],
+)]
+#[case::handoffs(
+    "/admin/handoffs",
+    json!({"handoffs": [{"id": ID, "from_agent": "codex", "created_at_ms": 0}]}),
+    &["handoffs", "--workspace", "ws", "--project", "proj"],
+)]
+#[case::workstreams(
+    "/workstream/recent",
+    json!([{"workstream_id": ID, "name": "fixture", "created_at": "2026-01-01T00:00:00Z",
+        "last_active_at": "2026-01-01T00:00:00Z", "current": true}]),
+    &["workstreams", "--workspace", "ws", "--project", "proj"],
+)]
+#[case::workstream_search(
+    "/workstream/11111111-2222-4333-8444-555555555555/events",
+    json!([{"sequence": 1, "event_id": "event", "agent": "codex", "native_session_id": "native",
+        "kind": "message", "role": "user", "content": "sample"}]),
+    &["workstream-search", "--workstream-id", ID],
+)]
+#[tokio::test]
+async fn history_reports_accept_a_closed_stdout(
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] args: &[&str],
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     // Close the reader before spawning the CLI so the first write fails every time.

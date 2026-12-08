@@ -26,6 +26,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
+- `checkpoints`, `handoffs` listings, `workstreams` and `workstream-search` now
+  exit quietly when a pipe reader such as `head` closes early, in both text
+  and `--json` output. They previously panicked and exited with code 101. (#2753)
 
 ## [3.7.4] - 2026-12-07
 
