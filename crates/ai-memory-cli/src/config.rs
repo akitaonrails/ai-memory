@@ -1231,6 +1231,12 @@ impl RuntimeEnv {
             ..Self::default()
         }
     }
+
+    #[cfg(test)]
+    pub fn with_auth_token_for_tests(mut self, token: impl Into<String>) -> Self {
+        self.auth_token = Some(token.into());
+        self
+    }
 }
 
 /// Accept `Vec<String>` either as a real sequence (config.toml /
@@ -1450,6 +1456,44 @@ impl AuthSettings {
             loaded: true,
             discovered: false,
         });
+    }
+}
+
+impl Config {
+    /// Return a config whose auth uses `[auth].bearer_token_file` instead of a
+    /// per-session `AI_MEMORY_AUTH_TOKEN` override when `bearer_token_file` is
+    /// configured.
+    ///
+    /// Used by `ai-memory run` auto-wiring so an elevated bearer exported for
+    /// one supervised launch cannot overwrite global MCP entries or persisted
+    /// hook credentials (`auth-token` and `auth-header`).
+    #[must_use]
+    pub(crate) fn for_persistent_wiring(&self) -> std::borrow::Cow<'_, Self> {
+        let Some(raw) = self
+            .auth
+            .bearer_token_file
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if self.auth.token_file.is_some() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut cloned = self.clone();
+        let path = if raw.is_absolute() {
+            raw.clone()
+        } else {
+            self.data_dir.join(raw)
+        };
+        let token = read_trimmed_secret(&path);
+        cloned.auth.token_file = Some(ResolvedTokenFile {
+            path,
+            loaded: token.is_some(),
+            discovered: false,
+        });
+        cloned.auth.bearer_token = token;
+        std::borrow::Cow::Owned(cloned)
     }
 }
 

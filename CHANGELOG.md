@@ -11,6 +11,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when an ambient `AI_MEMORY_AUTH_TOKEN` is set for the launch. Global MCP configs continue to route through `mcp-bridge` and persisted hook credentials (`auth-token` and `auth-header`) keep the configured token file instead of being overwritten with a per-session bearer token. (#2763)
+
 ## [3.7.4] - 2026-12-07
 
 ### Fixed
