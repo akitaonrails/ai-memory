@@ -13848,13 +13848,14 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, false).await
+        self.list_latest_pages(workspace, project, false, None)
+            .await
     }
 
     /// [`Self::list_pages`] without the pages whose `expires_at` TTL has
-    /// passed. The web tree, the namespace listing and the `/api/v1` page
-    /// lists read this, so a listing hides an expired page the way search
-    /// and recent do; an exact-path read still returns it.
+    /// passed. The web tree and the `/api/v1` page lists use this, so a
+    /// listing hides an expired page the way search and recent do; an
+    /// exact-path read still returns it.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -13863,18 +13864,39 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, true).await
+        self.list_latest_pages(workspace, project, true, None).await
     }
 
-    /// The query behind both listings; `hide_expired` adds the TTL guard.
+    /// Latest unexpired pages under a literal directory path in one project.
+    ///
+    /// `namespace` omits the trailing slash. Matching is case-sensitive and
+    /// includes nested directories.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_unexpired_namespace_pages(
+        &self,
+        workspace: &str,
+        project: &str,
+        namespace: &str,
+    ) -> StoreResult<Vec<PageSummary>> {
+        self.list_latest_pages(workspace, project, true, Some(namespace))
+            .await
+    }
+
     async fn list_latest_pages(
         &self,
         workspace: &str,
         project: &str,
         hide_expired: bool,
+        namespace: Option<&str>,
     ) -> StoreResult<Vec<PageSummary>> {
         let workspace = workspace.to_owned();
         let project = project.to_owned();
+        // In binary path order, every string starting with "dir/" is below
+        // "dir0": `0` immediately follows `/`. SQLite can seek between these
+        // bounds using idx_pages_latest_path, including for non-ASCII names.
+        let bounds = namespace.map(|name| (format!("{name}/"), format!("{name}0")));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let ttl = if hide_expired {
@@ -13882,67 +13904,34 @@ impl ReaderPool {
             } else {
                 String::new()
             };
+            // The range parameters follow the TTL one when it is bound.
+            let range = match (bounds.is_some(), hide_expired) {
+                (false, _) => "",
+                (true, true) => " AND pg.path >= ?4 AND pg.path < ?5",
+                (true, false) => " AND pg.path >= ?3 AND pg.path < ?4",
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT pg.path, pg.title, {kind_expr} AS kind, \
                         pg.tier, pg.updated_at \
                  FROM pages pg \
                  JOIN projects p ON p.id = pg.project_id \
                  JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
+                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl}{range} \
                  ORDER BY pg.path ASC"
             ))?;
             let now = now_us();
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3);
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
             bound.push(&workspace);
             bound.push(&project);
             if hide_expired {
                 bound.push(&now);
             }
+            if let Some((start, end)) = &bounds {
+                bound.push(start);
+                bound.push(end);
+            }
             let rows = stmt.query_map(params_from_iter(bound.iter()), PageSummary::from_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
-        .await
-    }
-
-    /// Whether `(workspace, project)` holds a live page whose path starts with
-    /// `prefix`.
-    ///
-    /// The `/web` namespace route answers a directory-shaped path with a
-    /// listing and everything else with a 404. Deciding which by loading the
-    /// project's whole page table made any unmatched path, including a stale
-    /// link or a probe, cost a full read of every page in the project. The
-    /// question is asked on its own here, with `LIMIT 1`.
-    ///
-    /// `prefix` is a literal path prefix, normally `"<namespace>/"`. The
-    /// pattern escapes `%`, `_` and `\`, so a namespace like `notes_2026`
-    /// matches its own name and not `notesX2026`. Expired pages do not count,
-    /// the same way [`Self::list_unexpired_pages`] hides them.
-    ///
-    /// # Errors
-    /// Propagates any SQL or pool error.
-    pub async fn has_unexpired_page_under_prefix(
-        &self,
-        workspace: &str,
-        project: &str,
-        prefix: &str,
-    ) -> StoreResult<bool> {
-        let workspace = workspace.to_owned();
-        let project = project.to_owned();
-        let pattern = format!("{}%", like_escape(prefix));
-        self.with_conn(move |conn| {
-            let ttl = not_expired("pg", "?4");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT 1 FROM pages pg \
-                 JOIN projects p ON p.id = pg.project_id \
-                 JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
-                   AND pg.path LIKE ?3 ESCAPE '\\' \
-                 LIMIT 1"
-            ))?;
-            let now = now_us();
-            let bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &project, &pattern, &now];
-            let found = stmt.exists(params_from_iter(bound.iter()))?;
-            Ok(found)
         })
         .await
     }

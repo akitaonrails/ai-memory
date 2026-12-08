@@ -17,6 +17,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, patch_json, post_json};
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct UserRow {
@@ -131,14 +132,17 @@ async fn list(ep: &ServerEndpoint, args: UserListArgs) -> Result<()> {
         .await
         .context(i18n.text("cli-user-listing-users"))?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp.users)?);
+        outln!("{}", serde_json::to_string_pretty(&resp.users)?)?;
         return Ok(());
     }
     if resp.users.is_empty() {
-        println!("{}", i18n.text("cli-user-no-registered-users"));
+        outln!("{}", i18n.text("cli-user-no-registered-users"))?;
         return Ok(());
     }
-    write_users(&resp.users, &mut io::stdout().lock())
+    let mut table = Vec::new();
+    write_users(&resp.users, &mut table)?;
+    out!("{}", String::from_utf8_lossy(&table))?;
+    Ok(())
 }
 
 /// Lay out the users table using terminal display-cell widths. Usernames and

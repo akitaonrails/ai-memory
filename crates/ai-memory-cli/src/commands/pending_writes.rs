@@ -10,6 +10,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json, post_json_with_query};
+use crate::terminal::{out, outln};
 
 #[derive(Debug, Deserialize, Serialize)]
 struct ProposalSummary {
@@ -61,9 +62,9 @@ async fn list(config: &Config, ep: &ServerEndpoint, args: PendingWritesListArgs)
     }
     let proposals: Vec<ProposalSummary> = get_json(ep, "/admin/pending-writes", &query).await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&proposals)?);
+        outln!("{}", serde_json::to_string_pretty(&proposals)?)?;
     } else if proposals.is_empty() {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-pending-writes-no-pending-writes",
@@ -72,16 +73,16 @@ async fn list(config: &Config, ep: &ServerEndpoint, args: PendingWritesListArgs)
                     ("value1", terminal_text(&project))
                 ]
             )
-        );
+        )?;
     } else {
         for p in proposals {
-            println!(
+            outln!(
                 "{}  {}  {}  {}",
                 terminal_text(&p.id),
                 terminal_text(&p.status),
                 terminal_text(&p.operation),
                 terminal_text(&p.target_path)
-            );
+            )?;
         }
     }
     Ok(())
@@ -101,15 +102,15 @@ async fn show(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs) ->
     )
     .await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&detail)?);
+        outln!("{}", serde_json::to_string_pretty(&detail)?)?;
     } else {
-        println!(
+        outln!(
             "{} [{}] {}",
             terminal_text(&detail.summary.target_path),
             terminal_text(&detail.summary.status),
             terminal_text(&detail.summary.title)
-        );
-        println!(
+        )?;
+        outln!(
             "{}",
             i18n.format(
                 "cli-pending-writes-body",
@@ -118,7 +119,7 @@ async fn show(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs) ->
                     ("value1", terminal_body(&detail.body_markdown))
                 ]
             )
-        );
+        )?;
     }
     Ok(())
 }
@@ -136,9 +137,9 @@ async fn diff(config: &Config, ep: &ServerEndpoint, args: PendingWriteIdArgs) ->
     )
     .await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+        outln!("{}", serde_json::to_string_pretty(&resp)?)?;
     } else {
-        print!("{}", terminal_body(&resp.diff));
+        out!("{}", terminal_body(&resp.diff))?;
     }
     Ok(())
 }

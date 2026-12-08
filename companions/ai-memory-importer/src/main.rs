@@ -1554,36 +1554,31 @@ fn parse_markdown(input: &str) -> Result<ParsedMarkdown> {
 }
 
 /// Split a Markdown page into its YAML frontmatter mapping (when the block
-/// is a mapping) and its body. The fence is found the way
-/// `ai_memory_wiki::markdown::parse` finds it: past a leading UTF-8 BOM, and
-/// with either LF or CRLF fence lines, since a wiki checked out on Windows
-/// with `core.autocrlf=true` has CRLF throughout. Missing it dropped kind,
-/// tier, tags and pin, and imported the YAML block as body text.
+/// is a mapping) and its body. Each fence accepts LF or CRLF independently
+/// because a file can have mixed line endings. The body keeps its original
+/// bytes, and a leading UTF-8 BOM marks the encoding rather than content.
 fn split_frontmatter(input: &str) -> Result<(Option<YamlMap>, String)> {
     let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let (rest, newline) = if let Some(rest) = input.strip_prefix("---\r\n") {
-        (Some(rest), "\r\n")
-    } else {
-        (input.strip_prefix("---\n"), "\n")
-    };
-    let close = format!("\n---{newline}");
-    let Some(rest) = rest else {
+    let Some(rest) = input
+        .strip_prefix("---\r\n")
+        .or_else(|| input.strip_prefix("---\n"))
+    else {
         return Ok((None, input.to_owned()));
     };
     // The closing fence may also end the file with no line ending after it.
-    let split = if let Some(body) = rest.strip_prefix(&close[1..]) {
-        Some(("", body))
-    } else if rest == "---" {
-        Some(("", ""))
-    } else {
-        rest.find(&close)
-            .map(|end| (&rest[..end], &rest[end + close.len()..]))
-            .or_else(|| rest.strip_suffix("\n---").map(|yaml| (yaml, "")))
-    };
+    let mut offset = 0;
+    let split = rest.split_inclusive('\n').find_map(|line| {
+        let line_start = offset;
+        offset += line.len();
+        matches!(line, "---\r\n" | "---\n" | "---").then(|| (&rest[..line_start], &rest[offset..]))
+    });
     let Some((yaml, body)) = split else {
         return Ok((None, input.to_owned()));
     };
-    let yaml = yaml.trim_end_matches('\r');
+    let yaml = yaml
+        .strip_suffix('\n')
+        .unwrap_or(yaml)
+        .trim_end_matches('\r');
     let value: serde_json::Value =
         serde_saphyr::from_str_with_options(yaml, frontmatter_parse_options())
             .context("parse YAML frontmatter")?;
@@ -2205,6 +2200,27 @@ mod tests {
         assert_eq!(bom.tier.as_deref(), Some("procedural"));
         assert_eq!(bom.title.as_deref(), Some("Body"));
         assert_eq!(bom.body, "# Body\ntext");
+    }
+
+    #[test]
+    fn parses_omc_frontmatter_with_mixed_line_endings() {
+        let body = "# Body\r\ntext\n---\r\nmore text\n";
+        for (open, close) in [("---\r\n", "---\n"), ("---\n", "---\r\n")] {
+            let input = format!(
+                "{open}title: Metadata title\r\nkind: rule\ntier: procedural\r\n\
+                 tags: [ops]\npinned: true\r\nnotes: |-\n  ---\r\n{close}{body}"
+            );
+            let parsed = parse_markdown(&input).unwrap();
+            assert_eq!(parsed.title.as_deref(), Some("Metadata title"));
+            assert_eq!(parsed.kind.as_deref(), Some("rule"));
+            assert_eq!(parsed.tier.as_deref(), Some("procedural"));
+            assert_eq!(parsed.tags, vec!["ops"]);
+            assert!(parsed.pinned);
+            assert_eq!(parsed.body, body);
+        }
+
+        let empty = parse_markdown("---\r\n---\n# Body\r\n").unwrap();
+        assert_eq!(empty.body, "# Body\r\n");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::show::terminal_text;
 use crate::cli::HandoffsArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, get_json};
+use crate::terminal::outln;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct OpenHandoff {
@@ -60,13 +61,14 @@ pub async fn run(config: &Config, args: HandoffsArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&response.handoffs)?);
+        let json = serde_json::to_string_pretty(&response.handoffs)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
 
     if response.handoffs.is_empty() {
-        println!(
-            "{}",
+        crate::terminal::write_stdout(format_args!(
+            "{}\n",
             crate::localization::format(
                 i18n,
                 "cli-handoffs-no-open-handoffs-for-workspace-project",
@@ -75,7 +77,7 @@ pub async fn run(config: &Config, args: HandoffsArgs) -> Result<()> {
                     ("value1", project.to_string())
                 ]
             )
-        );
+        ))?;
         return Ok(());
     }
 
@@ -122,7 +124,7 @@ pub async fn run(config: &Config, args: HandoffsArgs) -> Result<()> {
         "{}",
         i18n.diagnostic("\nCancel one with the MCP tool `memory_handoff_cancel`, passing its id.")
     );
-    print!("{out}");
+    crate::terminal::write_stdout(format_args!("{out}"))?;
     Ok(())
 }
 
@@ -177,7 +179,7 @@ async fn expire(
     .await?;
 
     let expired = report["expired"].as_u64().unwrap_or(0);
-    println!("{}", expire_report(i18n, expired, workspace, project));
+    outln!("{}", expire_report(i18n, expired, workspace, project))?;
     Ok(())
 }
 

@@ -196,6 +196,45 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Stopped `memory_patch_page` sections, and approved auto-improve patches,
+  at unnamed Markdown headings such as a bare `##` (auto-improve also at
+  indented or tab-separated headings). Replacing the preceding section could
+  delete the text under that heading. An unnamed heading is still not an
+  edit target. (#2749)
+- Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest. (#2751)
+- Preserved Markdown frontmatter in OMC and agentmemory vault imports when
+  the opening and closing delimiters use different LF or CRLF line endings. (#2758)
+- Preserved wiki page metadata and body text when the opening and closing
+  Markdown frontmatter fences use different line endings. A page indexed
+  before the fix is re-read the next time it is saved. (#2759)
+- Loaded only pages inside the requested namespace when opening a wiki
+  directory in the web browser. Large projects no longer load unrelated
+  page summaries for each directory view. (#2757)
+- Made the read-only reports exit quietly when a pipe reader such as `head`
+  closes stdout early, in both text and `--json` output: `checkpoints`,
+  `handoffs` listings, `workstreams`, `workstream-search`,
+  `auto-improve-report`, `curator`, `pending-writes list`/`show`/`diff`,
+  `message list`, `audit-contamination`, `call`, `user list`, `user grants`,
+  `project grants`, `api-key list`, `show --json` and `profile`
+  `status`/`list`/`show`/`review`. The summary `handoffs --expire-all` prints
+  after the expiry also exits quietly now. They previously panicked with exit
+  code 101, or for the tables and `show --json` failed with a broken-pipe
+  error. (#2753)
+- Rejected agent backups that exceed the restore size or entry limits before
+  publishing the archive, preserving any previous backup at the destination. (#2756)
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
+  launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
+  on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
+  keep the token file's token. An install with no token file still wires its
+  env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
+  with that server. (#2763)
+- Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
+  upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
+  a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
+  env token still refreshes with it, so a rotated token reaches the hooks.
+  (#2762)
 
 ## [3.7.4] - 2026-12-07
 

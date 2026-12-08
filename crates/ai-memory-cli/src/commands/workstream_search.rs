@@ -29,20 +29,21 @@ pub async fn run(config: &Config, args: WorkstreamSearchArgs) -> Result<()> {
             NativeSessionIdentity::project(&event.native_session_id, &sanitizer);
     }
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&events)?);
+        let json = serde_json::to_string_pretty(&events)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
     if events.is_empty() {
-        println!(
-            "{}",
+        crate::terminal::write_stdout(format_args!(
+            "{}\n",
             i18n.text("cli-workstream-search-no-matching-managed-workstream-events")
-        );
+        ))?;
         return Ok(());
     }
     for event in events {
         let role = event.display_label();
-        println!(
-            "{}",
+        crate::terminal::write_stdout(format_args!(
+            "{}\n",
             crate::localization::format(
                 i18n,
                 "cli-workstream-search-event",
@@ -52,20 +53,20 @@ pub async fn run(config: &Config, args: WorkstreamSearchArgs) -> Result<()> {
                     ("value2", terminal_text(role))
                 ]
             )
-        );
+        ))?;
         if let Some(source) = &event.source_record_id {
-            println!(
-                "{}",
+            crate::terminal::write_stdout(format_args!(
+                "{}\n",
                 crate::localization::format(
                     i18n,
                     "cli-workstream-search-source-record",
                     &[("value0", serde_json::to_string(source)?.to_string())]
                 )
-            );
+            ))?;
         }
         if !event.metadata.is_null() {
-            println!(
-                "{}",
+            crate::terminal::write_stdout(format_args!(
+                "{}\n",
                 crate::localization::format(
                     i18n,
                     "cli-workstream-search-provenance",
@@ -74,9 +75,9 @@ pub async fn run(config: &Config, args: WorkstreamSearchArgs) -> Result<()> {
                         serde_json::to_string(&event.metadata)?.to_string()
                     )]
                 )
-            );
+            ))?;
         }
-        println!("{}\n", terminal_body(&event.content));
+        crate::terminal::write_stdout(format_args!("{}\n\n", terminal_body(&event.content)))?;
     }
     Ok(())
 }

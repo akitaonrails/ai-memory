@@ -43,8 +43,8 @@ pub struct Markdown {
 /// Parse markdown text into [`Markdown`].
 ///
 /// Recognises only the canonical `---\n<yaml>\n---\n` block at the very
-/// start of the document, with either LF or CRLF line endings on the fence
-/// lines. The closing fence may also end the file without a line ending.
+/// start of the document. Each fence line can end in LF or CRLF. The closing
+/// fence may also end the file without a line ending.
 /// Anything else is treated as body.
 ///
 /// A leading UTF-8 BOM is dropped either way. It only means "this file is
@@ -64,30 +64,22 @@ pub struct Markdown {
 /// not parse as YAML.
 pub fn parse(input: &str) -> WikiResult<Markdown> {
     let trimmed = input.strip_prefix('\u{FEFF}').unwrap_or(input);
-    let (rest, newline) = if let Some(rest) = trimmed.strip_prefix("---\r\n") {
-        (Some(rest), "\r\n")
-    } else {
-        (trimmed.strip_prefix("---\n"), "\n")
-    };
-    let close = format!("\n---{newline}");
-    // The closing fence may also be the file's last line with no line
-    // ending after it: a frontmatter-only file (a `_meta.md` scope manifest,
-    // a stub page) saved by an editor that does not add a final newline.
-    let split = rest.and_then(|rest| {
-        // An empty block puts the closing fence first, with no line before
-        // it to supply the newline `close` starts with.
-        if let Some(body) = rest.strip_prefix(&close[1..]) {
-            return Some(("", body));
-        }
-        if rest == "---" {
-            return Some(("", ""));
-        }
-        rest.find(&close)
-            .map(|end| (&rest[..end], &rest[end + close.len()..]))
-            .or_else(|| rest.strip_suffix("\n---").map(|fm| (fm, "")))
-    });
+    let split = trimmed
+        .strip_prefix("---\r\n")
+        .or_else(|| trimmed.strip_prefix("---\n"))
+        .and_then(|rest| {
+            let mut offset = 0;
+            for raw_line in rest.split_inclusive('\n') {
+                let (line, _) = split_line_terminator(raw_line);
+                if line == "---" {
+                    return Some((&rest[..offset], &rest[offset + raw_line.len()..]));
+                }
+                offset += raw_line.len();
+            }
+            None
+        });
     if let Some((fm_str, body)) = split {
-        let fm_str = fm_str.trim_end_matches('\r');
+        let fm_str = split_line_terminator(fm_str).0.trim_end_matches('\r');
         let body = body.to_string();
         let fm_json = crate::frontmatter_yaml::parse(fm_str).map_err(WikiError::Yaml)?;
         return Ok(Markdown {
@@ -1572,6 +1564,23 @@ mod tests {
         assert_eq!(md.frontmatter["pinned"], true);
         assert_eq!(md.frontmatter["tags"][0], "a");
         assert_eq!(md.body, "Body\r\n");
+    }
+
+    #[test]
+    fn parses_frontmatter_when_fence_line_endings_differ() {
+        let yaml = "title: Hello\npinned: true\r\ndescription: |-\n  ---\r\n  Details.\n";
+        let body = "Body.\r\n\r\n---\nMore.\n";
+        for (open, close) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let md = parse(&format!("---{open}{yaml}---{close}{body}")).unwrap();
+            assert_eq!(md.frontmatter["title"], "Hello");
+            assert_eq!(md.frontmatter["pinned"], true);
+            assert_eq!(md.frontmatter["description"], "---\nDetails.");
+            assert_eq!(md.body, body);
+
+            let empty = parse(&format!("---{open}---{close}{body}")).unwrap();
+            assert!(empty.frontmatter.is_null());
+            assert_eq!(empty.body, body);
+        }
     }
 
     /// A frontmatter-only file whose closing fence is the last line, saved

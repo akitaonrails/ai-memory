@@ -542,7 +542,8 @@ pub(crate) fn ensure_wired_with_env(
         );
     }
 
-    let mut installs = wire_installs(config, targets, overrides);
+    let wiring_config = config.for_persistent_wiring();
+    let mut installs = wire_installs(&wiring_config, targets, overrides);
     if let Some(project_file) = project_hooks {
         eprintln!(
             "{}",
@@ -615,11 +616,13 @@ pub(crate) fn ensure_wired_with_env(
                 );
                 None
             }
-            Some(args) => {
-                install_mcp::run_with_opencode_dialect(config, args, installs.opencode_dialect)
-                    .err()
-                    .map(|error| format!("{error:#}"))
-            }
+            Some(args) => install_mcp::run_with_opencode_dialect(
+                &wiring_config,
+                args,
+                installs.opencode_dialect,
+            )
+            .err()
+            .map(|error| format!("{error:#}")),
             None => installs.mcp_skipped,
         }
     };
@@ -643,7 +646,7 @@ pub(crate) fn ensure_wired_with_env(
     } else {
         for args in installs.hooks {
             match install_hooks::run_with_opencode_dialect_and_mcp_path(
-                config,
+                &wiring_config,
                 args,
                 installs.opencode_dialect,
                 mcp_config_path.as_deref(),
@@ -2125,5 +2128,200 @@ mod tests {
                 .is_ok_and(|s| s.contains("ai-memory") || s.contains("ai_memory"))
         );
         assert!(std::fs::read_to_string(&mcp).is_ok_and(|s| s.contains("ai-memory")));
+    }
+
+    #[test]
+    fn autowire_honors_bearer_token_file_over_ambient_env_token() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let token_file = home.path().join("agentes.token");
+        std::fs::write(&token_file, "agent-api-key\n").unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url = \"https://memory.example.invalid\"\n\n[auth]\nbearer_token_file = {:?}\n",
+                token_file.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("root-admin-token");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+        assert_eq!(
+            config.auth.bearer_token.as_deref(),
+            Some("root-admin-token"),
+            "session itself keeps the explicit env override"
+        );
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks.clone()),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let mcp_json = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            mcp_json.contains("mcp-bridge"),
+            "MCP config must route through mcp-bridge when bearer_token_file is set: {mcp_json}"
+        );
+        assert!(
+            !mcp_json.contains("root-admin-token"),
+            "ambient env token must not be written into mcp_config.json: {mcp_json}"
+        );
+        assert!(
+            !mcp_json.contains("agent-api-key"),
+            "bearer_token_file secret must not be written inline into mcp_config.json: {mcp_json}"
+        );
+        let hooks_json = std::fs::read_to_string(&hooks).unwrap();
+        assert!(
+            !hooks_json.contains("root-admin-token"),
+            "ambient env token must not leak into hooks.json: {hooks_json}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "agent-api-key",
+            "autowire must persist the bearer_token_file credential, not the ambient env token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_header_path_in(data.path())).unwrap(),
+            "Authorization: Bearer agent-api-key\n",
+            "autowire must persist auth-header from bearer_token_file, not the ambient env token"
+        );
+    }
+
+    /// #2763 edge: when `AI_MEMORY_SERVER_URL` also comes from the launch
+    /// environment, the env URL and env token are one pair. Swapping in the
+    /// token file would persist a credential for a server it was not issued
+    /// for, so auto-wiring keeps the env token.
+    #[test]
+    fn autowire_keeps_the_env_token_when_the_env_also_names_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let token_file = home.path().join("agentes.token");
+        std::fs::write(&token_file, "agent-api-key\n").unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url = \"https://memory.example.invalid\"\n\n[auth]\nbearer_token_file = {:?}\n",
+                token_file.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("other-server-token")
+        .with_server_url_for_tests("https://other.example.invalid");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks.clone()),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "other-server-token",
+            "the env server URL keeps its env token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_header_path_in(data.path())).unwrap(),
+            "Authorization: Bearer other-server-token\n"
+        );
+        let hooks_json = std::fs::read_to_string(&hooks).unwrap();
+        assert!(
+            hooks_json.contains("https://other.example.invalid"),
+            "{hooks_json}"
+        );
+        let mcp_json = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            !mcp_json.contains("agent-api-key"),
+            "the token file must not be paired with the env server: {mcp_json}"
+        );
+    }
+
+    #[test]
+    fn autowire_without_bearer_token_file_still_wires_env_token_control() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "server_url = \"https://memory.example.invalid\"\n",
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("inline-env-token");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "inline-env-token"
+        );
+        assert!(std::fs::read_to_string(&mcp).unwrap().contains("ai-memory"));
     }
 }

@@ -285,6 +285,8 @@ character references retain their original spelling.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
+- OMC and agentmemory vault imports read LF and CRLF frontmatter delimiters
+  even when the two delimiters use different line endings.
 - Manifests use randomized private temporary files in the destination directory,
   sync their contents, and atomically replace the previous manifest. Choose a
   manifest path separate from every imported source page, source file, and
