@@ -343,6 +343,35 @@ Without `ai-memory setup`, the server runs only while a terminal is open. To
 keep it up, run `setup` or continue to [Scenario
 E](#scenario-e-keep-the-server-running-native-windows-service).
 
+### If Smart App Control blocks `ai-memory.exe`
+
+Release binaries are not Authenticode-signed yet (see the code-signing item
+under [the exit criteria](#support-tier-experimental--supported-exit-criteria)).
+Smart App Control decides on an unsigned executable from Microsoft's cloud
+reputation for that file, so it can start blocking a binary that ran the day
+before. The block shows up as Code Integrity events 3033 and 3077 under
+`Microsoft-Windows-CodeIntegrity/Operational` with status `0xC0E90002`. A
+server that is already running keeps serving; every new `ai-memory.exe`
+process (the CLI, native hooks, a scheduled `backup`) fails to start.
+
+There is no publisher to check on an unsigned file. What you can check is
+that the zip is the one the release published:
+
+```powershell
+$Zip = "$env:TEMP\ai-memory.zip"   # the ai-memory-windows-x86_64.zip you installed from
+Invoke-WebRequest `
+    -Uri "https://github.com/akitaonrails/ai-memory/releases/download/<tag>/ai-memory-windows-x86_64.zip.sha256" `
+    -OutFile "$Zip.sha256"
+$Expected = ((Get-Content "$Zip.sha256" -Raw) -split '\s+')[0]
+(Get-FileHash $Zip -Algorithm SHA256).Hash -eq $Expected
+```
+
+Smart App Control has no per-app exception. Short of turning it off, run
+ai-memory inside WSL2 ([Scenario A](#scenario-a-everything-inside-wsl2)),
+where the Linux binary is not evaluated by Windows Code Integrity. Signed
+Windows releases are tracked in
+[#2772](https://github.com/akitaonrails/ai-memory/issues/2772).
+
 ## Scenario D: Native Windows Source Build
 
 Use this when developing ai-memory itself on Windows or when you do not

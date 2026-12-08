@@ -13,10 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Fixed stale automatic handoffs in `memory_handoff_list` when consecutive
-  sessions reported the same Windows directory with different casing or
-  path separators. (follow-up to #806)
-
+- Expired the older automatic handoff when the next session ended in the
+  same Windows directory spelled with different casing or path separators.
+  `memory_handoff_list` showed both, and the older one could still be
+  claimed. (#2768)
 - Stopped `memory_patch_page` sections, and approved auto-improve patches,
   at unnamed Markdown headings such as a bare `##` (auto-improve also at
   indented or tab-separated headings). Replacing the preceding section could
@@ -32,15 +32,13 @@ version in [`docs/changelog/`](docs/changelog/):
   before the fix is re-read the next time it is saved. (#2759)
 - Fixed the LongMemEval hook replay to keep the first occurrence of each
   session ID per question, matching page ingest and grep. Repeated turns
-  could otherwise appear under two dates on one session page (found
-  while investigating #1854).
+  could otherwise appear under two dates on one session page. (#2770)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
 - Limited the `memory_lint` similarity scan to reading embeddings for its
   60 coldest eligible pages. A malformed vector outside that set could
-  suppress valid findings, and large projects loaded every vector
-  (follow-up to #814).
+  suppress valid findings, and large projects loaded every vector. (#2769)
 - Made the read-only reports exit quietly when a pipe reader such as `head`
   closes stdout early, in both text and `--json` output: `checkpoints`,
   `handoffs` listings, `workstreams`, `workstream-search`,
