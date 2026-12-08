@@ -19,6 +19,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - `agentmemory-vault` now rejects `--manifest-out` when it resolves to a
   Markdown page selected for import. Even a dry run could replace that
   source page with a JSON manifest. (#2751)
+- Preserved Markdown frontmatter in OMC and agentmemory vault imports when
+  the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 
 ## [3.7.4] - 2026-12-07
 
