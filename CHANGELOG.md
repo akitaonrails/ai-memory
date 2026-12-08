@@ -23,6 +23,9 @@ version in [`docs/changelog/`](docs/changelog/):
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 - Preserved wiki page metadata and body text when the opening and closing
   Markdown frontmatter fences use different line endings. (#2759)
+- Loaded only pages inside the requested namespace when opening a wiki
+  directory in the web browser. Large projects no longer load unrelated
+  page summaries for each directory view. (#2757)
 
 ## [3.7.4] - 2026-12-07
 

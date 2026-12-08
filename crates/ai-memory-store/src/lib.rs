@@ -7517,13 +7517,10 @@ mod tests {
         );
     }
 
-    /// The `/web` namespace route asks this before it loads a listing, so an
-    /// unmatched path costs one indexed probe instead of a full project read.
-    /// The answer has to respect the scope, the TTL and `LIKE`
-    /// metacharacters in a path, and a foreign project or workspace must not
-    /// be able to satisfy it.
+    /// Namespace reads stay in scope, hide expired pages, and treat
+    /// wildcard characters in directory names as ordinary path characters.
     #[tokio::test]
-    async fn prefix_probe_is_scoped_ttl_aware_and_escapes_like() {
+    async fn namespace_reads_are_scoped_ttl_aware_and_literal() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let ws = store
@@ -7554,10 +7551,17 @@ mod tests {
         let now = jiff::Timestamp::now().as_second();
         for (workspace, project, path) in [
             (ws, scratch, "notes/a.md"),
+            (ws, scratch, "notes/nested/report.md"),
             (ws, scratch, "notes_deep/b.md"),
             (ws, scratch, "notesX2026/z.md"),
+            (ws, scratch, "Notes/case.md"),
+            (ws, scratch, "notes0/sibling.md"),
+            (ws, scratch, "café_%/literal.md"),
+            (ws, scratch, "caféXY/sibling.md"),
             (ws, other, "sibling/c.md"),
+            (ws, other, "notes/sibling-project.md"),
             (elsewhere, elsewhere_scratch, "solo/d.md"),
+            (elsewhere, elsewhere_scratch, "notes/sibling-workspace.md"),
         ] {
             store
                 .writer
@@ -7568,18 +7572,20 @@ mod tests {
         let mut expired = sample_page(ws, scratch, "stale/e.md", "body");
         expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
         store.writer.upsert_page(expired).await.unwrap();
+        let mut expired = sample_page(ws, scratch, "notes/expired.md", "body");
+        expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
+        store.writer.upsert_page(expired).await.unwrap();
 
         let probe = |project: &'static str, prefix: &'static str| {
             store
                 .reader
                 .has_unexpired_page_under_prefix("default", project, prefix)
         };
-        // Control: the namespace the route is about to list.
+        // Control: a namespace with live pages.
         assert!(
             probe("scratch", "notes/").await.unwrap(),
             "notes/ holds a live page"
         );
-        // An unmatched path answers without a listing.
         assert!(!probe("scratch", "missing/").await.unwrap());
         // A namespace whose only page expired is not a namespace.
         assert!(!probe("scratch", "stale/").await.unwrap());
@@ -7597,6 +7603,22 @@ mod tests {
         assert!(probe("other", "sibling/").await.unwrap());
         // Same project name, different workspace.
         assert!(!probe("scratch", "solo/").await.unwrap());
+
+        let list = |namespace: &'static str| {
+            store
+                .reader
+                .list_unexpired_namespace_pages("default", "scratch", namespace)
+        };
+        let paths =
+            |rows: Vec<PageSummary>| rows.into_iter().map(|row| row.path).collect::<Vec<_>>();
+        assert_eq!(
+            paths(list("notes").await.unwrap()),
+            ["notes/a.md", "notes/nested/report.md"]
+        );
+        assert_eq!(paths(list("café_%").await.unwrap()), ["café_%/literal.md"]);
+        for empty in ["missing", "stale", "sibling", "solo"] {
+            assert!(list(empty).await.unwrap().is_empty(), "{empty}");
+        }
     }
 
     #[tokio::test]
