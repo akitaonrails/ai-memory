@@ -670,9 +670,13 @@ which has three consequences on a solo server:
 - **Do not export the `aim_` key globally in your shell.** Native `aim_` keys
   always authenticate as `AuthLevel::User` (even for a `root` user) and
   receive `403 Forbidden` on root-only `/admin/*` endpoints. Exporting
-  `AI_MEMORY_AUTH_TOKEN` overrides `bearer_token_file` for every CLI command
-  and breaks root-only subcommands (`api-key`, `profile`, `user`,
-  `move-session`). Inject the key only for `--jail` or `--yolo` `run`
+  `AI_MEMORY_AUTH_TOKEN` makes every CLI command authenticate with it instead
+  of `bearer_token_file`, which breaks root-only subcommands (`api-key`,
+  `profile`, `user`, `move-session`). Credentials that outlive the command
+  (`run` auto-wiring and the `upgrade` hook refresh) still come from
+  `bearer_token_file`, unless `AI_MEMORY_SERVER_URL` is exported too: then
+  the env URL and env token are kept together. Inject the key only for
+  `--jail` or `--yolo` `run`
   launches (unless `--no-jail` is set) with a small bash function:
 
   ```bash
@@ -704,10 +708,12 @@ which has three consequences on a solo server:
   `aim_` key and `--no-autowire`, while admin commands and plain runs keep
   using `bearer_token_file`. Passing `--no-autowire` stops the re-exec inside
   `ai-jail`'s private home (where `<data_dir>/autowire-state` is hidden) from
-  re-running MCP auto-wiring on every jailed launch and overwriting static HTTP
-  MCP entries with the inline `aim_` key; wire each harness once outside
-  `--jail` (or with `ai-memory install-mcp --client <harness> --apply`) so
-  unjailed runs keep root access and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
+  re-running MCP auto-wiring on every jailed launch. Auto-wiring persists the
+  `bearer_token_file` token rather than the injected key, but with
+  `AI_MEMORY_SERVER_URL` also exported it keeps the env pair and would write
+  the inline `aim_` key over static HTTP MCP entries. Wire each harness once
+  outside `--jail` (or with `ai-memory install-mcp --client <harness> --apply`)
+  so unjailed runs keep root access and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
 
 See [`design-yolo-safety-ai-jail.md`](design-yolo-safety-ai-jail.md) for the
 full contract.
