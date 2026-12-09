@@ -2082,7 +2082,7 @@ the server URL is loopback and no `default` server profile is registered.
   into Claude Code conversations.
 
 
-### Handoff acceptance receipts
+**Handoff acceptance receipts**
 
 A receipt records an acceptance event, not the current state of the handoff.
 The single writer stores the claim and receipt in one SQLite transaction. Failed

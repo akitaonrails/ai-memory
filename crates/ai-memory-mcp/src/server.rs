@@ -1926,7 +1926,7 @@ struct HandoffReceiptsArgs {
     session_id: String,
     /// Exact workspace and project together, or omit both to resolve the registered session only.
     workspace: Option<String>,
-    /// Exact project together with workspace.
+    /// Exact project. Static MCP clients must pass it together with workspace when selecting an explicit scope; omit both to resolve only the registered session.
     project: Option<String>,
     /// Maximum receipts per page, clamped to 1..=200 (default 50).
     limit: Option<u32>,
@@ -8444,6 +8444,7 @@ impl AiMemoryServer {
     /// Read committed acceptance evidence without any handoff body.
     #[tool(
         annotations(
+            title = "Read handoff acceptance receipts",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,

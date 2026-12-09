@@ -52,8 +52,8 @@ This rule applies only to project-scoped calls. For cross-project retrieval,
 `global=true` must omit `workspace`, `project`, and `scopes`. For a standing
 preference written with `scope: "global"`, omit `workspace` and `project`.
 
-Read `memory_handoff_receipts` for committed metadata-only acceptance events.
-It resolves the registered session, never the active project; legacy rows have no receipts.
+The installed handoff skill covers durable acceptance evidence and its limits.
+Legacy claims without verified session provenance do not become receipts.
 
 ### Continue across harnesses
 
