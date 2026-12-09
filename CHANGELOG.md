@@ -16,7 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Bounded the response body the `ai-memory-importer`'s MCP client will buffer,
   so a hostile or broken server can no longer exhaust the importer's memory by
   replying with an arbitrarily large body. The relay already caps its ack body
-  the same way.
+  the same way. (#2790)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
