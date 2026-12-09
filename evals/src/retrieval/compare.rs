@@ -298,6 +298,8 @@ fn compare(
             .any(|(_, question)| ids.contains_key(&question.question_id))
     {
         check_dataset(candidate, report, "candidate and FTS")?;
+        // The baseline can establish a mismatch when the candidate lacks a digest.
+        check_dataset(baseline, report, "baseline and FTS")?;
         if grid != &candidate_cutoffs {
             bail!(
                 "candidate and FTS have incompatible cutoff grids: {candidate_cutoffs:?} vs {grid:?}; compare reports generated with the same --ks"
@@ -811,6 +813,31 @@ mod tests {
         let error = compare(&original, &original, Some(&cleaned))
             .expect_err("FTS markings must refer to the candidate's haystack");
         assert!(error.to_string().contains("candidate and FTS"), "{error}");
+    }
+
+    #[test]
+    fn fts_marking_checks_known_digests_with_a_historical_candidate() {
+        use crate::retrieval::dataset::{VARIANT_S, VARIANT_S_CLEANED};
+
+        let original = report_with_dataset(Some(VARIANT_S.sha256), "paired");
+        let historical = report(
+            "historical",
+            vec![
+                question("paired", "user", Some(3)),
+                question("candidate-only", "user", Some(5)),
+            ],
+        );
+        let same_dataset = compare(&original, &historical, Some(&original)).unwrap();
+        assert_eq!(same_dataset.moved[0].same_as_fts, Some(false));
+
+        let candidate_only = report_with_dataset(Some(VARIANT_S_CLEANED.sha256), "candidate-only");
+        let no_fts_for_pair = compare(&original, &historical, Some(&candidate_only)).unwrap();
+        assert_eq!(no_fts_for_pair.moved[0].same_as_fts, None);
+
+        let different_dataset = report_with_dataset(Some(VARIANT_S_CLEANED.sha256), "paired");
+        let error = compare(&original, &historical, Some(&different_dataset))
+            .expect_err("the baseline and FTS digests contradict each other");
+        assert!(error.to_string().contains("baseline and FTS"), "{error}");
     }
 
     #[test]

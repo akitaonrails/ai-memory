@@ -676,13 +676,14 @@ run directory or the file), pairs questions by id, and prints:
 
 Runs that share questions must use the same `--ks` cutoffs. When both reports
 record a dataset SHA-256, the digests must also match. The original and cleaned
-LongMemEval-S reuse question IDs but have different session histories. Reports
-used for optional `--fts` marking must match the candidate's grid and recorded
-dataset when they cover any paired question. Every question in a report must
-carry the same complete hit/recall cutoff grid. The comparison rejects mismatches
-before printing a table. Configs and question sets may differ, and older reports
-that lack later optional fields, including the digest, still load. Empty runs
-and runs with no shared questions remain supported.
+LongMemEval-S reuse question IDs but have different session histories. If an
+optional `--fts` report covers any paired question, it must match the
+candidate's grid, and every recorded digest among the three reports must
+agree. Every question in a report must carry the same complete hit/recall
+cutoff grid. The comparison rejects mismatches before printing a table.
+Configs and question sets may differ, and older reports that lack later
+optional fields, including the digest, still load. Empty runs and runs with
+no shared questions remain supported.
 The comparison labels show each report's recorded concurrency when available.
 Use the same concurrency when comparing code revisions to control for
 differences in the scheduling of ingest and queries.
