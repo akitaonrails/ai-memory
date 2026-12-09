@@ -35,7 +35,7 @@ version in [`docs/changelog/`](docs/changelog/):
   could otherwise appear under two dates on one session page. (#2770)
 - Refused to pair retrieval comparison rows from different recorded dataset
   variants, including optional FTS rows. The two LongMemEval-S variants
-  reuse question IDs even when their session histories differ.
+  reuse question IDs even when their session histories differ. (#2797)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
