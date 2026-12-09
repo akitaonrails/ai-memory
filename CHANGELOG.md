@@ -62,6 +62,8 @@ version in [`docs/changelog/`](docs/changelog/):
   a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
   env token still refreshes with it, so a rotated token reaches the hooks.
   (#2762)
+- Kept page links usable for long web searches by omitting recall context
+  that exceeds the page route's limit.
 
 ## [3.7.4] - 2026-12-07
 
