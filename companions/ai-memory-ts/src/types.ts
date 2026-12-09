@@ -980,7 +980,16 @@ export interface AcceptHandoffArgs extends ScopedArgs {
 
 /** Result of {@link HandoffsNamespace.accept}. A handoff is claimed once. */
 export type AcceptHandoffResult =
-  | { readonly status: "already_accepted"; readonly handoff: null; readonly receipt: HandoffReceipt; readonly raw: Raw; }
+  | {
+      /** The same verified session already accepted this exact handoff. */
+      readonly status: "already_accepted";
+      /** Retries never redeliver the handoff body. */
+      readonly handoff: null;
+      /** The original committed acceptance event. */
+      readonly receipt: HandoffReceipt;
+      /** The server's decoded JSON. */
+      readonly raw: Raw;
+    }
   | {
       /** This call claimed the handoff. */
       readonly status: "claimed";
@@ -1396,28 +1405,46 @@ export interface ApiObservationsArgs extends ScopedArgs {
 
 /** A durable metadata-only acceptance event. No raw handoff body is retained. */
 export interface HandoffReceipt {
+  /** Stable decimal event identifier, also used by pagination. */
   readonly receiptId: string;
+  /** Identifier of the handoff accepted by this event. */
   readonly handoffId: string;
+  /** Registered originating session, or null when unavailable or deleted. */
   readonly fromSessionId: string | null;
+  /** Canonical registered receiving session identifier. */
   readonly acceptedBySession: string;
+  /** Registered receiving harness kind. */
   readonly acceptedBy: string;
+  /** Acceptance timestamp in RFC 3339 format. */
   readonly acceptedAt: string;
+  /** The event records acceptance even if the baton was later released. */
   readonly state: "accepted";
 }
 /** Explicit scope is optional: absent means resolve the registered session only. */
 export interface HandoffReceiptsArgs extends ScopedArgs {
+  /** Native or canonical registered session identifier to query. */
   sessionId: string;
+  /** Exclusive decimal cursor from the previous page. */
   after?: string;
+  /** Page size, clamped by the server to 1 through 200. */
   limit?: number;
 }
 /** Page completeness applies to this read, not to legacy events or a snapshot. */
 export interface HandoffReceiptsResult {
+  /** Receipt contract version, currently one. */
   readonly schemaVersion: 1;
+  /** Exact versioned evidence source identifier. */
   readonly source: "ai-memory/handoff-acceptance-receipts/v1";
+  /** Authoritative workspace resolved for the registered session. */
   readonly workspace: string;
+  /** Authoritative project resolved for the registered session. */
   readonly project: string;
+  /** Canonical registered session identifier resolved by the server. */
   readonly sessionId: string;
+  /** Metadata-only committed events for the requested session. */
   readonly receipts: readonly HandoffReceipt[];
+  /** Cursor for the next page, or null when exhausted. */
   readonly nextCursor: string | null;
+  /** True when this read is exhausted; does not imply complete legacy history. */
   readonly complete: boolean;
 }
