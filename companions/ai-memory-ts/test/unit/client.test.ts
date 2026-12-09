@@ -1206,6 +1206,7 @@ describe("wire names", () => {
       }),
       memory.handoffs.list({ anyOwner: true, limit: 1 }),
       memory.handoffs.history({ state: "accepted", acceptedBySession: "s", after: "c" }),
+      memory.handoffs.receipts({ scope: SCOPE, sessionId: "s", after: "1", limit: 1 }),
       memory.handoffs.accept({ handoffId: "h", anyOwner: true }),
       memory.handoffs.cancel({ handoffId: "h", anyOwner: true }),
       memory.messages.send({
