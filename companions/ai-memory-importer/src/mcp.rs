@@ -17,6 +17,13 @@ use crate::ImportClient;
 
 /// Bound on server text echoed to the terminal or a manifest.
 const ERROR_PREVIEW: usize = 300;
+/// Bound on a response body the importer will buffer from the server.
+///
+/// `Response::text`/`bytes` buffer whatever the peer sends, so a hostile or
+/// broken server could exhaust the importer; the relay caps its ack body the
+/// same way (`MAX_ACK_BYTES`). Four MiB clears the server's own 64 KiB
+/// `memory_read_page` cap with room for JSON framing.
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// JSON-RPC `invalid_request`, the code a failed precondition carries.
 const INVALID_REQUEST: i64 = -32600;
 const MCP_SESSION_ID: &str = "mcp-session-id";
@@ -380,10 +387,7 @@ impl ImportClient {
             .await
             .map_err(|e| anyhow!("MCP {method} request failed: {e}"))?;
         let status = response.status();
-        let text = response
-            .text()
-            .await
-            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+        let text = read_capped_body(response, method).await?;
         if !status.is_success() {
             bail!("MCP {method} returned HTTP {status}: {}", preview(&text));
         }
@@ -449,10 +453,7 @@ impl ImportClient {
                     .ok_or_else(|| anyhow!("MCP initialize returned an invalid session id"))
             })
             .transpose()?;
-        let text = response
-            .text()
-            .await
-            .context("reading the MCP initialize response failed")?;
+        let text = read_capped_body(response, "initialize").await?;
         if !status.is_success() {
             bail!("MCP initialize returned HTTP {status}: {}", preview(&text));
         }
@@ -487,7 +488,9 @@ impl ImportClient {
                 .context("MCP initialized notification failed")?;
             if !response.status().is_success() {
                 let status = response.status();
-                let text = response.text().await.unwrap_or_default();
+                let text = read_capped_body(response, "initialized notification")
+                    .await
+                    .unwrap_or_default();
                 bail!(
                     "MCP initialized notification returned HTTP {status}: {}",
                     preview(&text)
@@ -501,6 +504,26 @@ impl ImportClient {
             .map_err(|_| anyhow!("MCP session state is unavailable"))? = Some(session.clone());
         Ok(session)
     }
+}
+
+/// Read a response body, refusing one larger than [`MAX_RESPONSE_BYTES`].
+///
+/// The client cannot use `Response::text`/`bytes`, which buffer whatever the
+/// peer sends; `Response::chunk` bounds the read one chunk at a time.
+async fn read_capped_body(mut response: reqwest::Response, method: &str) -> Result<String> {
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+        let Some(chunk) = chunk else { break };
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            bail!("MCP {method} response exceeds {MAX_RESPONSE_BYTES} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| anyhow!("MCP {method} response was not UTF-8: {e}"))
 }
 
 /// The typed precondition failure in a JSON-RPC error, if that is what it is.
@@ -593,5 +616,36 @@ mod tests {
         let shown = preview(&format!("\u{1b}[31m{}", "x".repeat(1_000)));
         assert!(!shown.contains('\u{1b}'));
         assert_eq!(shown.chars().count(), ERROR_PREVIEW);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_response_body_is_refused() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        // Nine MiB is well over the bound the reader is expected to enforce.
+        const HUGE: usize = 9 * 1024 * 1024;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = crate::test_http::read_http_request(&mut stream);
+            let body = "x".repeat(HUGE);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+
+        let (client, _warning) =
+            crate::ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+        let err = client
+            .mcp_request("initialize", json!({}))
+            .await
+            .expect_err("an unbounded body must be refused");
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let _ = server.join();
     }
 }
