@@ -10,7 +10,7 @@
 
 use ai_memory_core::{NewPage, PagePath, ProjectId, SessionId, Tier, WorkspaceId};
 use ai_memory_mcp::AiMemoryServer;
-use ai_memory_store::Store;
+use ai_memory_store::{ScopeName, Store};
 use ai_memory_wiki::Wiki;
 use axum::Router;
 use axum::body::Body;
@@ -271,4 +271,59 @@ async fn history_is_scoped_to_its_project() {
         foreign.total, 0,
         "a foreign project must not read this project's retrieval history"
     );
+}
+
+/// `[recall] extra_scopes` hits (#2696) belong to another project, so the
+/// history row records only this project's hits, and its `result_count` agrees
+/// with the hits it stored rather than with the merged response (#2761).
+#[tokio::test]
+async fn extra_scope_hits_are_left_out_of_the_recorded_count() {
+    let h = harness(true, None).await;
+    let shared = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "shared", None)
+        .await
+        .expect("shared proj");
+    h.store
+        .writer
+        .upsert_page(page(
+            h.ws,
+            shared,
+            "notes/shared-alpha.md",
+            "alpha shared retrieval term from the sibling project",
+        ))
+        .await
+        .expect("seed shared page");
+    h.store
+        .writer
+        .set_project_extra_scopes(h.proj, vec![ScopeName::new(WS, "shared")])
+        .await
+        .expect("extra scopes");
+
+    let resp = query(
+        &h,
+        json!({ "query": "alpha", "workspace": WS, "project": PROJ }),
+        Some(SESSION),
+    )
+    .await;
+    let hits = resp.get("hits").and_then(Value::as_array).unwrap();
+    // Control: the extra-scope hit really is in the response.
+    assert!(
+        hits.iter().any(|hit| hit["scope"] == "extra"),
+        "the sibling project's page should be merged into the response: {resp}"
+    );
+
+    let page = wait_for_records(&h, h.ws, h.proj, session_id(), 1).await;
+    let record = &page.records[0];
+    assert!(
+        record
+            .hits
+            .iter()
+            .all(|hit| hit.page_path.starts_with("notes/alpha-")),
+        "only this project's hits are recorded: {:?}",
+        record.hits
+    );
+    assert_eq!(record.result_count as usize, record.hits.len());
+    assert!((record.result_count as usize) < hits.len());
 }

@@ -33,6 +33,7 @@ async fn fixture(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -508,6 +509,33 @@ async fn hook_release_and_reaccept_keep_distinct_receipts_for_same_native_sessio
             .state,
         HandoffState::Open
     );
+    let current_history = store
+        .reader
+        .list_handoffs_page(
+            ws,
+            project,
+            Some(HandoffState::Accepted),
+            OwnerFilter::Unattributed,
+            Some(session),
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+    assert!(
+        current_history.handoffs.is_empty(),
+        "release removes the current accepted row from official history"
+    );
+    let retained = store
+        .reader
+        .handoff_receipts(ws, project, session, OwnerFilter::Unattributed, 0, 50)
+        .await
+        .unwrap();
+    assert_eq!(
+        retained.receipts.len(),
+        1,
+        "the first acceptance event survives release"
+    );
     assert!(store.writer.accept_handoff(claim).await.unwrap());
     let page = store
         .reader
@@ -532,10 +560,10 @@ async fn receipt_upgrade_preserves_old_accepted_rows_without_backfill() {
     let claim = handoff(&store, ws, project).await;
     let id = claim.handoff_id;
     assert!(store.writer.accept_handoff(claim).await.unwrap());
-    // V119 is table-additive only. Restore the exact pre-V119 schema shape,
+    // V123 is table-additive only. Restore the exact pre-V123 schema shape,
     // leaving a legacy accepted row, then let normal startup apply migration.
     let conn = rusqlite::Connection::open(tmp.path().join("db/memory.sqlite")).unwrap();
-    conn.execute_batch("DROP TABLE handoff_acceptance_receipts; DELETE FROM refinery_schema_history WHERE version=119;").unwrap();
+    conn.execute_batch("DROP TABLE handoff_acceptance_receipts; DELETE FROM refinery_schema_history WHERE version=123;").unwrap();
     drop(conn);
     drop(store);
     let upgraded = Store::open(tmp.path()).unwrap();

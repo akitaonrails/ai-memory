@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 118);
+        assert_eq!(version, 123);
         run(&mut conn).unwrap();
     }
 
@@ -385,6 +385,142 @@ mod tests {
         );
         let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
         assert_eq!(id, [0; 16]);
+    }
+
+    /// V119 adds `cancelled_at` without touching existing mail: a message
+    /// cancelled before the upgrade keeps no cancellation time, so `message
+    /// purge` falls back to its `created_at` (#2694).
+    #[test]
+    fn v119_adds_cancelled_at_and_leaves_existing_messages_unstamped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','cancelled',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, created_at, cancelled_at): (String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT state, created_at, cancelled_at FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), created_at, cancelled_at),
+            ("cancelled", 5, None)
+        );
+    }
+
+    /// V120 adds `to_session_id` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL, so it stays claimable by any
+    /// session exactly as before (#2745), and the session inbox index exists.
+    #[test]
+    fn v120_leaves_existing_messages_unaddressed_and_indexes_the_session_inbox() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 119).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, to_agent, to_session): (String, Option<String>, Option<Vec<u8>>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_session_id FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_session),
+            ("pending", Some("codex"), None)
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_messages_session_inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+    }
+
+    /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An
+    /// install upgraded with an open automatic handoff keeps the row as it
+    /// was, with a NULL lineage: the lineage of every session that never set
+    /// `AI_MEMORY_LINEAGE`, so its delivery is unchanged.
+    #[test]
+    fn v121_adds_null_lineage_to_existing_sessions_and_handoffs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,cwd,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'claude-code','/repo',1,2);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_session_id,from_agent,cwd,
+                                  summary,open_questions,next_steps,files_touched,state,
+                                  created_at,manual)
+                 VALUES(x'00000000000000000000000000000001',zeroblob(16),zeroblob(16),
+                        zeroblob(16),'claude-code','/repo','before the upgrade','[]','[]','[]',
+                        'open',3,0);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (session_lineage, handoff): (Option<String>, (Option<String>, String, String)) = (
+            conn.query_row("SELECT lineage FROM sessions", [], |row| row.get(0))
+                .unwrap(),
+            conn.query_row("SELECT lineage, summary, state FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap(),
+        );
+        assert_eq!(session_lineage, None);
+        assert_eq!(
+            handoff,
+            (None, "before the upgrade".to_owned(), "open".to_owned())
+        );
+    }
+
+    #[test]
+    fn v122_adds_nullable_project_extra_scopes_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'pre_v122',1);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let extra_scopes: Option<String> = conn
+            .query_row(
+                "SELECT extra_scopes FROM projects WHERE name = 'pre_v122'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            extra_scopes, None,
+            "rows written before V122 must default to NULL extra_scopes"
+        );
     }
 
     #[test]
@@ -1158,6 +1294,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1218,6 +1355,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1292,6 +1430,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1366,6 +1505,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1435,6 +1575,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1537,6 +1678,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1611,6 +1753,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1701,6 +1844,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1824,6 +1968,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1947,6 +2092,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2055,6 +2201,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2165,6 +2312,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2257,6 +2405,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2409,6 +2558,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2450,6 +2600,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2874,6 +3025,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2972,6 +3124,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3143,6 +3296,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3228,6 +3382,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3407,6 +3562,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3536,6 +3692,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();

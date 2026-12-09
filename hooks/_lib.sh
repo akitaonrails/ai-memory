@@ -157,7 +157,7 @@ ai_memory_marker_declares_settings() {
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance attach_direct_launches lease_idle_secs; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance extra_scopes include_extra_scopes attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -499,6 +499,25 @@ ai_memory_managed_qs() {
     case "$(printf '%s' "${AI_MEMORY_AUTO_HANDOFF:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
         0|false|no|off) printf '&auto_handoff=0' ;;
     esac
+    ai_memory_lineage_qs
+}
+
+# `&lineage=<key>` from the launcher's AI_MEMORY_LINEAGE (#2702), which keeps
+# an automatic handoff inside the conversation that left it when one folder
+# hosts several. Same rule as the native hook: 1-128 characters of
+# A-Z a-z 0-9 . _ : - after trimming; unset or blank sends nothing; anything
+# else sends nothing and prints one line to stderr without echoing the value.
+ai_memory_lineage_qs() {
+    _ai_lin=$(printf '%s' "${AI_MEMORY_LINEAGE:-}" \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -n "$_ai_lin" ] || return 0
+    _ai_lin_rest=$(printf '%s' "$_ai_lin" | LC_ALL=C tr -d 'A-Za-z0-9._:-')
+    if [ -z "$_ai_lin_rest" ] && [ "${#_ai_lin}" -le 128 ]; then
+        printf '&lineage=%s' "$(ai_memory_url_encode "$_ai_lin")"
+    else
+        printf 'ai-memory hook: ignoring AI_MEMORY_LINEAGE (%s bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -\n' \
+            "$(printf '%s' "$AI_MEMORY_LINEAGE" | LC_ALL=C wc -c | tr -d ' ')" >&2
+    fi
 }
 
 # Resolve cwd for agents whose native hook payload omits it. Payload wins,
@@ -882,6 +901,8 @@ ai_memory_marker_qs() {
     isty=""
     pcon=""
     pcons=""
+    xs=""
+    xs_set=""
     hoff=""
     roff=""
     aliases=""
@@ -931,6 +952,11 @@ ai_memory_marker_qs() {
         # what it stored.
         pcon=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" contribute)")
         pcons=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" consume)")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        xs=$(ai_memory_parse_toml_flag "$marker" extra_scopes)
+        xs_set=1
         # The delivery key is independent in [handoff] and [recovery].
         _hoff_raw=$(ai_memory_parse_toml_flag_outside_section "$marker" recovery deliver_on_session_start)
         [ -n "$_hoff_raw" ] && hoff=$(ai_memory_profile_flag "$_hoff_raw")
@@ -981,6 +1007,7 @@ ai_memory_marker_qs() {
     [ -n "$dg" ] && qs="${qs}&default_global=$(ai_memory_url_encode "$dg")"
     [ -n "$pcon" ] && qs="${qs}&profile_contribute=$(ai_memory_url_encode "$pcon")"
     [ -n "$pcons" ] && qs="${qs}&profile_consume=$(ai_memory_url_encode "$pcons")"
+    [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
     qs="${qs}$(ai_memory_managed_qs)"
@@ -1013,6 +1040,8 @@ ai_memory_briefing_qs() {
     budget=$(ai_memory_parse_toml_flag "$marker" max_chars)
     qs="&briefing=$(ai_memory_url_encode "$briefing")"
     [ -n "$budget" ] && qs="${qs}&briefing_budget=$(ai_memory_url_encode "$budget")"
+    _amxs=$(ai_memory_parse_toml_flag "$marker" include_extra_scopes)
+    [ -n "$_amxs" ] && qs="${qs}&briefing_extra_scopes=$(ai_memory_url_encode "$_amxs")"
     printf '%s' "$qs"
 }
 
@@ -1176,7 +1205,7 @@ ai_memory_post_hook() {
     # drain hang off the result below, so this one check suppresses all three.
     # Delivery is untouched: an explicit ai_memory_drain_spool still ships the
     # backlog. Stdin is drained so the caller's pipe does not take an EPIPE.
-    if ai_memory_capture_owned_externally; then
+    if [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] || ai_memory_capture_owned_externally; then
         cat >/dev/null 2>&1 || true
         return 0
     fi
@@ -1232,6 +1261,8 @@ ai_memory_post_hook() {
 # consume another repository's handoff. Fetch nothing then; the handoff stays
 # open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
+    # Even an offer-only lookup can register the provider's temporary project.
+    [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] && return 0
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
         *'&cwd='*) ;;

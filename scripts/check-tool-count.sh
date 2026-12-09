@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
-# Fail if a documented MCP tool count drifts from the registered tools.
+# Fail if a documented MCP tool count or name drifts from the registered tools.
 #
 # The tool surface is a deliberate budget (AGENTS.md: every new tool has to
 # justify its slot). The count appears in the architecture note's section
 # heading, tool table, and budget prose, as well as AGENTS.md, and drifted
 # apart once already (the heading and table said 27, the prose said 25). The
 # registration is the source of truth: one `#[tool(` per registered tool.
+#
+# A count alone cannot see a rename: swapping one tool for another, or renaming
+# both sides, leaves every number at the same value while the table names tools
+# that no longer exist. The names are compared too, read from the same
+# registrations.
 
 set -euo pipefail
 
@@ -73,7 +78,47 @@ elif [ "$table_rows" != "$count" ]; then
     status=1
 fi
 
+# The names, not only the count: a rename leaves every number identical.
+#
+# The attribute can rename a tool away from its method name, and rmcp derives
+# the name from the method otherwise, so the attribute wins when present. A
+# description that merely mentions a method is not a declaration: only a real
+# `fn <name>(` counts.
+registered_names() {
+    awk '
+        /^[[:space:]]*#\[tool\(/ { in_tool = 1; renamed = "" }
+        in_tool && match($0, /name[[:space:]]*=[[:space:]]*"[A-Za-z0-9_]+"/) {
+            renamed = substr($0, RSTART, RLENGTH)
+            sub(/^[^"]*"/, "", renamed)
+            sub(/"$/, "", renamed)
+        }
+        in_tool && match($0, /(async[[:space:]]+)?fn[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\(/) {
+            method = substr($0, RSTART, RLENGTH)
+            sub(/^.*fn[[:space:]]+/, "", method)
+            sub(/[[:space:]]*\($/, "", method)
+            print (renamed != "" ? renamed : method)
+            in_tool = 0
+        }
+    ' "$SERVER" | sort
+}
+
+documented_names() {
+    grep -E '^\| `memory_[a-z_]+` \|' "$DOC" |
+        sed -E 's/^\| `([a-z_]+)` \|.*/\1/' | sort || true
+}
+
+registered=$(registered_names)
+documented=$(documented_names)
+if [ "$registered" != "$documented" ]; then
+    echo "check-tool-count: the table in $DOC names different tools than $SERVER registers" >&2
+    echo "--- registered in $SERVER ---" >&2
+    printf '%s\n' "$registered" >&2
+    echo "--- named by the table in $DOC ---" >&2
+    printf '%s\n' "$documented" >&2
+    status=1
+fi
+
 if [ "$status" -ne 0 ]; then
-    echo "Update every documented tool count and table row to $count, or add the tool deliberately." >&2
+    echo "Update every documented tool count, table row and name to match $SERVER, or add the tool deliberately." >&2
 fi
 exit "$status"

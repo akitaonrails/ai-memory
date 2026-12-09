@@ -408,6 +408,7 @@ async fn consumed_by_hook_is_reported_only_to_the_session_that_claimed_it() {
             cwd: None,
             actor_user: Some(owner.clone()),
             origin: None,
+            lineage: None,
         })
         .await
         .expect("receiving session");
@@ -499,6 +500,7 @@ async fn claude_session(
             cwd: Some("/repo".into()),
             actor_user: Some(owner.to_owned()),
             origin: None,
+            lineage: None,
         })
         .await
         .expect("session");
@@ -654,6 +656,10 @@ async fn handoff_accept_returns_the_claimed_row() {
     )
     .await;
     assert_eq!(got["handoff"]["summary"], "shared-baton", "{got}");
+    assert!(
+        got["receipt"].is_null(),
+        "foreign session cannot create a receipt"
+    );
     assert_eq!(got["handoff"]["state"], "accepted", "{got}");
     assert_eq!(
         got["handoff"]["accepted_by"], "other",
@@ -760,6 +766,7 @@ async fn handoff_receipts_require_trusted_session_and_resolve_only_registered_sc
             cwd: None,
             actor_user: Some("user:alice".into()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -845,6 +852,7 @@ async fn handoff_receipts_require_trusted_session_and_resolve_only_registered_sc
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -868,4 +876,45 @@ async fn handoff_receipts_require_trusted_session_and_resolve_only_registered_sc
     )
     .await;
     assert!(page["receipts"].as_array().unwrap().is_empty());
+    // Legacy authorization still allows a shared claim, but neither a foreign,
+    // missing, nor harness-mismatched trusted coordinate can create evidence.
+    let mut wrong_agent = alice.clone();
+    wrong_agent.push(("x-memory-actor-agent", "claude-code"));
+    for headers in [
+        with_session(proxied("x-memory-actor-user", "bob"), native),
+        with_session(proxied("x-memory-actor-user", "alice"), "unregistered"),
+        wrong_agent,
+    ] {
+        call(
+            &h.http,
+            "memory_handoff_begin",
+            json!({
+                "workspace":"default", "project":"scratch",
+                "summary":"synthetic legacy shared", "shared":true
+            }),
+            &root_headers(),
+        )
+        .await;
+        let accepted = call(
+            &h.http,
+            "memory_handoff_accept",
+            json!({"workspace":"default","project":"scratch"}),
+            &headers,
+        )
+        .await;
+        assert_eq!(accepted["status"], "claimed");
+        assert!(accepted["receipt"].is_null());
+        let evidence = call(
+            &h.http,
+            "memory_handoff_receipts",
+            json!({"session_id":native}),
+            &alice,
+        )
+        .await;
+        assert_eq!(
+            evidence["receipts"].as_array().unwrap().len(),
+            1,
+            "only the original correctly bound acceptance is evidence"
+        );
+    }
 }

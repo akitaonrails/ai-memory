@@ -485,6 +485,7 @@ Pass `--require-server` to fail closed instead.
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
 ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)
@@ -639,7 +640,7 @@ readable wiki pages; the next session starts with a handoff.
 - Search Chinese, Japanese, Korean, and Arabic text with zero-LLM normalization:
   unspaced Han, Kana and Hangul substrings, plus Arabic diacritic/letter-variant
   folding and Arabic-Indic numerals.
-- Trim MCP tool context across any client with the 8-tool `core` profile
+- Trim MCP tool context across any client with the 12-tool `core` profile
   (`/mcp?profile=core` via `ai-memory install-mcp --tool-profile core`, or
   server-wide `ai-memory serve --mcp-tool-profile core`), and in Pi with
   `pi_direct_tools` (keep a chosen list of tools `direct` and defer the rest
@@ -682,7 +683,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese. The web interface follows the browser's language
+for Brazilian Portuguese, and `es-AR` for Argentine Spanish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -752,8 +753,10 @@ any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 (`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
 OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
-(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, or the native OpenAI
-Decisions Choice backend (`reranker = "decisions-choice"`). Configuration lives
+(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
+Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
+explicit gateway), or any Cohere-style `/rerank` endpoint
+(`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set

@@ -204,14 +204,19 @@ fn read_linux_hostname() -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-/// Whether a toggle mounts a credential the agent can then use, or grants a
-/// host capability.
+/// Whether a toggle mounts a credential the agent can then use, grants a
+/// host capability, or narrows what the jail allows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JailToggleKind {
     /// Mounts secrets (read-only) into the jail.
     Credential,
     /// Exposes a host device, socket, or directory.
     Capability,
+    /// Takes access away. ai-memory only ever passes `--<stem>`: the `no-`
+    /// spelling would switch off a protection the user's own ai-jail config
+    /// turned on, so `--jail=no-<stem>` is refused like a reserved flag and
+    /// the toggle stays out of the checklist, whose unchecked rows emit it.
+    Restriction,
 }
 
 /// How a toggle's checklist visibility and smart default are computed
@@ -283,6 +288,8 @@ impl JailToggle {
 
 /// First ai-jail release with the credential mounts and `--toolchains`.
 const CREDENTIAL_MOUNTS_SINCE: &str = "2.5.0";
+/// First ai-jail release with `--protect-git-metadata`.
+const PROTECT_GIT_METADATA_SINCE: &str = "3.8.0";
 /// Oldest release this table was verified against; the remaining toggles all
 /// exist there.
 const BASE_TOGGLES_SINCE: &str = "2.4.1";
@@ -307,7 +314,7 @@ const fn toggle(
 
 /// Every ai-jail toggle `ai-memory run --jail` accepts, in checklist order.
 pub const JAIL_TOGGLES: &[JailToggle] = {
-    use JailToggleKind::{Capability, Credential};
+    use JailToggleKind::{Capability, Credential, Restriction};
     use ToggleRule::{CliOnly, CredentialAt, LinkedWorktree, OptIn, Ssh};
     const CRED: &str = CREDENTIAL_MOUNTS_SINCE;
     const BASE: &str = BASE_TOGGLES_SINCE;
@@ -441,6 +448,14 @@ pub const JAIL_TOGGLES: &[JailToggle] = {
             "",
             Capability,
             CRED,
+            CliOnly,
+        ),
+        toggle(
+            "protect-git-metadata",
+            "Git metadata protection",
+            "",
+            Restriction,
+            PROTECT_GIT_METADATA_SINCE,
             CliOnly,
         ),
     ]
@@ -772,7 +787,9 @@ impl std::error::Error for JailToggleError {}
 /// forced off with `--no-X`, so nothing else is enabled even when a global
 /// `~/.ai-jail` would, and `none` turns every checklist row off. Rows not in
 /// `checklist` (absent credentials, CLI-only toggles) are never forced: they
-/// stay out of the invocation unless named.
+/// stay out of the invocation unless named. A restriction
+/// ([`JailToggleKind::Restriction`]) can only be named on: `no-<stem>` is
+/// refused, so ai-memory never emits its `--no-` spelling.
 pub fn parse_jail_toggles(
     spec: &str,
     checklist: &[JailChecklistItem],
@@ -823,6 +840,11 @@ pub fn parse_jail_toggles(
         let Some(toggle) = jail_toggle(stem) else {
             return Err(JailToggleError::Unknown(item.to_owned()));
         };
+        // Switching a restriction off weakens the sandbox below what the
+        // user's ai-jail config may have set: refused like a security switch.
+        if !enable && toggle.kind == JailToggleKind::Restriction {
+            return Err(JailToggleError::Reserved(item.to_owned()));
+        }
         if !support.supports(toggle.stem) {
             return Err(JailToggleError::Unsupported {
                 stem: toggle.stem,
@@ -1198,6 +1220,13 @@ mod tests {
         JailSupport::from_help(&format!("{HELP_2_4_1}{HELP_2_5_0_EXTRA}"))
     }
 
+    /// ai-jail 3.8.0 added the git metadata restriction.
+    fn support_3_8_0() -> JailSupport {
+        JailSupport::from_help(&format!(
+            "{HELP_2_4_1}{HELP_2_5_0_EXTRA}    --protect-git-metadata / --no-protect-git-metadata\n"
+        ))
+    }
+
     /// A temp `$HOME` holding exactly `paths` (relative), and no repo facts.
     fn facts_with(home: &Path, paths: &[&str]) -> JailHostFacts {
         for path in paths {
@@ -1358,7 +1387,8 @@ mod tests {
                 "terminal-passthrough",
                 "update-check",
                 "mise",
-                "toolchains"
+                "toolchains",
+                "protect-git-metadata"
             ]
         );
         let docker = JAIL_TOGGLES.iter().find(|t| t.stem == "docker").unwrap();
@@ -1739,6 +1769,93 @@ mod tests {
             ],
             "2.4.1 has no github row to force"
         );
+    }
+
+    /// #2761: `protect-git-metadata` is passed when named, and ai-memory never
+    /// emits `--no-protect-git-metadata`: not for an unchecked or unnamed
+    /// row, not for `none` or `all`, and not when the user types `no-…`,
+    /// because that would switch off a protection their own ai-jail config
+    /// turned on.
+    #[test]
+    fn git_metadata_protection_is_only_ever_switched_on() {
+        let home = tempfile::tempdir().unwrap();
+        let mut facts = facts_with(home.path(), &[".config/gh", ".aws", ".ssh"]);
+        facts.linked_worktree = true;
+        let support = support_3_8_0();
+        assert!(support.supports("protect-git-metadata"));
+        let checklist = jail_checklist(&facts, &support);
+        assert!(
+            !checklist
+                .iter()
+                .any(|item| item.toggle.stem == "protect-git-metadata"),
+            "a restriction is not a checklist row, whose unchecked state emits --no-X"
+        );
+        let never_off = |choices: &[JailToggleChoice], how: &str| {
+            assert!(
+                !flags(choices).contains(&"--no-protect-git-metadata".to_owned()),
+                "{how} switched the protection off: {:?}",
+                flags(choices)
+            );
+        };
+        never_off(&marked_choices(&checklist), "the checklist");
+        never_off(&checked_choices(&checklist), "a bare --jail");
+        for spec in ["", "none", "all", "gpu", "all,none,github"] {
+            never_off(
+                &parse_jail_toggles(spec, &checklist, &support).unwrap(),
+                spec,
+            );
+        }
+
+        let chosen = parse_jail_toggles("gpu,protect-git-metadata", &checklist, &support).unwrap();
+        let argv = strings(&build_ai_jail_invocation(
+            Path::new("/bin/ai-memory"),
+            &[OsString::from("run")],
+            &[],
+            false,
+            true,
+            &chosen,
+            &[],
+        ));
+        let separator = argv.iter().position(|arg| arg == "--").unwrap();
+        assert!(argv[..separator].contains(&"--protect-git-metadata".to_owned()));
+        assert!(!argv.contains(&"--no-protect-git-metadata".to_owned()));
+        assert_eq!(
+            parse_jail_toggles(&jail_spec(&chosen), &checklist, &support).unwrap(),
+            chosen,
+            "the repeat line keeps the protection"
+        );
+
+        for spec in [
+            "no-protect-git-metadata",
+            "protect-git-metadata,no-protect-git-metadata",
+            "NO-PROTECT-GIT-METADATA",
+        ] {
+            let error = parse_jail_toggles(spec, &checklist, &support).unwrap_err();
+            assert!(
+                matches!(&error, JailToggleError::Reserved(item) if item.eq_ignore_ascii_case("no-protect-git-metadata")),
+                "{spec}: {error:?}"
+            );
+            assert!(error.to_string().contains("run ai-jail directly"));
+        }
+        // Refused before the version check, so the message never suggests
+        // upgrading ai-jail to get it.
+        assert!(matches!(
+            parse_jail_toggles("no-protect-git-metadata", &[], &support_2_5_0()).unwrap_err(),
+            JailToggleError::Reserved(_)
+        ));
+    }
+
+    #[test]
+    fn git_metadata_protection_names_the_ai_jail_release_it_needs() {
+        let error = parse_jail_toggles("protect-git-metadata", &[], &support_2_5_0()).unwrap_err();
+        assert_eq!(
+            error,
+            JailToggleError::Unsupported {
+                stem: "protect-git-metadata",
+                since: "3.8.0"
+            }
+        );
+        assert!(error.to_string().contains("ai-jail 3.8.0 or newer"));
     }
 
     #[test]

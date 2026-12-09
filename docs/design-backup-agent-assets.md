@@ -62,12 +62,13 @@ The active `config.toml` includes hook definitions and provider settings.
 The default redaction scrubs recognized credentials while preserving valid
 TOML. The separate Kimi Code `credentials/` directory stays outside the archive.
 
-Grok files listed under `~/.grok` use `GROK_HOME` when set, and Kiro CLI
-files listed under `~/.kiro` use `KIRO_HOME`, the same homes `install-mcp`,
+Grok files listed under `~/.grok` use `GROK_HOME` when set, Kiro CLI
+files listed under `~/.kiro` use `KIRO_HOME`, and Qwen Code files listed
+under `~/.qwen` use `QWEN_HOME`, the same homes `install-mcp`,
 `install-skills` and `install-hooks` write to. Archives keep portable
-`.grok/` and `.kiro/` paths, so global entries restore into the receiving
-machine's Grok or Kiro home. Project-scoped `.grok/` entries stay under the
-project.
+`.grok/`, `.kiro/` and `.qwen/` paths, so global entries restore into the
+receiving machine's Grok, Kiro or Qwen Code home. Project-scoped `.grok/`
+entries stay under the project.
 
 Devin files listed under `~/.config/devin` live in `%APPDATA%\devin` on
 Windows, as

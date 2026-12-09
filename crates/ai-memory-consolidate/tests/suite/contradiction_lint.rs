@@ -696,3 +696,85 @@ async fn labeled_evidence_pairs_timing_receipt() {
         percentile(95),
     );
 }
+
+#[tokio::test]
+async fn malformed_embedding_beyond_cold_page_cap_does_not_hide_candidate() {
+    let fx = seed_fixture().await;
+    let old = write_semantic(&fx, "concepts/a.md", "Old claim").await;
+    let new = write_semantic(&fx, "concepts/b.md", "New claim").await;
+    seed_embedding(&fx, old, &[1.0, 0.0]);
+    seed_embedding(&fx, new, &[0.6, 0.8]);
+    // Fill the 60-page cold set. Only the first two have stored vectors.
+    for i in 2..60 {
+        write_semantic(&fx, &format!("concepts/filler-{i}.md"), "Filler").await;
+    }
+    let hot = write_semantic(&fx, "concepts/z.md", "Frequently read").await;
+    fx.store.writer.bump_access(vec![hot]).await.unwrap();
+    // One float for DIM=2 would fail decoding if lint loaded the whole project.
+    seed_embedding(&fx, hot, &[1.0]);
+    let report = run_lint(
+        &fx.store.reader,
+        &fx.wiki,
+        None,
+        fx.ws,
+        fx.proj,
+        options(coord()),
+    )
+    .await
+    .unwrap();
+    let candidates: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.kind == "similarity_candidate")
+        .collect();
+    assert_eq!(candidates.len(), 1, "{:?}", report.findings);
+    assert_eq!(candidates[0].pages, ["concepts/a.md", "concepts/b.md"]);
+}
+
+#[tokio::test]
+async fn embedding_vectors_for_pages_rejects_foreign_scope_and_stale_ids() {
+    let fx = seed_fixture().await;
+    let old = write_semantic(&fx, "concepts/a.md", "Old claim").await;
+    seed_embedding(&fx, old, &[1.0, 0.0]);
+    let current = write_semantic(&fx, "concepts/a.md", "New claim").await;
+    seed_embedding(&fx, current, &[0.6, 0.8]);
+    let other_project = fx
+        .store
+        .writer
+        .get_or_create_project(fx.ws, "other", None)
+        .await
+        .unwrap();
+    let other_workspace = fx
+        .store
+        .writer
+        .get_or_create_workspace("other")
+        .await
+        .unwrap();
+    let load = |ws, project, ids| {
+        fx.store.reader.embedding_vectors_for_pages(
+            ws,
+            project,
+            ids,
+            PROVIDER.into(),
+            MODEL.into(),
+            DIM,
+        )
+    };
+
+    let vectors = load(fx.ws, fx.proj, vec![old, current]).await.unwrap();
+    assert_eq!(vectors.len(), 1);
+    assert_eq!(vectors[&current], [0.6, 0.8]);
+    assert!(
+        load(fx.ws, other_project, vec![current])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        load(other_workspace, fx.proj, vec![current])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(load(fx.ws, fx.proj, vec![]).await.unwrap().is_empty());
+}

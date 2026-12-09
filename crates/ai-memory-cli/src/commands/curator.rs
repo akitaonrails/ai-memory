@@ -9,6 +9,7 @@ use super::show::{terminal_body, terminal_text};
 use crate::cli::CuratorArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, post_json};
+use crate::terminal::outln;
 
 #[derive(Serialize)]
 struct CuratorRequest {
@@ -55,18 +56,18 @@ pub async fn run(config: &Config, args: CuratorArgs) -> Result<()> {
     if args.stage {
         let response: StageResponse = post_json(&endpoint, "/admin/curator", &request).await?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&response)?);
+            outln!("{}", serde_json::to_string_pretty(&response)?)?;
         } else {
-            println!("{}", render_stage_human(&response));
+            outln!("{}", render_stage_human(&response))?;
         }
     } else {
         let report: CuratorReport = post_json(&endpoint, "/admin/curator", &request).await?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            outln!("{}", serde_json::to_string_pretty(&report)?)?;
         } else {
-            print_human_report(i18n, &report, &project);
-            println!("{}", i18n.text("cli-auto-improve-report-machine-readable"));
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            print_human_report(i18n, &report, &project)?;
+            outln!("{}", i18n.text("cli-auto-improve-report-machine-readable"))?;
+            outln!("{}", serde_json::to_string_pretty(&report)?)?;
         }
     }
     Ok(())
@@ -92,46 +93,47 @@ fn print_human_report(
     i18n: &ai_memory_core::i18n::Localizer,
     report: &CuratorReport,
     project: &str,
-) {
-    println!(
+) -> std::io::Result<()> {
+    outln!(
         "{}",
         crate::localization::format(
             i18n,
             "cli-curator-curator-dry-run-for-project",
             &[("value0", project.to_string())]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-summary",
             &[("value0", terminal_body(&report.summary))]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-findings",
             &[("value0", format!("{}", report.findings.len()))]
         )
-    );
+    )?;
     for finding in report.findings.iter().take(10) {
-        println!(
+        outln!(
             "  - {} [{}]: {}",
             terminal_text(&finding.kind),
             terminal_text(&finding.severity),
             terminal_body(&finding.message)
-        );
+        )?;
     }
     if report.findings.len() > 10 {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-auto-improve-report-more",
                 &[("value0", format!("{}", report.findings.len() - 10))]
             )
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

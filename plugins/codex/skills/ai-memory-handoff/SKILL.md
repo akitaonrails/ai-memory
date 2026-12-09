@@ -11,7 +11,7 @@ Use this skill for single-use cross-session handoffs. Handoffs are for the next 
 ## Tools in this cluster
 
 - `memory_handoff_receipts` lists committed metadata-only acceptance events for a registered session, with keyset pagination; it does not claim a handoff or backfill legacy acceptance. Missing tool means unsupported, not no acceptance.
-- `memory_handoff_list` is the read-only inspect path: it returns open handoffs without claiming or expiring them. Use it when no SessionStart handoff block is in context (Grok, Zero, and other no-stdout / MCP-only clients), when the user asks what is pending, or when you need an exact id.
+- `memory_handoff_list` is the read-only inspect path: it returns open handoffs without claiming or expiring them. Use it when no SessionStart handoff block is in context (Grok, Zero, and other no-stdout / MCP-only clients), when the user asks what is pending, or when you need an exact id. To audit history instead, pass `state` (`accepted`, `expired` or `all`), optionally `accepted_by_session` and `metadata_only=true`, and follow `next_after` until `has_more` is false. Listing never claims, even for accepted rows.
 - `memory_handoff_accept` consumes one open handoff. Prefer listing first when no prepended block is visible, then pass the listed `handoff_id` to claim that exact row. Omitting `handoff_id` claims the latest eligible open handoff. Use this when the user asks where we left off and no already-fetched handoff block is visible.
 - `memory_handoff_begin` creates a terse next-session handoff only when the user is wrapping up, ending the session, or explicitly asks to save context for the next session.
 - `memory_handoff_cancel` expires a mistaken pending handoff by exact handoff id from begin or list.

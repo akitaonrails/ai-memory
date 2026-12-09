@@ -91,6 +91,7 @@ async fn seed_session(
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .expect("session");

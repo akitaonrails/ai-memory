@@ -1024,10 +1024,7 @@ pub fn run(config: &Config, args: UninstallArgs) -> anyhow::Result<()> {
         std::io::stderr().flush().ok();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok();
-        if !matches!(
-            line.trim().to_lowercase().as_str(),
-            "y" | "yes" | "s" | "sim"
-        ) {
+        if !crate::localization::is_affirmative(&line) {
             println!("{}", i18n.text("cli-uninstall-aborted"));
             return Ok(());
         }
@@ -2260,6 +2257,29 @@ fn strip_mcp_toml(content: &str, name: Option<&str>, url: &str) -> Result<(Strin
         Ok(())
     })?;
     Ok((new_content, removed))
+}
+
+/// Pure transforms shared with the scoped disconnect, without global discovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn disconnect_profile_content(
+    path: &str,
+    content: &str,
+    mcp_url: &str,
+) -> Result<Option<String>> {
+    let (next, changed) = match path {
+        "settings.json" => super::disconnect_profile::strip_hooks(content)?,
+        ".claude.json" => {
+            let (next, hits) =
+                strip_mcp_json_client(content, McpClient::ClaudeCode, None, mcp_url)?;
+            (next, !hits.is_empty())
+        }
+        "CLAUDE.md" => {
+            super::disconnect_profile::validate_instruction_ownership(content)?;
+            strip_instructions_block(content)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(if changed { next } else { content.to_string() }))
 }
 
 #[cfg(test)]

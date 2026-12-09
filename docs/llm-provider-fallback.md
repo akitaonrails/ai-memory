@@ -77,7 +77,8 @@ The following describes the original global fallback chain.
 - Retrying deterministic failures such as authentication, invalid requests,
   unsupported schema, or malformed responses.
 - Changing embeddings, hook latency, wiki/storage behavior, or MCP schemas in
-  the first implementation.
+  the first implementation. Embeddings later got reserve API keys for the same
+  provider; see [Embedding API key fallback](#embedding-api-key-fallback).
 
 ## Configuration shape
 
@@ -306,6 +307,48 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` must both be in the server's
 environment.
+
+## Embedding API key fallback
+
+Issue: #2746
+
+The embedder has no provider chain: a vector is only comparable with vectors
+from the same provider, model and dimension, so switching models during an
+outage would split the index. It can change keys instead:
+`embedding_fallback_api_key_envs` lists environment variables that hold reserve
+API keys for the configured embedding provider:
+
+```toml
+embedding_provider = "gemini"
+embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+`build_embedder_with_key_fallbacks` builds one embedder per key from the same
+settings, changing only the key, and wraps them in `EmbeddingKeyFallback`. The
+provider's own key (here `GEMINI_API_KEY`) goes first, then the list in order.
+Every key keeps the stored `(provider, model, dim)` identity, so no page is
+re-embedded.
+
+A key is set aside only when the failure is about that key:
+
+| Failure | Next key? |
+| --- | --- |
+| exhausted credit or quota, any status (`LlmError::is_quota_exhausted`, same markers as above) | Yes, for `llm_quota_cooldown_secs`, or the provider's reset hint when that is longer, capped at one hour unless the cooldown itself is longer |
+| `429` rate limit | Yes, for the retry hint or 30 seconds, at most one hour |
+| `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
+
+A plain `401` keeps the rule above: the key needs fixing, so the call does not
+move to the next one. When the cooldown ends, the next real call probes the key again, so a
+topped-up primary takes over without a restart. When every key is cooling
+down, the call probes the primary and returns its error. Cooldowns are kept in
+memory; a restart clears them.
+
+Each name is read once from the environment snapshot `Config::load` takes. A
+missing or empty variable stops `ai-memory serve` when it builds the embedder,
+naming the variable. A non-empty list is refused for `local` and `copilot`,
+which use no API key, and also when `embedding_provider` is unset, because the
+keyless local default would otherwise run and ignore the keys. The list lives
+in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
 ## Health reporting
 

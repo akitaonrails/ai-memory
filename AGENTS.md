@@ -379,8 +379,12 @@ covers the same tests, slower, no tiers.
   `companions/ai-memory-hermes`: `ruff check .` and `pytest` (unit tests over a
   stubbed `httpx` transport, no binary needed), plus
   `AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration` against a
-  real server. It is Python with one dependency (`httpx`); nothing in the core
-  workspace or the server distribution depends on it.
+  real server. `.github/workflows/hermes.yml` runs `ruff check .` and the unit
+  `pytest` suite on a pull request that touches it, with the tool versions
+  pinned by the committed `uv.lock` (`uv run --locked --extra dev ...`; refresh
+  it with `uv lock --upgrade`). It is Python with one
+  dependency (`httpx`); nothing in the core workspace or the server
+  distribution depends on it.
 
 ### Platform notes
 
@@ -844,7 +848,7 @@ Additional boundary rules:
 - **MCP tool surface changes** require updating `MEMORY_INSTRUCTIONS`,
   `ai_memory_core::SNIPPET_BODY`, README/docs tool references, and the
   regression tests asserting every tool appears in both prompt surfaces.
-  The tool count is currently 27 (see `docs/ARCHITECTURE.md`). They also
+  The tool count is currently 28 (see `docs/ARCHITECTURE.md`). They also
   update the TypeScript SDK in `companions/ai-memory-ts` in the same change:
   the schema snapshot (`npm run schema:update`), the wrapper or its
   classification in `src/coverage.ts`, types, tests and docs. The SDK's

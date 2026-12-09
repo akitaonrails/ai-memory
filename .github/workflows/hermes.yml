@@ -1,0 +1,34 @@
+name: hermes
+
+on:
+  pull_request:
+    paths:
+      - 'companions/ai-memory-hermes/**'
+      - '.github/workflows/hermes.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hermes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Ruff and pytest (Hermes)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: companions/ai-memory-hermes
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          enable-cache: false
+          python-version: '3.11'
+      - run: uv run --locked --extra dev ruff check .
+      - run: uv run --locked --extra dev pytest -m 'not integration'

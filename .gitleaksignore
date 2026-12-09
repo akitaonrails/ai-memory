@@ -56,3 +56,8 @@ f269b640037ad48de6b90feb7d1088e64f9e4cb6:crates/ai-memory-core/src/sanitize.rs:s
 abc9dc843abb60129d41bf639e401c6cbf9cb6bf:crates/ai-memory-llm/tests/support/vertex_test_service_account_key.pem:private-key:1
 # `bodo-glimt-…` URL slug in the #2556 sanitizer control test: gitleaks' gitlab-incoming-mail-token rule reads the word `glimt` as a token prefix, which is why the sanitizer leaves that prefix out. Contains no credential material.
 1ef59166b20d019d4c0e7e515ace9aa00e931f79:crates/ai-memory-core/src/sanitize.rs:gitlab-incoming-mail-token:1489
+# Synthetic `sk-ant-api03-` canaries in the #2735 straddling-secret redaction
+# tests: the tests build the key with format!, but the hand-written core string
+# alone matches generic-api-key. Neither value was ever a credential.
+e2553cf4dad8321e8d8d271ac1eeddbc0b99b979:crates/ai-memory-cli/src/commands/hook.rs:generic-api-key:14851
+e2553cf4dad8321e8d8d271ac1eeddbc0b99b979:crates/ai-memory-hooks/src/payload.rs:generic-api-key:8156

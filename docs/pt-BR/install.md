@@ -346,9 +346,9 @@ configure ai-memory@ai-memory`:
   `install-mcp`, `install-skills`) para adicioná-los de qualquer maneira.
 - Sessões sem pasta (um espaço de trabalho temporário no desktop sem pasta de projeto)
   não são capturadas através do plugin.
-- Onze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+- Doze eventos são configurados: `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
   `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `Stop`, `StopFailure`,
-  `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
+  `Interrupt`, `SessionEnd`, `SubagentStart` e `SubagentStop`. O Claude Code dispara
   `PostToolUseFailure` *em vez de* `PostToolUse` quando uma ferramenta falha (saída
   diferente de zero, erro disparado, resultado de erro MCP). A observação registra
   `outcome: error` e o texto do erro, delimitado como qualquer trecho de ferramenta e
@@ -357,10 +357,14 @@ configure ai-memory@ai-memory`:
   dispara `StopFailure` *em vez de* `Stop` quando um erro de API encerra o turno (limite
   de taxa, saldo esgotado, servidor sobrecarregado); esse fim de turno é armazenado como
   `stop failure: <error>` com o erro e seus detalhes, e o texto de erro que o Claude Code
-  coloca em `last_assistant_message` nunca é capturado como resposta. Uma instalação feita
-  antes dessas correções tem nove ou dez eventos; reexecute
-  `ai-memory install-hooks --agent claude-code --apply` (ou `ai-memory setup`) para
-  adicionar os demais. O `ai-memory upgrade` atualiza os hooks da mesma forma.
+  coloca em `last_assistant_message` nunca é capturado como resposta. Ele dispara
+  `Interrupt` *em vez de* `Stop` quando o turno é interrompido, para o qual o `Stop` não
+  roda (Claude Code 2.1.335 e posterior); esse fim de turno é armazenado como
+  `interrupt` com o que o encerrou (`reason`) e quem o parou (`source`: `user`,
+  `session` ou `system`). Uma instalação feita antes dessas correções tem nove, dez ou
+  onze eventos; reexecute `ai-memory install-hooks --agent claude-code --apply` (ou
+  `ai-memory setup`) para adicionar os demais. O `ai-memory upgrade` atualiza os hooks
+  da mesma forma.
 - O Factory Droid pode instalar este plugin por meio do seu fallback
   do marketplace do Claude. Seus eventos são gravados como `droid`, e quando os hooks de
   `install-hooks --agent droid` entregam o mesmo evento (`~/.factory/hooks.json`, ou
@@ -2075,8 +2079,8 @@ Os eventos são configurados com nomes em PascalCase (`SessionStart`,
 `PreToolUse`, …), o que faz o Copilot enviar a carga útil snake_case compatível com
 o VS Code/Claude (`session_id`, `cwd`, `tool_name`, `tool_input`,
 `tool_result`), portanto a extração existente do ai-memory se aplica e comandos nativos
-impõem `[capture] ignore_paths`. Dez eventos estão conectados, os mesmos do
-Claude Code, incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
+impõem `[capture] ignore_paths`. Dez eventos estão conectados (os doze do
+Claude Code menos `StopFailure` e `Interrupt`), incluindo `PostToolUseFailure`, que o Copilot dispara em vez de
 `PostToolUse` quando uma ferramenta falha. As entradas ficam diretamente em cada array de eventos sem `matcher`: o Copilot
 rejeita `matcher` em `SessionStart`, `Stop`, `SessionEnd` e nos eventos de
 subagente, e omiti-lo em outros lugares significa "todas as invocações". A saída da ferramenta é
@@ -2640,15 +2644,17 @@ uniões para `"type": "integer"` mais `nullable: true` para todos os clientes, o
 de qualquer forma. O Gemini CLI e o Antigravity CLI normalizam esquemas no lado do cliente e
 não necessitam de nenhum dos dois.
 
-**Em limites rígidos de contexto, selecione o perfil compacto `core` de 8 ferramentas MCP.**
+**Em limites rígidos de contexto, selecione o perfil compacto `core` de 12 ferramentas MCP.**
 O `/mcp` padrão expõe todas as 27 ferramentas. Passe `--tool-profile core` em
 `ai-memory install-mcp` (que anexa `?profile=core` às URLs HTTP, combina com
 `?flavor=` e passa `--profile core` nas entradas `mcp-bridge`), execute
 `ai-memory mcp-bridge --profile core` ou fixe o piso global do servidor com
 `ai-memory serve --mcp-tool-profile core`. O perfil `core` lista e permite
 somente `memory_query`, `memory_read_page`, `memory_recent`, `memory_write_page`,
-`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept` e
-`memory_feedback`; chamar qualquer outra ferramenta ou passar um valor
+`memory_patch_page`, `memory_handoff_list`, `memory_handoff_accept`,
+`memory_feedback`, `memory_message_list`, `memory_message_pop`,
+`memory_message_send` e `memory_message_cancel`; chamar qualquer outra
+ferramenta ou passar um valor
 desconhecido em `?profile=` falha de forma fechada com JSON-RPC `-32602`.
 
 ### Oh My Pi / OMP
@@ -4559,3 +4565,94 @@ gravam em `~/.local/share/ai-memory/hooks/`.
   cada cliente na [Matriz de compatibilidade do README](../../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - o que realmente está
   em execução dentro do ai-memory
+
+## Desconectar um único perfil Claude realocado
+
+No macOS e no Linux, `disconnect-profile` remove a integração autônoma de um
+único `CLAUDE_CONFIG_DIR` exclusivo e realocado. Ele não invoca `uninstall`, não
+carrega a configuração do servidor, não interrompe serviços, não revoga
+credenciais nem exclui dados de memória. Feche primeiro as sessões do perfil
+selecionado e pause outros gravadores de configuração. O resultado descreve a
+integração persistida para sessões futuras; hooks e conexões MCP já em execução
+não são revogados. Contas e organizações que compartilham um mesmo diretório de
+configuração não podem ser desconectadas de forma independente com este comando.
+
+```sh
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json
+ai-memory disconnect-profile --agent claude-code --config-dir /absolute/profile --json \
+  --apply --yes --expected-plan-digest <plan_digest>
+```
+
+A prévia não grava nada. O digest obrigatório vincula a identidade da raiz, os
+caminhos selecionados, as identidades e os conteúdos dos arquivos e o endpoint
+MCP. A aplicação recusa um plano alterado. Use `--mcp-url` para o endpoint
+originalmente instalado neste perfil; o padrão é
+`http://127.0.0.1:49374/mcp`. O reconhecedor com escopo aceita apenas as formas
+de comando POSIX geradas (incluindo caminhos entre aspas e caminhos portáteis
+com `$HOME`). Assinaturas ecoadas, comentários e comandos compostos de shell são
+recusados sem alterar o perfil. Ele remove hooks nativos e legados em
+`settings.json`, entradas MCP correspondentes no `.claude.json` do perfil, o
+bloco gerenciado em `CLAUDE.md` e arquivos gerenciados `skills/*/SKILL.md` cujo
+frontmatter nomeia a skill e é imediatamente seguido pelo seu marcador de
+propriedade. Um marcador citado no corpo ou em um bloco de código não indica
+propriedade. Marcadores de instrução dentro de código Markdown ou exemplos HTML
+também são recusados. Esse layout de metadados também oferece suporte aos
+arquivos de skills da v3.5.1. Entradas e arquivos não relacionados permanecem.
+Diretórios de skills vazios também permanecem. A integração local ao projeto
+está fora desse escopo.
+
+Esta primeira implementação recusa layouts de plugin, o diretório `.claude`
+padrão (que pode usar configuração MCP fora de sua raiz), qualquer raiz
+selecionada chamada `.claude`, raízes ou ancestrais com links simbólicos,
+caminhos gerenciados com links simbólicos, arquivos gerenciados com hardlinks,
+arquivos de skills sem marcador e plataformas sem suporte. Os caminhos devem ser
+absolutos; use o caminho físico real, não um alias de link simbólico como `/tmp`
+no macOS. Um diretório é a unidade de isolamento, não uma conta, login, tenant
+ou permissão em nuvem. Vários nomes para o mesmo diretório físico não criam
+perfis independentes.
+
+O relatório JSON possui `schema_version: 1`, `action: "disconnect-profile"`,
+`agent: "claude-code"`, `scope.config_dir` (a grafia fornecida), `plan_digest`,
+`operations` (`path` relativo e `kind`), `completed`, `reason` e
+`recovery_dir`. A prévia retorna `planned` ou `noop`. A aplicação encerra com
+código zero apenas para `applied` ou `noop`; `rejected` e `partial` encerram com
+código diferente de zero. Todos os estados usam o campo `status`. Uma nova
+prévia após uma desconexão concluída retorna `noop` com um novo digest.
+Reutilizar um digest antigo é recusado mesmo quando as alterações foram feitas
+por uma aplicação anterior. A ausência de suporte ao comando ou uma prévia
+rejeitada não é permissão para usar o `uninstall` global como alternativa.
+
+### Concorrência e recuperação
+
+Um bloqueio privado persistente serializa comandos `disconnect-profile`
+participantes. Ele não bloqueia o Claude, instaladores ou editores que ignorem
+esse bloqueio. Cada operação usa descritores relativos ao diretório, verifica
+desvios observados e retém a versão deslocada pela operação atômica. Reescritas
+usam troca atômica; remoções renomeiam para o diretório privado de recuperação
+sem substituir outro arquivo. Uma edição concorrente detectada após a troca
+produz `partial`; a versão deslocada é retida, nunca revertida às cegas sobre um
+segundo gravador. Um diretório renomeado após sua última verificação ainda pode
+receber uma operação por meio de seu descritor fixado. Essas verificações não
+prometem uma transação atômica entre vários arquivos nem proteção contra um
+adversário com as mesmas permissões de sistema de arquivos.
+
+Antes de alterar a integração, a aplicação cria `.ai-memory-disconnect-<id>/`
+com modo `0700`, um manifesto privado e entradas de recuperação por arquivo. O
+manifesto mapeia cada caminho relativo para o seu arquivo de recuperação e para
+os hashes SHA-256 original e substituto. A entrada de recuperação de uma
+reescrita contém o substituto preparado antes da troca e o original deslocado
+após a troca: compare o hash com o manifesto antes de restaurar qualquer coisa.
+Um hash não reconhecido significa que conteúdo concorrente foi preservado. A
+entrada de uma remoção guarda o arquivo deslocado. Nunca restaure às cegas sobre
+uma configuração mais recente. O relatório não contém conteúdo de configuração;
+os arquivos de recuperação podem conter configurações sensíveis e devem
+permanecer privados.
+
+Após uma operação interrompida ou parcial, inspecione o relatório e o manifesto
+privado. Resolva manualmente edições concorrentes e, em seguida, execute uma
+nova prévia e confirme o novo digest para concluir a integração restante.
+Alterações por arquivo já concluídas não precisam ser desfeitas para tentar
+novamente. Os diretórios de recuperação e o bloqueio de coordenação são
+mantidos; remova os diretórios de recuperação apenas após verificar o resultado
+e guardar qualquer versão necessária. Instalações existentes não exigem migração
+nem novo recibo.

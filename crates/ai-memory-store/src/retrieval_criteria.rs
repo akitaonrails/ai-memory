@@ -17,6 +17,15 @@ use ai_memory_core::{ProjectId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::StoreResult;
+use crate::scope::ScopeName;
+
+/// Upper bound on scopes searched in a single `memory_query` call or declared
+/// in a repository's `[recall] extra_scopes` marker setting (#2696).
+pub const MAX_QUERY_SCOPES: usize = 25;
+
+/// Upper bound on each `workspace` or `project` component inside `[recall]
+/// extra_scopes`.
+const MAX_EXTRA_SCOPE_NAME_BYTES: usize = 128;
 
 /// Upper bound on a persisted or per-call result limit, matching the clamp the
 /// MCP `memory_query` path already applies to an explicit `limit`.
@@ -114,9 +123,122 @@ fn sanitize_stored_min_relevance(raw: f64) -> Option<f32> {
     (raw.is_finite() && (0.0..=1.0).contains(&raw)).then_some(raw as f32)
 }
 
+fn is_valid_extra_scope_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_EXTRA_SCOPE_NAME_BYTES
+        && !value
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ',' | '"' | '\'' | '[' | ']' | '#') || c.is_control())
+}
+
+/// A `[recall] extra_scopes` marker value split into valid scopes plus a count
+/// of the entries that were dropped (#2696).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedExtraScopes {
+    /// Valid `workspace/project` entries, deduplicated in declaration order and
+    /// capped at [`MAX_QUERY_SCOPES`].
+    pub scopes: Vec<ScopeName>,
+    /// Entries left out: malformed ones and any past the cap. Duplicates and
+    /// empty entries (a trailing comma) are not counted.
+    pub dropped: usize,
+}
+
+/// Parse a comma-separated `[recall] extra_scopes` marker string (#2696).
+///
+/// Each entry is `workspace/project`; a project name may contain inner
+/// spaces. A malformed entry (no slash, an empty side, a quote, bracket,
+/// backslash or `#`, a second slash) is dropped and counted
+/// on its own rather than discarding the whole list, and entries past
+/// [`MAX_QUERY_SCOPES`] are dropped too. Whether a name exists, or whether the
+/// caller may read it, is decided later at query time, never here.
+#[must_use]
+pub fn parse_extra_scopes(raw: &str) -> ParsedExtraScopes {
+    let mut seen = std::collections::HashSet::new();
+    let mut parsed = ParsedExtraScopes::default();
+    for part in raw.split(',') {
+        let entry = part.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let scope = entry.split_once('/').and_then(|(ws, proj)| {
+            let (ws, proj) = (ws.trim(), proj.trim());
+            (is_valid_extra_scope_component(ws) && is_valid_extra_scope_component(proj))
+                .then(|| ScopeName::new(ws, proj))
+        });
+        match scope {
+            Some(scope) if seen.contains(&scope) => {}
+            Some(scope) if parsed.scopes.len() < MAX_QUERY_SCOPES => {
+                seen.insert(scope.clone());
+                parsed.scopes.push(scope);
+            }
+            _ => parsed.dropped += 1,
+        }
+    }
+    parsed
+}
+
+/// Canonical comma-separated `workspace/project` storage representation for
+/// `projects.extra_scopes`, or `None` (`NULL`) when `scopes` is empty.
+#[must_use]
+pub(crate) fn format_extra_scopes(scopes: &[ScopeName]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut parts = Vec::new();
+    for scope in scopes {
+        let ws = scope.workspace.trim();
+        let proj = scope.project.trim();
+        if !is_valid_extra_scope_component(ws) || !is_valid_extra_scope_component(proj) {
+            continue;
+        }
+        let normalized = ScopeName::new(ws, proj);
+        if seen.insert(normalized) && parts.len() < MAX_QUERY_SCOPES {
+            parts.push(format!("{ws}/{proj}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
+/// Persist `scopes` on `project_id` (`NULL` when empty). No-op when the stored
+/// canonical representation already matches.
+pub(crate) fn set_project_extra_scopes(
+    conn: &Connection,
+    project_id: ProjectId,
+    scopes: &[ScopeName],
+) -> StoreResult<()> {
+    let formatted = format_extra_scopes(scopes);
+    conn.execute(
+        "UPDATE projects SET extra_scopes = ?2 \
+         WHERE id = ?1 AND extra_scopes IS NOT ?2",
+        params![project_id.as_bytes(), formatted.as_deref()],
+    )?;
+    Ok(())
+}
+
+/// Read the stored `[recall] extra_scopes` list for `(workspace_id, project_id)`.
+/// Returns an empty list when `NULL`, unknown, or hand-edited to invalid syntax.
+pub(crate) fn project_extra_scopes(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+) -> StoreResult<Vec<ScopeName>> {
+    let stored: Option<Option<String>> = conn
+        .query_row(
+            "SELECT extra_scopes FROM projects WHERE id = ?1 AND workspace_id = ?2",
+            params![project_id.as_bytes(), workspace_id.as_bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(stored
+        .flatten()
+        .map(|raw| parse_extra_scopes(&raw).scopes)
+        .unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RESULT_LIMIT, sanitize_stored_limit, sanitize_stored_min_relevance};
+    use super::{
+        MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, ScopeName, format_extra_scopes,
+        parse_extra_scopes, sanitize_stored_limit, sanitize_stored_min_relevance,
+    };
 
     #[test]
     fn sanitize_rejects_out_of_range_and_keeps_edges() {
@@ -142,5 +264,61 @@ mod tests {
         assert_eq!(sanitize_stored_min_relevance(1.1), None);
         assert_eq!(sanitize_stored_min_relevance(f64::NAN), None);
         assert_eq!(sanitize_stored_min_relevance(f64::INFINITY), None);
+    }
+
+    #[test]
+    fn parse_extra_scopes_drops_bad_entries_deduplicates_and_caps() {
+        let parsed = |raw: &str| parse_extra_scopes(raw);
+        assert_eq!(parsed(""), ParsedExtraScopes::default());
+        assert_eq!(parsed("  , ,"), ParsedExtraScopes::default());
+        assert_eq!(
+            parsed(
+                " default/org-context , default / other-shared , default/org-context, acme/my repo"
+            ),
+            ParsedExtraScopes {
+                scopes: vec![
+                    ScopeName::new("default", "org-context"),
+                    ScopeName::new("default", "other-shared"),
+                    ScopeName::new("acme", "my repo"),
+                ],
+                dropped: 0,
+            }
+        );
+        for bad in [
+            "no-slash",
+            "/missing-ws",
+            "missing-proj/",
+            "too/many/slashes",
+            "default/back\\slash",
+            "[\"default/a\"",
+            "'default/a'",
+        ] {
+            let got = parsed(&format!("default/ok, {bad}"));
+            assert_eq!(
+                got.scopes,
+                vec![ScopeName::new("default", "ok")],
+                "{bad} must be dropped without discarding the valid entry"
+            );
+            assert_eq!(got.dropped, 1, "{bad} must be counted as dropped");
+        }
+
+        let many = (0..30)
+            .map(|i| format!("default/shared-{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let capped = parsed(&many);
+        assert_eq!(capped.scopes.len(), MAX_QUERY_SCOPES);
+        assert_eq!(capped.dropped, 5);
+        assert_eq!(capped.scopes[0], ScopeName::new("default", "shared-0"));
+        assert_eq!(capped.scopes[24], ScopeName::new("default", "shared-24"));
+        assert_eq!(format_extra_scopes(&[]), None);
+        assert_eq!(
+            format_extra_scopes(&[
+                ScopeName::new("default", "org-context"),
+                ScopeName::new("acme", "platform"),
+            ])
+            .as_deref(),
+            Some("default/org-context,acme/platform")
+        );
     }
 }

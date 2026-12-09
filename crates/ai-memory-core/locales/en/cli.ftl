@@ -84,12 +84,35 @@ cli-message-sent-message-from-from-workspace-from-project-to = Sent message { $v
 cli-message-no-pending-mailbox-messages-for-workspace-project = No pending { $value0 } messages for { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Pending { $value0 } messages for { $value1 }/{ $value2 } (oldest first):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }only session { $value0 } can pop it
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No pending messages in { $value0 }/{ $value1 }'s inbox.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requires exactly one of --id <MESSAGE_ID> or --all
 cli-message-cancelled-message-in-workspace-project = Cancelled { $value0 } { $value1 ->
         [one] message
        *[other] messages
     } in { $value2 }/{ $value3 }.
+cli-message-purge-none = No finished messages were claimed or cancelled at least { $value0 } { $value0 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-would-remove = Would remove { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago (dry run).
+cli-message-purge-removed = Removed { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removed, { $value3 } kept
+cli-message-purge-last-message = { " " }(last message)
+cli-message-purge-last-message-note = A project marked "last message" holds no mail after this purge, so mail no longer keeps it out of the scheduled empty-project cleanup.
+cli-message-purge-confirm-hint = Nothing was deleted. Run again with --confirm to delete these messages.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: scope { $value0 }/{ $value1 } ({ $value2 } from { $value3 })
 cli-mod-project-candidate-does-not-exist = project candidate does not exist: { $value0 }
 cli-mod-could-not-derive-project-name-from = could not derive project name from { $value0 }

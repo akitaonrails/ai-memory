@@ -152,7 +152,7 @@ Methods: `handoffs.receipts`
 
 ## `memory_handoff_list`
 
-Methods: `handoffs.list`
+Methods: `handoffs.list`, `handoffs.history`
 
 | Wire name | SDK name |
 |---|---|
@@ -160,6 +160,10 @@ Methods: `handoffs.list`
 | `project` | `project` |
 | `any_owner` | `anyOwner` |
 | `limit` | `limit` |
+| `state` | `state` |
+| `accepted_by_session` | `acceptedBySession` |
+| `after` | `after` |
+| `metadata_only` | `metadataOnly` |
 
 ## `memory_handoff_accept`
 
@@ -203,6 +207,7 @@ Methods: `messages.send`
 | `to_workspace` | `toWorkspace` |
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
+| `to_session` | `toSession` |
 | `from_workspace` | `fromWorkspace` |
 | `from_project` | `fromProject` |
 | `from_agent` | `fromAgent` |
@@ -233,6 +238,7 @@ Methods: `messages.pop`
 | `project` | `project` |
 | `message_id` | `messageId` |
 | `agent` | `agent` |
+| `session_id` | `sessionId` |
 
 ## `memory_message_cancel`
 
