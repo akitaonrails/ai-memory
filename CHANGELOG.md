@@ -34,7 +34,7 @@ version in [`docs/changelog/`](docs/changelog/):
   session ID per question, matching page ingest and grep. Repeated turns
   could otherwise appear under two dates on one session page. (#2770)
 - Closed the outgoing OMP session on a successful `/new` so its wiki summary
-  is written while OMP stays open.
+  is written while OMP stays open. (#2792)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
