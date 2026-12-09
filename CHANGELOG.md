@@ -63,7 +63,7 @@ version in [`docs/changelog/`](docs/changelog/):
   env token still refreshes with it, so a rotated token reaches the hooks.
   (#2762)
 - Kept page links usable for long web searches by omitting recall context
-  that exceeds the page route's limit.
+  that exceeds the page route's limit. (#2798)
 
 ## [3.7.4] - 2026-12-07
 
