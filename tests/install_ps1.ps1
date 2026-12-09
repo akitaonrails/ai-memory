@@ -25,7 +25,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $script = if ($InstallerPath) { (Resolve-Path -LiteralPath $InstallerPath).Path } else { Join-Path $root 'install.ps1' }
 $asset = 'ai-memory-windows-x86_64.zip'
 $testParent = if ($TestRoot) { (Resolve-Path -LiteralPath $TestRoot).Path } else { [IO.Path]::GetTempPath() }
-$tmp = Join-Path $testParent ("ai-memory-install-ps1-" + [Guid]::NewGuid().ToString('N'))
+# Exercise paths with spaces in the HTTP fixture and both installer shells.
+$tmp = Join-Path $testParent ("ai-memory install-ps1-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 $testTmp, $testTemp, $testSystemTemp = $env:TMP, $env:TEMP, $env:SystemTemp
 $env:TMP = $tmp; $env:TEMP = $tmp
@@ -128,7 +129,7 @@ function Publish([string] $name, [switch] $Evil, [switch] $BadSum) {
 $port = Get-Random -Minimum 20000 -Maximum 60000
 $server = $null
 if (-not $Offline) {
-    $server = Start-Process python -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', $tmp) -PassThru -WindowStyle Hidden
+    $server = Start-Process python -ArgumentList @('-m', 'http.server', "$port", '--bind', '127.0.0.1') -WorkingDirectory $tmp -PassThru -WindowStyle Hidden
 }
 try {
     Check 'temporary directory confined to fixture' ([IO.Path]::GetTempPath().TrimEnd('\') -eq $tmp.TrimEnd('\'))
