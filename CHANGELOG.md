@@ -14,7 +14,7 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Fixed
 
 - Fixed inconsistent counts in `memory_read_session_observations` and the
-  session observations API when a hook added a row during a paged read.
+  session observations API when a hook added a row during a paged read. (#2793)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
