@@ -51,6 +51,8 @@ version in [`docs/changelog/`](docs/changelog/):
   error. (#2753)
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
+- Recorded measured Antigravity session tokens from the conversation transcript
+  when the editor runs `agy acp` without a status line snapshot.
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
   launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
   on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
