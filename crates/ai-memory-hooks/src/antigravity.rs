@@ -1168,11 +1168,9 @@ fn finalize_transcript_reply(
             && let Some(target_step) = candidate.step_index
         {
             let full_path = path.with_file_name("transcript_full.jsonl");
-            if let Some(full_text) = lookup_full_transcript_step(
-                &full_path,
-                target_step,
-                std::mem::take(remaining_budget),
-            ) {
+            if let Some(full_text) =
+                lookup_full_transcript_step(&full_path, target_step, remaining_budget)
+            {
                 let normalized = scrub_and_cap_oversized_reply(&full_text);
                 if !normalized.trim().is_empty() {
                     candidate.text = normalized;
@@ -1200,11 +1198,9 @@ fn finalize_transcript_reply(
     // truncated field) so an extra-long reply still yields a sanitized excerpt.
     if name == "transcript_full.jsonl" && saw_oversized_line && *remaining_budget > 0 {
         let compact_path = path.with_file_name("transcript.jsonl");
-        if let Some(mut fallback) = lookup_compact_transcript_reply(
-            &compact_path,
-            next.last_reply_step,
-            std::mem::take(remaining_budget),
-        ) {
+        if let Some(mut fallback) =
+            lookup_compact_transcript_reply(&compact_path, next.last_reply_step, remaining_budget)
+        {
             fallback.text = scrub_and_cap_oversized_reply(&fallback.text);
             if !fallback.text.trim().is_empty() {
                 if let Some(step) = fallback.step_index {
@@ -1223,22 +1219,33 @@ fn finalize_transcript_reply(
     None
 }
 
-/// Look up a specific `PLANNER_RESPONSE` `step_index` in sibling
-/// `transcript_full.jsonl` within `budget` bytes, opening through
-/// [`open_regular_file`]. Scans the tail window when the file exceeds `budget`.
-fn lookup_full_transcript_step(path: &Path, target_step: u64, budget: u64) -> Option<String> {
-    let file = open_regular_file(path)?;
+/// Reserve the sibling's readable window from the shared turn budget. Limit
+/// the reader to that snapshot even if the harness appends while we read it.
+fn sibling_reply_window(path: &Path, remaining_budget: &mut u64) -> Option<(impl BufRead, u64)> {
+    let mut file = open_regular_file(path)?;
     let len = file.metadata().ok()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut scanned = 0_u64;
+    let budget = *remaining_budget;
+    let window = len.min(budget);
     if len > budget {
-        reader.seek(SeekFrom::Start(len - budget)).ok()?;
-        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
-        scanned += consumed;
-        if !found {
-            return None;
-        }
+        file.seek(SeekFrom::Start(len - budget)).ok()?;
     }
+    *remaining_budget -= window;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(window));
+    if len > budget {
+        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
+        return found.then_some((reader, budget - consumed));
+    }
+    Some((reader, budget))
+}
+
+/// Look up a specific `PLANNER_RESPONSE` in sibling `transcript_full.jsonl`.
+fn lookup_full_transcript_step(
+    path: &Path,
+    target_step: u64,
+    remaining_budget: &mut u64,
+) -> Option<String> {
+    let (mut reader, budget) = sibling_reply_window(path, remaining_budget)?;
+    let mut scanned = 0_u64;
     let mut line = Vec::new();
     let mut matched = None;
     loop {
@@ -1271,20 +1278,10 @@ fn lookup_full_transcript_step(path: &Path, target_step: u64, budget: u64) -> Op
 fn lookup_compact_transcript_reply(
     path: &Path,
     last_reply_step: Option<u64>,
-    budget: u64,
+    remaining_budget: &mut u64,
 ) -> Option<ParsedTranscriptReply> {
-    let file = open_regular_file(path)?;
-    let len = file.metadata().ok()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (mut reader, budget) = sibling_reply_window(path, remaining_budget)?;
     let mut scanned = 0_u64;
-    if len > budget {
-        reader.seek(SeekFrom::Start(len - budget)).ok()?;
-        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
-        scanned += consumed;
-        if !found {
-            return None;
-        }
-    }
     let mut line = Vec::new();
     let mut candidate = None;
     loop {
@@ -2581,6 +2578,57 @@ mod tests {
             ),
             ["acp prompt"]
         );
+    }
+
+    #[test]
+    fn sibling_reply_lookup_leaves_room_for_measured_usage() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+        let mut step = serde_json::json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "content": "excerpt", "truncated_fields": ["content"],
+            "input_tokens": 7, "output_tokens": 3
+        });
+        fs::write(&compact, format!("{step}\n")).unwrap();
+        step.as_object_mut().unwrap().remove("truncated_fields");
+        for (declared, full_text, expected_reply) in [
+            (&compact, "complete reply".to_owned(), "complete reply"),
+            (&full, "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 1), "excerpt"),
+        ] {
+            step["content"] = full_text.into();
+            fs::write(&full, format!("{step}\n")).unwrap();
+            let turn = read_transcript_turn(declared, &TranscriptCursor::default(), true).unwrap();
+            assert_eq!(turn.reply.unwrap().text, expected_reply);
+            let file_bytes =
+                fs::metadata(&compact).unwrap().len() + fs::metadata(&full).unwrap().len();
+            assert_eq!(
+                turn.remaining_scan_bytes,
+                MAX_TRANSCRIPT_SCAN_BYTES - file_bytes
+            );
+            let usage = read_transcript_usage(declared, turn.remaining_scan_bytes).unwrap();
+            assert_eq!(usage["input_tokens"], 7);
+            assert_eq!(usage["output_tokens"], 3);
+        }
+
+        // The tail of a large sibling can resolve the reply but exhaust the
+        // shared budget. Leave the measured total unknown in that case.
+        let row = format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                "status": "DONE", "content": "tail"
+            })
+        );
+        fs::write(&full, format!("earlier line\n{row}")).unwrap();
+        let mut budget = row.len() as u64 + 1;
+        assert_eq!(
+            lookup_full_transcript_step(&full, 1, &mut budget).as_deref(),
+            Some("tail")
+        );
+        assert_eq!(budget, 0);
+        assert!(read_transcript_usage(&compact, budget).is_none());
     }
 
     #[test]
