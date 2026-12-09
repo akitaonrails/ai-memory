@@ -7159,6 +7159,7 @@ fn build_pi_extension_with_options(
         capture_source,
     );
     let mut lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
+        .replacen(OMP_NEW_SESSION_HOOKS, "", 1)
         .replace(
             "install-hooks --agent omp --apply",
             "install-hooks --agent pi --apply",
@@ -7490,6 +7491,26 @@ async function bootstrapMcpBridge(pi: any): Promise<void> {
 }
 "#;
 
+const OMP_NEW_SESSION_HOOKS: &str = r#"  // /new switches in place. The cancellable pre-event still sees the old
+  // session manager, while the committed event only sees the new one.
+  let outgoing: Record<string, unknown> | undefined;
+  api.on("session_before_switch", (event: any, ctx: any) => {
+    outgoing = event?.reason === "new" ? sessionPayload(ctx) : undefined;
+  });
+  api.on("session_switch", (event: any, ctx: any) => {
+    const previous = outgoing;
+    outgoing = undefined;
+    const id = sessionID(ctx);
+    if (event?.reason !== "new" || !id || !previous ||
+        typeof previous.sessionID !== "string" || previous.sessionID === id ||
+        !startedSessions.has(previous.sessionID)) return;
+    postHook("session-end", previous);
+    noteSubagent(ctx);
+    startSession(ctx);
+  });
+
+"#;
+
 fn build_omp_extension(
     server_url: &str,
     auth_token: Option<&str>,
@@ -7789,7 +7810,7 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
 }}
 
 export default function AiMemoryExtension(api: any): void {{
-  api.on("session_start", (_event: any, ctx: any) => {{
+{OMP_NEW_SESSION_HOOKS}  api.on("session_start", (_event: any, ctx: any) => {{
     noteSubagent(ctx);
     startSession(ctx);
   }});
@@ -17473,6 +17494,59 @@ process.stdout.write(JSON.stringify({
             );
             assert_eq!(run["unscoped"], serde_json::Value::Null, "{run}");
             assert_eq!(run["scoped"], "OTHER-PROJECT-HANDOFF", "{run}");
+        }
+
+        #[test]
+        fn omp_new_session_finishes_only_the_confirmed_outgoing_session() {
+            if !node_strips_types() {
+                eprintln!("skipping: node lacks --experimental-strip-types");
+                return;
+            }
+            let tmp = TempDir::new().unwrap();
+            let run = run_harness(
+                &tmp,
+                extension_under_test(),
+                r#"import extension from "./ext.template.ts";
+const events: any[] = [];
+globalThis.fetch = async (url: any, init: any) => {
+  const payload = JSON.parse(init.body);
+  events.push([new URL(url).searchParams.get("event"), payload.sessionID, payload.cwd]);
+  return new Response(null, { status: 204 });
+};
+const handlers: Record<string, any> = {};
+extension({ on: (event: string, fn: any) => { handlers[event] = fn; } });
+const root = process.argv[2];
+const ctx = (id: string) => ({ cwd: root + "/" + id, sessionManager: { getSessionId: () => id } });
+const fire = (event: string, id: string, reason?: string) => handlers[event]?.({ reason }, ctx(id));
+await fire("session_start", "first");
+await fire("session_before_switch", "first", "new"); // canceled
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "first", "new"); // same ID
+await fire("session_before_switch", "first", "resume");
+await fire("session_switch", "other", "resume");
+await fire("session_before_switch", "first", "fork");
+await fire("session_switch", "other", "fork");
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "second", "new");
+await fire("session_before_switch", "second", "resume");
+await fire("session_switch", "first", "resume");
+await fire("agent_end", "first"); // resume an ended ID without another SessionStart
+await fire("session_shutdown", "first");
+console.log(JSON.stringify(events));
+"#,
+                tmp.path(),
+            );
+            let dir = tmp.path().to_string_lossy();
+            assert_eq!(
+                run,
+                serde_json::json!([
+                    ["session-start", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                    ["session-start", "second", format!("{dir}/second")],
+                    ["stop", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                ])
+            );
         }
 
         /// Drives one top-level OMP session the way OMP reports it
