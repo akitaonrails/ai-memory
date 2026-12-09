@@ -55,6 +55,7 @@ struct SavedReport {
     config: String,
     #[serde(default)]
     mode: String,
+    dataset_sha256: Option<String>,
     ingest: Option<SavedIngest>,
     per_question: Vec<SavedQuestion>,
 }
@@ -190,6 +191,18 @@ fn label(report: &SavedReport) -> String {
     )
 }
 
+fn check_dataset(left: &SavedReport, right: &SavedReport, sides: &str) -> Result<()> {
+    // Older reports may not carry a checksum. Reject only an explicit mismatch.
+    if let (Some(left), Some(right)) = (&left.dataset_sha256, &right.dataset_sha256)
+        && left != right
+    {
+        bail!(
+            "{sides} have different dataset SHA-256 digests ({left} vs {right}); compare reports generated from the same dataset variant"
+        );
+    }
+    Ok(())
+}
+
 fn measured_cutoffs(report: &SavedReport, side: &str) -> Result<Vec<usize>> {
     let expected: Vec<usize> = report
         .per_question
@@ -270,22 +283,26 @@ fn compare(
         .filter_map(|b| Some((b, &candidate.per_question[*cand_ids.get(&b.question_id)?])))
         .collect();
     let paired = pairs.len();
-    // A coarser grid makes identical first hits look like ranking moves, so
-    // both reports must measure the same cutoffs.
-    if paired > 0 && baseline_cutoffs != candidate_cutoffs {
-        bail!(
-            "baseline and candidate have incompatible cutoff grids: {baseline_cutoffs:?} vs {candidate_cutoffs:?}; compare reports generated with the same --ks"
-        );
+    if paired > 0 {
+        check_dataset(baseline, candidate, "baseline and candidate")?;
+        // A coarser grid makes identical first hits look like ranking moves.
+        if baseline_cutoffs != candidate_cutoffs {
+            bail!(
+                "baseline and candidate have incompatible cutoff grids: {baseline_cutoffs:?} vs {candidate_cutoffs:?}; compare reports generated with the same --ks"
+            );
+        }
     }
-    if let (Some(grid), Some(ids)) = (&fts_cutoffs, &fts_ids)
-        && grid != &candidate_cutoffs
+    if let (Some(report), Some(grid), Some(ids)) = (fts, &fts_cutoffs, &fts_ids)
         && pairs
             .iter()
             .any(|(_, question)| ids.contains_key(&question.question_id))
     {
-        bail!(
-            "candidate and FTS have incompatible cutoff grids: {candidate_cutoffs:?} vs {grid:?}; compare reports generated with the same --ks"
-        );
+        check_dataset(candidate, report, "candidate and FTS")?;
+        if grid != &candidate_cutoffs {
+            bail!(
+                "candidate and FTS have incompatible cutoff grids: {candidate_cutoffs:?} vs {grid:?}; compare reports generated with the same --ks"
+            );
+        }
     }
     let mean = |values: &mut dyn Iterator<Item = f64>| {
         if paired == 0 {
@@ -759,6 +776,75 @@ mod tests {
             Some(vec![measured_at(q, &[5])]),
         )
         .expect_err("an unmeasured FTS cutoff must not look like a different retrieval row");
+    }
+
+    fn report_with_dataset(sha256: Option<&str>, id: &str) -> SavedReport {
+        serde_json::from_value(serde_json::json!({
+            "dataset_sha256": sha256,
+            "per_question": [question(id, "user", Some(5))],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn paired_questions_require_the_same_recorded_dataset() {
+        use crate::retrieval::dataset::{VARIANT_S, VARIANT_S_CLEANED};
+
+        let original = report_with_dataset(Some(VARIANT_S.sha256), "q");
+        let cleaned = report_with_dataset(Some(VARIANT_S_CLEANED.sha256), "q");
+
+        let error = compare(&original, &cleaned, None)
+            .expect_err("shared IDs do not guarantee the same haystack");
+        assert!(
+            error.to_string().contains("baseline and candidate"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn fts_marking_requires_the_same_recorded_dataset_for_paired_questions() {
+        use crate::retrieval::dataset::{VARIANT_S, VARIANT_S_CLEANED};
+
+        let original = report_with_dataset(Some(VARIANT_S.sha256), "q");
+        let cleaned = report_with_dataset(Some(VARIANT_S_CLEANED.sha256), "q");
+
+        let error = compare(&original, &original, Some(&cleaned))
+            .expect_err("FTS markings must refer to the candidate's haystack");
+        assert!(error.to_string().contains("candidate and FTS"), "{error}");
+    }
+
+    #[test]
+    fn dataset_checks_preserve_historical_and_disjoint_comparisons() {
+        use crate::retrieval::dataset::{VARIANT_S, VARIANT_S_CLEANED};
+
+        let original = report_with_dataset(Some(VARIANT_S.sha256), "q");
+        let disjoint = report_with_dataset(Some(VARIANT_S_CLEANED.sha256), "other");
+        let historical = report("historical", vec![question("q", "user", Some(5))]);
+
+        assert_eq!(
+            compare(&original, &original, Some(&original))
+                .unwrap()
+                .paired,
+            1
+        );
+        assert_eq!(
+            compare(&original, &historical, Some(&historical))
+                .unwrap()
+                .paired,
+            1
+        );
+        assert_eq!(
+            compare(&original, &disjoint, Some(&disjoint))
+                .unwrap()
+                .paired,
+            0
+        );
+        assert_eq!(
+            compare(&original, &original, Some(&disjoint))
+                .unwrap()
+                .paired,
+            1
+        );
     }
 
     #[test]
