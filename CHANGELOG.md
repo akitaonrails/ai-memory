@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused a percent-encoded dot segment (`%2e`) in the `next` redirect target
+  the built-in web UI stores after login. The guard already rejected the
+  literal `.`/`..` spellings, but a URL parser resolves `%2e` the same way, so
+  `/web/%2e%2e/admin` could slip past it.
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
