@@ -7260,7 +7260,7 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
             while store
                 .reader
                 .session_consolidation_queue()
