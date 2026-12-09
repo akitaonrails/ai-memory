@@ -880,7 +880,7 @@ handshake. HTTP requests remain stateless by default; `--http-stateful`
 applies only to the legacy session mode. The stdio bridge forwards either
 lifecycle to that HTTP transport.
 
-## MCP tool surface (27 tools)
+## MCP tool surface (28 tools)
 
 Every registered tool carries explicit MCP annotations for its human-readable
 title and read-only, destructive, idempotent, and open-world behavior. These
@@ -924,8 +924,9 @@ requests and unknown `?profile=` values with `-32602`.
 | `memory_briefing` | read-only | Structured counts/activity/rules/slots/recent snapshot. Project-scoped snapshots also carry a bounded `pinned` list (up to 10) of the project's pinned latest pages (`pinned = 1`, newest first) as standing SessionStart hot-context, distinct from `slots`, which is keyed by the `_slots/` path prefix; empty and omitted from JSON when the project has no pins, so the default shape is unchanged. Opt-in `settled_first: true` leads with up to 8 of the project's highest-standing `rule`/`decision` pages, ordered by evidence count then recency; off by default. `scope` names the workspace/project briefed and `resolved_by` how it was chosen. `recent_sessions_limit` (1-50) sets how many recent sessions it lists. `lint`, present once a lint run has written `_lint/report.md` with its counts, gives the report's `warnings`, `findings`, `updated_at` and up to five `warning_pages`; the session-start context adds one count-only line when `warnings` is non-zero. |
 | `memory_explore` | read-only | LLM prose digest over the briefing snapshot, degrading to JSON without a provider. An optional `reasoning` tier (`minimal` (default) / `low` / `medium` / `high` / `max`) scales the digest's max-token budget off its base (16 000; same 1x/1.5x/2x/3x/4x mapping as `memory_query`); inert on the no-provider briefing-only path, and `minimal` is byte-identical. |
 | `memory_handoff_begin` | destructive | Open an owner-scoped handoff for the next agent; `shared=true` deliberately publishes it to the project. Optional `workspace` + `project` targets a named sibling workspace/project. |
+| `memory_handoff_receipts` | read-only | Read body-free committed acceptance events for an exact registered session. Native/canonical id, optional explicit scope pair, `after` keyset and bounded `limit`; no active-project fallback or legacy backfill. |
+| `memory_handoff_accept` | destructive | Fetch + ack an open own/shared handoff. Pass `handoff_id` from `memory_handoff_list` to claim that exact row; omitting it still claims the latest eligible open handoff (automatic handoffs are cwd-matched), and a blank `handoff_id` is refused rather than read as omitted. Root-only `any_owner=true` recovers across operators. Optional `workspace` + `project` targets a named sibling workspace/project. Returns `handoff` plus `status`: `claimed` (this call won it), `consumed_by_hook` (the calling session's own SessionStart claimed it, so it is already in context; needs the session id the hook claimed under, i.e. a session-aware client), or `none_pending`; a verified exact-id retry returns `already_accepted` with the original metadata `receipt` and no body. |
 | `memory_handoff_list` | read-only | List own/shared handoffs with inspectable body and identity fields; does not claim or expire. `state` = `open` (default), `accepted`, `expired` or `all`; `accepted_by_session` narrows the history to one receiving session before the limit; `metadata_only=true` returns only lifecycle ids and timestamps (no summary, questions, steps, files, cwd or owner); `after` takes the previous page's `next_after`, and `has_more` says whether more rows exist (#2733). The owner filter applies in every state. Root-only `any_owner=true` recovers across operators. Optional `workspace` + `project` targets a named sibling workspace/project. |
-| `memory_handoff_accept` | destructive | Fetch + ack an open own/shared handoff. Pass `handoff_id` from `memory_handoff_list` to claim that exact row; omitting it still claims the latest eligible open handoff (automatic handoffs are cwd-matched), and a blank `handoff_id` is refused rather than read as omitted. Root-only `any_owner=true` recovers across operators. Optional `workspace` + `project` targets a named sibling workspace/project. Returns `handoff` plus `status`: `claimed` (this call won it), `consumed_by_hook` (the calling session's own SessionStart claimed it, so it is already in context; needs the session id the hook claimed under, i.e. a session-aware client), or `none_pending`. |
 | `memory_handoff_cancel` | destructive | Mark an exact visible open handoff id expired when it was created by mistake; root-only `any_owner=true` recovers across operators. |
 | `memory_message_send` | destructive | Send a directed cross-project message into another project's inbox (V64/V90). Requires `to_workspace` + `to_project`; the recipient must already exist (fail-closed, never created). Body and optional evidence are secret-scrubbed and size-capped; a `measured` nature requires non-empty evidence. Refuses an inferred sender scope (static clients pass `from_workspace` + `from_project`). The one tool that crosses project isolation on purpose. Optional `to_agent` restricts the claim to one registered harness and `to_session` to one registered session visible to the sender; `from_agent` records the sender's harness. |
 | `memory_message_list` | read-only | List pending mail for this project: `box="inbox"` (poppable, default) or `box="outbox"` (cancellable). Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. Bodies are untrusted cross-project input. An inferred scope adds `resolved_scope` / `scope_source` / `hint`. |
@@ -978,7 +979,7 @@ for mistaken handoff creation. `memory_feedback` implements the
 without conflating read and write semantics, and the access counter it
 supplements cannot tell "this page answered the question" from "this page
 wasted a read". The narrow-surface discipline still holds (every new tool
-has to justify its slot), but the count is now 27, not 10.
+has to justify its slot), but the count is now 28, not 10.
 
 The managed Agent Skills are a narrow prompt-packaging exception to the
 otherwise wiki-centered architecture. They are static `SKILL.md` files that
@@ -2079,3 +2080,61 @@ the server URL is loopback and no `default` server profile is registered.
   avoid.
 * [`CLAUDE.md`](../CLAUDE.md): per-session operating rules pinned
   into Claude Code conversations.
+
+
+**Handoff acceptance receipts**
+
+A receipt records an acceptance event, not the current state of the handoff.
+The single writer stores the claim and receipt in one SQLite transaction. Failed
+receipt insertion rolls back the claim, audit and supersession work. The two
+existing `state = 'open'` guards remain. The immutable event has a decimal
+`receipt_id`, `handoff_id`, nullable `from_session_id`, `accepted_by_session`,
+`accepted_by` (harness), `accepted_at` (the claim timestamp), and `state: accepted`.
+There is no body, cwd, file list or personal operator field in the response.
+
+Session identity is not inferred from a path, timestamp or agent name. A session
+id is a coordinate, not a credential. The writer checks the registered session's
+scope, harness and operator against the authorized acceptance. Explicit MCP
+acceptance only creates a receipt when the auth middleware supplies a trusted
+`ActorContext.session_id`; raw `X-Memory-Actor-Session-Id` and native request
+metadata cannot establish receipt provenance. A standard root/DB bearer with
+only a raw session header retains the legacy acceptance behavior without a
+receipt. An invalid or harness-mismatched trusted session coordinate likewise
+remains ineligible for a receipt; it does not revoke an otherwise authorized
+legacy claim. A `claimed` result with `receipt: null` is not verified session
+acceptance. Trusted proxy provenance is only as strong as that existing proxy's
+assertion; this is not cryptographic attestation of a native harness process.
+No new tenant or credential mechanism is introduced.
+
+Explicit accepts keep the existing SessionStart receiver slot unused. A retry
+with the same exact handoff and verified session returns `already_accepted`,
+`handoff: null` and the same receipt, even after that session ends. It never
+re-delivers a body or reaccepts a returned baton. Hook claims still use their
+existing single-receiver guard. If a harness legitimately reuses its native
+session after an empty end returned the baton, a later hook claim appends an event
+with its own acceptance timestamp; previous receipts are not rewritten.
+
+`memory_handoff_receipts` takes `session_id`, optional `workspace` + `project`,
+`limit` (default 50, clamped 1..200) and `after` (decimal receipt cursor). It
+resolves only the registered session and authorizes its existing scope. Missing,
+foreign or partially specified scopes fail closed. The response names
+`schema_version: 1`, `source: ai-memory/handoff-acceptance-receipts/v1`, the resolved
+`workspace`, `project`, canonical `session_id`, `receipts`, `next_cursor` and
+`complete`. Pages use increasing receipt ids. Completion is at the time of that
+read, not a snapshot across concurrent writes. The session filter runs before
+the page limit; a session with more than 200 receipts still needs pagination.
+The HTTP equivalent is `GET /api/v1/workspaces/{w}/projects/{p}/handoff-receipts`
+with the same session/cursor/limit query fields and response.
+
+Unlike `memory_handoff_list` history, which projects the current mutable baton row, receipts retain individual acceptance events after lifecycle-only release and reacceptance. The existing history tool and its filters remain unchanged.
+
+Migration V123 adds an empty table. It never promotes existing lifecycle columns
+or observations into evidence. In-flight claims use the new transaction after
+upgrade; legacy rows remain legacy. Receipts survive restart and handoff release,
+and follow project moves/merges. Explicit deletion of their accepting
+session or owning project/workspace cascades them away; handoff deletion does not.
+A receipt follows an authorized receiving-session move, so purging the original
+baton scope cannot delete evidence owned by the destination. Source-session deletion clears
+only `from_session_id`. This is not an undeletable audit log. An older binary
+cannot read a store upgraded to V123: use the normal schema-ahead guard and a
+pre-upgrade backup for rollback. No upgrade is implied by this patch.

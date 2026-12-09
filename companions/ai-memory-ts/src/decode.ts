@@ -18,6 +18,8 @@ import type {
   Briefing,
   SessionActivity,
   Handoff,
+  HandoffReceipt,
+  HandoffReceiptsResult,
   HandoffMetadata,
   Message,
   Observation,
@@ -497,4 +499,26 @@ export function apiHandoff(value: unknown, where: string): ApiHandoff {
     acceptedBySession: nullableStr(o, "accepted_by_session", where),
     raw: o,
   };
+}
+
+/** Reproject metadata; unknown/raw body fields never survive. */
+export function handoffReceipt(value: unknown, where: string): HandoffReceipt {
+  const o = record(value, where);
+  if (o["state"] !== "accepted") throw new ProtocolError(`${where}: invalid receipt state`);
+  const receiptId = str(o, "receipt_id", where);
+  if (!/^[1-9][0-9]*$/.test(receiptId)) throw new ProtocolError(`${where}: invalid receipt id`);
+  const acceptedAt = str(o, "accepted_at", where);
+  if (!Number.isFinite(Date.parse(acceptedAt))) throw new ProtocolError(`${where}: invalid receipt timestamp`);
+  return {receiptId, handoffId:str(o,"handoff_id",where), fromSessionId:nullableStr(o,"from_session_id",where), acceptedBySession:str(o,"accepted_by_session",where), acceptedBy:str(o,"accepted_by",where), acceptedAt, state:"accepted"};
+}
+/** A capability-marked receipt page. Unsupported tools remain errors, never empty history. */
+export function handoffReceipts(value: unknown, where: string): HandoffReceiptsResult {
+  const o=record(value,where);
+  if(o["schema_version"]!==1 || o["source"]!=="ai-memory/handoff-acceptance-receipts/v1") throw new ProtocolError(`${where}: unsupported receipt source`);
+  const sessionId=str(o,"session_id",where);
+  const receipts=requiredList(o,"receipts",where,handoffReceipt);
+  const complete=bool(o,"complete",where);
+  const nextCursor=nullableStr(o,"next_cursor",where);
+  if(receipts.some(r=>r.acceptedBySession!==sessionId) || complete !== (nextCursor===null)) throw new ProtocolError(`${where}: inconsistent receipt page`);
+  return {schemaVersion:1,source:"ai-memory/handoff-acceptance-receipts/v1",workspace:str(o,"workspace",where),project:str(o,"project",where),sessionId,receipts,nextCursor,complete};
 }

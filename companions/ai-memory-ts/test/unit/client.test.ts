@@ -1206,6 +1206,7 @@ describe("wire names", () => {
       }),
       memory.handoffs.list({ anyOwner: true, limit: 1 }),
       memory.handoffs.history({ state: "accepted", acceptedBySession: "s", after: "c" }),
+      memory.handoffs.receipts({ scope: SCOPE, sessionId: "s", after: "1", limit: 1 }),
       memory.handoffs.accept({ handoffId: "h", anyOwner: true }),
       memory.handoffs.cancel({ handoffId: "h", anyOwner: true }),
       memory.messages.send({
@@ -1240,5 +1241,29 @@ describe("wire names", () => {
         assert.ok(seen.has(`${name}.${key}`), `${name}.${key} is declared but never sent`);
       }
     }
+  });
+});
+
+describe("handoff receipts", () => {
+  it("resolves the registered session without default scope, drops bodies, and preserves replay metadata", async () => {
+    const {server,memory}=setup();
+    const receipt={receipt_id:"1",handoff_id:"handoff",from_session_id:null,accepted_by_session:"session",accepted_by:"codex",accepted_at:"2026-12-06T12:00:00Z",state:"accepted",summary:"planted body"};
+    server.tools.set("memory_handoff_receipts", args => {
+      assert.deepEqual(args,{session_id:"native",limit:1});
+      return {schema_version:1,source:"ai-memory/handoff-acceptance-receipts/v1",workspace:"registered",project:"scope",session_id:"session",receipts:[receipt],next_cursor:null,complete:true,summary:"planted page body"};
+    });
+    const page=await memory.handoffs.receipts({sessionId:"native",limit:1});
+    assert.equal(page.workspace,"registered"); assert.equal(page.receipts[0]?.acceptedBySession,"session");
+    assert.equal(JSON.stringify(page).includes("planted"),false);
+    server.tools.set("memory_handoff_accept",()=>({status:"already_accepted",handoff:null,receipt}));
+    const replay=await memory.handoffs.accept({handoffId:"handoff"});
+    assert.equal(replay.status,"already_accepted");
+  });
+  it("rejects unsupported evidence and cross-session pages", async () => {
+    const {server,memory}=setup();
+    server.tools.set("memory_handoff_receipts",()=>({schema_version:0,receipts:[]}));
+    await assert.rejects(memory.handoffs.receipts({sessionId:"s"}),ProtocolError);
+    server.tools.set("memory_handoff_receipts",()=>({schema_version:1,source:"ai-memory/handoff-acceptance-receipts/v1",workspace:"demo",project:"app",session_id:"s",receipts:[{receipt_id:"1",handoff_id:"h",from_session_id:null,accepted_by_session:"other",accepted_by:"codex",accepted_at:"2026-12-06T12:00:00Z",state:"accepted"}],next_cursor:null,complete:true}));
+    await assert.rejects(memory.handoffs.receipts({sessionId:"s"}),ProtocolError);
   });
 });

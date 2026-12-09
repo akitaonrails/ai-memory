@@ -24,6 +24,9 @@ This rule applies only to project-scoped calls. For cross-project retrieval,
 `global=true` must omit `workspace`, `project`, and `scopes`. For a standing
 preference written with `scope: "global"`, omit `workspace` and `project`.
 
+The installed handoff skill covers durable acceptance evidence and its limits.
+Legacy claims without verified session provenance do not become receipts.
+
 ### Continue across harnesses
 
 When the user asks to "continue", "resume", or "pick up where we left off"
@@ -848,7 +851,7 @@ Additional boundary rules:
 - **MCP tool surface changes** require updating `MEMORY_INSTRUCTIONS`,
   `ai_memory_core::SNIPPET_BODY`, README/docs tool references, and the
   regression tests asserting every tool appears in both prompt surfaces.
-  The tool count is currently 27 (see `docs/ARCHITECTURE.md`). They also
+  The tool count is currently 28 (see `docs/ARCHITECTURE.md`). They also
   update the TypeScript SDK in `companions/ai-memory-ts` in the same change:
   the schema snapshot (`npm run schema:update`), the wrapper or its
   classification in `src/coverage.ts`, types, tests and docs. The SDK's

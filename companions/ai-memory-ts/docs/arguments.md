@@ -138,6 +138,18 @@ Methods: `handoffs.begin`
 | `files_touched` | `filesTouched` |
 | `shared` | `shared` |
 
+## `memory_handoff_receipts`
+
+Methods: `handoffs.receipts`
+
+| Wire name | SDK name |
+|---|---|
+| `workspace` | `workspace` |
+| `project` | `project` |
+| `session_id` | `sessionId` |
+| `limit` | `limit` |
+| `after` | `after` |
+
 ## `memory_handoff_list`
 
 Methods: `handoffs.list`, `handoffs.history`

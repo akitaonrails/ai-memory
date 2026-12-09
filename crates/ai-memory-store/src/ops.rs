@@ -7028,6 +7028,9 @@ pub(crate) fn accept_handoff_in_transaction(
     };
     // Only a real state transition ('open' -> 'accepted') is audited.
     if changed > 0 {
+        if let Some(session) = acceptance.accepting_session {
+            crate::handoff_receipts::record(tx, acceptance, session)?;
+        }
         // The receiver took a baton, so the generation the sweep closed is
         // over and its new work must be reviewable when it ends, including
         // through the idle-end, which never reaches `end_session_row`. This
@@ -10387,6 +10390,11 @@ pub fn move_project_workspace(
         "UPDATE project_grants SET workspace_id = ?1 WHERE project_id = ?2",
         params![&to[..], &pid[..]],
     )?;
+    tx.execute(
+        "UPDATE handoff_acceptance_receipts SET workspace_id = ?1 WHERE project_id = ?2",
+        params![&to[..], &pid[..]],
+    )?;
+
     let audit_log_moved = tx.execute(
         "UPDATE audit_log SET workspace_id = ?1 WHERE project_id = ?2 AND workspace_id = ?3",
         params![&to[..], &pid[..], &from[..]],
@@ -10720,6 +10728,11 @@ pub fn merge_project(
                AND d.target_path = auto_improve_proposals.target_path)",
         params![src, dst, now],
     )?;
+    tx.execute(
+        "UPDATE handoff_acceptance_receipts SET project_id = ?1 WHERE project_id = ?2",
+        params![dst, src],
+    )?;
+
     for table in [
         "audit_log",
         "auto_improve_runs",
@@ -11290,6 +11303,7 @@ pub fn move_session(
     summary.auto_improve_runs = restamp("auto_improve_runs", "session_id")?;
     summary.auto_improve_claims = restamp("auto_improve_scheduler_claims", "session_id")?;
     restamp("retrieval_history", "session_id")?;
+    restamp("handoff_acceptance_receipts", "accepted_by_session")?;
 
     // Profile evidence harvested from this session's prompts, keyed by
     // `session:<id>`. Re-stamped so later convergence attributes the

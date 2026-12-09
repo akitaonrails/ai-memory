@@ -656,6 +656,10 @@ async fn handoff_accept_returns_the_claimed_row() {
     )
     .await;
     assert_eq!(got["handoff"]["summary"], "shared-baton", "{got}");
+    assert!(
+        got["receipt"].is_null(),
+        "foreign session cannot create a receipt"
+    );
     assert_eq!(got["handoff"]["state"], "accepted", "{got}");
     assert_eq!(
         got["handoff"]["accepted_by"], "other",
@@ -740,4 +744,177 @@ async fn a_blank_handoff_id_claims_no_baton() {
     .await;
     assert_eq!(latest["status"], "claimed", "{latest}");
     assert_eq!(latest["handoff"]["summary"], "newer-baton", "{latest}");
+}
+
+/// A routing header is not receipt provenance, even for a registered session.
+/// The proxy-authenticated extension is the positive control, and every read
+/// remains scoped/owner-filtered after the session-only resolver runs.
+#[tokio::test]
+async fn handoff_receipts_require_trusted_session_and_resolve_only_registered_scope() {
+    use ai_memory_core::{AgentKind, NewSession, SessionId};
+    let h = harness(None, true).await;
+    let native = "receipt-native-session";
+    let session = SessionId::from_native(native);
+    h.store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: h.ws,
+            project_id: h.proj,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: Some("user:alice".into()),
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    let mut alice = proxied("x-memory-actor-user", "alice");
+    alice.push(("x-memory-actor-session-id", native));
+    let begun = call(
+        &h.http,
+        "memory_handoff_begin",
+        json!({"workspace":"default","project":"scratch","summary":"synthetic secret body"}),
+        &alice,
+    )
+    .await;
+    let id = begun["handoff_id"].as_str().unwrap();
+    // Trusted actor provenance plus the existing registration yields a receipt.
+    let first = call(
+        &h.http,
+        "memory_handoff_accept",
+        json!({"workspace":"default","project":"scratch","handoff_id":id}),
+        &alice,
+    )
+    .await;
+    assert_eq!(first["status"], "claimed");
+    assert_eq!(first["receipt"]["accepted_by_session"], session.to_string());
+    let replay = call(
+        &h.http,
+        "memory_handoff_accept",
+        json!({"workspace":"default","project":"scratch","handoff_id":id}),
+        &alice,
+    )
+    .await;
+    assert_eq!(replay["status"], "already_accepted");
+    assert!(replay["handoff"].is_null());
+    assert_eq!(replay["receipt"], first["receipt"]);
+    let page = call(
+        &h.http,
+        "memory_handoff_receipts",
+        json!({"session_id":native}),
+        &alice,
+    )
+    .await;
+    assert_eq!(page["workspace"], "default");
+    assert_eq!(page["project"], "scratch");
+    assert_eq!(page["session_id"], session.to_string());
+    assert_eq!(page["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(page["complete"], true);
+    assert!(!page.to_string().contains("synthetic secret body"));
+    for args in [
+        json!({"session_id":native,"workspace":"default","project":"foreign"}),
+        json!({"session_id":native,"workspace":"default"}),
+        json!({"session_id":"unregistered"}),
+        json!({"session_id":native,"after":"-1"}),
+    ] {
+        assert!(
+            call_raw(&h.http, "memory_handoff_receipts", args, &alice)
+                .await
+                .get("error")
+                .is_some()
+        );
+    }
+    assert!(
+        call_raw(
+            &h.http,
+            "memory_handoff_receipts",
+            json!({"session_id":native}),
+            &proxied("x-memory-actor-user", "bob")
+        )
+        .await
+        .get("error")
+        .is_some()
+    );
+
+    // Root has authority to accept a shared baton, but its untrusted routing
+    // header still cannot manufacture evidence for a native session.
+    let unowned = SessionId::from_native("unowned-receipt-session");
+    h.store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: unowned,
+            workspace_id: h.ws,
+            project_id: h.proj,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    begin(&h.http, "raw header synthetic baton", &root_headers()).await;
+    let mut raw = root_headers();
+    raw.push(("x-memory-actor-session-id", "unowned-receipt-session"));
+    let legacy = call(
+        &h.http,
+        "memory_handoff_accept",
+        json!({"workspace":"default","project":"scratch"}),
+        &raw,
+    )
+    .await;
+    assert_eq!(legacy["status"], "claimed");
+    assert!(legacy["receipt"].is_null());
+    let page = call(
+        &h.http,
+        "memory_handoff_receipts",
+        json!({"session_id":"unowned-receipt-session"}),
+        &root_headers(),
+    )
+    .await;
+    assert!(page["receipts"].as_array().unwrap().is_empty());
+    // Legacy authorization still allows a shared claim, but neither a foreign,
+    // missing, nor harness-mismatched trusted coordinate can create evidence.
+    let mut wrong_agent = alice.clone();
+    wrong_agent.push(("x-memory-actor-agent", "claude-code"));
+    for headers in [
+        with_session(proxied("x-memory-actor-user", "bob"), native),
+        with_session(proxied("x-memory-actor-user", "alice"), "unregistered"),
+        wrong_agent,
+    ] {
+        call(
+            &h.http,
+            "memory_handoff_begin",
+            json!({
+                "workspace":"default", "project":"scratch",
+                "summary":"synthetic legacy shared", "shared":true
+            }),
+            &root_headers(),
+        )
+        .await;
+        let accepted = call(
+            &h.http,
+            "memory_handoff_accept",
+            json!({"workspace":"default","project":"scratch"}),
+            &headers,
+        )
+        .await;
+        assert_eq!(accepted["status"], "claimed");
+        assert!(accepted["receipt"].is_null());
+        let evidence = call(
+            &h.http,
+            "memory_handoff_receipts",
+            json!({"session_id":native}),
+            &alice,
+        )
+        .await;
+        assert_eq!(
+            evidence["receipts"].as_array().unwrap().len(),
+            1,
+            "only the original correctly bound acceptance is evidence"
+        );
+    }
 }

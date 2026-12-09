@@ -69,6 +69,10 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(handoffs_handler),
         )
         .route(
+            "/workspaces/{workspace}/projects/{project}/handoff-receipts",
+            axum::routing::get(handoff_receipts_handler),
+        )
+        .route(
             "/workspaces/{workspace}/projects/{project}/sessions",
             axum::routing::get(sessions_handler),
         )
@@ -1265,6 +1269,63 @@ async fn handoffs_handler(
     Ok(with_no_store(
         Json(serde_json::json!({ "handoffs": entries })).into_response(),
     ))
+}
+
+#[derive(Deserialize)]
+struct HandoffReceiptsQuery {
+    session_id: String,
+    after: Option<String>,
+    #[serde(default = "default_handoff_limit")]
+    limit: usize,
+}
+
+async fn handoff_receipts_handler(
+    State(state): State<Arc<WebState>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    Path((workspace, project)): Path<(String, String)>,
+    Query(query): Query<HandoffReceiptsQuery>,
+) -> Result<Response, Response> {
+    let caller = super::caller_from_auth(auth, viewer);
+    let (ws, proj) = lookup_project(&state, &workspace, &project, caller).await?;
+    if query.session_id.trim().is_empty() {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "session_id is required",
+        ));
+    }
+    let after = match query.after.as_deref() {
+        None => 0,
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => v
+            .parse::<i64>()
+            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "invalid receipt cursor"))?,
+        _ => {
+            return Err(json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid receipt cursor",
+            ));
+        }
+    };
+    let session = SessionId::from_native(&query.session_id);
+    let owner = owner_filter_for(actor);
+    let registered = state
+        .reader
+        .handoff_receipt_scope(session, owner.clone())
+        .await
+        .map_err(internal_error)?;
+    if registered != Some((workspace.clone(), project.clone())) {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "receipt session unavailable",
+        ));
+    }
+    let page = state
+        .reader
+        .handoff_receipts(ws, proj, session, owner, after, query.limit)
+        .await
+        .map_err(internal_error)?;
+    Ok(with_no_store(Json(serde_json::json!({"schema_version":1,"source":"ai-memory/handoff-acceptance-receipts/v1","workspace":workspace,"project":project,"session_id":session,"receipts":page.receipts,"next_cursor":page.next_cursor,"complete":page.complete})).into_response()))
 }
 
 async fn project_overview_handler(

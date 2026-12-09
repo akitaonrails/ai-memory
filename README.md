@@ -866,3 +866,14 @@ MIT. See [LICENSE](LICENSE).
 This codebase is being built collaboratively with Claude Code
 (Anthropic Claude Opus 4.7) following the plan documented in
 `docs/design-decisions.md`.
+
+### Acceptance receipt metadata
+
+`memory_handoff_receipts` reads durable metadata for a registered session without
+loading its handoff body. It is available in the full MCP profile. Pass
+`session_id` (native or canonical); omit both scope names to resolve that exact
+registered session, or pass `workspace` and `project` together to constrain it.
+The reader never uses the active-project pointer or launch directory. Follow
+`next_cursor` as `after` until `complete` is true. Legacy claims have no receipts;
+an empty page is not proof that the session never accepted a handoff.
+See [the receipt contract](docs/ARCHITECTURE.md#handoff-acceptance-receipts).

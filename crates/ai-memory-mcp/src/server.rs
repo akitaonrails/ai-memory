@@ -309,6 +309,7 @@ Tool index (each tool's full routing follows):\n\
   counts; `memory_read_session_observations` one session's raw captured \
   prompts and tool events.\n\
 - Handoffs: `memory_handoff_begin` only when the user wraps up the session; \
+  `memory_handoff_receipts` committed metadata-only acceptance evidence; \
   `memory_handoff_list` open handoffs, read-only; `memory_handoff_accept` \
   claim one when no SessionStart handoff block is in context; \
   `memory_handoff_cancel` discard one begun by mistake.\n\
@@ -1539,6 +1540,7 @@ fn tool_call_is_write(tool: &str) -> bool {
             | "memory_explore"
             | "memory_status"
             | "memory_handoff_list"
+            | "memory_handoff_receipts"
             | "memory_message_list"
             | "memory_install_self_routing"
     )
@@ -1916,6 +1918,20 @@ fn decode_handoff_list_cursor(raw: &str) -> Result<HandoffListCursor, McpError> 
         ));
     }
     Ok(cursor)
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+struct HandoffReceiptsArgs {
+    /// Native or canonical id of an existing registered session. Never a credential.
+    session_id: String,
+    /// Exact workspace and project together, or omit both to resolve the registered session only.
+    workspace: Option<String>,
+    /// Exact project. Static MCP clients must pass it together with workspace when selecting an explicit scope; omit both to resolve only the registered session.
+    project: Option<String>,
+    /// Maximum receipts per page, clamped to 1..=200 (default 50).
+    limit: Option<u32>,
+    /// Decimal receipt id from next_cursor; omit for the first page.
+    after: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -8425,6 +8441,79 @@ impl AiMemoryServer {
         }
     }
 
+    /// Read committed acceptance evidence without any handoff body.
+    #[tool(
+        annotations(
+            title = "Read handoff acceptance receipts",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "Read durable metadata-only handoff acceptance receipts for a registered session. Native or canonical session_id is a routing coordinate, not identity. Omit both workspace and project to resolve only that registered session; never uses the active project. Unknown or foreign sessions fail closed. Only new verified claims have receipts; legacy acceptance is not backfilled. Follow next_cursor until complete; completion describes the current read, not a snapshot."
+    )]
+    async fn memory_handoff_receipts(
+        &self,
+        Parameters(args): Parameters<HandoffReceiptsArgs>,
+        OptionalParts(parts): OptionalParts,
+    ) -> Result<CallToolResult, McpError> {
+        if args.session_id.trim().is_empty() || args.workspace.is_some() != args.project.is_some() {
+            return Err(McpError::invalid_params(
+                "session_id and a complete scope pair are required",
+                None,
+            ));
+        }
+        let after = match args.after.as_deref() {
+            None => 0,
+            Some(value) if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => value
+                .parse::<i64>()
+                .map_err(|_| McpError::invalid_params("invalid receipt cursor", None))?,
+            _ => return Err(McpError::invalid_params("invalid receipt cursor", None)),
+        };
+        let session = SessionId::from_native(&args.session_id);
+        let owner =
+            ai_memory_core::OwnerFilter::for_actor_context(&crate::actor::actor_from_parts(&parts));
+        let (workspace, project) = self
+            .reader
+            .handoff_receipt_scope(session, owner.clone())
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .ok_or_else(|| McpError::invalid_params("receipt session unavailable", None))?;
+        if args.workspace.as_ref().is_some_and(|w| w != &workspace)
+            || args.project.as_ref().is_some_and(|p| p != &project)
+        {
+            return Err(McpError::invalid_params(
+                "receipt session unavailable",
+                None,
+            ));
+        }
+        let actor = Self::actor_key_from_parts(Some(&parts));
+        let (ws, proj) = self
+            .effective_ids_for_read_args_with_actor(
+                Some(&workspace),
+                Some(&project),
+                &actor,
+                Self::caller_from_parts(Some(&parts)),
+            )
+            .await
+            .map_err(|_| McpError::invalid_params("receipt session unavailable", None))?;
+        let page = self
+            .reader
+            .handoff_receipts(
+                ws,
+                proj,
+                session,
+                owner,
+                after,
+                args.limit.unwrap_or(50).clamp(1, 200) as usize,
+            )
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        ok_json(
+            &serde_json::json!({"schema_version":1,"source":"ai-memory/handoff-acceptance-receipts/v1","workspace":workspace,"project":project,"session_id":session,"receipts":page.receipts,"next_cursor":page.next_cursor,"complete":page.complete}),
+        )
+    }
+
     /// Fetch the latest open handoff for this project (optionally filtered
     /// by cwd) and mark it accepted.
     #[tool(
@@ -8508,12 +8597,34 @@ impl AiMemoryServer {
                     .map_err(|e| McpError::invalid_params(format!("invalid handoff_id: {e}"), None))
             })
             .transpose()?;
+        // Unlike a routing coordinate, receipt provenance must come from the
+        // middleware's trusted actor extension, never a raw session header.
+        let receipt_actor = crate::actor::actor_from_parts(&parts);
+        let receipt_session = self
+            .caller_session_in_scope(
+                ws,
+                proj,
+                receipt_actor
+                    .session_id
+                    .as_deref()
+                    .map(SessionId::from_native),
+                &receipt_actor,
+            )
+            .await?;
+        // Receipt provenance is stricter than legacy claim authorization.
+        // Invalid routing identity may still claim an owner-authorized baton,
+        // but cannot produce a verified receipt for another session/harness.
+        let receipt_session = receipt_session.filter(|session| {
+            receipt_actor.agent.as_ref().is_none_or(|agent| {
+                AgentKind::from_wire(agent) == AgentKind::from_wire(&session.agent_kind)
+            })
+        });
         let handoff = if let Some(handoff_id) = requested_id {
             self.reader
                 .handoff_by_id_in_scope(ws, proj, handoff_id, owner_filter.clone())
                 .await
                 .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                .filter(|h| h.lifecycle.state == HandoffState::Open)
+                .filter(|h| h.lifecycle.state == HandoffState::Open || receipt_session.is_some())
         } else {
             self.reader
                 .latest_open_handoff(ws, proj, receiving_cwd.clone(), owner_filter.clone())
@@ -8561,20 +8672,32 @@ impl AiMemoryServer {
                     )
                     .await?
                     .unwrap_or(AgentKind::Other);
-                let claimed = self
-                    .writer
-                    .accept_handoff(ai_memory_core::HandoffAcceptance {
-                        handoff_id: h.scope.id,
-                        workspace_id: ws,
-                        project_id: proj,
-                        accepting_agent,
-                        accepting_session: None,
-                        accepting_user: actor_user.clone(),
-                        owner_filter: owner_filter.clone(),
-                        receiving_cwd,
-                    })
-                    .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                let acceptance = ai_memory_core::HandoffAcceptance {
+                    handoff_id: h.scope.id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    accepting_agent,
+                    accepting_session: None,
+                    accepting_user: actor_user.clone(),
+                    owner_filter: owner_filter.clone(),
+                    receiving_cwd,
+                };
+                let (claimed, receipt) = if let Some(session) = receipt_session {
+                    self.writer
+                        .accept_handoff_with_receipt(acceptance, session.session_id)
+                        .await
+                } else {
+                    self.writer
+                        .accept_handoff(acceptance)
+                        .await
+                        .map(|claimed| (claimed, None))
+                }
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                if !claimed && let Some(receipt) = receipt {
+                    return ok_json(
+                        &serde_json::json!({"handoff":null,"status":"already_accepted","receipt":receipt}),
+                    );
+                }
                 if claimed {
                     self.notify_operation_observers(admission.as_ref());
                     // Return the row as the claim left it, not the open row read
@@ -8586,16 +8709,13 @@ impl AiMemoryServer {
                         .handoff_by_id_in_scope(ws, proj, h.scope.id, owner_filter)
                         .await
                         .map_err(|e| McpError::internal_error(e.to_string(), None))?
-                        .unwrap_or_else(|| {
-                            let mut row = h;
-                            row.lifecycle.state = HandoffState::Accepted;
-                            row.lifecycle.accepted_by = Some(accepting_agent);
-                            row.lifecycle.accepted_by_user = actor_user;
-                            row
-                        });
+                        .ok_or_else(|| {
+                            McpError::internal_error("accepted handoff no longer available", None)
+                        })?;
                     ok_json(&serde_json::json!({
                         "handoff": claimed_row,
                         "status": HandoffAcceptStatus::Claimed,
+                        "receipt": receipt,
                     }))
                 } else {
                     // The racing claimant may be this session's own SessionStart.
@@ -9783,7 +9903,7 @@ pub const CORE_MCP_TOOL_NAMES: [&str; 12] = [
 /// widening the floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum McpToolProfile {
-    /// Default 27-tool surface.
+    /// Default 28-tool surface.
     #[default]
     Full,
     /// Compact 12-tool daily agent surface (recall, page writes, handoffs, feedback, and messaging).
@@ -13204,6 +13324,7 @@ mod tests {
         "memory_handoff_begin",
         "memory_handoff_cancel",
         "memory_handoff_list",
+        "memory_handoff_receipts",
         "memory_message_send",
         "memory_message_list",
         "memory_message_pop",
@@ -13234,6 +13355,7 @@ mod tests {
         "memory_handoff_begin",
         "memory_handoff_cancel",
         "memory_handoff_list",
+        "memory_handoff_receipts",
         "memory_message_send",
         "memory_message_list",
         "memory_message_pop",
@@ -19185,7 +19307,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn core_mcp_tool_names_all_exist_in_registered_27_tools() {
+    async fn core_mcp_tool_names_all_exist_in_registered_28_tools() {
         let (_tmp, _store, server, _ws, _pj) = setup_server().await;
         let registered: HashSet<String> = server
             .tool_router
@@ -19195,8 +19317,8 @@ mod tests {
             .collect();
         assert_eq!(
             registered.len(),
-            27,
-            "default tool router must keep all 27 tools"
+            28,
+            "default tool router must keep all 28 tools"
         );
         let mut unique_core = HashSet::new();
         for name in CORE_MCP_TOOL_NAMES {
@@ -33285,6 +33407,7 @@ mod tests {
             "memory_explore",
             "memory_status",
             "memory_handoff_list",
+            "memory_handoff_receipts",
             "memory_message_list",
             "memory_install_self_routing",
         ] {

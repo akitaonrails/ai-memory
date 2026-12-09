@@ -19,6 +19,8 @@ import {
   bool,
   briefing,
   handoff,
+  handoffReceipt,
+  handoffReceipts,
   handoffMetadata,
   list,
   message,
@@ -59,6 +61,8 @@ import type {
   ExploreResult,
   FeedbackArgs,
   FeedbackResult,
+  HandoffReceiptsArgs,
+  HandoffReceiptsResult,
   HandoffHistoryArgs,
   HandoffHistoryResult,
   ListHandoffsArgs,
@@ -634,6 +638,17 @@ export class HandoffsNamespace {
     };
   }
 
+  /** Read durable receipts. Omitted scope resolves the session, ignoring the client default. */
+  async receipts(args: HandoffReceiptsArgs, options?: CallOptions): Promise<HandoffReceiptsResult> {
+    const where="handoffs.receipts";
+    const a=argsObject(args,where);
+    requireText(a.sessionId,"sessionId",where);
+    const scope=a.scope===undefined ? {} : scopeWire(validateScope(a.scope,where));
+    const result=handoffReceipts(await this.#core.invoke("memory_handoff_receipts",wire({...scope,session_id:a.sessionId,after:a.after,limit:a.limit}),false,options),where);
+    if(a.scope!==undefined && (result.workspace!==a.scope.workspace || result.project!==a.scope.project)) throw new ProtocolError(`${where}: scope mismatch`);
+    return result;
+  }
+
   /**
    * List handoffs without claiming any: open ones by default, or another
    * `state` with paging. Calls `memory_handoff_list`.
@@ -719,6 +734,8 @@ export class HandoffsNamespace {
     const status = str(o, "status", "memory_handoff_accept");
     const raw = o["handoff"];
     switch (status) {
+      case "already_accepted":
+        return {status,handoff:null,receipt:handoffReceipt(o["receipt"],"memory_handoff_accept.receipt"),raw:o};
       case "claimed":
         return { status, handoff: handoff(raw, "memory_handoff_accept.handoff"), raw: o };
       case "consumed_by_hook":

@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added atomic, body-free handoff acceptance receipts, registered-session lookup
+  over MCP and `/api/v1`, and SDK readers. Legacy claims were not backfilled;
+  trusted session provenance is required for explicit MCP receipt creation
+  (#2734).
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same

@@ -11054,6 +11054,36 @@ impl ReaderPool {
         .await
     }
 
+    /// Registered session scope, owner-filtered; does not inspect observations.
+    /// # Errors
+    /// Propagates SQL errors.
+    pub async fn handoff_receipt_scope(
+        &self,
+        session: SessionId,
+        owner: OwnerFilter,
+    ) -> StoreResult<Option<(String, String)>> {
+        self.with_conn(move |conn| crate::handoff_receipts::scope(conn, session, &owner))
+            .await
+    }
+
+    /// Read body-free committed acceptance events with keyset pagination.
+    /// # Errors
+    /// Propagates SQL errors.
+    pub async fn handoff_receipts(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        session: SessionId,
+        owner: OwnerFilter,
+        after: i64,
+        limit: usize,
+    ) -> StoreResult<crate::HandoffReceiptPage> {
+        self.with_conn(move |conn| {
+            crate::handoff_receipts::list(conn, ws, project, session, &owner, after, limit)
+        })
+        .await
+    }
+
     /// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
     ///
     /// Ownership, state, accepting-session, and keyset cursor predicates all run

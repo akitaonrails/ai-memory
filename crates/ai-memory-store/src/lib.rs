@@ -22,6 +22,8 @@ pub mod decay;
 mod error;
 mod fts_query;
 mod grants;
+mod handoff_receipts;
+pub use handoff_receipts::{HandoffAcceptanceReceipt, HandoffReceiptPage};
 mod maintenance;
 mod migrations;
 mod ops;

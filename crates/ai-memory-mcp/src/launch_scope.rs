@@ -38,6 +38,10 @@ pub fn names_a_scope(arguments: &JsonObject) -> bool {
 /// Whether `tool`'s input schema declares both `workspace` and `project`.
 #[must_use]
 pub fn takes_workspace_and_project(tool: &Tool) -> bool {
+    // Receipt lookup owns its scope through a registered session, never cwd.
+    if tool.name == "memory_handoff_receipts" {
+        return false;
+    }
     tool.input_schema
         .get("properties")
         .and_then(serde_json::Value::as_object)
@@ -108,6 +112,17 @@ mod tests {
         for bad in ["%", "%4", "%zz", "%FF", "", "%20"] {
             assert_eq!(decode_header_value(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn handoff_receipts_never_take_launch_scope_but_normal_tools_do() {
+        let tool = |name: &str| {
+            serde_json::from_value::<Tool>(serde_json::json!({"name":name,"inputSchema":{"type":"object","properties":{"workspace":{"type":"string"},"project":{"type":"string"},"session_id":{"type":"string"}}}})).unwrap()
+        };
+        assert!(!takes_workspace_and_project(&tool(
+            "memory_handoff_receipts"
+        )));
+        assert!(takes_workspace_and_project(&tool("memory_handoff_list")));
     }
 
     #[test]
