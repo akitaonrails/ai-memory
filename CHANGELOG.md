@@ -49,6 +49,8 @@ version in [`docs/changelog/`](docs/changelog/):
   after the expiry also exits quietly now. They previously panicked with exit
   code 101, or for the tables and `show --json` failed with a broken-pipe
   error. (#2753)
+- Kept the current page of wiki history visible when selecting a version's
+  “vs previous” link.
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
