@@ -682,6 +682,7 @@ fn plan_import(
         }
         let default_type = imported_okf_type(&path);
         if let Some(okf_type) = page.frontmatter.get("type").and_then(Value::as_str)
+            && !okf_type.trim().is_empty()
             && okf_type != default_type
         {
             plan.refused.push(Refusal {

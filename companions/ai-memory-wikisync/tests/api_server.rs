@@ -1584,6 +1584,46 @@ async fn sync_refuses_to_replace_a_custom_okf_type_on_import() {
 }
 
 #[tokio::test]
+async fn sync_imports_pages_with_a_missing_or_blank_okf_type() {
+    let cases = [
+        ("decisions/type-absent.md", None),
+        ("decisions/type-empty.md", Some("")),
+        ("decisions/type-blank.md", Some(" \t ")),
+    ];
+    let pages = cases
+        .iter()
+        .map(|&(path, okf_type)| {
+            let mut page = decision();
+            page.path = path.to_string();
+            if let Some(okf_type) = okf_type {
+                page.frontmatter["type"] = json!(okf_type);
+            }
+            page
+        })
+        .collect();
+    let (addr, fixture) = serve(Fixture::with_pages(pages)).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+    for (path, _) in cases {
+        fs::write(
+            dest.join(path),
+            DECISION_FILE.replace("Use Postgres.", "Edited in Git."),
+        )
+        .unwrap();
+    }
+
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Drift);
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+    sync(addr, &dest).await.expect("all three edits import");
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), cases.len());
+    for (path, _) in cases {
+        assert!(fixture.page(path).unwrap().body.contains("Edited in Git."));
+    }
+}
+
+#[tokio::test]
 async fn sync_refuses_to_clear_metadata_it_cannot_round_trip() {
     let mut consolidated = decision();
     consolidated.frontmatter = json!({"tags": ["db"], "summary": "s", "sources": ["x"]});
