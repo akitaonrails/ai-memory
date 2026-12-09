@@ -15,7 +15,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Kept existing POSIX shell `pre-push` hooks working after the installer added
   ai-memory's managed test block. (#2777)
-
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
