@@ -3774,11 +3774,10 @@ through the generic compatibility credential:
 
 Model ids use the `infer/model:route` format, e.g.
 `infer/claude-opus-5-5:low-cost` or `infer/grok-4.7:official`. The suffix
-picks the route: `:low-cost`, `:balanced` and `:stable` are discounted routes,
-and `:official` is the lab's own API. https://infer.flow7.org/models lists the
-current ids and prices. See the [Infer docs](https://infer.flow7.org/docs) for
-details. This example configures the LLM only; configure embeddings
-separately.
+selects the route (`:low-cost`, `:balanced`, `:stable`, or `:official`);
+https://infer.flow7.org/models lists the current model IDs. See the
+[Infer docs](https://infer.flow7.org/docs) for details. This example configures
+the LLM only; configure embeddings separately.
 
 OpenAI-compatible structured calls use the operation's JSON Schema by default:
 
