@@ -23045,6 +23045,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_write_page_does_not_take_allow_text() {
+        // The one-write redaction exemption (#2704) belongs to the operator's
+        // `/admin/write-page` alone: an agent, or text injected into one, cannot
+        // ask MCP to skip redaction.
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());
+        let payload = serde_json::json!({
+            "path": "notes/reviewed.md",
+            "body": "before a merge, run the check script (git credential = keychain helper, read-only)",
+            "allow_text": ["credential = keychain"],
+        });
+        server
+            .memory_write_page(
+                Parameters(serde_json::from_value(payload).unwrap()),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let path = PagePath::new("notes/reviewed.md").unwrap();
+        let md = server
+            .wiki
+            .as_ref()
+            .unwrap()
+            .read_page(ws, proj, &path)
+            .unwrap();
+        assert!(
+            md.body.contains("git [REDACTED:auth_header] helper"),
+            "{}",
+            md.body
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_patch_page_resanitizes_allow_text_page_and_ignores_allow_text() {
+        // `--allow-text` applies to that one operator `write-page` call only:
+        // a later `memory_patch_page` ignores any `allow_text` JSON key and runs
+        // the normal sanitizer across the full rewritten page so an agent cannot
+        // launder secret-shaped text by patching another section.
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let exempt_wiki = wiki.clone().with_sanitizer(
+            wiki.sanitizer()
+                .with_extra_allowlist(&["credential = keychain".into()]),
+        );
+        let path = PagePath::new("notes/reviewed-sections.md").unwrap();
+        let page_id = exempt_wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: path.clone(),
+                frontmatter: serde_json::Value::Null,
+                body: "# Merge\n## Check\nbefore a merge, run the check script (git credential = keychain helper, read-only)\n## Followup\npending\n".into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+            })
+            .await
+            .unwrap();
+        let initial = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            initial.body.contains("git credential = keychain helper"),
+            "{}",
+            initial.body
+        );
+
+        let section_sha256 = crate::page_patch::section_hashes(&initial.body)
+            .0
+            .into_iter()
+            .find(|section| section.anchor == "Followup")
+            .unwrap()
+            .sha256;
+        let server = server.with_wiki(wiki.clone());
+        let patch_payload = serde_json::json!({
+            "path": path.as_str(),
+            "expected_page_id": page_id.to_string(),
+            "allow_text": ["credential = keychain"],
+            "edits": [{
+                "op": "replace_section",
+                "anchor": "Followup",
+                "section_sha256": section_sha256,
+                "content": "completed",
+            }],
+        });
+        server
+            .memory_patch_page(
+                Parameters(serde_json::from_value(patch_payload).unwrap()),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+
+        let patched = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            patched.body.contains("## Followup\ncompleted"),
+            "{}",
+            patched.body
+        );
+        assert!(
+            patched.body.contains("git [REDACTED:auth_header] helper"),
+            "subsequent memory_patch_page must re-sanitize previously exempted spans: {}",
+            patched.body
+        );
+    }
+
+    #[tokio::test]
     async fn memory_write_page_metadata_preserves_scope_author_and_sanitization() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
         let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());

@@ -360,7 +360,7 @@ Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns alw
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `extra_patterns` | `[]` | `AI_MEMORY_SANITIZE__EXTRA_PATTERNS` | Additional regex patterns to redact. An invalid regex aborts startup. |
-| `allowlist` | `[]` | `AI_MEMORY_SANITIZE__ALLOWLIST` | Substrings that are never redacted, even when a pattern matches them. Blank entries are dropped. |
+| `allowlist` | `[]` | `AI_MEMORY_SANITIZE__ALLOWLIST` | Substrings that are never redacted, even when a pattern matches them. Blank entries are dropped. To keep reviewed text in one page only, use [`write-page --allow-text`](usage.md#keeping-reviewed-text-from-redaction-for-one-write). |
 
 ## `[ingest]`
 

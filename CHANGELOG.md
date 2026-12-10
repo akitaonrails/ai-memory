@@ -121,6 +121,20 @@ version in [`docs/changelog/`](docs/changelog/):
   bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
   `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
 
+- `ai-memory write-page --allow-text <text>` keeps reviewed text from
+  redaction for that one write, such as a note that says
+  `git credential = keychain helper`, which the auth-header pattern would
+  otherwise store as `[REDACTED:auth_header]`. Each entry (up to 16 distinct
+  entries of 4–256 bytes with at least one ASCII letter or digit and no
+  control characters) works like a `[sanitize].allowlist` entry during that
+  request only, so later writes and patches (`memory_patch_page`,
+  auto-improve, consolidation, `restore-page`) run normal sanitization across
+  the page. A private key is never exempted, an invalid entry or one that does
+  not reduce the page's redaction count refuses the write with 422, and the
+  page's checkpoint records what was kept. Only the CLI and root-authenticated
+  `POST /admin/write-page` (`allow_text`) accept it; MCP tools and hooks do
+  not. (#2704)
+
 - The `/web` page view gained **Copy markdown** and **Download .md** next to
   its history link, so a page can be sent to someone who has no access to the
   server. Both hand over the page's markdown source; Copy appears only where

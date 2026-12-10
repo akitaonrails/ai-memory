@@ -194,6 +194,7 @@ cli-help-root-write-page-tier-help = { "Tier (`working`, `episodic`, `semantic`,
 cli-help-root-write-page-pinned-help = { "Pin the page so the future decay sweep skips it" }
 cli-help-root-write-page-applies-to-help = { "Profile entries only (`profile/...` paths): repeatable stack tag (`rust`, `typescript`, ...) limiting the entry to projects on that stack" }
 cli-help-root-write-page-enforced-by-help = { "Profile entries only: what already enforces the entry (e.g. `pre-push hook`), which keeps it out of the session-start digest" }
+cli-help-root-write-page-allow-text-help = { "Repeatable: reviewed text to keep from redaction in this write only. Works like a `[sanitize].allowlist` entry; a value that keeps no redaction fails the write" }
 cli-help-root-write-page-workspace-help = { "Workspace name (auto-created if absent)" }
 cli-help-root-write-page-project-help = { "Project name within the workspace. When omitted, auto-detect from the current project using the same resolver as read-page/search" }
 cli-help-root-delete-page-about = { "Delete a single wiki page. The server routes scope resolution through `resolve_ws_proj`, so a delete targeting a project that exists in multiple workspaces never silently lands in the wrong slot (the MCP `memory_delete_page` had that gap until this build)" }

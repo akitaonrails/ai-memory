@@ -810,6 +810,7 @@ struct SanitizerInner {
     escapes: Regex,
 }
 
+#[derive(Clone)]
 struct Pattern {
     re: Regex,
     label: &'static str,
@@ -829,6 +830,126 @@ impl std::fmt::Debug for Sanitizer {
             .field("allowlist", &self.inner.allowlist.len())
             .finish()
     }
+}
+
+/// Maximum distinct `allow_text` entries accepted in one `write-page` request.
+pub const MAX_ALLOW_TEXT_ENTRIES: usize = 16;
+
+/// Minimum UTF-8 byte length of a trimmed, non-ignorable `allow_text` entry.
+pub const MIN_ALLOW_TEXT_BYTES: usize = 4;
+
+/// Minimum Unicode scalar count of a trimmed, non-ignorable `allow_text` entry.
+pub const MIN_ALLOW_TEXT_CHARS: usize = 4;
+
+/// Maximum UTF-8 byte length of a non-ignorable `allow_text` entry.
+pub const MAX_ALLOW_TEXT_BYTES: usize = 256;
+
+/// Validation error for per-write `allow_text` entries (`write-page --allow-text`, #2704).
+///
+/// Carries no raw entry text so formatting or logging an error never leaks a
+/// caller-supplied secret fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowTextError {
+    /// An entry is empty or contains only whitespace and default-ignorable characters.
+    Blank,
+    /// An entry contains a control or bidi-override character (`\r`, `\n`, `\0`, `\t`, etc.).
+    ControlChar,
+    /// An entry's non-ignorable trimmed length falls outside `4..=256` bytes (`>= 4` chars).
+    LengthOutOfBounds,
+    /// An entry contains no ASCII alphanumeric character (`A-Za-z0-9`).
+    MissingAsciiAlphanumeric,
+    /// More than [`MAX_ALLOW_TEXT_ENTRIES`] distinct entries were supplied.
+    TooManyEntries,
+}
+
+impl AllowTextError {
+    /// Human-readable error message safe for HTTP 422 responses.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Blank => "allow_text entries must not be blank",
+            Self::ControlChar => "allow_text entries must not contain control characters",
+            Self::LengthOutOfBounds => {
+                "allow_text entries must be 4..=256 bytes (at least 4 characters) after trimming"
+            }
+            Self::MissingAsciiAlphanumeric => {
+                "allow_text entries must contain at least one ASCII alphanumeric character"
+            }
+            Self::TooManyEntries => "allow_text accepts at most 16 entries per write",
+        }
+    }
+}
+
+impl std::fmt::Display for AllowTextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for AllowTextError {}
+
+fn strip_default_ignorable(input: &str) -> String {
+    if input.contains(is_default_ignorable) {
+        input
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect()
+    } else {
+        input.to_owned()
+    }
+}
+
+/// Validate, normalize (strip Unicode `Default_Ignorable_Code_Point` characters),
+/// and deduplicate per-write `allow_text` entries (#2704).
+///
+/// # Errors
+/// Returns [`AllowTextError`] when any entry contains a control character, is
+/// blank after stripping ignorable characters, has trimmed length outside
+/// `4..=256` bytes (`< 4` characters) or untrimmed non-ignorable length above
+/// `256` bytes, lacks an ASCII alphanumeric byte, or when more than
+/// [`MAX_ALLOW_TEXT_ENTRIES`] unique entries are supplied.
+pub fn validate_allow_text(entries: &[String]) -> Result<Vec<String>, AllowTextError> {
+    let mut deduped: Vec<String> = Vec::with_capacity(entries.len().min(MAX_ALLOW_TEXT_ENTRIES));
+    for entry in entries {
+        if entry
+            .chars()
+            .any(|c| c.is_control() || is_stripped_control(c))
+        {
+            return Err(AllowTextError::ControlChar);
+        }
+        let stripped = strip_default_ignorable(entry);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            return Err(AllowTextError::Blank);
+        }
+        if trimmed.len() < MIN_ALLOW_TEXT_BYTES
+            || trimmed.chars().count() < MIN_ALLOW_TEXT_CHARS
+            || trimmed.len() > MAX_ALLOW_TEXT_BYTES
+            || stripped.len() > MAX_ALLOW_TEXT_BYTES
+        {
+            return Err(AllowTextError::LengthOutOfBounds);
+        }
+        if !trimmed.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            return Err(AllowTextError::MissingAsciiAlphanumeric);
+        }
+        if !deduped.contains(&stripped) {
+            if deduped.len() == MAX_ALLOW_TEXT_ENTRIES {
+                return Err(AllowTextError::TooManyEntries);
+            }
+            deduped.push(stripped);
+        }
+    }
+    Ok(deduped)
+}
+
+/// What a one-write exemption changes, from [`Sanitizer::exemption_report`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExemptionReport {
+    /// Entries that keep no redaction on their own, in the order given.
+    pub unmatched: Vec<String>,
+    /// Redaction kinds the entries keep, with how many of each, in pattern
+    /// order.
+    pub kept: Vec<(&'static str, usize)>,
 }
 
 /// User-tunable sanitizer settings. Mirrors the `[sanitize]` section
@@ -876,11 +997,13 @@ impl Sanitizer {
                 patterns,
                 // A blank entry is a substring of every match and would turn
                 // redaction off entirely. `Config::load` warns about it.
+                // Default-ignorable characters are stripped so `allowlist`
+                // entries match the stripped view in `allowlisted`.
                 allowlist: cfg
                     .allowlist
                     .iter()
+                    .map(|entry| strip_default_ignorable(entry))
                     .filter(|entry| !entry.trim().is_empty())
-                    .cloned()
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
             }),
@@ -904,6 +1027,107 @@ impl Sanitizer {
     #[must_use]
     pub fn has_extra_patterns(&self) -> bool {
         self.inner.patterns.len() > BUILTIN_PATTERNS.len()
+    }
+
+    /// A copy of this sanitizer that also exempts `entries`, for one reviewed
+    /// operator write (`write-page --allow-text`, #2704). An entry works like
+    /// a `[sanitize].allowlist` entry: a match that contains it is kept. Blank
+    /// or ignorable-only entries are dropped and a private key is still never
+    /// exempted. `self` is unchanged, so the exemption ends with the write that
+    /// uses the copy.
+    #[must_use]
+    pub fn with_extra_allowlist(&self, entries: &[String]) -> Self {
+        let mut allowlist = self.inner.allowlist.clone();
+        for entry in entries {
+            let clean = strip_default_ignorable(entry);
+            if !clean.trim().is_empty() && !allowlist.contains(&clean) {
+                allowlist.push(clean);
+            }
+        }
+        Self {
+            inner: Arc::new(SanitizerInner {
+                patterns: self.inner.patterns.clone(),
+                allowlist,
+                escapes: self.inner.escapes.clone(),
+            }),
+        }
+    }
+
+    /// What exempting `entries` changes when `texts` are scrubbed: the entries
+    /// that do not strictly reduce the total number of redactions on their own,
+    /// and how many net redactions of each kind the matched entries keep
+    /// together. Checking total redaction count prevents a Tier-2→Tier-3 or
+    /// overlapping-pattern cascade (where skipping an inner or outer rule leaves
+    /// another rule redacting the same secret) from counting as an exemption.
+    #[must_use]
+    pub fn exemption_report(&self, entries: &[String], texts: &[&str]) -> ExemptionReport {
+        let mut labels: Vec<&'static str> = Vec::new();
+        for pattern in &self.inner.patterns {
+            if !labels.contains(&pattern.label) {
+                labels.push(pattern.label);
+            }
+        }
+        let count_label = |outputs: &[String], label: &str| -> usize {
+            let marker = format!("[REDACTED:{label}]");
+            outputs.iter().map(|out| out.matches(&marker).count()).sum()
+        };
+        let total_redactions = |outputs: &[String]| -> usize {
+            labels.iter().map(|label| count_label(outputs, label)).sum()
+        };
+
+        let base: Vec<String> = texts.iter().map(|text| self.scrub(text)).collect();
+        let base_total = total_redactions(&base);
+        let mut unmatched = Vec::new();
+        let mut matched_entries = Vec::new();
+        for entry in entries {
+            let alone = self.with_extra_allowlist(std::slice::from_ref(entry));
+            let alone_outputs: Vec<String> = texts.iter().map(|text| alone.scrub(text)).collect();
+            if total_redactions(&alone_outputs) < base_total {
+                matched_entries.push(entry.clone());
+            } else {
+                unmatched.push(entry.clone());
+            }
+        }
+        if matched_entries.is_empty() {
+            return ExemptionReport {
+                unmatched,
+                kept: Vec::new(),
+            };
+        }
+
+        let exempt = self.with_extra_allowlist(&matched_entries);
+        let exempted: Vec<String> = texts.iter().map(|text| exempt.scrub(text)).collect();
+        let per_label: Vec<(&'static str, usize, usize)> = labels
+            .iter()
+            .map(|&label| {
+                (
+                    label,
+                    count_label(&base, label),
+                    count_label(&exempted, label),
+                )
+            })
+            .collect();
+        // If an entry skipped one rule on a span only for a later rule to redact
+        // it under a different label while genuinely exempting another span,
+        // absorb the shifted count so `kept` never exceeds the net reduction.
+        let mut shifted: usize = per_label
+            .iter()
+            .map(|&(_, before, after)| after.saturating_sub(before))
+            .sum();
+        let kept = per_label
+            .into_iter()
+            .filter_map(|(label, before, after)| {
+                let raw_drop = before.saturating_sub(after);
+                if raw_drop == 0 {
+                    return None;
+                }
+                let absorbed = raw_drop.min(shifted);
+                shifted -= absorbed;
+                let net = raw_drop - absorbed;
+                (net > 0).then_some((label, net))
+            })
+            .collect();
+        ExemptionReport { unmatched, kept }
     }
 
     /// Scrub a single string. Each match is replaced with
@@ -2530,6 +2754,160 @@ mod tests {
         assert_eq!(sn.scrub(&complete), "[REDACTED:private_key]");
         let unterminated = format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n");
         assert_eq!(sn.scrub(&unterminated), "[REDACTED:private_key]\n");
+    }
+
+    /// The issue's example (#2704): `credential = keychain` reads as an
+    /// auth header, though the note names no secret.
+    const REVIEWED_NOTE: &str =
+        "before a merge, run the check script (git credential = keychain helper, read-only)";
+
+    #[test]
+    fn extra_allowlist_keeps_reviewed_text_for_that_copy_only() {
+        let base = Sanitizer::builtin();
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+
+        let exempt = base.with_extra_allowlist(&["credential = keychain".to_string()]);
+        assert_eq!(exempt.scrub(REVIEWED_NOTE), REVIEWED_NOTE);
+        // The copy leaves the sanitizer it came from as it was.
+        assert!(base.scrub(REVIEWED_NOTE).contains("[REDACTED:auth_header]"));
+        // An unrelated secret in the same text is still redacted.
+        let token = "token=ghp_FAKEfakeFAKEfakeFAKEfake012345678";
+        assert_eq!(exempt.scrub(token), "token=[REDACTED:github_token]");
+    }
+
+    #[test]
+    fn extra_allowlist_drops_blank_entries_and_never_exempts_a_private_key() {
+        let base = Sanitizer::builtin();
+        let blank = base.with_extra_allowlist(&[String::new(), "  ".to_string()]);
+        assert_eq!(blank.scrub(REVIEWED_NOTE), base.scrub(REVIEWED_NOTE));
+
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let exempt = base.with_extra_allowlist(&["b3Bl".to_string()]);
+        assert_eq!(exempt.scrub(&key), "[REDACTED:private_key]");
+    }
+
+    #[test]
+    fn exemption_report_counts_kept_kinds_and_names_unmatched_entries() {
+        let base = Sanitizer::builtin();
+        let key =
+            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let texts = [REVIEWED_NOTE, key.as_str(), "plain title"];
+        let entries = [
+            "credential = keychain".to_string(),
+            "b3Bl".to_string(),
+            "not in any text".to_string(),
+        ];
+        let report = base.exemption_report(&entries, &texts);
+        assert_eq!(report.kept, vec![("auth_header", 1)]);
+        // A private key cannot be exempted, so its entry keeps nothing.
+        assert_eq!(report.unmatched, vec!["b3Bl", "not in any text"]);
+
+        let none = base.exemption_report(&["credential = keychain".to_string()], &["no match"]);
+        assert!(none.kept.is_empty());
+        assert_eq!(none.unmatched, vec!["credential = keychain"]);
+    }
+
+    #[test]
+    fn exemption_report_rejects_cascaded_redactions_that_do_not_reduce_total_markers() {
+        // Allowing an outer or prefix fragment skips one rule only for another
+        // tier or overlapping rule to redact the secret anyway: total
+        // `[REDACTED:...]` count does not decrease, so the entry must be
+        // reported as unmatched with zero kept redactions.
+        let base = Sanitizer::builtin();
+        for (entry, text) in [
+            (
+                "Bearer",
+                "Authorization: Bearer sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+            (
+                "prefix_",
+                "Authorization: prefix_sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+            (
+                "OPENAI_API_KEY",
+                "OPENAI_API_KEY=sk-FAKEfakeFAKEfakeFAKEfake123456",
+            ),
+        ] {
+            let report = base.exemption_report(&[entry.to_string()], &[text]);
+            assert_eq!(report.unmatched, vec![entry], "{text}");
+            assert!(report.kept.is_empty(), "{text}: {:?}", report.kept);
+        }
+    }
+
+    #[test]
+    fn validate_allow_text_enforces_count_length_ignorable_control_and_alphanumeric_bounds() {
+        assert_eq!(
+            validate_allow_text(&[
+                "credential = keychain".to_string(),
+                "credential\u{200b} = keychain".to_string(),
+            ]),
+            Ok(vec!["credential = keychain".to_string()])
+        );
+
+        // Blank or zero-width-only entries.
+        for blank in ["", "   ", "\u{200b}\u{200c}\u{feff}", "  \u{200b}  "] {
+            assert_eq!(
+                validate_allow_text(&[blank.to_string()]),
+                Err(AllowTextError::Blank),
+                "{blank:?}"
+            );
+        }
+
+        // Control and bidi-override characters.
+        for ctrl in [
+            "cred\nkeychain",
+            "cred\rkeychain",
+            "cred\0keychain",
+            "cred\tkeychain",
+            "cred\x1b[31mkey",
+            "cred\u{202e}keychain",
+        ] {
+            assert_eq!(
+                validate_allow_text(&[ctrl.to_string()]),
+                Err(AllowTextError::ControlChar),
+                "{ctrl:?}"
+            );
+        }
+
+        // Trimmed non-ignorable length must be 4..=256 bytes and >= 4 chars.
+        for short_or_long in [
+            "sk-",
+            "   abc   ",
+            "ab\u{200b}\u{200b}\u{200b}",
+            "aé", // 3 bytes, 2 chars
+            "éé", // 4 bytes, 2 chars (< 4 chars)
+            &"a".repeat(257),
+            &format!("{}abcd", " ".repeat(253)),
+        ] {
+            assert_eq!(
+                validate_allow_text(&[short_or_long.to_string()]),
+                Err(AllowTextError::LengthOutOfBounds),
+                "{short_or_long:?}"
+            );
+        }
+
+        // At least one ASCII alphanumeric character is required.
+        for non_alnum in ["====", ": == :", "----", "éééé", "🔑🔑🔑🔑"] {
+            assert_eq!(
+                validate_allow_text(&[non_alnum.to_string()]),
+                Err(AllowTextError::MissingAsciiAlphanumeric),
+                "{non_alnum:?}"
+            );
+        }
+
+        // At most 16 unique entries; duplicates within 16 collapse cleanly.
+        let sixteen: Vec<String> = (0..16).map(|i| format!("token_{i:02}")).collect();
+        let mut with_dups = sixteen.clone();
+        with_dups.push("token_00".to_string());
+        assert_eq!(validate_allow_text(&with_dups), Ok(sixteen.clone()));
+
+        let mut seventeen = sixteen;
+        seventeen.push("token_16".to_string());
+        assert_eq!(
+            validate_allow_text(&seventeen),
+            Err(AllowTextError::TooManyEntries)
+        );
     }
 
     #[test]
