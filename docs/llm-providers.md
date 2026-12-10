@@ -197,7 +197,7 @@ ai-memory llm-test --provider opencode --model claude-sonnet-5-5 --prompt "Reply
 
 <a id="openrouter"></a>
 [OpenRouter](https://openrouter.ai) is used through the generic `openai-compat`
-provider, the same wiring as Atlas Cloud, OrcaRouter, Nodecode, Ollama, vLLM, and LM
+provider, the same wiring as Atlas Cloud, OrcaRouter, Ollama, vLLM, and LM
 Studio. There is no dedicated `openrouter` provider name, and setting
 `AI_MEMORY_LLM_PROVIDER=openrouter` fails at startup with
 `AI_MEMORY_LLM_PROVIDER=openrouter is not one of anthropic|openai|gemini|openai-compat|...`.
@@ -216,17 +216,6 @@ AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4-flash
 AI_MEMORY_LLM_COMPAT_STRICT=true
 # Set only when the endpoint defaults an omitted field to SSE:
 AI_MEMORY_LLM_COMPAT_STREAM=false
-```
-
-For [Nodecode](https://nodecode.ai/docs/cyber) (Cyber v1, memory-only zero data
-retention, operated by Foresight Labs in the EU), point the same `openai-compat`
-wiring at `https://api.nodecode.ai/v1` with your `sk-nc-...` key:
-
-```bash
-AI_MEMORY_LLM_PROVIDER=openai-compat
-AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
-AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
-LLM_API_KEY=sk-nc-...
 ```
 
 Then verify:

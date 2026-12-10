@@ -13,6 +13,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)
 - Documented Infer as an endpoint for the existing `openai-compat` provider. (#2774)
