@@ -7145,7 +7145,7 @@ mod tests {
             let db_path = db_path.clone();
             async move {
                 let db = rusqlite::Connection::open(db_path).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
                     loop {
                         let pending: bool = db
                             .query_row(
@@ -7260,7 +7260,7 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
             while store
                 .reader
                 .session_consolidation_queue()
@@ -7363,7 +7363,7 @@ mod tests {
             )
             .unwrap()
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
             loop {
                 let now = jiff::Timestamp::now().as_microsecond();
                 if test_consolidation_cooldown(&store).remaining(now).is_some()
