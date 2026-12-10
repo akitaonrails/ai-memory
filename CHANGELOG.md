@@ -57,6 +57,13 @@ version in [`docs/changelog/`](docs/changelog/):
   keep the token file's token. An install with no token file still wires its
   env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
   with that server. (#2763)
+- Refused renaming the `default` workspace through `/admin/rename-workspace`.
+  Hook capture for a checkout without a workspace marker, the global
+  preferences scope and the profiles find that workspace by name, so the
+  rename left them in the renamed workspace while the next capture created a
+  new, empty `default`, and renaming it back then failed because the name was
+  taken. Renaming another workspace to `default` still works when no
+  workspace holds that name. (#2811)
 - Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
   upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
   a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
