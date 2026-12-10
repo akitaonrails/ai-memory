@@ -993,6 +993,14 @@ pub(crate) enum WriteCmd {
         run_id: ManagedRunId,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    CancelManagedRunsByLeaseOwner {
+        authority: Option<crate::workstream::ManagedRunAuthority>,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_user: Option<String>,
+        lease_owner: String,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
     LinkManagedRunSession {
         run_id: ManagedRunId,
         agent: AgentKind,
@@ -4476,6 +4484,29 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Expire active managed-run leases matching an exact `lease_owner` in one
+    /// authorized scope and operator bucket (#2795).
+    pub async fn cancel_managed_runs_by_lease_owner(
+        &self,
+        authority: Option<crate::workstream::ManagedRunAuthority>,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_user: Option<String>,
+        lease_owner: impl Into<String>,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::CancelManagedRunsByLeaseOwner {
+            authority,
+            workspace_id,
+            project_id,
+            owner_user,
+            lease_owner: lease_owner.into(),
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Attach the harness-native session observed by a managed SessionStart.
     pub async fn link_managed_run_session(
         &self,
@@ -6366,6 +6397,24 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::CancelManagedRun { run_id, reply } => {
                 let result = crate::workstream::cancel_run(&mut conn, run_id);
                 send_or_warn(reply, result, "cancel_managed_run");
+            }
+            WriteCmd::CancelManagedRunsByLeaseOwner {
+                authority,
+                workspace_id,
+                project_id,
+                owner_user,
+                lease_owner,
+                reply,
+            } => {
+                let result = crate::workstream::cancel_runs_by_lease_owner(
+                    &mut conn,
+                    authority.as_ref(),
+                    workspace_id,
+                    project_id,
+                    owner_user.as_deref(),
+                    &lease_owner,
+                );
+                send_or_warn(reply, result, "cancel_managed_runs_by_lease_owner");
             }
             WriteCmd::LinkManagedRunSession {
                 run_id,

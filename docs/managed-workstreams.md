@@ -1442,9 +1442,13 @@ the conflict remains and concurrent writers are still rejected.
 
 ### Lease recovery
 
-A launcher that dies without releasing its lease (killed, its terminal
-closed, or a sandbox such as ai-jail torn down) leaves the workstream held
-until that lease lapses. An interactive relaunch (stdin and stderr are
+A launcher that dies abruptly without releasing its lease (`SIGKILL` or a host
+crash) leaves the workstream held until that lease lapses. Normal terminal
+interrupts and termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`) release the
+lease immediately in both `--no-jail` and `--jail` modes: under `--jail`, the
+outer host process supervises `ai-jail` with a per-launch lease identifier and
+expires any still-active lease for that launch if the sandbox tears down the
+inner process before `/finish` can run. An interactive relaunch (stdin and stderr are
 terminals) no longer fails on that: the conflict reports the lease's expiry, so
 ai-memory says who holds it and waits for it to lapse (at most one lease,
 ~90 seconds; `Ctrl+C` aborts), then starts normally. If the holder renews the

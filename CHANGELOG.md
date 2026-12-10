@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Released the managed-workstream lease immediately when `ai-memory run --jail`
+  or `--no-jail` is interrupted by `Ctrl-C` (`SIGINT`), `SIGTERM`, or `SIGHUP`,
+  supervising `ai-jail` with a per-launch lease identifier so sandbox teardown
+  no longer leaves the workstream blocked on `409 Conflict` while keeping
+  concurrent jailed workstreams untouched. (#2795)
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
   and hookless session finalization, upgrading a linked `<uuid>` run to its

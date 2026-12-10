@@ -1434,9 +1434,14 @@ o conflito permanece e escritores concorrentes continuam sendo rejeitados.
 
 ### Recuperação de concessão (lease)
 
-Um inicializador que encerra sem liberar sua concessão (morto, seu terminal
-fechado, ou uma sandbox como o ai-jail desfeita) deixa o workstream retido
-até que essa concessão expire. Uma reinicialização interativa (stdin e stderr são
+Um inicializador que encerra abruptamente sem liberar sua concessão (`SIGKILL`
+ou queda do host) deixa o workstream retido até que essa concessão expire.
+Interrupções normais de terminal e sinais de término (`SIGINT`, `SIGTERM`,
+`SIGHUP`) liberam a concessão imediatamente tanto em `--no-jail` quanto em
+`--jail`: sob `--jail`, o processo externo no host supervisiona o `ai-jail` com
+um identificador exclusivo de concessão por execução e expira qualquer concessão
+ainda ativa daquela execução se a sandbox encerrar o processo interno antes da
+finalização. Uma reinicialização interativa (stdin e stderr são
 terminais) não falha mais por causa disso: o conflito relata a expiração da concessão, de modo que
 o ai-memory informa quem a detém e espera que ela expire (no máximo uma concessão,
 ~90 segundos; `Ctrl+C` aborta), e então inicia normalmente. Se o detentor renovar a

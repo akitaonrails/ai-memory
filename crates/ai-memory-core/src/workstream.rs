@@ -536,6 +536,29 @@ pub struct RenamedManagedWorkstream {
     pub to: String,
 }
 
+/// Request to expire active managed-run leases matching an exact launcher
+/// `lease_owner` within one authorized scope and operator bucket (#2795).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelManagedRunsByLeaseRequest {
+    /// Workspace name resolved by the host CLI.
+    pub workspace: String,
+    /// Project name resolved by the host CLI (empty when `project_id` is set).
+    #[serde(default)]
+    pub project: String,
+    /// Select an existing project within `workspace` by ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// Exact non-empty `lease_owner` minted for the supervised launch.
+    pub lease_owner: String,
+}
+
+/// Response from `POST /workstream/runs/cancel-by-lease`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelManagedRunsByLeaseResponse {
+    /// Number of active managed runs expired by this request.
+    pub cancelled_runs: usize,
+}
+
 /// Stored workstream event returned by history reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkstreamEvent {

@@ -1502,6 +1502,66 @@ pub(crate) fn cancel_run(conn: &mut Connection, run_id: ManagedRunId) -> StoreRe
     Ok(changed > 0)
 }
 
+/// Expire active managed-run leases matching an exact non-attach `lease_owner`
+/// within one scope and operator bucket (#2795).
+pub(crate) fn cancel_runs_by_lease_owner(
+    conn: &mut Connection,
+    authority: Option<&ManagedRunAuthority>,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    owner_user: Option<&str>,
+    lease_owner: &str,
+) -> StoreResult<usize> {
+    let trimmed = lease_owner.trim();
+    if trimmed.is_empty()
+        || lease_owner.len() > 256
+        || lease_owner.chars().any(char::is_control)
+        || trimmed.eq_ignore_ascii_case("hook-attach")
+        || trimmed
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        return Err(StoreError::InvalidState(
+            "invalid lease_owner for managed-run cancellation".into(),
+        ));
+    }
+    if let Some(authority) = authority {
+        let project_authz = crate::project_authz::resolve_project_authz_strict(
+            conn,
+            workspace_id,
+            project_id,
+            &authority.principal,
+            authority.distinguishes_operators,
+        )?;
+        match authority.project_policy {
+            RunProjectPolicy::TrustedProxyLegacy
+                if !project_authz.reserved_global && !project_authz.private_profile => {}
+            RunProjectPolicy::TrustedProxyLegacy | RunProjectPolicy::Grants => project_authz
+                .authorize(crate::ProjectAccess::Write)
+                .map_err(|failure| StoreError::Forbidden(failure.message()))?,
+        }
+    }
+    let now = Timestamp::now().as_microsecond();
+    let changed = conn.execute(
+        "UPDATE managed_runs SET state = 'expired', ended_at = ?5, lease_expires_at = ?5 \
+         WHERE state = 'active' \
+           AND workstream_id IN ( \
+               SELECT id FROM workstreams WHERE workspace_id = ?1 AND project_id = ?2 \
+           ) \
+           AND owner_user IS ?3 \
+           AND lease_owner = ?4 \
+           AND lease_owner NOT LIKE 'hook-attach:%'",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            owner_user,
+            lease_owner,
+            now,
+        ],
+    )?;
+    Ok(changed)
+}
+
 /// Link the native session reported by a managed child hook.
 pub(crate) fn link_native_session(
     conn: &mut Connection,

@@ -7941,3 +7941,138 @@ async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non
         "accepted delivery cursor 3 must carry forward across suffix migration"
     );
 }
+
+#[tokio::test]
+async fn cancel_runs_by_lease_owner_expires_only_matching_active_run_in_scope_and_operator() {
+    use ai_memory_core::{AuthLevel, Sanitizer};
+    use ai_memory_store::FinishWorkstreamRun;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other-project", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let bob = operator("bob");
+
+    let target_lease = "workstation:101:jail-11111111-1111-4111-8111-111111111111";
+    let sibling_lease = "workstation:102:jail-22222222-2222-4222-8222-222222222222";
+    let finished_lease = "workstation:100:jail-00000000-0000-4000-8000-000000000000";
+
+    let open_run = |project_id, name: &str, lease: &str, owner: String| {
+        let store = &store;
+        let name = name.to_owned();
+        let lease = lease.to_owned();
+        async move {
+            store
+                .writer
+                .prepare_workstream_run_owned(
+                    PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: ws,
+                        project_id,
+                        repo_fingerprint: format!("repo-{name}"),
+                        worktree_fingerprint: format!("tree-{name}"),
+                        cwd: "/repo".into(),
+                        agent: AgentKind::ClaudeCode,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::New(name),
+                        lease_owner: lease,
+                    },
+                    Some(owner),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Cleanly finished run with `finished_lease`.
+    let finished_run = open_run(proj, "ws-finished", finished_lease, alice.clone()).await;
+    store
+        .writer
+        .finish_workstream_run(
+            finish_authority(AuthLevel::Root, None, Some("alice")),
+            FinishWorkstreamRun {
+                sanitizer: Sanitizer::builtin(),
+                run_id: finished_run.run_id,
+                native_session_id: None,
+                source_cursor: None,
+                events: Vec::new(),
+                complete: true,
+                segment_path: None,
+                exit_code: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Target active run, sibling concurrent jail run, foreign-operator run with
+    // the SAME `target_lease`, foreign-project run with the SAME `target_lease`,
+    // and a hook-attached run.
+    let target_run = open_run(proj, "ws-target", target_lease, alice.clone()).await;
+    let sibling_run = open_run(proj, "ws-sibling", sibling_lease, alice.clone()).await;
+    let foreign_owner_run = open_run(proj, "ws-bob", target_lease, bob.clone()).await;
+    let foreign_proj_run = open_run(other_proj, "ws-other-proj", target_lease, alice.clone()).await;
+    let attach_run = open_run(proj, "ws-attach", "hook-attach:claude-1", alice.clone()).await;
+
+    // Reserved `hook-attach:*`, empty, and control-char values are rejected.
+    for invalid in [
+        "",
+        "   ",
+        "bad\nlease",
+        "hook-attach",
+        "hook-attach:claude-1",
+        "HOOK-ATTACH:claude-1",
+    ] {
+        assert!(matches!(
+            store
+                .writer
+                .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), invalid)
+                .await,
+            Err(StoreError::InvalidState(_))
+        ));
+    }
+
+    // Cancelling `finished_lease` touches 0 rows and keeps `finished_run` as `finished`.
+    assert_eq!(
+        store
+            .writer
+            .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), finished_lease)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Cancelling `target_lease` as Alice in `(ws, proj)` expires ONLY `target_run`.
+    assert_eq!(
+        store
+            .writer
+            .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), target_lease)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let state_of = |run_id| {
+        let store = &store;
+        async move {
+            store
+                .reader
+                .managed_run_status(run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        }
+    };
+    assert_eq!(state_of(target_run.run_id).await, "expired");
+    assert_eq!(state_of(finished_run.run_id).await, "finished");
+    assert_eq!(state_of(sibling_run.run_id).await, "active");
+    assert_eq!(state_of(foreign_owner_run.run_id).await, "active");
+    assert_eq!(state_of(foreign_proj_run.run_id).await, "active");
+    assert_eq!(state_of(attach_run.run_id).await, "active");
+}
