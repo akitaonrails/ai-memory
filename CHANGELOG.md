@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed the secret scrubber in `ai-memory-core` storing a credential verbatim
+  when its value is in single quotes, as Python prints a dict
+  (`{'password': '…'}`) and `console.log` prints an object
+  (`{ password: '…' }`). The `auth_header` rule, which knows `password`,
+  `apiKey`, `accessToken`, `Authorization` and its other auth-word names,
+  took only double quotes around a key or value, while the bare `token` rule,
+  the env rules and the `ai-memory-client` scrub already took single ones. A
+  single quote now works like a double one, so these, Python keyword
+  arguments, Django's `'PASSWORD': '…'` and single-quoted YAML and shell
+  assignments are redacted as `auth_header`. (#2807)
+
 - Released the managed-workstream lease immediately when `ai-memory run --jail`
   or `--no-jail` is interrupted by `Ctrl-C` (`SIGINT`), `SIGTERM`, or `SIGHUP`,
   supervising `ai-jail` with a per-launch lease identifier so sandbox teardown

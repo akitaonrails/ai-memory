@@ -19,7 +19,9 @@
     {"input": "\"Bearer ABCDEFGHIJ\\u200bBearer a\\u0069m_ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZA=YYYYYYY\"", "secret": "YYYYYYY", "kept": ["\""]},
     {"input": "SECRET_KEY_BASE=fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\nPORT=3000", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["PORT=3000"]},
     {"input": "secret_key_base = 'fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000'", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000"},
-    {"input": "%{\"secret_key_base\" => \"fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\", \"port\" => 4000}", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["port"]}
+    {"input": "%{\"secret_key_base\" => \"fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\", \"port\" => 4000}", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["port"]},
+    {"input": "{'user': 'admin', 'password': 'FAKEfake0123456789abcdef', 'port': 5432}", "secret": "FAKEfake0123456789abcdef", "kept": ["'user': 'admin'", "'port': 5432"]},
+    {"input": "{ user: 'admin', apiKey: 'FAKEfake0123456789abcdef', port: 5432 }", "secret": "FAKEfake0123456789abcdef", "kept": ["user: 'admin'", "port: 5432"]}
   ],
   "invisibles": [
     "\u200b",
