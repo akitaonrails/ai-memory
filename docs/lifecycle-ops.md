@@ -663,8 +663,11 @@ a low-level re-stamp:
    same transaction re-resolves those edges in the source and destination
    workspaces against the moved project — rebinding to the destination's
    project, or going unresolved where it is absent — so the live graph matches a
-   clean reindex of the unchanged Markdown (#2264). Explicit
-   workspace-qualified and bare same-project edges are unaffected.
+   clean reindex of the unchanged Markdown (#2264). A workspace-qualified edge
+   that names the moved project, under its old or its new workspace name, is
+   re-resolved the same way wherever its source page lives (#2692). Bare
+   same-project edges and workspace-qualified edges that name another project
+   are unaffected.
 
 After a successful CLI true move, or a completed copy-purge move, the client
 rekeys its local `show` checkout link. Existing destination links win during a
