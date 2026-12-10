@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- A rule-based session page now takes its title from the session name a
+  harness reported (the `_ai_memory_session_name` label the dashboard already
+  shows), so a session started by machine prompts is found in search by the
+  name its client shows. A session without a name keeps the prompt-derived
+  title (#2805).
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session

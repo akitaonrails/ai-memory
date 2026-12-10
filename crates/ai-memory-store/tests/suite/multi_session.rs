@@ -530,6 +530,98 @@ async fn a_crossed_session_snapshot_counts_the_whole_session_as_a_number_only() 
     );
 }
 
+/// A session's harness-reported name titles its rule-based page (#2805), but
+/// only from the scope the session belongs to (#1948): a snapshot opened
+/// through the observations of a project the session crossed into reads no
+/// label, so that project's page never carries the home project's name.
+#[tokio::test]
+async fn a_crossed_session_snapshot_reads_no_session_name_from_another_scope() {
+    use ai_memory_core::{
+        NewObservation, ObservationKind, Sanitized, Sanitizer, SessionDisplayName,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+    let home = store
+        .writer
+        .get_or_create_project(ws, "home", None)
+        .await
+        .unwrap();
+    let elsewhere = store
+        .writer
+        .get_or_create_project(ws, "elsewhere", None)
+        .await
+        .unwrap();
+    let session = SessionId::new();
+    let sanitizer = Sanitizer::builtin();
+    let prompt = |proj| {
+        Sanitized::new(
+            NewObservation {
+                occurred_at: None,
+                session_id: session,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "prompt".into(),
+                body: "body".into(),
+                importance: 5,
+                file_path: None,
+                trust_class: None,
+            },
+            &sanitizer,
+        )
+    };
+    store
+        .writer
+        .admit_hook_session_event_with_name(
+            NewSession {
+                id: session,
+                workspace_id: ws,
+                project_id: home,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+            },
+            prompt(home),
+            OwnerFilter::Any,
+            None,
+            None,
+            Some(SessionDisplayName {
+                name: "Home thread".into(),
+                updated_ns: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_observation(prompt(elsewhere))
+        .await
+        .unwrap();
+
+    // Violation: the project the session crossed into opens a snapshot from
+    // its own observations, and must not read the home project's label.
+    let from_elsewhere = store
+        .reader
+        .read_session_observations_in_scope(ws, elsewhere, session, |snap| snap.display_name())
+        .await
+        .unwrap();
+    assert_eq!(from_elsewhere, None, "another scope reads no session name");
+
+    // Control: the session's own scope reads it.
+    let from_home = store
+        .reader
+        .read_session_observations(ws, home, session, |snap| snap.display_name())
+        .await
+        .unwrap();
+    assert_eq!(from_home.as_deref(), Some("Home thread"));
+}
+
 fn page(ws: WorkspaceId, proj: ProjectId, path: &str, title: &str, body: &str) -> NewPage {
     NewPage {
         workspace_id: ws,

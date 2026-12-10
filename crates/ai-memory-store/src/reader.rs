@@ -17072,6 +17072,25 @@ impl SessionObservationSnapshot<'_> {
         )?)
     }
 
+    /// The harness-reported session name (#1948), only when the session row
+    /// belongs to this snapshot's scope: a visiting scope never reads another
+    /// project's label, the same rule the dashboard reader applies.
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn display_name(&self) -> StoreResult<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT display_name FROM sessions \
+                 WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+                params![self.session_id, self.workspace_id, self.project_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Row count and the session's first and last `created_at` in one
     /// aggregate pass, without reading a row.
     ///

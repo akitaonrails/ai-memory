@@ -118,7 +118,9 @@ busca do nome mais recente da thread. Outros adaptadores podem enviar
 `"_ai_memory_session_name": {"name": "Fix webhook retries", "updated_at": "2026-01-02T12:00:00Z"}`
 em um evento existente com o timestamp RFC 3339 original; nomes omitidos ou revisões mais antigas
 mantêm o rótulo armazenado, e mover a sessão para outro projeto ou espaço de trabalho limpa o rótulo
-do escopo anterior.
+do escopo anterior. A página `sessions/<id>.md` gerada por regras usa o nome armazenado como
+título, em vez de um título deduzido do primeiro prompt. Uma sessão sem nome mantém a regra do
+prompt.
 
 ## Temas e navegação responsiva
 

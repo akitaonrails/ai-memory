@@ -120,6 +120,9 @@ index for that thread's latest name. Other adapters can send
 on an existing event. Use the name's original RFC 3339 timestamp. An omitted
 name or an older revision leaves the stored label alone. If the session moves
 into another project or workspace, its previous scope's label is cleared.
+The rule-based `sessions/<id>.md` page uses the stored name as its title, in
+place of a title guessed from the first prompt. A session without a name keeps
+the prompt rule.
 
 ## Themes and responsive navigation
 

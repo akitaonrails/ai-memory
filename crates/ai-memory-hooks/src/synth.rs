@@ -507,10 +507,14 @@ fn build_digest(
         prompt_bodies_read += usize::from(body.is_some());
         title_scan.push(title, body.unwrap_or(""))
     })?;
-    let title = match title_scan.finish() {
-        PromptTitle::Found(title) => title,
-        PromptTitle::RejectedPreamble => format!("Session {session_id}"),
-        PromptTitle::Unusable => snapshot
+    // A name the harness reported for this session (#1948) is the one the
+    // operator knows it by, so it outranks anything guessed from prompts
+    // (#2805).
+    let title = match (snapshot.display_name()?, title_scan.finish()) {
+        (Some(name), _) => name,
+        (None, PromptTitle::Found(title)) => title,
+        (None, PromptTitle::RejectedPreamble) => format!("Session {session_id}"),
+        (None, PromptTitle::Unusable) => snapshot
             .scan(ObservationOrder::Asc, &[], None, fallback_title)?
             .unwrap_or_else(|| title_without_candidate(session_id, total)),
     };
@@ -2198,7 +2202,8 @@ mod tests {
 #[cfg(test)]
 mod load_with_count_scopes {
     use ai_memory_core::{
-        AgentKind, NewObservation, NewSession, ObservationKind, Sanitized, Sanitizer,
+        AgentKind, NewObservation, NewSession, ObservationKind, OwnerFilter, Sanitized, Sanitizer,
+        SessionDisplayName,
     };
     use ai_memory_store::Store;
 
@@ -2356,5 +2361,78 @@ mod load_with_count_scopes {
             .unwrap();
         assert_eq!(count, 3, "the count covers every project's rows");
         assert_eq!(digest.total, 1, "the digest holds only this project's row");
+    }
+
+    /// A name the harness reported for the session (#1948) titles its page
+    /// over the prompt-derived guess (#2805); a session without one keeps the
+    /// prompt rule.
+    #[tokio::test]
+    async fn a_reported_session_name_titles_the_page_over_the_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "names", None)
+            .await
+            .unwrap();
+        let admit = |sid: SessionId, name: Option<&str>| {
+            let session = NewSession {
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+            };
+            let prompt = NewObservation {
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "Notice from the parent agent about task".into(),
+                body: String::new(),
+                importance: 5,
+                occurred_at: None,
+                file_path: None,
+                trust_class: None,
+            };
+            let display_name = name.map(|name| SessionDisplayName {
+                name: name.into(),
+                updated_ns: 1,
+            });
+            store.writer.admit_hook_session_event_with_name(
+                session,
+                Sanitized::new(prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                display_name,
+            )
+        };
+        let named = SessionId::new();
+        let unnamed = SessionId::new();
+        admit(named, Some("Inspect the runtime API")).await.unwrap();
+        admit(unnamed, None).await.unwrap();
+
+        let reader = store.reader.clone();
+        let digest = SessionDigest::load(&reader, ws, proj, named).await.unwrap();
+        assert_eq!(digest.title, "Inspect the runtime API");
+        let page = synthesize_session_page(ws, proj, named, AgentKind::OpenCode, &digest);
+        assert_eq!(page.title, "Inspect the runtime API");
+        assert_eq!(page.frontmatter_json["title"], "Inspect the runtime API");
+
+        let digest = SessionDigest::load(&reader, ws, proj, unnamed)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Notice from the parent agent about task");
     }
 }
