@@ -171,6 +171,50 @@ async fn human(store: &Store, name: &str) -> UserId {
 }
 
 #[tokio::test]
+async fn search_hits_open_when_the_query_is_too_long_for_page_context() {
+    let f = fixture(false).await;
+    let app = web(&f, Recall::default());
+    let path = "w/default/alpha/p/notes/rotation.md";
+    let long = format!("{}rotation", "rotation+".repeat(250));
+
+    for scope in ["", "&workspace=default&project=alpha"] {
+        for (query, keeps_context) in [("rotation", true), (long.as_str(), false)] {
+            let (status, results) = get(
+                &app,
+                &format!("/web/search?q={query}&kind=fact&tier=semantic{scope}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let href = results
+                .split("href=\"")
+                .find_map(|suffix| {
+                    let (href, _) = suffix.split_once('"')?;
+                    href.starts_with(path).then_some(href)
+                })
+                .expect("the matching page is linked from the search results")
+                .replace("&amp;", "&");
+            let (status, page) = get(&app, &format!("/web/{href}"), None).await;
+            assert_eq!(status, StatusCode::OK, "search result did not open");
+            assert!(page.contains("Token rotation"));
+            if keeps_context {
+                assert!(href.contains("recall_q=rotation"));
+                assert!(href.contains("recall_kind=fact"));
+                assert!(href.contains("recall_tier=semantic"));
+            } else {
+                assert_eq!(href, path);
+            }
+        }
+    }
+    assert_eq!(
+        get(&app, &format!("/web/{path}?recall_q={long}"), None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn explain_renders_stream_ranks_rrf_authority_and_timings() {
     let f = fixture(false).await;
     let app = web(
