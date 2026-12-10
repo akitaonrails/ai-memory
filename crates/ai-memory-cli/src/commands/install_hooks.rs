@@ -5776,8 +5776,17 @@ function identityStyleParam(style: string | undefined): "path" | "host_path" {
   return style?.trim() === "host_path" ? "host_path" : "path";
 }
 
+const remoteIdentityCache = new Map<string, string | undefined>();
+
 function discoverRemoteIdentity(cwd: string | undefined): string | undefined {
   if (!cwd) return undefined;
+  if (remoteIdentityCache.has(cwd)) return remoteIdentityCache.get(cwd);
+  const identity = gitRemoteIdentity(cwd);
+  remoteIdentityCache.set(cwd, identity);
+  return identity;
+}
+
+function gitRemoteIdentity(cwd: string): string | undefined {
   for (const name of ["upstream", "origin"]) {
     try {
       const remote = execFileSync("git", ["-C", cwd, "config", "--get", `remote.${name}.url`], {
@@ -7158,7 +7167,31 @@ fn build_pi_extension_with_options(
         pi_mcp_bridge_source(tool_options),
         capture_source,
     );
-    let mut lifecycle = build_omp_extension(server_url, auth_token, project_strategy, capture_mode)
+    // Pi has no speculative background compaction (`session.compacting`); keep
+    // both `session_before_compact` and `session_compact` there while OMP
+    // registers `session_compact` alone
+    // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
+    const OMP_COMPACT_HOOK: &str = r#"  // Register `session_compact` alone: `session_before_compact` disables OMP
+  // speculative background compaction, and `session.compacting` fires during
+  // speculative summarization on a side snapshot (`[threshold - lead,
+  // threshold)`) that may take >1s or be discarded without committing
+  // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
+  api.on("session_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });"#;
+    const PI_COMPACT_HOOKS: &str = r#"  api.on("session_before_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });
+
+  api.on("session_compact", (_event: any, ctx: any) => {
+    postPreCompact(ctx);
+  });"#;
+    let omp = build_omp_extension(server_url, auth_token, project_strategy, capture_mode);
+    debug_assert_eq!(omp.matches(OMP_NEW_SESSION_HOOKS).count(), 1);
+    debug_assert_eq!(omp.matches(OMP_COMPACT_HOOK).count(), 1);
+    let mut lifecycle = omp
+        .replacen(OMP_NEW_SESSION_HOOKS, "", 1)
+        .replacen(OMP_COMPACT_HOOK, PI_COMPACT_HOOKS, 1)
         .replace(
             "install-hooks --agent omp --apply",
             "install-hooks --agent pi --apply",
@@ -7168,14 +7201,6 @@ fn build_pi_extension_with_options(
         .replace(
             "postHook(\"session-end\", sessionPayload(ctx));",
             "postHook(\"session-end\", piSessionPayload(ctx));",
-        )
-        .replace(
-            r#"
-  api.on("session.compacting", (_event: any, ctx: any) => {
-    postPreCompact(ctx);
-  });
-"#,
-            "\n",
         )
         .replace(
             "export default function AiMemoryExtension(api: any): void {",
@@ -7490,6 +7515,26 @@ async function bootstrapMcpBridge(pi: any): Promise<void> {
 }
 "#;
 
+const OMP_NEW_SESSION_HOOKS: &str = r#"  // /new switches in place. The cancellable pre-event still sees the old
+  // session manager, while the committed event only sees the new one.
+  let outgoing: Record<string, unknown> | undefined;
+  api.on("session_before_switch", (event: any, ctx: any) => {
+    outgoing = event?.reason === "new" ? sessionPayload(ctx) : undefined;
+  });
+  api.on("session_switch", (event: any, ctx: any) => {
+    const previous = outgoing;
+    outgoing = undefined;
+    const id = sessionID(ctx);
+    if (event?.reason !== "new" || !id || !previous ||
+        typeof previous.sessionID !== "string" || previous.sessionID === id ||
+        !startedSessions.has(previous.sessionID)) return;
+    postHook("session-end", previous);
+    noteSubagent(ctx);
+    startSession(ctx);
+  });
+
+"#;
+
 fn build_omp_extension(
     server_url: &str,
     auth_token: Option<&str>,
@@ -7789,7 +7834,7 @@ async function fetchHandoff(cwd: string, id: string | undefined): Promise<string
 }}
 
 export default function AiMemoryExtension(api: any): void {{
-  api.on("session_start", (_event: any, ctx: any) => {{
+{OMP_NEW_SESSION_HOOKS}  api.on("session_start", (_event: any, ctx: any) => {{
     noteSubagent(ctx);
     startSession(ctx);
   }});
@@ -7842,15 +7887,12 @@ export default function AiMemoryExtension(api: any): void {{
     }});
   }});
 
-  api.on("session_before_compact", (_event: any, ctx: any) => {{
-    postPreCompact(ctx);
-  }});
-
+  // Register `session_compact` alone: `session_before_compact` disables OMP
+  // speculative background compaction, and `session.compacting` fires during
+  // speculative summarization on a side snapshot (`[threshold - lead,
+  // threshold)`) that may take >1s or be discarded without committing
+  // (https://github.com/can1357/oh-my-pi/blob/main/docs/compaction.md).
   api.on("session_compact", (_event: any, ctx: any) => {{
-    postPreCompact(ctx);
-  }});
-
-  api.on("session.compacting", (_event: any, ctx: any) => {{
     postPreCompact(ctx);
   }});
 
@@ -16496,6 +16538,19 @@ model = "gpt-5"
             !extension.contains("api.on(\"session_shutdown\", (_event: any, ctx: any) => {"),
             "session_shutdown must not regress to the sync fire-and-forget form: {extension}"
         );
+        // OMP skips speculative compaction while any extension registers
+        // `session_before_compact`, and `session.compacting` fires during
+        // speculative summarization on a side snapshot (`docs/compaction.md`),
+        // so OMP registers `session_compact` alone.
+        assert!(extension.contains("api.on(\"session_compact\""));
+        assert!(
+            !extension.contains("api.on(\"session_before_compact\""),
+            "session_before_compact disables OMP speculative compaction: {extension}"
+        );
+        assert!(
+            !extension.contains("api.on(\"session.compacting\""),
+            "session.compacting fires on speculative OMP snapshots: {extension}"
+        );
     }
 
     /// OMP rebinds the extension into every subagent session and reports the
@@ -17475,6 +17530,59 @@ process.stdout.write(JSON.stringify({
             assert_eq!(run["scoped"], "OTHER-PROJECT-HANDOFF", "{run}");
         }
 
+        #[test]
+        fn omp_new_session_finishes_only_the_confirmed_outgoing_session() {
+            if !node_strips_types() {
+                eprintln!("skipping: node lacks --experimental-strip-types");
+                return;
+            }
+            let tmp = TempDir::new().unwrap();
+            let run = run_harness(
+                &tmp,
+                extension_under_test(),
+                r#"import extension from "./ext.template.ts";
+const events: any[] = [];
+globalThis.fetch = async (url: any, init: any) => {
+  const payload = JSON.parse(init.body);
+  events.push([new URL(url).searchParams.get("event"), payload.sessionID, payload.cwd]);
+  return new Response(null, { status: 204 });
+};
+const handlers: Record<string, any> = {};
+extension({ on: (event: string, fn: any) => { handlers[event] = fn; } });
+const root = process.argv[2];
+const ctx = (id: string) => ({ cwd: root + "/" + id, sessionManager: { getSessionId: () => id } });
+const fire = (event: string, id: string, reason?: string) => handlers[event]?.({ reason }, ctx(id));
+await fire("session_start", "first");
+await fire("session_before_switch", "first", "new"); // canceled
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "first", "new"); // same ID
+await fire("session_before_switch", "first", "resume");
+await fire("session_switch", "other", "resume");
+await fire("session_before_switch", "first", "fork");
+await fire("session_switch", "other", "fork");
+await fire("session_before_switch", "first", "new");
+await fire("session_switch", "second", "new");
+await fire("session_before_switch", "second", "resume");
+await fire("session_switch", "first", "resume");
+await fire("agent_end", "first"); // resume an ended ID without another SessionStart
+await fire("session_shutdown", "first");
+console.log(JSON.stringify(events));
+"#,
+                tmp.path(),
+            );
+            let dir = tmp.path().to_string_lossy();
+            assert_eq!(
+                run,
+                serde_json::json!([
+                    ["session-start", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                    ["session-start", "second", format!("{dir}/second")],
+                    ["stop", "first", format!("{dir}/first")],
+                    ["session-end", "first", format!("{dir}/first")],
+                ])
+            );
+        }
+
         /// Drives one top-level OMP session the way OMP reports it
         /// (`ctx.agent`, `docs/extensions.md` "Handler context"): its advisor's
         /// tool calls, a task subagent, a `/tan` clone, a revived subagent this
@@ -18067,6 +18175,8 @@ process.stdout.write(JSON.stringify({
         assert!(extension.contains("pi.on(\"session_before_compact\""));
         assert!(extension.contains("pi.on(\"session_compact\""));
         assert!(!extension.contains("pi.on(\"session.compacting\""));
+        assert!(!extension.contains("session_before_switch"));
+        assert!(!extension.contains("session_switch"));
         assert!(extension.contains("pi.on(\"agent_end\""));
         assert!(extension.contains("pi.on(\"session_shutdown\""));
         assert!(extension.contains("postHook(\"session-start\""));
@@ -22148,6 +22258,64 @@ mod identity_parity_tests {
         );
         assert!(query.contains("identity_style=path"), "{query}");
         assert!(query.contains("aliases=%5B%22main%22%5D"), "{query}");
+    }
+
+    /// OMP calls the marker and identity helpers synchronously on every hook,
+    /// so an uncached `git config` spawn per call blocked its UI thread.
+    #[test]
+    fn generated_typescript_caches_remote_identity_per_cwd() {
+        if !Command::new("node")
+            .args(["--experimental-strip-types", "-e", "0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        let non_git = tmp.path().join("non-git");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&non_git).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["remote", "add", "origin", "git@github.com:acme/api.git"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let module = tmp.path().join("remote-identity-cache.ts");
+        let source = format!(
+            "import {{ execFileSync }} from \"node:child_process\";\nimport {{ closeSync, existsSync, openSync, readFileSync, readSync, statSync }} from \"node:fs\";\nimport {{ basename, dirname, join, resolve, sep }} from \"node:path\";\nimport {{ homedir }} from \"node:os\";\nfunction tomlKey(text:string,key:string):string|undefined{{const m=new RegExp(`^\\\\s*${{key}}\\\\s*=\\\\s*\"([^\"]*)\"`,`m`).exec(text);return m?.[1];}}\n{}\n{}\nconst repo={};const nonGit={};const first=discoverRemoteIdentity(repo);execFileSync(\"git\",[\"-C\",repo,\"remote\",\"set-url\",\"origin\",\"git@github.com:acme/other.git\"]);const missFirst=discoverRemoteIdentity(nonGit);execFileSync(\"git\",[\"-C\",nonGit,\"init\",\"-q\"]);execFileSync(\"git\",[\"-C\",nonGit,\"remote\",\"add\",\"origin\",\"git@github.com:acme/late.git\"]);process.stdout.write(`${{first}} ${{discoverRemoteIdentity(repo)}} ${{String(missFirst)}} ${{String(discoverRemoteIdentity(nonGit))}}`);",
+            super::TS_REPO_ROOT_PROJECT,
+            super::ts_apply_marker_params(None, true),
+            serde_json::to_string(&repo.to_string_lossy()).unwrap(),
+            serde_json::to_string(&non_git.to_string_lossy()).unwrap(),
+        );
+        std::fs::write(&module, source).unwrap();
+        let output = Command::new("node")
+            .args(["--experimental-strip-types", "--no-warnings"])
+            .arg(&module)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "github.com/acme/api github.com/acme/api undefined undefined"
+        );
     }
 
     #[test]

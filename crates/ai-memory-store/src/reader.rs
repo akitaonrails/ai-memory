@@ -17260,7 +17260,10 @@ impl SessionObservationSnapshot<'_> {
         // leading-shape test, not SQL-expressible, and a session's titles are
         // bounded and small, so windowing happens in Rust over the kept set.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title FROM observations \
+            "SELECT title, \
+                    CASE WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                         THEN substr(body, 1, 1024) END \
+             FROM observations \
              WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?3 AND project_id = ?4 \
              ORDER BY created_at ASC, rowid ASC",
@@ -17272,12 +17275,17 @@ impl SessionObservationSnapshot<'_> {
                 self.workspace_id,
                 self.project_id,
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
         let mut titles = Vec::new();
-        for title in rows {
-            let title = title?;
-            if !ai_memory_core::looks_like_machine_turn(&title) {
+        for entry in rows {
+            let (title, body_prefix) = entry?;
+            let is_machine = ai_memory_core::looks_like_machine_turn(&title)
+                || body_prefix
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .is_some_and(ai_memory_core::looks_like_machine_turn);
+            if !is_machine {
                 titles.push(title);
             }
         }
@@ -17315,7 +17323,12 @@ impl SessionObservationSnapshot<'_> {
         mut visit: impl FnMut(&str, Option<&str>) -> bool,
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title, CASE WHEN instr(title, ?3) > 0 THEN body END \
+            "SELECT title, \
+                    CASE \
+                        WHEN instr(title, ?3) > 0 THEN body \
+                        WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                             THEN substr(body, 1, 1024) \
+                    END \
              FROM observations WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?4 AND project_id = ?5 \
              ORDER BY created_at ASC, rowid ASC",

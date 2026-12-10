@@ -305,12 +305,17 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
             manifest.write(manifest_path)?;
         }
         Err(error) if error.downcast_ref::<PreconditionFailed>().is_some() => {
-            let current = client
+            let current = match client
                 .mcp_read_page(&plan.workspace, &plan.project, None, &plan.destination_path)
                 .await
-                .with_context(|| {
-                    format!("reading {} after a refused write", plan.destination_path)
-                })?;
+                .with_context(|| format!("reading {} after a refused write", plan.destination_path))
+            {
+                Ok(current) => current,
+                Err(error) => {
+                    manifest.fail(manifest_path, &error)?;
+                    return Err(error);
+                }
+            };
             if let Some(error) = current.unverifiable(&plan.destination_path) {
                 manifest.fail(manifest_path, &error)?;
                 return Err(error);
@@ -2884,6 +2889,44 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
         assert_eq!(recorded["status"], "failed");
+    }
+
+    #[tokio::test]
+    async fn a_failed_rerun_read_marks_the_document_manifest_failed() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("notes.md");
+        fs::write(&file, "# Notes\n\nOne durable fact.").unwrap();
+        let server = MockServer::start(&[("w", "p")]);
+        let manifest = temp.path().join("manifest.json");
+        let recorded = || -> serde_json::Value {
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap()
+        };
+
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        let page_id = recorded()["page_id"].clone();
+        server.state().fail_read_page = true;
+        let error = run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("503"), "{error:#}");
+        let failure = recorded();
+        assert_eq!(failure["status"], "failed");
+        assert!(failure["error"].as_str().unwrap().contains("refused write"));
+        assert!(
+            failure["error"].as_str().unwrap().contains("503"),
+            "{failure}"
+        );
+        assert_eq!(server.state().stored_versions(), 1);
+
+        server.state().fail_read_page = false;
+        run(apply_args(&file, &server.url, &manifest))
+            .await
+            .unwrap();
+        assert_eq!(recorded()["status"], "present");
+        assert_eq!(recorded()["page_id"], page_id);
+        assert_eq!(server.state().stored_versions(), 1);
     }
 
     /// The server returns 12,000 characters of a body unless asked for more,

@@ -1176,10 +1176,6 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
         })
 }
 
-fn session_origin_query_suffix() -> String {
-    session_origin_query_suffix_with(env_lookup)
-}
-
 /// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
 /// handoff off for this execution. Inherited execution context, like
 /// `AI_MEMORY_RUN_ID`; anything but an explicit falsy value sends nothing, so
@@ -1462,6 +1458,8 @@ struct AntigravityPromptEvents {
     events: Vec<(String, String)>,
     /// Turn-final `PLANNER_RESPONSE` reply when `include_reply` was true.
     reply: Option<ai_memory_hooks::TranscriptReply>,
+    /// Session totals from a complete transcript when the status line was absent.
+    usage: Option<serde_json::Value>,
     /// Previous `last_reply_step` before this read, so `last_reply_step` is
     /// persisted only once the `Stop` entry itself is spooled.
     prior_last_reply_step: Option<u64>,
@@ -1559,6 +1557,7 @@ fn antigravity_transcript_prompt_events(
     raw: &serde_json::Value,
     extra_roots: Vec<PathBuf>,
     include_reply: bool,
+    include_usage: bool,
 ) -> Option<AntigravityPromptEvents> {
     let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
     let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
@@ -1568,7 +1567,8 @@ fn antigravity_transcript_prompt_events(
     });
     let home = home?.to_owned();
     let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
-    let (cursor_path, prior_last_reply_step, prior_reply_offset, read) =
+    let started = std::time::Instant::now();
+    let (cursor_path, prior_last_reply_step, prior_reply_offset, read, transcript) =
         run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
             let transcript = ai_memory_hooks::antigravity_transcript_path_with_roots(
                 &request,
@@ -1579,8 +1579,28 @@ fn antigravity_transcript_prompt_events(
             let prior_last_reply_step = cursor.last_reply_step;
             let prior_reply_offset = cursor.reply_offset;
             let read = ai_memory_hooks::read_transcript_turn(&transcript, &cursor, include_reply)?;
-            Some((cursor_path, prior_last_reply_step, prior_reply_offset, read))
+            Some((
+                cursor_path,
+                prior_last_reply_step,
+                prior_reply_offset,
+                read,
+                transcript,
+            ))
         })??;
+    // Preserve prompt and reply delivery even if the optional usage scan
+    // exhausts the remainder of this hook's existing transcript deadline.
+    let remaining_scan_bytes = read.remaining_scan_bytes;
+    let usage = (include_usage && remaining_scan_bytes > 0)
+        .then(|| {
+            let remaining = ANTIGRAVITY_TRANSCRIPT_READ_BUDGET.checked_sub(started.elapsed())?;
+            run_before_deadline(remaining, move || {
+                ai_memory_hooks::antigravity::read_transcript_usage(
+                    &transcript,
+                    remaining_scan_bytes,
+                )
+            })?
+        })
+        .flatten();
     let mut events = Vec::with_capacity(read.prompts.len());
     for prompt in &read.prompts {
         let mut body = serde_json::Map::new();
@@ -1603,6 +1623,7 @@ fn antigravity_transcript_prompt_events(
     Some(AntigravityPromptEvents {
         events,
         reply: read.reply,
+        usage,
         prior_last_reply_step,
         prior_reply_offset,
         cursor_path,
@@ -2297,13 +2318,14 @@ where
     // Antigravity's PreInvocation fires before every model call; only
     // invocation zero, the start of a user turn, is a boundary.
     let antigravity = antigravity_boundary(agent_kind, &args.event, &json);
+    let runtime_lookup = |key: &str| runtime_env.var_os(key).and_then(|v| v.into_string().ok());
     let event_admits_capture = should_process_hook_event(agent_kind, &args.event, &json)
         && !is_redundant_cursor_copy(
             agent_kind,
             &json,
             super::install_hooks::cursor_native_hooks_installed,
         )
-        && !is_dropped_plugin_copy(&args, &json, env_lookup)
+        && !is_dropped_plugin_copy(&args, &json, runtime_lookup)
         && !hermes_delegated_child;
     if !event_admits_capture && !args.check_capture {
         write_success_response(stdout, agent_kind, hook_event)?;
@@ -2735,14 +2757,9 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix_with(|key| {
-        runtime_env
-            .var_os(key)
-            .and_then(|value| value.into_string().ok())
-            .or_else(|| env_lookup(key))
-    });
-    let session_origin_qs = session_origin_query_suffix();
-    let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
+    let managed_qs = managed_run_query_suffix_with(runtime_lookup);
+    let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
+    let auto_handoff_qs = auto_handoff_query_suffix_with(runtime_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
@@ -2808,9 +2825,22 @@ where
                 &json,
                 extra_roots,
                 want_antigravity_reply,
+                hook_event == HookEvent::Stop
+                    && !antigravity_turn_only
+                    && !metadata_only
+                    && json.get("_ai_memory_usage").is_none()
+                    && ai_memory_hooks::antigravity_conversation_id(&json)
+                        == canonical_session_id.as_deref(),
             )
         })
         .flatten();
+        if let Some(usage) = antigravity_prompts
+            .as_mut()
+            .and_then(|prompts| prompts.usage.take())
+        {
+            json["_ai_memory_usage"] = usage;
+            payload_dirty = true;
+        }
         let mut pending_stop_cursor: Option<PendingStopCursor> = None;
         if want_antigravity_reply
             && let Some(prompts) = antigravity_prompts.as_mut()
@@ -13707,6 +13737,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_acp_stop_reports_only_its_measured_transcript_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("project");
+        fs::create_dir_all(&proj).unwrap();
+        let path = agy_transcript(&home, "agy-acp");
+        append_user_input(&path, 50, "A short prompt");
+        let response = |step, status, input, cached, output| {
+            serde_json::json!({
+                "step_index": step, "type": "PLANNER_RESPONSE", "status": status,
+                "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output,
+                "model": "gemini-4-carbon-medium", "thinking": "PRIVATE STEP TEXT"
+            })
+        };
+        let steps = [
+            response(52, "DONE", 3000, 71000, 593),
+            response(52, "DONE", 2979, 71901, 594),
+            response(55, "IN_PROGRESS", 75725, 0, 1),
+            response(55, "DONE", 75725, 0, 381),
+            serde_json::json!({
+                "step_index": 57, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+                "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 25
+            }),
+        ];
+        fs::write(
+            path.with_file_name("transcript_full.jsonl"),
+            steps.map(|s| s.to_string()).join("\n"),
+        )
+        .unwrap();
+        for (session, expected) in [("agy-acp", true), ("agy-acp", true), ("other", false)] {
+            let payload = agy_event_payload(
+                session,
+                &proj,
+                &path,
+                serde_json::json!({
+                    "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+                }),
+            );
+            run_agy_hook(&data, &home, "stop", payload).await;
+            let entries = take_spooled_entries(&data);
+            let stop = entries
+                .iter()
+                .find(|e| query_param(&e.url, "event") == Some("stop"))
+                .unwrap();
+            assert!(!stop.body.contains("PRIVATE STEP TEXT"));
+            let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+            if expected {
+                assert_eq!(
+                    body["_ai_memory_usage"],
+                    serde_json::json!({
+                        "input_tokens": 78804, "cache_read_tokens": 71901,
+                        "output_tokens": 1000, "cache_write_tokens": 0,
+                        "model": "gemini-4-carbon-medium"
+                    })
+                );
+            } else {
+                assert!(body.get("_ai_memory_usage").is_none());
+            }
+        }
+        let statusline = serde_json::json!({
+            "session_id": "agy-acp",
+            "context_window": { "total_input_tokens": 123, "total_output_tokens": 7 }
+        });
+        assert!(
+            crate::commands::session_usage::record_antigravity_statusline_usage(&data, &statusline)
+        );
+        let payload = agy_event_payload(
+            "agy-acp",
+            &proj,
+            &path,
+            serde_json::json!({
+                "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+            }),
+        );
+        run_agy_hook(&data, &home, "stop", payload).await;
+        let entries = take_spooled_entries(&data);
+        let stop = entries
+            .iter()
+            .find(|e| query_param(&e.url, "event") == Some("stop"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+        assert_eq!(body["_ai_memory_usage"]["input_tokens"], 123);
+        assert_eq!(body["_ai_memory_usage"]["output_tokens"], 7);
+    }
+
+    #[tokio::test]
     async fn antigravity_stop_and_session_end_attach_cached_usage_and_omit_when_absent() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
@@ -13930,6 +14047,8 @@ mod tests {
             args.agent = "claude-code".to_string();
             args
         };
+        // Direct launch: an empty test RuntimeEnv never falls back to the
+        // ambient host environment even when cargo runs inside `ai-memory run`.
         let env = RuntimeEnv::with_process_env_for_tests(&[]);
         let session_id = "94e41265-4001-431c-828e-1c54953e596b";
         let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
@@ -15275,5 +15394,211 @@ mod tests {
             direct_metrics.snapshot().file_paths(),
             "file-path indexing outcomes must match direct /hook"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_test_runtime_env_never_leaks_ambient_launcher_variables() {
+        const SUBPROCESS_MARKER: &str = "AI_MEMORY_TEST_AMBIENT_ISOLATION_CHILD";
+        const RUN_ID: &str = "0195f4a0-1111-7222-8333-444455556666";
+
+        if std::env::var_os(SUBPROCESS_MARKER).is_none() {
+            let child_env_dir = tempfile::TempDir::new().unwrap();
+            let child_home = child_env_dir.path().join("home");
+            let child_claude = child_home.join(".claude");
+            fs::create_dir_all(&child_claude).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "empty_test_runtime_env_never_leaks_ambient_launcher_variables",
+                    "--nocapture",
+                ])
+                .env(SUBPROCESS_MARKER, "1")
+                .env("HOME", &child_home)
+                .env("USERPROFILE", &child_home)
+                .env("AI_MEMORY_HOME", &child_home)
+                .env("CLAUDE_CONFIG_DIR", &child_claude)
+                .env(MANAGED_RUN_ENV, RUN_ID)
+                .env(SESSION_ORIGIN_ENV, "automation")
+                .env(AUTO_HANDOFF_ENV, "0")
+                .env("CLAUDE_PLUGIN_ROOT", "/tmp/claude-plugin")
+                .env(
+                    super::super::plugin_origin::HOOK_ORIGIN_ENV,
+                    "claude-code-plugin",
+                )
+                .output()
+                .expect("spawn ambient env isolation child");
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // 1. Positive control: `RuntimeEnv::from_process()` captures all four
+        //    ambient process environment variables for production `run_with_payload`.
+        let from_proc = RuntimeEnv::from_process();
+        assert_eq!(
+            from_proc
+                .var_os(MANAGED_RUN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some(RUN_ID),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(SESSION_ORIGIN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("automation"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(AUTO_HANDOFF_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("0"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os("CLAUDE_PLUGIN_ROOT")
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("/tmp/claude-plugin"),
+        );
+
+        // 2. Empty test RuntimeEnv reports none of them and `run_with_payload_in_home`
+        //    never leaks any of them from `std::env`.
+        let isolated = RuntimeEnv::with_process_env_for_tests(&[]);
+        for key in [
+            MANAGED_RUN_ENV,
+            SESSION_ORIGIN_ENV,
+            AUTO_HANDOFF_ENV,
+            "CLAUDE_PLUGIN_ROOT",
+            super::super::plugin_origin::HOOK_ORIGIN_ENV,
+        ] {
+            assert!(
+                isolated.var_os(key).is_none(),
+                "empty test RuntimeEnv leaked {key}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let data_isolated = tmp.path().join("data-isolated");
+        let data_proc = tmp.path().join("data-proc");
+        let repo = tmp.path().join("repo");
+        let repo_no_settings = tmp.path().join("repo-no-settings");
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::create_dir_all(&repo_no_settings).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_no_settings.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p2\"\n",
+        )
+        .unwrap();
+        // Install a project-local Claude settings hook on `repo` so a plugin
+        // invocation (`AI_MEMORY_HOOK_ORIGIN=claude-code-plugin`) is dropped as
+        // a duplicate while an ordinary settings invocation is admitted.
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"hooks":{"PostToolUse":[{"matcher":"","hooks":[{"type":"command","command":"ai-memory hook --event post-tool-use --agent claude-code --server-url http://127.0.0.1:49374"}]}]}}"#,
+        )
+        .unwrap();
+
+        let make_args = || HookArgs {
+            event: "post-tool-use".into(),
+            agent: "claude-code".into(),
+            server_url: dead_server_url(),
+            auth_token: None,
+            project_strategy: None,
+            capture_assistant: false,
+            capture_mode: None,
+            check_capture: false,
+            expected_profile: None,
+            chain_command_b64: None,
+        };
+
+        let payload_in = |cwd: &Path| {
+            serde_json::json!({
+                "session_id": "sess-isolated-1",
+                "cwd": cwd,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "README.md"},
+            })
+            .to_string()
+        };
+
+        run_with_payload_in_home(
+            Some(data_proc.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&data_proc)),
+            0,
+            "RuntimeEnv::from_process() must honour ambient plugin origin"
+        );
+
+        run_with_payload_in_home(
+            Some(data_isolated.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            isolated,
+        )
+        .await
+        .unwrap();
+        let isolated_entries = read_spooled_entries(&hook_spool::spool_dir(&data_isolated));
+        assert_eq!(
+            isolated_entries.len(),
+            1,
+            "isolated test RuntimeEnv must not leak ambient plugin origin"
+        );
+        let url = &isolated_entries[0].url;
+        assert!(!url.contains("managed_run="), "leaked managed_run: {url}");
+        assert!(
+            !url.contains("session_origin="),
+            "leaked session_origin: {url}"
+        );
+        assert!(!url.contains("auto_handoff="), "leaked auto_handoff: {url}");
+
+        // And with `RuntimeEnv::from_process()` on `repo_no_settings`, all three
+        // query parameters are populated as expected in production.
+        let data_proc_admitted = tmp.path().join("data-proc-admitted");
+        run_with_payload_in_home(
+            Some(data_proc_admitted.clone()),
+            make_args(),
+            payload_in(&repo_no_settings),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home),
+            from_proc,
+        )
+        .await
+        .unwrap();
+        let proc_entries = read_spooled_entries(&hook_spool::spool_dir(&data_proc_admitted));
+        assert_eq!(proc_entries.len(), 1);
+        let proc_url = &proc_entries[0].url;
+        assert!(
+            proc_url.contains(&format!("managed_run={RUN_ID}")),
+            "{proc_url}"
+        );
+        assert!(proc_url.contains("session_origin=automation"), "{proc_url}");
+        assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
     }
 }

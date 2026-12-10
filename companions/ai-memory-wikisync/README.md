@@ -188,7 +188,9 @@ Safety rules:
   frontmatter key other than `title`, `tier`, `pinned`, `tags`, `type`,
   `generated` and `last_modified_by` (a consolidated page's `summary` or
   `sources`, an MCP write's `kind` or `abstract`) is never overwritten by an
-  import; the refusal names the keys. Such pages still export.
+  import; the refusal names the keys. Sync also refuses an import that would
+  replace an explicit OKF `type` with the path family's default, such as
+  changing a `Terminology` page under `notes/` to `Note`. These pages still export.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
