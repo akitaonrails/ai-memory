@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed inconsistent counts in `memory_read_session_observations` and the
+  session observations API when a hook added a row during a paged read. (#2793)
 - Refused a percent-encoded dot segment (`%2e`) in the `next` redirect target
   the built-in web UI stores after login. The guard already rejected the
   literal `.`/`..` spellings, but a URL parser resolves `%2e` the same way, so
