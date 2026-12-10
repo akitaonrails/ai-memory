@@ -1003,7 +1003,7 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Kimi Code | criação nativa padrão | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
 | Command Code | criação nativa padrão | `--session <uuid>` | `~/.commandcode/projects/*/<uuid>.jsonl` |
 | Kiro CLI v2 | criação nativa padrão | `--resume-id <uuid>` | `$KIRO_HOME/sessions/cli/<uuid>.jsonl` (+ metadados adjacentes em `<uuid>.json`) |
-| Kiro CLI v3 | criação nativa padrão com `--v3` | `--v3 --resume-id <sess_uuid>` | `$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/messages.jsonl` (+ metadados adjacentes em `session.json`) |
+| Kiro CLI v3 | criação nativa padrão com `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ metadados adjacentes em `session.json`; `<v3_id>` é `sess_<uuid>` ou `cli_<uuid>_<suffix>` migrado da v2) |
 | OMP | criação nativa padrão | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, ou o diretório de sessões XDG descrito abaixo |
 | Grok Build CLI | `--session-id` gerado | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
 | Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`, com fallback para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa para o modo de impressão (etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida) |
@@ -1261,8 +1261,9 @@ O adaptador com detecção de versão do Kiro foi testado ao vivo com o Kiro CLI
 2.16.2 autenticado em ambos os motores. V2 usa IDs de sessão em UUID e o armazenamento
 simples `$KIRO_HOME/sessions/cli/<uuid>.json` mais `<uuid>.jsonl` com eventos v1 de
 `Prompt`, `AssistantMessage` e `ToolResults`. V3 usa IDs incompatíveis
-`sess_<uuid>` e armazenamento aninhado em
-`$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/session.json` mais
+`sess_<uuid>` (ou `cli_<uuid>_<suffix>` para sessões v2 migradas pelo motor v3)
+e armazenamento aninhado em
+`$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/session.json` mais
 `messages.jsonl`; metadados aceitos são limitados a `schemaVersion = 1.0.0`,
 `dataModelVersion = 1`, uma correspondência exata de diretório/ID e uma entrada de `workspacePaths`
 resolvendo para o checkout atual. A lista de permissões de eventos visíveis da v3 é
@@ -1275,8 +1276,10 @@ Os motores nunca podem retomar cruzado: metadados exatos de armazenamento são v
 armazenada no cursor incremental opaco. `--v3` explícito, `--mode` exclusivo da v3,
 ou `--agent-engine v3` seleciona v3; `--agent-engine v2` explícito seleciona v2; um
 valor de motor desconhecido permanece como passthrough em vez de ser adivinhado. Uma vez vinculado a uma
-sessão v3, um `ai-memory run kiro` simples posterior recupera esse motor
-transparentemente. O Kiro CLI 2.16.2 gravava sessões v3 abaixo do padrão
+sessão v3 (ou quando `chat.agentEngine = "v3"` do Kiro cria uma sessão v3 ou
+migra um `<uuid>` v2 vinculado para uma cópia `cli_<uuid>_<suffix>` verificada
+no checkout), um `ai-memory run kiro` simples posterior recupera esse motor v3
+e o ID migrado transparentemente. O Kiro CLI 2.16.2 gravava sessões v3 abaixo do padrão
 `~/.kiro/sessions` mesmo quando `KIRO_HOME` redirecionava outro estado, portanto o ai-memory
 verifica a raiz v3 configurada primeiro e essa raiz padrão como fallback de
 compatibilidade. Se uma sessão vinculada existir apenas no fallback, o ai-memory remove

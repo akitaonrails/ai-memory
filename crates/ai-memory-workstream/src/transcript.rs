@@ -1254,6 +1254,95 @@ pub fn native_session_exists(
     Ok(locate_session_file(harness, home, cwd, session_dir, native_session_id)?.is_some())
 }
 
+/// Extract the underlying Kiro v2 session UUID from a Kiro v3 migrated
+/// `cli_<uuid>_<suffix>` session identifier.
+#[must_use]
+pub fn kiro_v3_migrated_v2_uuid(id: &str) -> Option<Uuid> {
+    let rest = id.strip_prefix("cli_")?;
+    let (uuid, suffix) = rest.split_once('_')?;
+    if !(1..=16).contains(&suffix.len()) || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Uuid::parse_str(uuid).ok()
+}
+
+/// Whether `id` is a valid Kiro v3 native session identifier (`sess_<uuid>` or
+/// a v2-migrated `cli_<uuid>_<suffix>`).
+#[must_use]
+pub fn is_kiro_v3_session_id(id: &str) -> bool {
+    if let Some(uuid) = id.strip_prefix("sess_") {
+        return Uuid::parse_str(uuid).is_ok();
+    }
+    kiro_v3_migrated_v2_uuid(id).is_some()
+}
+
+/// Find the newest checkout-verified Kiro v3 `cli_<uuid>_<suffix>` copy of a
+/// Kiro v2 `<uuid>` (or older `cli_<uuid>_<old_suffix>`) session, if one
+/// exists in the v3 session buckets.
+pub fn find_kiro_v3_migrated_session(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    v2_or_prior_id: &str,
+) -> Result<Option<String>> {
+    let Some(target_uuid) = Uuid::parse_str(v2_or_prior_id)
+        .ok()
+        .or_else(|| kiro_v3_migrated_v2_uuid(v2_or_prior_id))
+    else {
+        return Ok(None);
+    };
+    let roots = session_roots(ManagedHarness::KiroV3, home, session_dir);
+    let mut scanned = 0_usize;
+    let mut best: Option<(Option<SystemTime>, Reverse<usize>, String)> = None;
+    for (root_rank, root) in roots.into_iter().enumerate() {
+        let Ok(buckets) = fs::read_dir(&root) else {
+            continue;
+        };
+        for bucket in buckets {
+            if scanned >= MAX_SCAN_FILES {
+                break;
+            }
+            let bucket = bucket?;
+            if !bucket.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(bucket.path()) else {
+                continue;
+            };
+            for entry in entries {
+                if scanned >= MAX_SCAN_FILES {
+                    break;
+                }
+                scanned += 1;
+                let entry = entry?;
+                if !entry.file_type()?.is_dir() {
+                    continue;
+                }
+                let file_name = entry.file_name();
+                let Some(candidate_id) = file_name.to_str() else {
+                    continue;
+                };
+                if kiro_v3_migrated_v2_uuid(candidate_id) != Some(target_uuid) {
+                    continue;
+                }
+                let messages = entry.path().join("messages.jsonl");
+                if !session_path_matches(ManagedHarness::KiroV3, &messages, candidate_id, cwd)? {
+                    continue;
+                }
+                let mtime = fs::symlink_metadata(&messages)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok());
+                let key = (mtime, Reverse(root_rank), candidate_id.to_owned());
+                if best.as_ref().is_none_or(|best_key| key > *best_key) {
+                    best = Some(key);
+                }
+            }
+        }
+    }
+    Ok(best.map(|(_, _, id)| id))
+}
+
 /// Whether a linked Kiro v3 session was found only in the default home rather
 /// than the configured `KIRO_HOME` session root.
 ///
@@ -4535,10 +4624,7 @@ fn locate_session_file(
         return Ok(None);
     }
     if harness == ManagedHarness::KiroV3 {
-        let Some(uuid) = id.strip_prefix("sess_") else {
-            return Ok(None);
-        };
-        if Uuid::parse_str(uuid).is_err() {
+        if !is_kiro_v3_session_id(id) {
             return Ok(None);
         }
         for root in roots {
@@ -4694,8 +4780,7 @@ fn transcript_file(harness: ManagedHarness, path: &Path) -> bool {
                 .parent()
                 .and_then(|dir| dir.file_name())
                 .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_prefix("sess_"))
-                .is_some_and(|uuid| Uuid::parse_str(uuid).is_ok());
+                .is_some_and(is_kiro_v3_session_id);
     }
     if harness == ManagedHarness::Antigravity {
         // One SQLite database per conversation, named by its id.
@@ -5354,7 +5439,8 @@ fn kiro_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
     Ok(Some((id.to_string(), PathBuf::from(cwd))))
 }
 
-/// Kiro v3 stores one self-describing directory per `sess_<uuid>` session.
+/// Kiro v3 stores one self-describing directory per `sess_<uuid>` (or
+/// v2-migrated `cli_<uuid>_<suffix>`) session.
 /// Only the observed schema/data-model pair is accepted, and at least one
 /// recorded workspace must resolve to the current checkout.
 fn kiro_v3_session_header(path: &Path, cwd: &Path) -> Result<Option<(String, PathBuf)>> {
@@ -5367,10 +5453,7 @@ fn kiro_v3_session_header(path: &Path, cwd: &Path) -> Result<Option<(String, Pat
     let Some(id) = session_dir.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
     };
-    let Some(uuid) = id.strip_prefix("sess_") else {
-        return Ok(None);
-    };
-    if Uuid::parse_str(uuid).is_err() {
+    if !is_kiro_v3_session_id(id) {
         return Ok(None);
     }
     let Ok(raw) = read_bounded_file(
@@ -15311,5 +15394,136 @@ mod tests {
             )
             .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn kiro_v3_migrated_cli_sessions_validate_suffix_and_checkout() {
+        let uuid = "486134d2-1111-4222-8333-444455556666";
+        let migrated = format!("cli_{uuid}_Ij4kx8Rj");
+        let parsed_uuid = Uuid::parse_str(uuid).unwrap();
+
+        assert!(is_kiro_v3_session_id(KIRO_V3_SESSION));
+        assert_eq!(kiro_v3_migrated_v2_uuid(KIRO_V3_SESSION), None);
+        assert!(is_kiro_v3_session_id(&migrated));
+        assert_eq!(kiro_v3_migrated_v2_uuid(&migrated), Some(parsed_uuid));
+
+        for bad in [
+            uuid.to_string(),
+            format!("cli_{uuid}"),
+            format!("cli_{uuid}_"),
+            format!("cli_{uuid}_a..b"),
+            format!("cli_{uuid}_a/b"),
+            format!("cli_{uuid}_a_b"),
+            format!("cli_{uuid}_a-b"),
+            format!("cli_{uuid}_12345678901234567"),
+            "cli_not-a-uuid_Ij4kx8Rj".to_string(),
+            "sess_not-a-uuid".to_string(),
+        ] {
+            assert!(!is_kiro_v3_session_id(&bad), "must reject {bad}");
+            assert_eq!(kiro_v3_migrated_v2_uuid(&bad), None, "must reject {bad}");
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let other = temp.path().join("other");
+        let v3_root = temp.path().join("v3");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let foreign_same_uuid = format!("cli_{uuid}_Foreign1");
+        let older_migrated = format!("cli_{uuid}_Older001");
+        write_kiro_v3_session(&v3_root, &foreign_same_uuid, &[&other], "{}\n");
+        assert_eq!(
+            find_kiro_v3_migrated_session(temp.path(), &cwd, Some(&v3_root), uuid).unwrap(),
+            None,
+            "a migrated copy recorded for another checkout must never be selected"
+        );
+
+        write_kiro_v3_session(
+            &v3_root,
+            &older_migrated,
+            &[&cwd],
+            include_str!("../tests/fixtures/kiro-v3-messages.jsonl"),
+        );
+        let older_messages = v3_root
+            .join("checkout-fixture")
+            .join(&older_migrated)
+            .join("messages.jsonl");
+        let older_file = File::options().write(true).open(&older_messages).unwrap();
+        older_file
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
+            .unwrap();
+
+        write_kiro_v3_session(
+            &v3_root,
+            &migrated,
+            &[&cwd],
+            include_str!("../tests/fixtures/kiro-v3-messages.jsonl"),
+        );
+        let newer_messages = v3_root
+            .join("checkout-fixture")
+            .join(&migrated)
+            .join("messages.jsonl");
+        let newer_file = File::options().write(true).open(&newer_messages).unwrap();
+        newer_file
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000))
+            .unwrap();
+
+        // Invalid directory suffix planted on disk is ignored by listing and exact lookup.
+        let traversal_like = format!("cli_{uuid}_a..b");
+        write_kiro_v3_session(&v3_root, &traversal_like, &[&cwd], "{}\n");
+        assert!(
+            !native_session_exists(
+                ManagedHarness::KiroV3,
+                temp.path(),
+                &cwd,
+                Some(&v3_root),
+                &traversal_like,
+            )
+            .unwrap()
+        );
+
+        assert_eq!(
+            find_kiro_v3_migrated_session(temp.path(), &cwd, Some(&v3_root), uuid).unwrap(),
+            Some(migrated.clone())
+        );
+        assert_eq!(
+            find_kiro_v3_migrated_session(temp.path(), &cwd, Some(&v3_root), &older_migrated)
+                .unwrap(),
+            Some(migrated.clone())
+        );
+        assert!(
+            native_session_exists(
+                ManagedHarness::KiroV3,
+                temp.path(),
+                &cwd,
+                Some(&v3_root),
+                &migrated,
+            )
+            .unwrap()
+        );
+
+        let listed =
+            list_native_sessions(ManagedHarness::KiroV3, temp.path(), &cwd, Some(&v3_root), 8)
+                .await
+                .unwrap();
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|item| item.native_session_id.as_str())
+            .collect();
+        assert_eq!(ids, [migrated.as_str(), older_migrated.as_str()]);
+
+        let exported = export_transcript(
+            ManagedHarness::KiroV3,
+            temp.path(),
+            &cwd,
+            Some(&v3_root),
+            &migrated,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported.native_session_id, migrated);
+        assert_eq!(exported.events.len(), 4);
     }
 }

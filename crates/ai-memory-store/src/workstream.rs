@@ -326,6 +326,30 @@ impl ManagedSessionBoundary {
     }
 }
 
+fn kiro_v3_migrated_v2_uuid(id: &str) -> Option<uuid::Uuid> {
+    let rest = id.strip_prefix("cli_")?;
+    let (uuid, suffix) = rest.split_once('_')?;
+    if !(1..=16).contains(&suffix.len()) || !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    uuid::Uuid::parse_str(uuid).ok()
+}
+
+/// Whether `reported` is a Kiro CLI v3 `cli_<uuid>_<suffix>` migrated copy of
+/// the `linked` Kiro v2 `<uuid>` (or older `cli_<uuid>_<prior_suffix>`) of the
+/// exact same UUID.
+fn is_kiro_v3_migration_of(linked: &str, reported: &str) -> bool {
+    if linked == reported {
+        return false;
+    }
+    let Some(reported_uuid) = kiro_v3_migrated_v2_uuid(reported) else {
+        return false;
+    };
+    uuid::Uuid::parse_str(linked).ok() == Some(reported_uuid)
+        || kiro_v3_migrated_v2_uuid(linked) == Some(reported_uuid)
+}
+
 /// Read the opt-in scope without turning an arbitrary run ID into authority.
 /// The caller must still authorize this scope and atomically link the native
 /// session before using it; that link closes races between initial hooks.
@@ -362,10 +386,16 @@ pub(crate) fn pinned_hook_scope(
         }
         return Err(refused());
     }
+    let kiro_v3_migration = input.agent == AgentKind::KiroCli
+        && run
+            .native_session
+            .as_deref()
+            .is_some_and(|linked| is_kiro_v3_migration_of(linked, native.as_str()));
     if run.agent != input.agent.as_str()
         || run.owner_user != input.owner_user
         || ((linked || delivered)
             && run.native_session.as_deref() != Some(native.as_str())
+            && !kiro_v3_migration
             && !(input.session_boundary != ManagedSessionBoundary::Other
                 && input.session_start
                 && matches!(input.agent, AgentKind::ClaudeCode | AgentKind::Codex)))
@@ -1532,7 +1562,12 @@ fn link_native_session_in_transaction(
     if run.agent != agent.as_str() {
         return Ok(false);
     }
-    if run.scope_by_id {
+    let kiro_v3_migration = agent == AgentKind::KiroCli
+        && run
+            .native_session
+            .as_deref()
+            .is_some_and(|linked| is_kiro_v3_migration_of(linked, native_session_id));
+    if run.scope_by_id || kiro_v3_migration {
         // A native session already captured in another scope or by another
         // operator cannot be adopted just because it lives in the same cwd.
         let foreign: bool = tx.query_row(
@@ -1550,7 +1585,32 @@ fn link_native_session_in_transaction(
             return Ok(false);
         }
     }
-    if (run.context_delivered || run.native_session_linked)
+    if kiro_v3_migration {
+        let admitted: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM managed_runs \
+                 WHERE id <> ?1 AND agent_kind = ?2 AND native_session_id = ?3 \
+                   AND state = 'active') \
+             AND NOT EXISTS(SELECT 1 FROM workstream_native_sessions wns \
+                 JOIN workstreams w ON w.id = wns.workstream_id \
+                 JOIN workstreams cur ON cur.id = ?4 \
+                 WHERE wns.agent_kind = ?2 AND wns.native_session_id = ?3 \
+                   AND (w.workspace_id <> cur.workspace_id OR w.project_id <> cur.project_id)) \
+             AND NOT EXISTS(SELECT 1 FROM managed_runs mr \
+                 JOIN managed_runs cur ON cur.id = ?1 \
+                 WHERE mr.id <> cur.id AND mr.agent_kind = ?2 AND mr.native_session_id = ?3 \
+                   AND mr.owner_user IS NOT cur.owner_user)",
+            params![
+                run_id.as_bytes(),
+                agent.as_str(),
+                native_session_id,
+                run.workstream,
+            ],
+            |row| row.get(0),
+        )?;
+        if !admitted {
+            return Ok(false);
+        }
+    } else if (run.context_delivered || run.native_session_linked)
         && run
             .native_session
             .as_deref()
@@ -1625,12 +1685,27 @@ fn link_native_session_in_transaction(
     let workstream = run.workstream;
     let sync_through = run.sync_through;
     let delivered = run.context_delivered;
+    let old_linked_delivery = if kiro_v3_migration {
+        if let Some(linked) = run.native_session.as_deref() {
+            tx.query_row(
+                "SELECT delivery_cursor FROM workstream_native_sessions \
+                 WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
+                params![workstream, agent.as_str(), linked],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     tx.execute(
         "UPDATE workstream_native_sessions SET is_current = 0, updated_at = ?1 \
          WHERE workstream_id = ?2 AND agent_kind = ?3 AND native_session_id <> ?4",
         params![now, workstream, agent.as_str(), native_session_id],
     )?;
-    let prior_delivery = tx
+    let new_prior_delivery = tx
         .query_row(
             "SELECT delivery_cursor FROM workstream_native_sessions \
              WHERE workstream_id = ?1 AND agent_kind = ?2 AND native_session_id = ?3",
@@ -1638,7 +1713,17 @@ fn link_native_session_in_transaction(
             |row| row.get::<_, i64>(0),
         )
         .optional()?;
-    let initial_delivery = prior_delivery.unwrap_or(if delivered { sync_through } else { 0 });
+    let prior_delivery = match (new_prior_delivery, old_linked_delivery) {
+        (Some(new_cur), Some(old_cur)) => Some(new_cur.max(old_cur)),
+        (Some(cur), None) | (None, Some(cur)) => Some(cur),
+        (None, None) => None,
+    };
+    let delivered_floor = if delivered { sync_through } else { 0 };
+    let initial_delivery = if kiro_v3_migration {
+        prior_delivery.map_or(delivered_floor, |cur| cur.max(delivered_floor))
+    } else {
+        prior_delivery.unwrap_or(delivered_floor)
+    };
     tx.execute(
         "INSERT INTO workstream_native_sessions( \
              workstream_id, agent_kind, native_session_id, is_current, delivery_cursor, \

@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
+  engine across `ai-memory run`, managed-run hook admission, transcript export,
+  and hookless session finalization, upgrading a linked `<uuid>` run to its
+  same-UUID migrated `cli_<uuid>_<suffix>` session without replaying already
+  delivered workstream events or dropping hook captures. (#2806)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be

@@ -22,15 +22,16 @@ use ai_memory_workstream::{
     checklist_reason, claude_continued_session, claude_continued_sessions,
     claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
     contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation, jail_checklist,
-    jail_spec, jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    discover_native_session, export_transcript, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
     kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
-    kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified, list_native_sessions,
-    marked_choices, native_session_exists, native_session_in_checkout, native_store_root,
-    omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status, server_reach,
-    status_refusal, store_override_vars, transcript_baseline, transcript_interval_digests,
-    usable_ai_jail_here, wait_for_transcript_flush,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    server_reach, status_refusal, store_override_vars, transcript_baseline,
+    transcript_interval_digests, usable_ai_jail_here, wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
 use clap::ValueEnum as _;
@@ -1126,18 +1127,20 @@ async fn run_once_with_wiring(
     } else {
         provisional_harness
     };
-    let harness = if resolved_harness.agent_kind() == AgentKind::KiroCli {
-        acquired_try!(resolve_kiro_harness(
-            &native_args,
-            prepared.native_session_id.as_deref(),
-            prepared.source_cursor.as_deref(),
-            resolved_harness,
-            &home,
-            &repository.cwd,
-        ))
-    } else {
-        resolved_harness
-    };
+    let (mut harness, effective_linked_session_id) =
+        if resolved_harness.agent_kind() == AgentKind::KiroCli {
+            acquired_try!(resolve_kiro_target(
+                &native_args,
+                prepared.native_session_id.as_deref(),
+                prepared.source_cursor.as_deref(),
+                resolved_harness,
+                &home,
+                &repository.cwd,
+                &child_env,
+            ))
+        } else {
+            (resolved_harness, prepared.native_session_id.clone())
+        };
     if jailed && apply_jail_process_isolation(harness, &mut native_args) {
         eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
     }
@@ -1175,13 +1178,14 @@ async fn run_once_with_wiring(
         )
         .await
     );
+    let selects_kiro_v2 = kiro_selects_v2_engine(&native_args);
     let native_grok_rules = user_supplied_grok_rules(&native_args);
     let (mut plan, orphaned_session) = acquired_try!(build_preflighted_launch_plan(
         &config.i18n,
         harness,
         executable.clone(),
         native_args.clone(),
-        prepared.native_session_id.as_deref(),
+        effective_linked_session_id.as_deref(),
         force_fresh,
         &home,
         &repository.cwd,
@@ -1190,8 +1194,8 @@ async fn run_once_with_wiring(
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
-        && prepared.native_session_id.is_some()
-        && plan.expected_session_id == prepared.native_session_id
+        && effective_linked_session_id.is_some()
+        && plan.expected_session_id == effective_linked_session_id
         && !has_native_session_selector(harness, &native_args);
     if let Some(orphaned_session) = orphaned_session {
         let recorded = super::project_registry::recorded_session_store(
@@ -1426,7 +1430,7 @@ async fn run_once_with_wiring(
         );
     }
     // A Kiro v3 resume that dropped `KIRO_HOME` runs against the default store.
-    let linked_store = effective_store(
+    let mut linked_store = effective_store(
         harness,
         &home,
         &repository.cwd,
@@ -1436,6 +1440,7 @@ async fn run_once_with_wiring(
             plan.session_dir.as_deref()
         },
     );
+    let mut prelinked_store_key: Option<(ManagedHarness, String)> = None;
     if plan.mode == LaunchMode::Session
         && let Some(native_identity) = &planned_native_identity
     {
@@ -1465,6 +1470,7 @@ async fn run_once_with_wiring(
             native_identity.as_str(),
             &linked_store,
         );
+        prelinked_store_key = Some((harness, native_identity.as_str().to_owned()));
     }
     // Claude refuses `--resume` on a background session that is still running
     // and points at `claude attach`, so open it that way instead. The 2.1.288
@@ -1682,6 +1688,58 @@ async fn run_once_with_wiring(
     } else {
         None
     };
+    let mut promoted_migrated_kiro_expected = false;
+    if harness == ManagedHarness::Kiro
+        && !selects_kiro_v2
+        && let Some(linked_v3) = server_status
+            .as_ref()
+            .filter(|status| status.native_session_linked)
+            .and_then(|status| status.native_session_id.as_deref())
+            .filter(|id| is_kiro_v3_session_id(id))
+    {
+        let v3_probe = acquired_try!(build_launch_plan_with_env_lookup(
+            ManagedHarness::KiroV3,
+            None,
+            Vec::new(),
+            None,
+            |name| child_env.get(name).map(OsStr::to_os_string),
+            Some(LaunchRoots {
+                home: &home,
+                cwd: &repository.cwd,
+            }),
+        ));
+        let migrated_expected = plan.expected_session_id.as_deref().is_some_and(|expected| {
+            let expected_uuid = uuid::Uuid::parse_str(expected)
+                .ok()
+                .or_else(|| kiro_v3_migrated_v2_uuid(expected));
+            expected_uuid.is_some() && expected_uuid == kiro_v3_migrated_v2_uuid(linked_v3)
+        });
+        if plan.expected_session_id.is_none() || migrated_expected {
+            harness = ManagedHarness::KiroV3;
+            plan.session_dir = v3_probe.session_dir;
+            if migrated_expected {
+                plan.expected_session_id = None;
+                promoted_migrated_kiro_expected = true;
+            }
+            let uses_default_v3_store = kiro_v3_resume_uses_default_store(
+                &home,
+                &repository.cwd,
+                plan.session_dir.as_deref(),
+                linked_v3,
+            )
+            .unwrap_or(false);
+            linked_store = effective_store(
+                harness,
+                &home,
+                &repository.cwd,
+                if uses_default_v3_store {
+                    None
+                } else {
+                    plan.session_dir.as_deref()
+                },
+            );
+        }
+    }
     let own_session_id = match own_native_session(
         &plan,
         harness,
@@ -1717,6 +1775,9 @@ async fn run_once_with_wiring(
             None
         }
     };
+    if promoted_migrated_kiro_expected && let Some(own) = &own_session_id {
+        plan.expected_session_id = Some(own.clone());
+    }
     let native_session_id = acquired_try!(
         resolve_native_session_after_run(
             &config.i18n,
@@ -1933,7 +1994,9 @@ async fn run_once_with_wiring(
     // linked by the finish request above, so record their store here.
     if plan.mode == LaunchMode::Session
         && let Some(native_session_id) = native_session_id.as_deref()
-        && plan.expected_session_id.as_deref() != Some(native_session_id)
+        && prelinked_store_key
+            .as_ref()
+            .is_none_or(|(h, id)| *h != harness || id != native_session_id)
     {
         remember_session_store(config, &endpoint, harness, native_session_id, &linked_store);
     }
@@ -4507,6 +4570,7 @@ fn no_auto_session_error() -> anyhow::Error {
     )
 }
 
+#[cfg(test)]
 fn resolve_kiro_harness(
     native_args: &[OsString],
     linked_session_id: Option<&str>,
@@ -4515,28 +4579,71 @@ fn resolve_kiro_harness(
     home: &Path,
     cwd: &Path,
 ) -> Result<ManagedHarness> {
-    if kiro_selects_v3_engine(native_args) {
-        return Ok(ManagedHarness::KiroV3);
-    }
+    resolve_kiro_target(
+        native_args,
+        linked_session_id,
+        source_cursor,
+        fallback,
+        home,
+        cwd,
+        &EffectiveChildEnv::default(),
+    )
+    .map(|(harness, _)| harness)
+}
+
+fn resolve_kiro_target(
+    native_args: &[OsString],
+    linked_session_id: Option<&str>,
+    source_cursor: Option<&str>,
+    fallback: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    env: &EffectiveChildEnv,
+) -> Result<(ManagedHarness, Option<String>)> {
     if kiro_selects_v2_engine(native_args) {
-        return Ok(ManagedHarness::Kiro);
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
-    if kiro_selects_non_default_engine(native_args) {
-        return Ok(ManagedHarness::Kiro);
+    if kiro_selects_non_default_engine(native_args) && !kiro_selects_v3_engine(native_args) {
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
 
     let explicit_session_id = kiro_explicit_session_id(native_args);
+    let probe_dir = |harness: ManagedHarness| -> Result<Option<PathBuf>> {
+        let probe = build_launch_plan_with_env_lookup(
+            harness,
+            None,
+            Vec::new(),
+            None,
+            |name| env.get(name).map(OsStr::to_os_string),
+            Some(LaunchRoots { home, cwd }),
+        )?;
+        Ok(probe.session_dir)
+    };
+
+    if explicit_session_id.is_none()
+        && let Some(linked) = linked_session_id
+    {
+        let v3_dir = probe_dir(ManagedHarness::KiroV3)?;
+        if let Some(migrated) = find_kiro_v3_migrated_session(home, cwd, v3_dir.as_deref(), linked)?
+        {
+            return Ok((ManagedHarness::KiroV3, Some(migrated)));
+        }
+    }
+
+    if kiro_selects_v3_engine(native_args) {
+        return Ok((ManagedHarness::KiroV3, linked_session_id.map(str::to_owned)));
+    }
+
     if let Some(session_id) = explicit_session_id.as_deref().or(linked_session_id) {
         let mut found = Vec::new();
         for harness in [ManagedHarness::Kiro, ManagedHarness::KiroV3] {
-            let probe = build_launch_plan(harness, None, Vec::new(), None)?;
-            if native_session_exists(harness, home, cwd, probe.session_dir.as_deref(), session_id)?
-            {
+            let dir = probe_dir(harness)?;
+            if native_session_exists(harness, home, cwd, dir.as_deref(), session_id)? {
                 found.push(harness);
             }
         }
         match found.as_slice() {
-            [harness] => return Ok(*harness),
+            [harness] => return Ok((*harness, linked_session_id.map(str::to_owned))),
             [_, _] => {
                 return Err(anyhow!(
                     "Kiro session {} exists in both incompatible engine stores; use --fresh with an explicit --agent-engine v2 or --v3",
@@ -4551,13 +4658,13 @@ fn resolve_kiro_harness(
     // store is unavailable, keep Kiro's documented v2 default unless the user
     // also selected v3 explicitly above.
     if explicit_session_id.is_some() {
-        return Ok(ManagedHarness::Kiro);
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
 
     if let Some(harness) = source_cursor.and_then(kiro_harness_from_source_cursor) {
-        return Ok(harness);
+        return Ok((harness, linked_session_id.map(str::to_owned)));
     }
-    Ok(fallback)
+    Ok((fallback, linked_session_id.map(str::to_owned)))
 }
 
 fn remove_wrapper_yolo(args: &mut Vec<OsString>) -> bool {
@@ -14740,5 +14847,297 @@ mod tests {
                 assert_eq!(result.unwrap().as_deref(), Some(id));
             }
         }
+    }
+
+    #[test]
+    fn kiro_v2_v3_coexistence_resumes_migrated_v3_session_unless_v2_is_explicit() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let kiro_home = temp.path().join("kiro-home");
+        let v2_dir = kiro_home.join("sessions/cli");
+        let v3_bucket = kiro_home.join("sessions/checkout-bucket");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+
+        let v2_uuid = "486134d2-1111-4222-8333-444455556666";
+        let migrated_id = format!("cli_{v2_uuid}_Ij4kx8Rj");
+        std::fs::write(
+            v2_dir.join(format!("{v2_uuid}.json")),
+            serde_json::json!({
+                "session_id": v2_uuid,
+                "cwd": cwd,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(v2_dir.join(format!("{v2_uuid}.jsonl")), "{}\n").unwrap();
+
+        let migrated_dir = v3_bucket.join(&migrated_id);
+        std::fs::create_dir_all(&migrated_dir).unwrap();
+        std::fs::write(
+            migrated_dir.join("session.json"),
+            serde_json::json!({
+                "schemaVersion": "1.0.0",
+                "dataModelVersion": 1,
+                "id": migrated_id,
+                "workspacePaths": [cwd],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(migrated_dir.join("messages.jsonl"), "{}\n").unwrap();
+
+        let env = EffectiveChildEnv::for_tests([(
+            OsString::from("KIRO_HOME"),
+            kiro_home.as_os_str().to_os_string(),
+        )]);
+
+        // Plain `ai-memory run kiro-cli` with both v2 `<uuid>.jsonl` and v3
+        // `cli_<uuid>_Ij4kx8Rj` present selects KiroV3 and `--v3 --resume-id cli_...`.
+        let (harness, effective_linked) = resolve_kiro_target(
+            &[],
+            Some(v2_uuid),
+            None,
+            ManagedHarness::Kiro,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(harness, ManagedHarness::KiroV3);
+        assert_eq!(effective_linked.as_deref(), Some(migrated_id.as_str()));
+        let (plan, orphaned) = build_preflighted_launch_plan(
+            &ai_memory_core::i18n::Localizer::default(),
+            harness,
+            None,
+            Vec::new(),
+            effective_linked.as_deref(),
+            false,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert!(orphaned.is_none());
+        assert_eq!(
+            plan.expected_session_id.as_deref(),
+            Some(migrated_id.as_str())
+        );
+        assert_eq!(
+            plan.args,
+            [
+                OsString::from("--v3"),
+                OsString::from("--resume-id"),
+                OsString::from(&migrated_id),
+            ]
+        );
+
+        // Explicit `--v2` keeps the v2 engine and resumes the bare UUID.
+        let v2_args = vec![OsString::from("--v2")];
+        let (v2_harness, v2_linked) = resolve_kiro_target(
+            &v2_args,
+            Some(v2_uuid),
+            None,
+            ManagedHarness::KiroV3,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(v2_harness, ManagedHarness::Kiro);
+        assert_eq!(v2_linked.as_deref(), Some(v2_uuid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kiro_live_v3_migration_promotes_post_exit_export_and_finalization() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Mutex;
+
+        use axum::extract::{Query, State};
+        use axum::routing::get;
+
+        use crate::commands::run_autowire::WireOverrides;
+
+        const V2_UUID: &str = "486134d2-1111-4222-8333-444455556666";
+        const MIGRATED_ID: &str = "cli_486134d2-1111-4222-8333-444455556666_Ij4kx8Rj";
+
+        #[derive(Default)]
+        struct ServerSeen {
+            prelinked: Vec<String>,
+            finished: Vec<FinishManagedRunRequest>,
+            finalized_lookups: Vec<String>,
+        }
+
+        let seen = Arc::new(Mutex::new(ServerSeen::default()));
+        let app = Router::new()
+            .route(
+                "/workstream/runs",
+                post(|| async {
+                    axum::Json(PrepareManagedRunResponse {
+                        resolved_project: None,
+                        workstream_id: WorkstreamId::new(),
+                        workstream_name: "kiro-live-mig".into(),
+                        run_id: ManagedRunId::new(),
+                        resolved_agent: None,
+                        native_session_id: Some(V2_UUID.into()),
+                        source_cursor: Some("{\"offset\":999}".into()),
+                        previous_native_session: None,
+                        sync_after: 0,
+                        sync_through: 0,
+                        may_adopt_existing_session: false,
+                        manifest_warning: None,
+                    })
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/link",
+                post(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     axum::Json(req): axum::Json<LinkManagedRunRequest>| async move {
+                        seen.lock().unwrap().prelinked.push(req.native_session_id);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/workstream/runs/{run_id}",
+                get(|| async {
+                    // Simulate the server status after Kiro v3 live-migrated the
+                    // resumed v2 session and its hook upgraded `native_session_id`.
+                    axum::Json(ManagedRunStatus {
+                        run_id: ManagedRunId::new(),
+                        workstream_id: WorkstreamId::new(),
+                        agent: AgentKind::KiroCli,
+                        native_session_id: Some(MIGRATED_ID.into()),
+                        native_session_linked: true,
+                        context_delivered: true,
+                        state: "active".into(),
+                    })
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/finish",
+                post(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     axum::Json(req): axum::Json<FinishManagedRunRequest>| async move {
+                        let imported_events = req.events.len();
+                        seen.lock().unwrap().finished.push(req);
+                        axum::Json(FinishManagedRunResponse {
+                            imported_events,
+                            latest_sequence: imported_events as i64,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/admin/open-sessions",
+                get(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     Query(query): Query<std::collections::HashMap<String, String>>| async move {
+                        let sid = query.get("session_id").cloned().unwrap_or_default();
+                        seen.lock().unwrap().finalized_lookups.push(sid.clone());
+                        axum::Json(serde_json::json!({
+                            "sessions": [{ "session_id": sid, "cwd": "/tmp/repo" }]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/hook/batch",
+                post(|| async { axum::Json(serde_json::json!({ "accepted": 1 })) }),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let kiro_home = home.path().join("kiro-home");
+        let v2_dir = kiro_home.join("sessions/cli");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+
+        // Pre-launch: ONLY the v2 session exists on disk.
+        std::fs::write(
+            v2_dir.join(format!("{V2_UUID}.json")),
+            serde_json::json!({
+                "session_id": V2_UUID,
+                "cwd": repo.path(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(v2_dir.join(format!("{V2_UUID}.jsonl")), "{}\n").unwrap();
+
+        // During the run, the fake `kiro-cli` binary migrates `<uuid>` into the
+        // v3 bucket as `cli_<uuid>_Ij4kx8Rj` (matching `chat.agentEngine = "v3"`).
+        let v3_session_dir = kiro_home.join("sessions/live-bucket").join(MIGRATED_ID);
+        let session_meta = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "dataModelVersion": 1,
+            "id": MIGRATED_ID,
+            "workspacePaths": [repo.path()],
+        })
+        .to_string();
+        let v3_messages = serde_json::json!({
+            "id": "msg_1",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "payload": {"type": "user", "content": "live migrated v3 prompt"}
+        })
+        .to_string();
+        let meta_file = home.path().join("migrated-meta.json");
+        let msg_file = home.path().join("migrated-messages.jsonl");
+        std::fs::write(&meta_file, session_meta).unwrap();
+        std::fs::write(&msg_file, format!("{v3_messages}\n")).unwrap();
+
+        let script = home.path().join("fake-kiro-cli.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\nmkdir -p '{}'\ncp '{}' '{}/session.json'\ncp '{}' '{}/messages.jsonl'\n",
+                v3_session_dir.display(),
+                meta_file.display(),
+                v3_session_dir.display(),
+                msg_file.display(),
+                v3_session_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = launch_config(home.path(), data.path(), address);
+        let env = vec![("KIRO_HOME".into(), kiro_home.display().to_string())];
+        let mut args = run_args(RunHarnessChoice::Kiro, script, env, &[]);
+        args.no_autowire = true;
+        let exit = run_from_with_wiring(&config, args, repo.path(), &WireOverrides::default())
+            .await
+            .expect("live Kiro v3 migration launch completes");
+        assert_eq!(exit, 0);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.prelinked, [V2_UUID], "pre-launch linked the v2 UUID");
+        assert_eq!(seen.finished.len(), 1);
+        let finish = &seen.finished[0];
+        assert_eq!(finish.native_session_id.as_deref(), Some(MIGRATED_ID));
+        assert_eq!(finish.events.len(), 1);
+        assert_eq!(finish.events[0].content, "live migrated v3 prompt");
+        assert_eq!(
+            finish
+                .source_cursor
+                .as_deref()
+                .and_then(kiro_harness_from_source_cursor),
+            Some(ManagedHarness::KiroV3),
+            "post-exit export must persist a kiro-v3 source cursor: {:?}",
+            finish.source_cursor
+        );
+        assert_eq!(
+            seen.finalized_lookups,
+            [SessionId::from_native(MIGRATED_ID).to_string()],
+            "hookless session finalization must close the migrated v3 session id"
+        );
+        drop(seen);
+        server.abort();
     }
 }
