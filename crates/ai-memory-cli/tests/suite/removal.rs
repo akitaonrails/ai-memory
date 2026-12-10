@@ -61,6 +61,13 @@ fn command_with_home(home: &Path) -> Command {
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CONFIG_DIR");
+    // uninstall also cleans its working directory: the CLAUDE.md / AGENTS.md
+    // routing block, project hooks and skills. Start in an empty directory in
+    // the sandbox so a run from the workspace root cannot strip the checkout's
+    // own AGENTS.md; tests that need a project still set `current_dir`.
+    let cwd = home.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    command.current_dir(cwd);
     command
 }
 

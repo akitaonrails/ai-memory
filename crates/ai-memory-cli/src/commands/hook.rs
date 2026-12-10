@@ -1176,10 +1176,6 @@ fn session_origin_query_suffix_with(mut env_lookup: impl FnMut(&str) -> Option<S
         })
 }
 
-fn session_origin_query_suffix() -> String {
-    session_origin_query_suffix_with(env_lookup)
-}
-
 /// `&auto_handoff=0` when `AI_MEMORY_AUTO_HANDOFF` turns the automatic
 /// handoff off for this execution. Inherited execution context, like
 /// `AI_MEMORY_RUN_ID`; anything but an explicit falsy value sends nothing, so
@@ -2297,13 +2293,14 @@ where
     // Antigravity's PreInvocation fires before every model call; only
     // invocation zero, the start of a user turn, is a boundary.
     let antigravity = antigravity_boundary(agent_kind, &args.event, &json);
+    let runtime_lookup = |key: &str| runtime_env.var_os(key).and_then(|v| v.into_string().ok());
     let event_admits_capture = should_process_hook_event(agent_kind, &args.event, &json)
         && !is_redundant_cursor_copy(
             agent_kind,
             &json,
             super::install_hooks::cursor_native_hooks_installed,
         )
-        && !is_dropped_plugin_copy(&args, &json, env_lookup)
+        && !is_dropped_plugin_copy(&args, &json, runtime_lookup)
         && !hermes_delegated_child;
     if !event_admits_capture && !args.check_capture {
         write_success_response(stdout, agent_kind, hook_event)?;
@@ -2735,14 +2732,9 @@ where
     let spool = hook_spool::spool_dir(&dd);
     let mut incremental_background_drain = false;
     let session_qs = session_id_query_suffix(&dd, &args.agent, &args.event, &json, session_id_pin);
-    let managed_qs = managed_run_query_suffix_with(|key| {
-        runtime_env
-            .var_os(key)
-            .and_then(|value| value.into_string().ok())
-            .or_else(|| env_lookup(key))
-    });
-    let session_origin_qs = session_origin_query_suffix();
-    let auto_handoff_qs = auto_handoff_query_suffix_with(env_lookup);
+    let managed_qs = managed_run_query_suffix_with(runtime_lookup);
+    let session_origin_qs = session_origin_query_suffix_with(runtime_lookup);
+    let auto_handoff_qs = auto_handoff_query_suffix_with(runtime_lookup);
     let hook_qs = format!("{qs}{session_qs}{managed_qs}{session_origin_qs}{auto_handoff_qs}");
 
     // Spool THIS event — an instant local write, never the network. The auth
@@ -13930,6 +13922,8 @@ mod tests {
             args.agent = "claude-code".to_string();
             args
         };
+        // Direct launch: an empty test RuntimeEnv never falls back to the
+        // ambient host environment even when cargo runs inside `ai-memory run`.
         let env = RuntimeEnv::with_process_env_for_tests(&[]);
         let session_id = "94e41265-4001-431c-828e-1c54953e596b";
         let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
@@ -15275,5 +15269,211 @@ mod tests {
             direct_metrics.snapshot().file_paths(),
             "file-path indexing outcomes must match direct /hook"
         );
+    }
+
+    #[tokio::test]
+    async fn empty_test_runtime_env_never_leaks_ambient_launcher_variables() {
+        const SUBPROCESS_MARKER: &str = "AI_MEMORY_TEST_AMBIENT_ISOLATION_CHILD";
+        const RUN_ID: &str = "0195f4a0-1111-7222-8333-444455556666";
+
+        if std::env::var_os(SUBPROCESS_MARKER).is_none() {
+            let child_env_dir = tempfile::TempDir::new().unwrap();
+            let child_home = child_env_dir.path().join("home");
+            let child_claude = child_home.join(".claude");
+            fs::create_dir_all(&child_claude).unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "empty_test_runtime_env_never_leaks_ambient_launcher_variables",
+                    "--nocapture",
+                ])
+                .env(SUBPROCESS_MARKER, "1")
+                .env("HOME", &child_home)
+                .env("USERPROFILE", &child_home)
+                .env("AI_MEMORY_HOME", &child_home)
+                .env("CLAUDE_CONFIG_DIR", &child_claude)
+                .env(MANAGED_RUN_ENV, RUN_ID)
+                .env(SESSION_ORIGIN_ENV, "automation")
+                .env(AUTO_HANDOFF_ENV, "0")
+                .env("CLAUDE_PLUGIN_ROOT", "/tmp/claude-plugin")
+                .env(
+                    super::super::plugin_origin::HOOK_ORIGIN_ENV,
+                    "claude-code-plugin",
+                )
+                .output()
+                .expect("spawn ambient env isolation child");
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        // 1. Positive control: `RuntimeEnv::from_process()` captures all four
+        //    ambient process environment variables for production `run_with_payload`.
+        let from_proc = RuntimeEnv::from_process();
+        assert_eq!(
+            from_proc
+                .var_os(MANAGED_RUN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some(RUN_ID),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(SESSION_ORIGIN_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("automation"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os(AUTO_HANDOFF_ENV)
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("0"),
+        );
+        assert_eq!(
+            from_proc
+                .var_os("CLAUDE_PLUGIN_ROOT")
+                .and_then(|v| v.into_string().ok())
+                .as_deref(),
+            Some("/tmp/claude-plugin"),
+        );
+
+        // 2. Empty test RuntimeEnv reports none of them and `run_with_payload_in_home`
+        //    never leaks any of them from `std::env`.
+        let isolated = RuntimeEnv::with_process_env_for_tests(&[]);
+        for key in [
+            MANAGED_RUN_ENV,
+            SESSION_ORIGIN_ENV,
+            AUTO_HANDOFF_ENV,
+            "CLAUDE_PLUGIN_ROOT",
+            super::super::plugin_origin::HOOK_ORIGIN_ENV,
+        ] {
+            assert!(
+                isolated.var_os(key).is_none(),
+                "empty test RuntimeEnv leaked {key}"
+            );
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let data_isolated = tmp.path().join("data-isolated");
+        let data_proc = tmp.path().join("data-proc");
+        let repo = tmp.path().join("repo");
+        let repo_no_settings = tmp.path().join("repo-no-settings");
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::create_dir_all(&repo_no_settings).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_no_settings.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"p2\"\n",
+        )
+        .unwrap();
+        // Install a project-local Claude settings hook on `repo` so a plugin
+        // invocation (`AI_MEMORY_HOOK_ORIGIN=claude-code-plugin`) is dropped as
+        // a duplicate while an ordinary settings invocation is admitted.
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"hooks":{"PostToolUse":[{"matcher":"","hooks":[{"type":"command","command":"ai-memory hook --event post-tool-use --agent claude-code --server-url http://127.0.0.1:49374"}]}]}}"#,
+        )
+        .unwrap();
+
+        let make_args = || HookArgs {
+            event: "post-tool-use".into(),
+            agent: "claude-code".into(),
+            server_url: dead_server_url(),
+            auth_token: None,
+            project_strategy: None,
+            capture_assistant: false,
+            capture_mode: None,
+            check_capture: false,
+            expected_profile: None,
+            chain_command_b64: None,
+        };
+
+        let payload_in = |cwd: &Path| {
+            serde_json::json!({
+                "session_id": "sess-isolated-1",
+                "cwd": cwd,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "README.md"},
+            })
+            .to_string()
+        };
+
+        run_with_payload_in_home(
+            Some(data_proc.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            RuntimeEnv::from_process(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hook_spool::spool_len(&hook_spool::spool_dir(&data_proc)),
+            0,
+            "RuntimeEnv::from_process() must honour ambient plugin origin"
+        );
+
+        run_with_payload_in_home(
+            Some(data_isolated.clone()),
+            make_args(),
+            payload_in(&repo),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            isolated,
+        )
+        .await
+        .unwrap();
+        let isolated_entries = read_spooled_entries(&hook_spool::spool_dir(&data_isolated));
+        assert_eq!(
+            isolated_entries.len(),
+            1,
+            "isolated test RuntimeEnv must not leak ambient plugin origin"
+        );
+        let url = &isolated_entries[0].url;
+        assert!(!url.contains("managed_run="), "leaked managed_run: {url}");
+        assert!(
+            !url.contains("session_origin="),
+            "leaked session_origin: {url}"
+        );
+        assert!(!url.contains("auto_handoff="), "leaked auto_handoff: {url}");
+
+        // And with `RuntimeEnv::from_process()` on `repo_no_settings`, all three
+        // query parameters are populated as expected in production.
+        let data_proc_admitted = tmp.path().join("data-proc-admitted");
+        run_with_payload_in_home(
+            Some(data_proc_admitted.clone()),
+            make_args(),
+            payload_in(&repo_no_settings),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home),
+            from_proc,
+        )
+        .await
+        .unwrap();
+        let proc_entries = read_spooled_entries(&hook_spool::spool_dir(&data_proc_admitted));
+        assert_eq!(proc_entries.len(), 1);
+        let proc_url = &proc_entries[0].url;
+        assert!(
+            proc_url.contains(&format!("managed_run={RUN_ID}")),
+            "{proc_url}"
+        );
+        assert!(proc_url.contains("session_origin=automation"), "{proc_url}");
+        assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
     }
 }
