@@ -3779,6 +3779,22 @@ https://infer.flow7.org/models lists the current model IDs. See the
 [Infer docs](https://infer.flow7.org/docs) for details. This example configures
 the LLM only; configure embeddings separately.
 
+[Nodecode](https://nodecode.ai) exposes an OpenAI-compatible chat endpoint and
+also uses the existing `openai-compat` provider. Pass its `sk-nc-...` key
+through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
+-e AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
+-e LLM_API_KEY="$NODECODE_API_KEY"
+```
+
+If reasoning output crowds the token budget on structured JSON consolidation
+calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
+[Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
+configures the LLM only; configure embeddings separately.
+
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the
 `openai-compat` embedder. Create a key at
