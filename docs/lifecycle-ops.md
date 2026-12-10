@@ -13,7 +13,7 @@ on a homelab box where mistakes are harder to undo.
 | `handoffs --expire-all --confirm` | ✅ yes | no (state change only) | no (but nothing is destroyed) | Marks every **open** handoff in the scope `expired` so it stops being offered to an agent. Rows, summaries and provenance are kept and stay visible in the audit log. Unlike the automatic sweep it does **not** spare manual handoffs or ones from another directory. A leftover backlog is made of exactly those, so honouring the exemptions would clear nothing. `--older-than-days N` keeps recent batons. Owner-scoped: never touches another user's baton. |
 | `rename-project --from --to` | ✅ yes | no | yes (rename back) | Updates `projects.name` and re-resolves links naming the old or new project coordinate. The on-disk dir is keyed by `project_id` (UUID), so the rename never moves a file. |
 | `repair-split --project-id --from-project-id` | ✅ yes | no | partly (rename back; the identity stays moved) | Moves an empty project's repository identity onto the project holding the checkout's sessions and archives the empty one (#1993). Refuses when the empty one has sessions, pages or a live run. |
-| `/admin/rename-workspace` | ✅ yes | no | yes (rename back) | Updates `workspaces.name` and re-resolves links naming the old or new workspace name; refreshes `_meta.md` scope manifests and checkpoints the wiki tree. |
+| `/admin/rename-workspace` | ✅ yes | no | yes (rename back) | Updates `workspaces.name` and re-resolves links naming the old or new workspace name; refreshes `_meta.md` scope manifests and checkpoints the wiki tree. Refuses the `default` workspace. |
 | `/admin/delete-workspace` | ✅ yes | the workspace and every child project, **plus** any observation stamped into a different workspace by one of this workspace's sessions (cascades regardless of the observation's own `workspace_id`), and it nulls (does not delete) the session reference on any handoff in a different workspace that this workspace's sessions authored or accepted | no | Runs `purge_workspace` admission first, deletes SQLite rows in one cascade, removes the UUID-keyed workspace directory and managed-workstream raw segments, reports filesystem partial failures, and dispatches mirror notification after durable work. Logical delete by default; `"compact": true` additionally rebuilds the FTS indexes and `VACUUM`s (see below). `"dry_run": true` previews the same counts, including the cross-workspace ones, without deleting anything (see below). |
 | `move-project --confirm` | ✅ yes | source only in the merge case (a `Reject`-policy `purge_project` webhook can still abort the source teardown leaving everything intact) | no | Fresh destination → lossless **true move** (re-stamp `workspace_id`, keep `project_id`, rename the dir): sessions/observations/handoffs + history all survive. Destination with a same-named project → **copy+purge merge**: only latest pages migrate.  An existing same-named destination project makes this a **copy+purge merge**, which deletes the source's sessions, observations, handoffs and older page versions: it now needs `--allow-lossy-merge` as well, and without it the server answers `409` naming the counts it would discard (#1713). |
 | `merge-project [--confirm]` | ✅ yes | no | no | Same-workspace, lossless identity repair. The default is a writer-transaction dry run. `--confirm` re-stamps every history-bearing row and removes the source only after the target files are installed; open sessions and live managed runs refuse. Same-path bodies are appended into a new stale-flagged target version while both histories remain reachable. |
@@ -458,13 +458,20 @@ refreshes `_meta.md` scope manifests with `Wiki::backfill_scope_manifests()` and
 returns `manifests_refreshed` plus a post-rename checkpoint when the wiki tree
 changed.
 
+The `default` workspace cannot be renamed: the request answers `422`. Hook
+capture for a checkout without a workspace in its marker, the global
+preferences scope and the profiles all find that workspace by name, so a
+renamed `default` would leave them in the renamed workspace while the next
+capture recreated an empty `default` (#2811). Renaming another workspace to
+`default` still works when no workspace holds that name.
+
 The same transaction re-resolves every link that names the workspace under its
 old or its new name, so the live link graph matches a clean reindex of the
 unchanged wiki (#2731). A `[[<old>/<project>:path]]` link goes unresolved,
 since no workspace carries that name any more, and a
 `[[<new>/<project>:path]]` link written before the rename reaches its page. A
 `[[_global:path]]` link names the `default` workspace, so it follows the same
-rule when a rename involves the name `default`. Bare links and the other
+rule when a workspace is renamed to `default`. Bare links and the other
 project-only links resolve through the linking page's own workspace and do not
 change.
 
@@ -477,6 +484,7 @@ checkpoint if they need to repair `_meta.md` drift.
 Failure modes:
 
 - **Source `from` not found** → 404.
+- **Source `from` is `default`** → 422.
 - **`to` name already exists or is invalid** → 422.
 - **Manifest refresh failed after commit** → 200 with `manifest_warning` and
   committed DB rename.

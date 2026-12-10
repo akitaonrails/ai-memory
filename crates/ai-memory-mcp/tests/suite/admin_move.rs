@@ -3094,6 +3094,45 @@ async fn rename_workspace_ok_collision_and_unknown() {
     }
 }
 
+/// Hook capture, the global preferences scope and the profiles find `default`
+/// by name, so the route refuses to rename it and leaves it in place (#2811).
+#[tokio::test]
+async fn rename_workspace_refuses_the_default_workspace() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    seed_page(&store, &state.wiki, "default", "proj", "notes/a.md", "b").await;
+    let resp = post(
+        state,
+        "/admin/rename-workspace",
+        json!({"from":"default","to":"team"}),
+    )
+    .await;
+
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(resp).await;
+    let error = body["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("default workspace cannot be renamed"),
+        "{error}"
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("default".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .reader
+            .find_workspace("team".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn rename_workspace_refreshes_scope_manifests() {
     let tmp = TempDir::new().unwrap();

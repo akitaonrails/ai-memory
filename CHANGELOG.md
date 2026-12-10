@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused renaming the `default` workspace through `/admin/rename-workspace`.
+  Hook capture for a checkout without a workspace marker, the global
+  preferences scope and the profiles find that workspace by name, so the
+  rename left them in the renamed workspace while the next capture created a
+  new, empty `default`, and renaming it back then failed because the name was
+  taken. Renaming another workspace to `default` still works when no
+  workspace holds that name. (#2811)
+
 - Fixed the secret scrubber in `ai-memory-core` storing a credential verbatim
   when its value is in single quotes, as Python prints a dict
   (`{'password': '…'}`) and `console.log` prints an object
