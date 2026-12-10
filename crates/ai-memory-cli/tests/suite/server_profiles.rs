@@ -74,6 +74,9 @@ impl Sandbox {
             .env("RUST_LOG", "off")
             .arg("--data-dir")
             .arg(&self.data_dir);
+        let cwd = self.home.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        cmd.current_dir(cwd);
         cmd
     }
 
