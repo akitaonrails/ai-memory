@@ -6244,7 +6244,8 @@ impl AiMemoryServer {
                 return Err(precondition_failed(&path, precondition, current));
             }
         };
-        let checkpoint = checkpoint_or_warn(wiki, format!("memory_write_page: {}", path.as_str()));
+        let checkpoint =
+            checkpoint_or_warn(wiki, format!("memory_write_page: {}", path.as_str())).await;
         // Only the session page settles the job: evidence on another page
         // must not close it while `sessions/<id>.md` is still missing.
         if let Some(session_id) = session_id.filter(|_| session_page) {
@@ -6523,7 +6524,7 @@ impl AiMemoryServer {
                 ));
             }
         };
-        let checkpoint = checkpoint_or_warn(wiki, "memory_write_pages_batch");
+        let checkpoint = checkpoint_or_warn(wiki, "memory_write_pages_batch").await;
         let pages: Vec<_> = ids
             .into_iter()
             .zip(response_paths)
@@ -6739,7 +6740,8 @@ impl AiMemoryServer {
                 ));
             }
         };
-        let checkpoint = checkpoint_or_warn(wiki, format!("memory_patch_page: {}", path.as_str()));
+        let checkpoint =
+            checkpoint_or_warn(wiki, format!("memory_patch_page: {}", path.as_str())).await;
         ok_json(&serde_json::json!({
             "page_id": page_id.to_string(),
             "path": path.to_string(),
@@ -7685,7 +7687,7 @@ impl AiMemoryServer {
             }
         }
         let pre_checkpoint =
-            checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str()))?;
+            checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str())).await?;
 
         let author_id = crate::actor::author_id_from_parts(&parts);
         match expected {
@@ -7711,7 +7713,8 @@ impl AiMemoryServer {
                 }
             }
         }
-        let checkpoint = checkpoint_or_warn(wiki, format!("memory_delete_page: {}", path.as_str()));
+        let checkpoint =
+            checkpoint_or_warn(wiki, format!("memory_delete_page: {}", path.as_str())).await;
 
         ok_json(&serde_json::json!({
             "path": path.to_string(),
@@ -10483,14 +10486,18 @@ fn ok_json<T: Serialize>(value: &T) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(s)]))
 }
 
-fn checkpoint_or_mcp(wiki: &Wiki, message: impl AsRef<str>) -> Result<Option<String>, McpError> {
-    wiki.commit_all(message.as_ref())
+async fn checkpoint_or_mcp(
+    wiki: &Wiki,
+    message: impl Into<String>,
+) -> Result<Option<String>, McpError> {
+    wiki.commit_all_async(message)
+        .await
         .map(|oid| oid.map(|oid| oid.to_string()))
         .map_err(|e| McpError::internal_error(e.to_string(), None))
 }
 
-fn checkpoint_or_warn(wiki: &Wiki, message: impl AsRef<str>) -> Option<String> {
-    match wiki.commit_all(message.as_ref()) {
+async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
+    match wiki.commit_all_async(message).await {
         Ok(Some(oid)) => Some(oid.to_string()),
         Ok(None) => None,
         Err(e) => {

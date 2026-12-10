@@ -2480,7 +2480,7 @@ async fn handle_read_page(
         Err(e) => return internal_err(e.to_string()),
     };
 
-    match state.wiki.read_page(ws, proj, &page_path) {
+    match state.wiki.read_page_async(ws, proj, &page_path).await {
         Ok(md) => {
             let title = md
                 .frontmatter
@@ -4652,17 +4652,18 @@ fn short_oid(oid: &str) -> String {
     oid.chars().take(12).collect()
 }
 
-fn checkpoint_or_500(
+async fn checkpoint_or_500(
     wiki: &Wiki,
-    message: impl AsRef<str>,
+    message: impl Into<String>,
 ) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
-    wiki.commit_all(message.as_ref())
+    wiki.commit_all_async(message)
+        .await
         .map(|oid| oid.map(|oid| oid.to_string()))
         .map_err(|e| internal_err(e.to_string()))
 }
 
-fn checkpoint_or_warn(wiki: &Wiki, message: impl AsRef<str>) -> Option<String> {
-    match wiki.commit_all(message.as_ref()) {
+async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) -> Option<String> {
+    match wiki.commit_all_async(message).await {
         Ok(Some(oid)) => Some(oid.to_string()),
         Ok(None) => None,
         Err(e) => {
@@ -4676,7 +4677,7 @@ async fn handle_commit(
     State(state): State<Arc<AdminState>>,
     Json(req): Json<CommitRequest>,
 ) -> impl IntoResponse {
-    match state.wiki.commit_all(&req.message) {
+    match state.wiki.commit_all_async(req.message).await {
         Ok(Some(oid)) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -4819,7 +4820,8 @@ async fn handle_restore_page(
             req.project,
             path.as_str()
         ),
-    )?;
+    )
+    .await?;
 
     let page_id = if let Some(rev) = pinned_revision {
         state
@@ -4861,7 +4863,8 @@ async fn handle_restore_page(
             path.as_str(),
             restore_source
         ),
-    );
+    )
+    .await;
 
     Ok((
         StatusCode::OK,
@@ -5114,7 +5117,10 @@ async fn handle_session_summary_backfill(
     }
     if req.confirm
         && report.substantive > 0
-        && let Err(error) = state.wiki.commit_all("backfill ended session summaries")
+        && let Err(error) = state
+            .wiki
+            .commit_all_async("backfill ended session summaries")
+            .await
     {
         tracing::warn!(%error, "session summary backfill wiki checkpoint failed");
     }
@@ -5210,11 +5216,11 @@ async fn handle_purge_session(
     };
 
     let label = format!("{}/{}: {}", req.workspace, req.project, session_id);
-    let pre_checkpoint = match checkpoint_or_500(&state.wiki, format!("pre-purge-session {label}"))
-    {
-        Ok(oid) => oid,
-        Err(e) => return e,
-    };
+    let pre_checkpoint =
+        match checkpoint_or_500(&state.wiki, format!("pre-purge-session {label}")).await {
+            Ok(oid) => oid,
+            Err(e) => return e,
+        };
 
     let compaction = if req.compact {
         ai_memory_store::Compaction::Reclaim
@@ -5250,7 +5256,7 @@ async fn handle_purge_session(
     }
     state.wiki.dispatch_purge(dispatch_ctx.as_ref());
 
-    let checkpoint = checkpoint_or_warn(&state.wiki, format!("purge-session {label}"));
+    let checkpoint = checkpoint_or_warn(&state.wiki, format!("purge-session {label}")).await;
 
     let report = PurgeSessionReport {
         session_id: session_id.to_string(),
@@ -5834,11 +5840,11 @@ async fn handle_purge_project(
         Err(e) => return internal_err(e.to_string()),
     };
 
-    let pre_checkpoint = match checkpoint_or_500(&state.wiki, format!("pre-purge-project {label}"))
-    {
-        Ok(oid) => oid,
-        Err(e) => return e,
-    };
+    let pre_checkpoint =
+        match checkpoint_or_500(&state.wiki, format!("pre-purge-project {label}")).await {
+            Ok(oid) => oid,
+            Err(e) => return e,
+        };
 
     let compaction = if req.compact {
         ai_memory_store::Compaction::Reclaim
@@ -5900,7 +5906,7 @@ async fn handle_purge_project(
     state.active_project.clear_project(proj_id);
     invalidate_scope_cache(&state, ScopeInvalidation::Project(proj_id)).await;
 
-    let checkpoint = checkpoint_or_warn(&state.wiki, format!("purge-project {label}"));
+    let checkpoint = checkpoint_or_warn(&state.wiki, format!("purge-project {label}")).await;
 
     let report = PurgeProjectReport {
         label: summary.label,
@@ -6091,7 +6097,8 @@ async fn handle_rename_workspace(
     let checkpoint = checkpoint_or_warn(
         &state.wiki,
         format!("rename-workspace {} -> {}", req.from, req.to),
-    );
+    )
+    .await;
     let result = RenameWorkspaceResult {
         from: req.from.clone(),
         to: req.to.clone(),
@@ -6527,7 +6534,7 @@ async fn delete_workspace_core(
     };
 
     let pre_checkpoint =
-        checkpoint_or_500(&state.wiki, format!("pre-delete-workspace {workspace}"))?;
+        checkpoint_or_500(&state.wiki, format!("pre-delete-workspace {workspace}")).await?;
 
     let summary = match state
         .writer
@@ -6593,7 +6600,7 @@ async fn delete_workspace_core(
         files_deleted,
         files_failed,
         pre_checkpoint,
-        checkpoint: checkpoint_or_warn(&state.wiki, format!("delete-workspace {workspace}")),
+        checkpoint: checkpoint_or_warn(&state.wiki, format!("delete-workspace {workspace}")).await,
         dry_run: false,
     })
 }
@@ -7171,7 +7178,8 @@ async fn handle_merge_project(
                         "merge-project {}/{} -> {}/{}",
                         req.workspace, source_name, req.workspace, target_name
                     ),
-                ),
+                )
+                .await,
                 manifest_warning,
             )
         } else {
@@ -7444,7 +7452,8 @@ async fn true_move_project(
             "move-project {}/{} -> {}/{}",
             req.from_workspace, project_name, req.to_workspace, project_name
         ),
-    );
+    )
+    .await;
 
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
@@ -7739,7 +7748,8 @@ async fn move_project_core(
             "pre-move-project {}/{} -> {}/{}",
             req.from_workspace, project_name, req.to_workspace, project_name
         ),
-    )?;
+    )
+    .await?;
 
     // FRESH destination (no same-named project there) → lossless TRUE MOVE.
     // Re-stamp the source project's workspace_id across every domain table in
@@ -8519,6 +8529,7 @@ async fn move_single_session(
         .await
         .map_err(|error| with_manifest_warning(error, warning.as_ref()))?;
     let pre_checkpoint = checkpoint_or_500(&state.wiki, format!("pre-{label}"))
+        .await
         .map_err(|error| with_manifest_warning(error, warning.as_ref()))?;
     let mut report = move_planned_session(state, req, plan, author_id, &actor)
         .await
@@ -8527,7 +8538,7 @@ async fn move_single_session(
         warn!(error = %e, "move-session: scope-manifest backfill failed after move");
     }
     report.pre_checkpoint = pre_checkpoint;
-    report.checkpoint = checkpoint_or_warn(&state.wiki, label);
+    report.checkpoint = checkpoint_or_warn(&state.wiki, label).await;
     Ok(report)
 }
 
@@ -8614,7 +8625,7 @@ async fn move_session_batch(
         from_label.workspace, from_label.project, to_label.workspace, to_label.project
     );
     let pre_checkpoint = if req.confirm && !sessions.is_empty() {
-        match checkpoint_or_500(&state.wiki, format!("pre-{label}")) {
+        match checkpoint_or_500(&state.wiki, format!("pre-{label}")).await {
             Ok(oid) => oid,
             Err(e) => {
                 return with_manifest_warning(e, manifest_warning.as_ref()).into_response();
@@ -8664,7 +8675,7 @@ async fn move_session_batch(
         if let Err(e) = state.wiki.backfill_scope_manifests().await {
             warn!(error = %e, "move-session: scope-manifest backfill failed after batch");
         }
-        checkpoint_or_warn(&state.wiki, label)
+        checkpoint_or_warn(&state.wiki, label).await
     } else {
         None
     };
@@ -8776,7 +8787,11 @@ async fn prepare_source_pages(
                 .await,
             Ok(Some(ref m)) if m.pinned
         );
-        let md = state.wiki.read_page(src_ws, src_proj, &path).ok();
+        let md = state
+            .wiki
+            .read_page_async(src_ws, src_proj, &path)
+            .await
+            .ok();
         // Compute the conflict decision once. The check is "is there a
         // DIFFERENT page at this path?", which requires both the dest
         // body and the source markdown — when either is missing, treat
@@ -9058,7 +9073,8 @@ async fn copy_purge_merge(
                 "move-project-partial {}/{} -> {}/{}",
                 req.from_workspace, project_name, req.to_workspace, project_name
             ),
-        );
+        )
+        .await;
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
@@ -9189,7 +9205,8 @@ async fn copy_purge_merge(
             "move-project {}/{} -> {}/{}",
             req.from_workspace, project_name, req.to_workspace, project_name
         ),
-    );
+    )
+    .await;
 
     let report = MoveProjectReport {
         from: label,
@@ -9569,7 +9586,8 @@ async fn handle_write_page(
             req.project,
             path.as_str()
         ),
-    );
+    )
+    .await;
 
     Ok((
         StatusCode::OK,
@@ -9652,7 +9670,8 @@ async fn handle_delete_page(
             req.project,
             path.as_str()
         ),
-    )?;
+    )
+    .await?;
 
     let actor = actor_ext
         .map(|axum::Extension(actor)| actor)
@@ -9683,7 +9702,8 @@ async fn handle_delete_page(
             req.project,
             path.as_str()
         ),
-    );
+    )
+    .await;
 
     Ok((
         StatusCode::OK,

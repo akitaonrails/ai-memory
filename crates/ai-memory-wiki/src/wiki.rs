@@ -594,6 +594,38 @@ impl Wiki {
         self.git.commit_all(message)
     }
 
+    async fn spawn_blocking_traced<F, T>(f: F) -> WikiResult<T>
+    where
+        F: FnOnce() -> WikiResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
+        })
+        .await
+        .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?
+    }
+
+    /// Stage + commit the entire wiki tree on Tokio's blocking pool so the
+    /// recursive confinement walk, synchronous repository mutex, and libgit2
+    /// staging/fsync never block an async runtime worker.
+    ///
+    /// Returns `Ok(None)` if there was nothing to commit.
+    ///
+    /// # Errors
+    /// Propagates [`WikiError`] from confinement checks, the git adapter, or
+    /// blocking-task join failures.
+    pub async fn commit_all_async(
+        &self,
+        message: impl Into<String>,
+    ) -> WikiResult<Option<git2::Oid>> {
+        let wiki = self.clone();
+        let message = message.into();
+        Self::spawn_blocking_traced(move || wiki.commit_all(&message)).await
+    }
+
     /// Stage a consistent online backup as an uncompressed, rewound tar file.
     ///
     /// Page mutations are paused through the SQLite snapshot and wiki copy;
@@ -1448,6 +1480,24 @@ impl Wiki {
         parse(&raw)
     }
 
+    /// Read and parse the page at `path` from disk on Tokio's blocking pool so
+    /// bulk multi-scope background passes never block async runtime workers on
+    /// synchronous filesystem reads and YAML frontmatter parsing.
+    ///
+    /// # Errors
+    /// Returns [`WikiError::Io`] if the file is missing or unreadable, or
+    /// [`WikiError::Yaml`] if the frontmatter block is malformed.
+    pub async fn read_page_async(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+    ) -> WikiResult<Markdown> {
+        let wiki = self.clone();
+        let path = path.clone();
+        Self::spawn_blocking_traced(move || wiki.read_page(workspace_id, project_id, &path)).await
+    }
+
     /// Build one compare-and-write file plan for a same-workspace project
     /// merge from the Markdown source of truth.
     pub fn prepare_project_merge_file(
@@ -1524,6 +1574,31 @@ impl Wiki {
     ) -> WikiResult<bool> {
         let path = PagePath::new(format!("sessions/{session_id}.md"))?;
         let frontmatter = match self.read_page(workspace_id, project_id, &path) {
+            Ok(md) => md.frontmatter,
+            Err(WikiError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
+        };
+        Ok(frontmatter
+            .get("consolidated_by")
+            .and_then(serde_json::Value::as_str)
+            == Some("agent"))
+    }
+
+    /// Async counterpart to [`Self::session_page_written_by_agent`] that reads
+    /// and parses the page on Tokio's blocking pool.
+    ///
+    /// # Errors
+    /// Propagates [`Self::read_page_async`] errors other than a missing file.
+    pub async fn session_page_written_by_agent_async(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> WikiResult<bool> {
+        let path = PagePath::new(format!("sessions/{session_id}.md"))?;
+        let frontmatter = match self.read_page_async(workspace_id, project_id, &path).await {
             Ok(md) => md.frontmatter,
             Err(WikiError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(false);
@@ -3049,14 +3124,26 @@ impl Wiki {
         trust_class: Option<ai_memory_core::TrustClass>,
     ) -> WikiResult<(PageId, Option<PendingEmbed>)> {
         let _page_guard = self.lock_page(workspace_id, project_id, &path).await;
-        let abs = self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
-        let raw = std::fs::read_to_string(&abs)?;
-        let md = parse(&raw)?;
-        let title = derive_title(&md.frontmatter, &md.body, &path);
-        let links = crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path);
-        // Markdown is the source of truth: preserve explicit tier/pinned
-        // metadata on reindex instead of forcing every page back to semantic.
-        let meta = derive_index_metadata(&path, &md.frontmatter)?;
+        let wiki = self.clone();
+        let path_for_read = path.clone();
+        let (md, title, links, meta) = Self::spawn_blocking_traced(move || {
+            let abs = wiki.confined_page_path(
+                workspace_id,
+                project_id,
+                &path_for_read,
+                Prepare::Inspect,
+            )?;
+            let raw = std::fs::read_to_string(&abs)?;
+            let md = parse(&raw)?;
+            let title = derive_title(&md.frontmatter, &md.body, &path_for_read);
+            let links =
+                crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path_for_read);
+            // Markdown is the source of truth: preserve explicit tier/pinned
+            // metadata on reindex instead of forcing every page back to semantic.
+            let meta = derive_index_metadata(&path_for_read, &md.frontmatter)?;
+            Ok((md, title, links, meta))
+        })
+        .await?;
 
         // The watcher's own writes never go through `write_page` (it must
         // never touch disk — see `crate::watcher`'s module docs), so this is
@@ -3559,7 +3646,8 @@ impl Wiki {
         self.write_scope_manifest(&ws_dir.join(project_id.to_string()), project_fm, None)
             .await?;
         let checkpoint = self
-            .commit_all(&format!("rename-project {workspace_id}/{project_id}"))?
+            .commit_all_async(format!("rename-project {workspace_id}/{project_id}"))
+            .await?
             .map(|oid| oid.to_string());
         self.manifested_scopes
             .lock()
@@ -3648,7 +3736,8 @@ impl Wiki {
             }
         }
         if files > 0 {
-            self.commit_all("okf: repair date-only stale_after on existing pages")?;
+            self.commit_all_async("okf: repair date-only stale_after on existing pages")
+                .await?;
         }
         Ok((repair.rows_repaired, files))
     }
@@ -12319,5 +12408,80 @@ mod tests {
                 "file for {bad:?} must not be written to disk"
             );
         }
+    }
+
+    #[test]
+    fn two_worker_runtime_serves_requests_while_concurrent_commits_run() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = rt.block_on(scoped(&tmp));
+        rt.block_on(async {
+            wiki.write_page(req(ws, proj, "notes/one.md", "one", serde_json::json!({})))
+                .await
+                .unwrap();
+            wiki.write_page(req(ws, proj, "notes/two.md", "two", serde_json::json!({})))
+                .await
+                .unwrap();
+        });
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_wiki = wiki.clone();
+        let holder = std::thread::spawn(move || {
+            holder_wiki.git().with_locked_tree(|| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        locked_rx.recv().unwrap();
+
+        // Under CPUQuota=200% (`worker_threads = 2`), two concurrent async
+        // commits must wait on Tokio's blocking pool instead of parking both
+        // async runtime workers on `GitAdapter`'s synchronous commit mutex.
+        let commit_a = rt.spawn({
+            let wiki = wiki.clone();
+            async move { wiki.commit_all_async("concurrent commit a").await }
+        });
+        let commit_b = rt.spawn({
+            let wiki = wiki.clone();
+            async move { wiki.commit_all_async("concurrent commit b").await }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe_reader = store.reader.clone();
+        rt.spawn(async move {
+            let scopes = probe_reader.list_all_scopes().await.unwrap();
+            probe_tx.send(scopes.len()).unwrap();
+        });
+
+        let probe_started = std::time::Instant::now();
+        let scope_count = probe_rx
+            .recv_timeout(std::time::Duration::from_millis(450))
+            .expect(
+                "2-worker runtime must keep answering async store probes while two commits wait",
+            );
+        assert_eq!(scope_count, 1);
+        assert!(probe_started.elapsed() < std::time::Duration::from_millis(500));
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let (res_a, res_b) = rt.block_on(async {
+            (
+                commit_a.await.unwrap().unwrap(),
+                commit_b.await.unwrap().unwrap(),
+            )
+        });
+        assert!(
+            res_a.is_some() || res_b.is_some(),
+            "at least one concurrent commit must record the pending page writes"
+        );
+        rt.block_on(store.close());
     }
 }

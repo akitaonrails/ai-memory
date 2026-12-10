@@ -487,7 +487,7 @@ impl Consolidator {
         let request =
             prepared.write_request(workspace_id, project_id, session_id, actor, author_id);
         let id = self.wiki.write_page(request).await?;
-        let outcome = self.finish_session_page(session_id, prepared, id);
+        let outcome = self.finish_session_page(session_id, prepared, id).await;
         if chunked {
             self.chunked_prune(workspace_id, project_id, session_id)
                 .await;
@@ -536,7 +536,8 @@ impl Consolidator {
         // a stale page from a current one.
         match self
             .wiki
-            .session_page_written_by_agent(ws, proj, session_id)
+            .session_page_written_by_agent_async(ws, proj, session_id)
+            .await
         {
             Ok(true) => {
                 if self.chunking.is_some() {
@@ -569,7 +570,7 @@ impl Consolidator {
             {
                 ConditionalWrite::Written(id) => {
                     let chunked = prepared.chunked;
-                    let outcome = self.finish_session_page(session_id, prepared, id);
+                    let outcome = self.finish_session_page(session_id, prepared, id).await;
                     if chunked {
                         self.chunked_prune(ws, proj, session_id).await;
                     }
@@ -578,7 +579,8 @@ impl Consolidator {
                 ConditionalWrite::Mismatch { current } => {
                     if self
                         .wiki
-                        .session_page_written_by_agent(ws, proj, session_id)?
+                        .session_page_written_by_agent_async(ws, proj, session_id)
+                        .await?
                     {
                         if self.chunking.is_some() {
                             self.chunked_prune(ws, proj, session_id).await;
@@ -655,7 +657,8 @@ impl Consolidator {
 
         let current_body = self
             .wiki
-            .read_page(ws, proj, &path)
+            .read_page_async(ws, proj, &path)
+            .await
             .map(|md| md.body)
             .unwrap_or_default();
         let instructions = self.resolve_instructions(ws, proj, instructions).await;
@@ -848,7 +851,7 @@ impl Consolidator {
     }
 
     /// Commit and report a written session page.
-    fn finish_session_page(
+    async fn finish_session_page(
         &self,
         session_id: SessionId,
         prepared: PreparedSessionPage,
@@ -858,11 +861,12 @@ impl Consolidator {
         // Auto-commit the result so the supersession lands in git.
         let _ = self
             .wiki
-            .commit_all(&format!(
+            .commit_all_async(format!(
                 "consolidate(session {}): {}",
                 short_id(&session_id.to_string()),
                 page.title.chars().take(60).collect::<String>(),
             ))
+            .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "consolidate auto-commit failed");
                 e
@@ -969,7 +973,7 @@ impl Consolidator {
             .ok_or(ConsolidatorError::SessionNotFound(session_id))
     }
 
-    fn should_skip_high_resistance_slot_update(
+    async fn should_skip_high_resistance_slot_update(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -978,7 +982,11 @@ impl Consolidator {
         if !is_slot_path(&req.path) {
             return Ok(false);
         }
-        let existing = match self.wiki.read_page(workspace_id, project_id, &req.path) {
+        let existing = match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &req.path)
+            .await
+        {
             Ok(md) => Some(md.frontmatter),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1005,7 +1013,7 @@ impl Consolidator {
     /// there instead of forking a second live copy at the new path. A page
     /// there with a different title (the collision #1943 fixed) is left
     /// alone and the rule keeps its digested path.
-    fn keep_legacy_rule_path(
+    async fn keep_legacy_rule_path(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1023,7 +1031,11 @@ impl Consolidator {
         else {
             return;
         };
-        let same_rule = match self.wiki.read_page(workspace_id, project_id, &legacy) {
+        let same_rule = match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &legacy)
+            .await
+        {
             Ok(md) => md
                 .frontmatter
                 .get("title")
@@ -1051,7 +1063,7 @@ impl Consolidator {
         }
     }
 
-    fn should_skip_pinned_page_update(
+    async fn should_skip_pinned_page_update(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -1060,7 +1072,11 @@ impl Consolidator {
         if is_slot_path(&req.path) {
             return Ok(false);
         }
-        match self.wiki.read_page(workspace_id, project_id, &req.path) {
+        match self
+            .wiki
+            .read_page_async(workspace_id, project_id, &req.path)
+            .await
+        {
             Ok(md) => Ok(md.frontmatter.get("pinned").and_then(|v| v.as_bool()) == Some(true)),
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1108,7 +1124,11 @@ impl Consolidator {
                         return None;
                     }
                 }
-                match self.wiki.read_page(workspace_id, project_id, &path) {
+                match self
+                    .wiki
+                    .read_page_async(workspace_id, project_id, &path)
+                    .await
+                {
                     Ok(md) => md.body,
                     Err(ai_memory_wiki::WikiError::Io(err))
                         if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1174,7 +1194,10 @@ impl Consolidator {
         let mut slots = Vec::with_capacity(briefing.slots.len());
         for slot in briefing.slots {
             let path = PagePath::new(slot.path)?;
-            let md = self.wiki.read_page(workspace_id, project_id, &path)?;
+            let md = self
+                .wiki
+                .read_page_async(workspace_id, project_id, &path)
+                .await?;
             slots.push(SlotSnapshot {
                 path: path.as_str().to_string(),
                 title: slot.title,
@@ -1460,8 +1483,12 @@ impl Consolidator {
                     }
                 }
             }
-            self.keep_legacy_rule_path(ws, proj, &mut req, &mut outcome);
-            if self.should_skip_high_resistance_slot_update(ws, proj, &req)? {
+            self.keep_legacy_rule_path(ws, proj, &mut req, &mut outcome)
+                .await;
+            if self
+                .should_skip_high_resistance_slot_update(ws, proj, &req)
+                .await?
+            {
                 warn!(
                     path = %req.path.as_str(),
                     "skipped invariant slot update: the stored slot is marked \
@@ -1469,7 +1496,7 @@ impl Consolidator {
                 );
                 continue;
             }
-            if self.should_skip_pinned_page_update(ws, proj, &req)? {
+            if self.should_skip_pinned_page_update(ws, proj, &req).await? {
                 warn!(
                     path = %req.path.as_str(),
                     "skipped consolidation update: the existing page is pinned, \
@@ -1561,12 +1588,13 @@ impl Consolidator {
         let rationale_short = batch.rationale.chars().take(60).collect::<String>();
         let _ = self
             .wiki
-            .commit_all(&format!(
+            .commit_all_async(format!(
                 "consolidate-batch(session {}): {} page(s) — {}",
                 short_id(&session_id.to_string()),
                 ids.len(),
                 rationale_short,
             ))
+            .await
             .map_err(|e| {
                 tracing::warn!(error = %e, "consolidate-batch auto-commit failed");
                 e
@@ -1633,7 +1661,7 @@ impl Consolidator {
         marker: &str,
     ) -> ConsolidatorResult<Option<(String, String)>> {
         let anchor = PagePath::new(format!("sessions/{}.md", run.session))?;
-        let md = match self.wiki.read_page(run.ws, run.proj, &anchor) {
+        let md = match self.wiki.read_page_async(run.ws, run.proj, &anchor).await {
             Ok(md) => md,
             Err(ai_memory_wiki::WikiError::Io(err))
                 if err.kind() == std::io::ErrorKind::NotFound =>
@@ -1651,9 +1679,11 @@ impl Consolidator {
         // The agent's own page wins even if it carries this run's marker:
         // skip the pipeline without a call or a write, but leave no
         // checkpoints behind for a later retry.
-        if self
-            .wiki
-            .session_page_written_by_agent(run.ws, run.proj, run.session)?
+        if md
+            .frontmatter
+            .get("consolidated_by")
+            .and_then(serde_json::Value::as_str)
+            == Some("agent")
         {
             if self.chunking.is_some() {
                 self.chunked_prune(run.ws, run.proj, run.session).await;

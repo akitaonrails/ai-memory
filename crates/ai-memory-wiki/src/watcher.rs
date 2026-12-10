@@ -71,14 +71,22 @@ pub const DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
 /// debug log and the periodic 300s reconciliation pass catches up.
 const EVENT_CHANNEL_CAPACITY: usize = 4096;
 
+/// Bounded grace period [`WatcherHandle::stop`] waits for the watcher task to
+/// exit cooperatively before aborting it.
+const WATCHER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum changed fingerprints buffered within a single large project scope
+/// before flushing an incremental upsert batch to SQLite.
+const INCREMENTAL_FINGERPRINT_BATCH: usize = 256;
+
 #[cfg(all(test, target_os = "macos"))]
 type PlatformWatcher = notify::PollWatcher;
 #[cfg(not(all(test, target_os = "macos")))]
 type PlatformWatcher = notify::RecommendedWatcher;
 
-/// Handle representing an active watcher; drop to stop.
+/// Handle representing an active watcher; call [`Self::stop`] (or drop) to stop.
 pub struct WatcherHandle {
-    _watcher: PlatformWatcher,
+    _watcher: Option<PlatformWatcher>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -96,6 +104,10 @@ impl WatcherHandle {
     /// Propagates any notify error encountered when installing the OS
     /// watcher.
     pub fn start(wiki: Wiki) -> WikiResult<Self> {
+        Self::start_with_interval(wiki, RECONCILE_INTERVAL)
+    }
+
+    fn start_with_interval(wiki: Wiki, reconcile_interval: Duration) -> WikiResult<Self> {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let wiki_root = wiki.root().to_path_buf();
 
@@ -123,30 +135,108 @@ impl WatcherHandle {
             .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?;
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(run_loop(wiki, event_rx, shutdown_rx));
+        let task = tokio::spawn(run_loop_with_interval(
+            wiki,
+            event_rx,
+            shutdown_rx,
+            reconcile_interval,
+        ));
 
         Ok(Self {
-            _watcher: watcher,
+            _watcher: Some(watcher),
             shutdown: Some(shutdown_tx),
             task: Some(task),
         })
     }
 
-    /// Stop the watcher and wait for the event loop to drain.
-    pub async fn shutdown(mut self) {
+    /// Drop the OS watcher so new file notifications stop queueing and signal
+    /// the background loop to halt in-flight reconciliation immediately.
+    pub fn signal_stop(&mut self) {
+        self._watcher.take();
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.task.take() {
+    }
+
+    /// Stop the OS watcher, signal cancellation, and await the background task
+    /// within a bounded timeout before aborting if needed.
+    pub async fn stop(&mut self) {
+        self.signal_stop();
+        if let Some(mut handle) = self.task.take()
+            && tokio::time::timeout(WATCHER_STOP_TIMEOUT, &mut handle)
+                .await
+                .is_err()
+        {
+            warn!(
+                timeout_secs = WATCHER_STOP_TIMEOUT.as_secs(),
+                "wiki watcher task did not exit within stop timeout; aborting"
+            );
+            handle.abort();
             let _ = handle.await;
         }
+    }
+
+    /// Stop the watcher and wait for the event loop to drain.
+    pub async fn shutdown(mut self) {
+        self.stop().await;
     }
 }
 
 impl Drop for WatcherHandle {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
+        self.signal_stop();
+    }
+}
+
+struct ShutdownSignal {
+    rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    triggered: bool,
+}
+
+impl ShutdownSignal {
+    fn new(rx: tokio::sync::oneshot::Receiver<()>) -> Self {
+        Self {
+            rx: Some(rx),
+            triggered: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn never() -> Self {
+        Self {
+            rx: None,
+            triggered: false,
+        }
+    }
+
+    fn is_requested(&mut self) -> bool {
+        if self.triggered {
+            return true;
+        }
+        let Some(rx) = self.rx.as_mut() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+            Ok(()) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.rx = None;
+                self.triggered = true;
+                true
+            }
+        }
+    }
+
+    async fn recv(&mut self) {
+        if self.triggered {
+            return;
+        }
+        match self.rx.as_mut() {
+            Some(rx) => {
+                let _ = rx.await;
+                self.rx = None;
+                self.triggered = true;
+            }
+            None => std::future::pending().await,
         }
     }
 }
@@ -256,12 +346,23 @@ impl PendingDebounce {
     }
 }
 
+#[cfg(test)]
 async fn run_loop(
     wiki: Wiki,
-    mut rx: mpsc::Receiver<(EventKind, Vec<PathBuf>)>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    rx: mpsc::Receiver<(EventKind, Vec<PathBuf>)>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) {
-    let mut tick = tokio::time::interval(RECONCILE_INTERVAL);
+    run_loop_with_interval(wiki, rx, shutdown, RECONCILE_INTERVAL).await;
+}
+
+async fn run_loop_with_interval(
+    wiki: Wiki,
+    mut rx: mpsc::Receiver<(EventKind, Vec<PathBuf>)>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+    reconcile_interval: Duration,
+) {
+    let mut shutdown = ShutdownSignal::new(shutdown);
+    let mut tick = tokio::time::interval(reconcile_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // First tick fires immediately; consume it so we don't reconcile at boot.
     tick.tick().await;
@@ -288,15 +389,12 @@ async fn run_loop(
     loop {
         // Keep shutdown ahead of work without giving a busy receive queue
         // priority over the debounce or reconciliation timers.
-        if !matches!(
-            shutdown.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ) {
+        if shutdown.is_requested() {
             break;
         }
         let next_flush = pending.next_deadline();
         tokio::select! {
-            _ = &mut shutdown => break,
+            () = shutdown.recv() => break,
             maybe_event = rx.recv() => {
                 match maybe_event {
                     Some((kind, paths)) => {
@@ -305,7 +403,7 @@ async fn run_loop(
                             pending.record(path, kind, now);
                         }
                     }
-                    None => return,
+                    None => break,
                 }
             }
             _ = async {
@@ -315,23 +413,42 @@ async fn run_loop(
             }, if next_flush.is_some() => {
                 let ready = pending.drain_ready(tokio::time::Instant::now());
                 for (path, kind) in ready {
-                    handle_event(&wiki, kind, &path).await;
+                    if shutdown.is_requested() {
+                        break;
+                    }
+                    handle_event_with_shutdown(&wiki, kind, &path, &mut shutdown).await;
                 }
             }
             _ = tick.tick() => {
+                let first_seeded_pass = !fingerprints_seeded;
                 if !fingerprints_seeded {
-                    persisted_fingerprints =
-                        seed_fingerprints_from_store(&wiki, &mut indexed_fingerprints).await;
+                    let seed_res = tokio::select! {
+                        biased;
+                        () = shutdown.recv() => None,
+                        seeded = seed_fingerprints_from_store(&wiki, &mut indexed_fingerprints) => Some(seeded),
+                    };
+                    let Some(seeded) = seed_res else {
+                        break;
+                    };
+                    persisted_fingerprints = seeded;
                     fingerprints_seeded = true;
                 }
-                match reconcile_and_persist(
+                if shutdown.is_requested() {
+                    break;
+                }
+                let allow_cold_log = first_seeded_pass || persisted_fingerprints.is_none();
+                match reconcile_and_persist_with_shutdown(
                     &wiki,
                     &mut missing_streaks,
                     &mut indexed_fingerprints,
                     &mut persisted_fingerprints,
+                    std::time::SystemTime::now(),
+                    &mut shutdown,
+                    allow_cold_log,
                 )
                 .await
                 {
+                    Ok(stats) if stats.cancelled => break,
                     Ok(_) => {
                         if consecutive_failures > 0 {
                             tracing::info!(
@@ -341,6 +458,7 @@ async fn run_loop(
                             consecutive_failures = 0;
                         }
                     }
+                    Err(_) if shutdown.is_requested() => break,
                     Err(e) => {
                         consecutive_failures += 1;
                         tracing::error!(
@@ -375,7 +493,17 @@ fn is_git_internal(root: &Path, path: &Path) -> bool {
     })
 }
 
+#[cfg(test)]
 async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
+    handle_event_with_shutdown(wiki, kind, raw_path, &mut ShutdownSignal::never()).await;
+}
+
+async fn handle_event_with_shutdown(
+    wiki: &Wiki,
+    kind: EventKind,
+    raw_path: &Path,
+    shutdown: &mut ShutdownSignal,
+) {
     // Nothing to index, but the next auto-commit must stage it.
     if matches!(kind, EventKind::Remove(_)) {
         if !is_tempfile(raw_path) && !is_git_internal(wiki.root(), raw_path) {
@@ -421,7 +549,7 @@ async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
         if wiki.validate_project_root(ws, proj).is_err() {
             return;
         }
-        reindex_project_dir(wiki, ws, proj, proj_root).await;
+        reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root, shutdown).await;
         return;
     }
     if !ft.is_file() || is_tempfile(raw_path) {
@@ -445,11 +573,19 @@ async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
     if is_reserved_page_file(raw_path, &page_path) {
         return;
     }
-    match wiki.reindex_page(ws, proj, page_path.clone()).await {
+    let reindex_res = tokio::select! {
+        biased;
+        () = shutdown.recv() => return,
+        res = wiki.reindex_page(ws, proj, page_path.clone()) => res,
+    };
+    match reindex_res {
         Ok(_) => debug!(path = %page_path, "reindexed via watcher"),
         Err(WikiError::Store(ai_memory_store::StoreError::SessionPurged(_))) => {
             debug!(path = %page_path, "ignoring event for a purged session page");
         }
+        Err(WikiError::Store(
+            ai_memory_store::StoreError::ReaderClosed | ai_memory_store::StoreError::WriterClosed,
+        )) if shutdown.is_requested() => {}
         Err(e) => warn!(path = %page_path, error = %e, "watcher reindex failed"),
     }
 }
@@ -457,11 +593,22 @@ async fn handle_event(wiki: &Wiki, kind: EventKind, raw_path: &Path) {
 /// Returns `false` when the directory was skipped because the store has no
 /// row for it — the same orphan case `reconcile` counts as `skipped_orphans`,
 /// surfaced here so the skip is testable on this path too.
+#[cfg(test)]
 async fn reindex_project_dir(
     wiki: &Wiki,
     ws: WorkspaceId,
     proj: ProjectId,
     proj_root: std::path::PathBuf,
+) -> bool {
+    reindex_project_dir_with_shutdown(wiki, ws, proj, proj_root, &mut ShutdownSignal::never()).await
+}
+
+async fn reindex_project_dir_with_shutdown(
+    wiki: &Wiki,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    proj_root: std::path::PathBuf,
+    shutdown: &mut ShutdownSignal,
 ) -> bool {
     if wiki.validate_project_root(ws, proj).is_err() {
         return false;
@@ -477,7 +624,12 @@ async fn reindex_project_dir(
     // runs before `reindex_page` takes the mutation lock, so writing a
     // `_meta.md` here could land it in a directory a concurrent project move
     // is renaming away.
-    if let Err(e) = wiki.ensure_project_scope_rows(ws, proj).await {
+    let scope_res = tokio::select! {
+        biased;
+        () = shutdown.recv() => return false,
+        res = wiki.ensure_project_scope_rows(ws, proj) => res,
+    };
+    if let Err(e) = scope_res {
         debug!(
             workspace = %ws,
             project = %proj,
@@ -499,11 +651,23 @@ async fn reindex_project_dir(
     };
 
     for path in pages {
-        match wiki.reindex_page(ws, proj, path.clone()).await {
+        if shutdown.is_requested() {
+            break;
+        }
+        let reindex_res = tokio::select! {
+            biased;
+            () = shutdown.recv() => break,
+            res = wiki.reindex_page(ws, proj, path.clone()) => res,
+        };
+        match reindex_res {
             Ok(_) => debug!(path = %path, "reindexed via watcher directory event"),
             Err(WikiError::Store(ai_memory_store::StoreError::SessionPurged(_))) => {
                 debug!(path = %path, "skipping a purged session page");
             }
+            Err(WikiError::Store(
+                ai_memory_store::StoreError::ReaderClosed
+                | ai_memory_store::StoreError::WriterClosed,
+            )) if shutdown.is_requested() => break,
             Err(e) => warn!(path = %path, error = %e, "watcher directory reindex failed"),
         }
     }
@@ -533,6 +697,8 @@ pub(crate) struct ReconcileStats {
     /// Pages not reindexed because their file is unchanged since the pass
     /// that last indexed it (#1975).
     pub skipped_unchanged: usize,
+    /// Whether shutdown halted this pass before every scope finished.
+    pub cancelled: bool,
 }
 
 /// What a file looked like when a reconcile pass last indexed it. Equal
@@ -930,78 +1096,154 @@ async fn seed_fingerprints_from_store(
     }
 }
 
-/// Compute the `(upserts, deletes)` delta needed to bring `baseline` up to
-/// `current`. Runs outside the store writer lock so the single writer only
-/// touches rows that actually changed.
-fn diff_fingerprints(
-    baseline: &IndexedFingerprints,
-    current: &IndexedFingerprints,
-) -> (
-    Vec<ai_memory_store::WikiFileFingerprintRow>,
-    Vec<(WorkspaceId, ProjectId, PagePath)>,
-) {
-    let mut upserts = Vec::new();
-    for (key, fp) in current {
-        if baseline.get(key) != Some(fp) {
-            upserts.push(fp.to_row(key.0, key.1, key.2.clone()));
+async fn flush_fingerprint_upserts(
+    wiki: &Wiki,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    batch_upserts: &mut Vec<(PagePath, FileFingerprint)>,
+    indexed_fingerprints: &mut IndexedFingerprints,
+    persisted_fingerprints: &mut Option<IndexedFingerprints>,
+) -> bool {
+    if batch_upserts.is_empty() {
+        return true;
+    }
+    let pending = std::mem::take(batch_upserts);
+    for (path, fp) in &pending {
+        indexed_fingerprints.insert((ws, proj, path.clone()), *fp);
+    }
+    let rows: Vec<_> = pending
+        .iter()
+        .map(|(path, fp)| fp.to_row(ws, proj, path.clone()))
+        .collect();
+    match wiki.apply_file_fingerprint_delta(rows, Vec::new()).await {
+        Ok(()) => {
+            if let Some(baseline) = persisted_fingerprints.as_mut() {
+                for (path, fp) in pending {
+                    baseline.insert((ws, proj, path), fp);
+                }
+            }
+            true
+        }
+        Err(error) => {
+            warn!(%error, "failed to persist wiki file fingerprints");
+            false
         }
     }
-    let mut deletes = Vec::new();
-    for key in baseline.keys() {
-        if !current.contains_key(key) {
-            deletes.push(key.clone());
-        }
-    }
-    (upserts, deletes)
 }
 
-async fn persist_fingerprint_changes(
+async fn persist_scope_fingerprint_changes(
     wiki: &Wiki,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    scope_fingerprints: &HashMap<PagePath, FileFingerprint>,
+    batch_upserts: &mut Vec<(PagePath, FileFingerprint)>,
+    persisted_fingerprints: &mut Option<IndexedFingerprints>,
+) -> bool {
+    match persisted_fingerprints.as_mut() {
+        Some(baseline) => {
+            batch_upserts.clear();
+            let mut upserts = Vec::new();
+            for (path, fp) in scope_fingerprints {
+                if baseline.get(&(ws, proj, path.clone())) != Some(fp) {
+                    upserts.push(fp.to_row(ws, proj, path.clone()));
+                }
+            }
+            let deletes: Vec<(WorkspaceId, ProjectId, PagePath)> = baseline
+                .keys()
+                .filter(|(k_ws, k_proj, k_path)| {
+                    (*k_ws, *k_proj) == (ws, proj) && !scope_fingerprints.contains_key(k_path)
+                })
+                .cloned()
+                .collect();
+            if upserts.is_empty() && deletes.is_empty() {
+                return true;
+            }
+            match wiki
+                .apply_file_fingerprint_delta(upserts, deletes.clone())
+                .await
+            {
+                Ok(()) => {
+                    for key in deletes {
+                        baseline.remove(&key);
+                    }
+                    for (path, fp) in scope_fingerprints {
+                        baseline.insert((ws, proj, path.clone()), *fp);
+                    }
+                    true
+                }
+                Err(error) => {
+                    warn!(%error, "failed to persist wiki file fingerprints");
+                    false
+                }
+            }
+        }
+        None => {
+            if batch_upserts.is_empty() {
+                return true;
+            }
+            let rows: Vec<_> = std::mem::take(batch_upserts)
+                .into_iter()
+                .map(|(path, fp)| fp.to_row(ws, proj, path))
+                .collect();
+            match wiki.apply_file_fingerprint_delta(rows, Vec::new()).await {
+                Ok(()) => true,
+                Err(error) => {
+                    warn!(%error, "failed to persist wiki file fingerprints");
+                    false
+                }
+            }
+        }
+    }
+}
+
+async fn persist_unvisited_or_fallback_fingerprints(
+    wiki: &Wiki,
+    visited_valid_scopes: &HashSet<(WorkspaceId, ProjectId)>,
     indexed_fingerprints: &IndexedFingerprints,
     persisted_fingerprints: &mut Option<IndexedFingerprints>,
 ) {
-    let result = match persisted_fingerprints.as_ref() {
+    match persisted_fingerprints.as_mut() {
         Some(baseline) => {
-            let (upserts, deletes) = diff_fingerprints(baseline, indexed_fingerprints);
-            if upserts.is_empty() && deletes.is_empty() {
+            let deletes: Vec<(WorkspaceId, ProjectId, PagePath)> = baseline
+                .keys()
+                .filter(|(ws, proj, _)| !visited_valid_scopes.contains(&(*ws, *proj)))
+                .cloned()
+                .collect();
+            if deletes.is_empty() {
                 return;
             }
-            wiki.apply_file_fingerprint_delta(upserts, deletes).await
+            match wiki
+                .apply_file_fingerprint_delta(Vec::new(), deletes.clone())
+                .await
+            {
+                Ok(()) => {
+                    for key in deletes {
+                        baseline.remove(&key);
+                    }
+                }
+                Err(error) => {
+                    warn!(%error, "failed to persist wiki file fingerprints");
+                }
+            }
         }
         None => {
             let rows: Vec<_> = indexed_fingerprints
                 .iter()
                 .map(|((ws, proj, path), fp)| fp.to_row(*ws, *proj, path.clone()))
                 .collect();
-            wiki.replace_file_fingerprints(rows).await
-        }
-    };
-    match result {
-        Ok(()) => {
-            *persisted_fingerprints = Some(indexed_fingerprints.clone());
-        }
-        Err(error) => {
-            warn!(%error, "failed to persist wiki file fingerprints");
+            match wiki.replace_file_fingerprints(rows).await {
+                Ok(()) => {
+                    *persisted_fingerprints = Some(indexed_fingerprints.clone());
+                }
+                Err(error) => {
+                    warn!(%error, "failed to persist wiki file fingerprints");
+                }
+            }
         }
     }
 }
 
-async fn reconcile_and_persist(
-    wiki: &Wiki,
-    missing_streaks: &mut MissingStreaks,
-    indexed_fingerprints: &mut IndexedFingerprints,
-    persisted_fingerprints: &mut Option<IndexedFingerprints>,
-) -> WikiResult<ReconcileStats> {
-    reconcile_and_persist_at(
-        wiki,
-        missing_streaks,
-        indexed_fingerprints,
-        persisted_fingerprints,
-        std::time::SystemTime::now(),
-    )
-    .await
-}
-
+#[cfg(test)]
 async fn reconcile_and_persist_at(
     wiki: &Wiki,
     missing_streaks: &mut MissingStreaks,
@@ -1009,9 +1251,37 @@ async fn reconcile_and_persist_at(
     persisted_fingerprints: &mut Option<IndexedFingerprints>,
     pass_started: std::time::SystemTime,
 ) -> WikiResult<ReconcileStats> {
-    let stats = reconcile_at(wiki, missing_streaks, indexed_fingerprints, pass_started).await?;
-    persist_fingerprint_changes(wiki, indexed_fingerprints, persisted_fingerprints).await;
-    Ok(stats)
+    reconcile_and_persist_with_shutdown(
+        wiki,
+        missing_streaks,
+        indexed_fingerprints,
+        persisted_fingerprints,
+        pass_started,
+        &mut ShutdownSignal::never(),
+        persisted_fingerprints.is_none(),
+    )
+    .await
+}
+
+async fn reconcile_and_persist_with_shutdown(
+    wiki: &Wiki,
+    missing_streaks: &mut MissingStreaks,
+    indexed_fingerprints: &mut IndexedFingerprints,
+    persisted_fingerprints: &mut Option<IndexedFingerprints>,
+    pass_started: std::time::SystemTime,
+    shutdown: &mut ShutdownSignal,
+    allow_cold_log: bool,
+) -> WikiResult<ReconcileStats> {
+    reconcile_core(
+        wiki,
+        missing_streaks,
+        indexed_fingerprints,
+        Some(persisted_fingerprints),
+        pass_started,
+        shutdown,
+        allow_cold_log,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1031,22 +1301,70 @@ async fn reconcile(
 
 /// [`reconcile`] with the pass start time injected, so tests can age a
 /// file's timestamps past [`RACY_FINGERPRINT_WINDOW`] without sleeping.
+#[cfg(test)]
 async fn reconcile_at(
     wiki: &Wiki,
     missing_streaks: &mut MissingStreaks,
     indexed_fingerprints: &mut IndexedFingerprints,
     pass_started: std::time::SystemTime,
 ) -> WikiResult<ReconcileStats> {
+    reconcile_core(
+        wiki,
+        missing_streaks,
+        indexed_fingerprints,
+        None,
+        pass_started,
+        &mut ShutdownSignal::never(),
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reconcile_core(
+    wiki: &Wiki,
+    missing_streaks: &mut MissingStreaks,
+    indexed_fingerprints: &mut IndexedFingerprints,
+    mut persisted_fingerprints: Option<&mut Option<IndexedFingerprints>>,
+    pass_started: std::time::SystemTime,
+    shutdown: &mut ShutdownSignal,
+    allow_cold_log: bool,
+) -> WikiResult<ReconcileStats> {
+    if shutdown.is_requested() {
+        return Ok(ReconcileStats {
+            cancelled: true,
+            ..ReconcileStats::default()
+        });
+    }
+    let pass_timer = std::time::Instant::now();
     let root = wiki.root().to_path_buf();
     // Walk all per-project subdirectories: <ws_uuid>/<proj_uuid>/
     let scope_dirs = tokio::task::spawn_blocking(move || walk_scope_dirs(&root))
         .await
         .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
 
+    let scope_count = scope_dirs.projects.len();
+    let is_cold = allow_cold_log
+        && persisted_fingerprints
+            .as_deref()
+            .is_some_and(|p| p.as_ref().is_none_or(HashMap::is_empty))
+        && scope_count > 0;
+    if is_cold {
+        tracing::info!(
+            scopes = scope_count,
+            "starting cold wiki watcher reconciliation"
+        );
+    }
+
     let tombstones_enabled = wiki.reconcile_tombstones_deleted_pages();
     let mut stats = ReconcileStats::default();
-    let mut next_fingerprints = IndexedFingerprints::with_capacity(indexed_fingerprints.len());
+    let mut visited_valid_scopes: HashSet<(WorkspaceId, ProjectId)> =
+        HashSet::with_capacity(scope_count);
     for (ws, proj, proj_root) in scope_dirs.projects {
+        if shutdown.is_requested() {
+            stats.cancelled = true;
+            break;
+        }
         // The directory name parses as a valid UUID pair, but that does not
         // mean the store knows the project. An orphan directory (e.g. a shell
         // the OKF migration seeded an index.md into, or a leftover from older
@@ -1059,7 +1377,19 @@ async fn reconcile_at(
         // not write a `_meta.md` into a directory a concurrent project move
         // may be renaming away. These directories already have their
         // manifests — written with their first page, or by the backfill.
-        if let Err(e) = wiki.ensure_project_scope_rows(ws, proj).await {
+        let scope_check = tokio::select! {
+            biased;
+            () = shutdown.recv() => {
+                stats.cancelled = true;
+                break;
+            }
+            res = wiki.ensure_project_scope_rows(ws, proj) => res,
+        };
+        if let Err(e) = scope_check {
+            if shutdown.is_requested() {
+                stats.cancelled = true;
+                break;
+            }
             debug!(
                 workspace = %ws,
                 project = %proj,
@@ -1077,11 +1407,23 @@ async fn reconcile_at(
         // disables the safety net for this scope this pass only; it never
         // blocks the ordinary reindex below.
         let pre_walk_snapshot = if tombstones_enabled {
-            match wiki.latest_page_ids(ws, proj).await {
+            let snapshot_res = tokio::select! {
+                biased;
+                () = shutdown.recv() => {
+                    stats.cancelled = true;
+                    break;
+                }
+                res = wiki.latest_page_ids(ws, proj) => res,
+            };
+            match snapshot_res {
                 Ok(rows) => rows
                     .into_iter()
                     .filter(|(_, p)| could_have_been_walked(p))
                     .collect::<Vec<_>>(),
+                Err(_) if shutdown.is_requested() => {
+                    stats.cancelled = true;
+                    break;
+                }
                 Err(e) => {
                     warn!(
                         workspace = %ws,
@@ -1097,12 +1439,27 @@ async fn reconcile_at(
             Vec::new()
         };
 
+        let walk_res = tokio::select! {
+            biased;
+            () = shutdown.recv() => {
+                stats.cancelled = true;
+                break;
+            }
+            res = tokio::task::spawn_blocking(move || walk_markdown_partial(&proj_root)) => res,
+        };
         let (pages, walk_partial) =
-            tokio::task::spawn_blocking(move || walk_markdown_partial(&proj_root))
-                .await
-                .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
+            walk_res.map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))??;
         let mut walked: HashSet<PagePath> = HashSet::with_capacity(pages.len());
+        let mut scope_fingerprints: HashMap<PagePath, FileFingerprint> =
+            HashMap::with_capacity(pages.len());
+        let mut batch_upserts: Vec<(PagePath, FileFingerprint)> = Vec::new();
+        let mut scope_cancelled = false;
         for (path, fingerprint) in pages {
+            if shutdown.is_requested() {
+                scope_cancelled = true;
+                stats.cancelled = true;
+                break;
+            }
             // Recorded before the unchanged-file skip: a skipped page was
             // still found on disk, which the reconcile-delete check needs.
             walked.insert(path.clone());
@@ -1114,29 +1471,127 @@ async fn reconcile_at(
             if let Some(fingerprint) = fingerprint
                 && indexed_fingerprints.get(&key) == Some(&fingerprint)
             {
-                next_fingerprints.insert(key, fingerprint);
+                scope_fingerprints.insert(key.2.clone(), fingerprint);
                 stats.skipped_unchanged += 1;
+                if let Some(persisted) = persisted_fingerprints.as_deref()
+                    && persisted
+                        .as_ref()
+                        .is_none_or(|b| b.get(&key) != Some(&fingerprint))
+                {
+                    batch_upserts.push((key.2, fingerprint));
+                }
+                if batch_upserts.len() >= INCREMENTAL_FINGERPRINT_BATCH
+                    && let Some(persisted) = persisted_fingerprints.as_deref_mut()
+                {
+                    flush_fingerprint_upserts(
+                        wiki,
+                        ws,
+                        proj,
+                        &mut batch_upserts,
+                        indexed_fingerprints,
+                        persisted,
+                    )
+                    .await;
+                }
                 continue;
             }
             let path = key.2.clone();
-            match wiki.reindex_page(ws, proj, path.clone()).await {
+            let reindex_res = tokio::select! {
+                biased;
+                () = shutdown.recv() => {
+                    scope_cancelled = true;
+                    stats.cancelled = true;
+                    break;
+                }
+                res = wiki.reindex_page(ws, proj, path.clone()) => res,
+            };
+            match reindex_res {
                 Ok(_) => {
                     stats.indexed += 1;
                     // The fingerprint was taken by the walk, before the
                     // reindex read the file, so a write racing that read
                     // leaves a stale fingerprint and the next pass rereads.
                     if let Some(fingerprint) = fingerprint {
-                        next_fingerprints.insert(key, fingerprint);
+                        scope_fingerprints.insert(key.2.clone(), fingerprint);
+                        indexed_fingerprints.insert(key.clone(), fingerprint);
+                        if let Some(persisted) = persisted_fingerprints.as_deref()
+                            && persisted
+                                .as_ref()
+                                .is_none_or(|b| b.get(&key) != Some(&fingerprint))
+                        {
+                            batch_upserts.push((key.2, fingerprint));
+                        }
+                        if batch_upserts.len() >= INCREMENTAL_FINGERPRINT_BATCH
+                            && let Some(persisted) = persisted_fingerprints.as_deref_mut()
+                        {
+                            flush_fingerprint_upserts(
+                                wiki,
+                                ws,
+                                proj,
+                                &mut batch_upserts,
+                                indexed_fingerprints,
+                                persisted,
+                            )
+                            .await;
+                        }
                     }
                 }
                 Err(WikiError::Store(ai_memory_store::StoreError::SessionPurged(_))) => {
                     stats.skipped_purged_sessions += 1;
                 }
+                Err(WikiError::Store(
+                    ai_memory_store::StoreError::ReaderClosed
+                    | ai_memory_store::StoreError::WriterClosed,
+                )) if shutdown.is_requested() => {
+                    scope_cancelled = true;
+                    stats.cancelled = true;
+                    break;
+                }
                 Err(e) => warn!(path = %path, error = %e, "reconcile reindex failed"),
             }
         }
 
+        if scope_cancelled {
+            if !batch_upserts.is_empty()
+                && let Some(persisted) = persisted_fingerprints.as_deref_mut()
+            {
+                flush_fingerprint_upserts(
+                    wiki,
+                    ws,
+                    proj,
+                    &mut batch_upserts,
+                    indexed_fingerprints,
+                    persisted,
+                )
+                .await;
+            }
+            break;
+        }
+
+        visited_valid_scopes.insert((ws, proj));
+        indexed_fingerprints.retain(|(k_ws, k_proj, k_path), _| {
+            (*k_ws, *k_proj) != (ws, proj) || scope_fingerprints.contains_key(k_path)
+        });
+        for (path, fp) in &scope_fingerprints {
+            indexed_fingerprints.insert((ws, proj, path.clone()), *fp);
+        }
+        if let Some(persisted) = persisted_fingerprints.as_deref_mut() {
+            persist_scope_fingerprint_changes(
+                wiki,
+                ws,
+                proj,
+                &scope_fingerprints,
+                &mut batch_upserts,
+                persisted,
+            )
+            .await;
+        }
+
         if tombstones_enabled {
+            if shutdown.is_requested() {
+                stats.cancelled = true;
+                break;
+            }
             reconcile_missing_pages(
                 wiki,
                 ws,
@@ -1150,7 +1605,33 @@ async fn reconcile_at(
             .await;
         }
     }
-    *indexed_fingerprints = next_fingerprints;
+
+    if !stats.cancelled {
+        indexed_fingerprints
+            .retain(|(k_ws, k_proj, _), _| visited_valid_scopes.contains(&(*k_ws, *k_proj)));
+        if let Some(persisted) = persisted_fingerprints {
+            persist_unvisited_or_fallback_fingerprints(
+                wiki,
+                &visited_valid_scopes,
+                indexed_fingerprints,
+                persisted,
+            )
+            .await;
+        }
+    }
+
+    if is_cold {
+        tracing::info!(
+            scopes = scope_count,
+            indexed = stats.indexed,
+            skipped_unchanged = stats.skipped_unchanged,
+            skipped_orphans = stats.skipped_orphans,
+            cancelled = stats.cancelled,
+            elapsed_ms = pass_timer.elapsed().as_millis(),
+            "cold wiki watcher reconciliation completed"
+        );
+    }
+
     // debug!, not info!: this fires every RECONCILE_INTERVAL regardless of
     // activity, so at info it is ~half the default server log (#894). Its
     // failure signals stay loud — the per-page `warn!` above, the
@@ -1162,6 +1643,7 @@ async fn reconcile_at(
         tombstoned_missing = stats.tombstoned_missing,
         circuit_broken_scopes = stats.circuit_broken_scopes,
         skipped_unchanged = stats.skipped_unchanged,
+        cancelled = stats.cancelled,
         "reconciliation pass complete",
     );
     Ok(stats)
@@ -1228,6 +1710,11 @@ pub(crate) fn walk_scope_dirs(wiki_root: &Path) -> WikiResult<ScopeDirectories> 
         }
         out.workspaces.push((ws_id, ws_entry.path()));
     }
+    out.projects.sort_unstable_by(|a, b| {
+        (a.0.as_bytes(), a.1.as_bytes()).cmp(&(b.0.as_bytes(), b.1.as_bytes()))
+    });
+    out.workspaces
+        .sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(out)
 }
 
@@ -4111,6 +4598,237 @@ mod tests {
         assert!(
             wiki.git().written_paths().contains(&settled),
             "the settled removal should reach the checkpoint while other events are queued"
+        );
+    }
+
+    struct InterruptAfterFirstScopeEmbedder {
+        calls: std::sync::atomic::AtomicUsize,
+        shutdown_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ai_memory_llm::Embedder for InterruptAfterFirstScopeEmbedder {
+        fn provider(&self) -> &'static str {
+            "synthetic"
+        }
+
+        fn model(&self) -> &str {
+            "interrupt-after-scope-1"
+        }
+
+        fn dim(&self) -> u32 {
+            16
+        }
+
+        async fn embed(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n >= 2 {
+                if let Some(tx) = self
+                    .shutdown_tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+            }
+            Ok(vec![0.25; 16])
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_reconcile_persists_fingerprints_incrementally_across_interrupted_pass() {
+        let (tmp, store, wiki, ws, proj_a) = setup().await;
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "project-b", None)
+            .await
+            .unwrap();
+        let proj_c = store
+            .writer
+            .get_or_create_project(ws, "project-c", None)
+            .await
+            .unwrap();
+        let mut projects = [proj_a, proj_b, proj_c];
+        projects.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        let [first_scope, second_scope, third_scope] = projects;
+
+        for (idx, proj) in [first_scope, second_scope, third_scope]
+            .into_iter()
+            .enumerate()
+        {
+            let dir = proj_dir(&tmp, ws, proj);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.md"), format!("scope {idx} alpha\n")).unwrap();
+            std::fs::write(dir.join("b.md"), format!("scope {idx} beta\n")).unwrap();
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let interrupting_embedder: std::sync::Arc<dyn ai_memory_llm::Embedder> =
+            std::sync::Arc::new(InterruptAfterFirstScopeEmbedder {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                shutdown_tx: std::sync::Mutex::new(Some(shutdown_tx)),
+            });
+        let interrupting_wiki = wiki
+            .clone()
+            .with_store_reader(store.reader.clone())
+            .with_embedder(interrupting_embedder);
+
+        let later = std::time::SystemTime::now() + Duration::from_secs(60);
+        let mut streaks = MissingStreaks::new();
+        let mut fingerprints = IndexedFingerprints::new();
+        let mut persisted =
+            seed_fingerprints_from_store(&interrupting_wiki, &mut fingerprints).await;
+        assert_eq!(persisted.as_ref().map(HashMap::len), Some(0));
+
+        let mut shutdown = ShutdownSignal::new(shutdown_rx);
+        let interrupted = reconcile_and_persist_with_shutdown(
+            &interrupting_wiki,
+            &mut streaks,
+            &mut fingerprints,
+            &mut persisted,
+            later,
+            &mut shutdown,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            interrupted.cancelled,
+            "reconcile pass must stop mid-pass when shutdown triggers during scope 2"
+        );
+        assert_eq!(interrupted.indexed, 2);
+
+        let persisted_rows = store.reader.load_wiki_file_fingerprints().await.unwrap();
+        assert_eq!(
+            persisted_rows.len(),
+            2,
+            "scope 1's fingerprints must be durably persisted in SQLite before scope 2 finishes"
+        );
+        assert!(
+            persisted_rows
+                .iter()
+                .all(|row| row.workspace_id == ws && row.project_id == first_scope),
+            "only completed scope 1's rows should be persisted across the interrupted pass"
+        );
+
+        // Simulate restart: seed from SQLite and verify scope 1's pages are skipped
+        // while scopes 2 and 3 finish indexing.
+        let fast_embedder: std::sync::Arc<dyn ai_memory_llm::Embedder> =
+            std::sync::Arc::new(ai_memory_llm::SyntheticEmbedder::new(16));
+        let resumed_wiki = wiki
+            .with_store_reader(store.reader.clone())
+            .with_embedder(fast_embedder);
+        let mut restarted_fingerprints = IndexedFingerprints::new();
+        let mut restarted_persisted =
+            seed_fingerprints_from_store(&resumed_wiki, &mut restarted_fingerprints).await;
+        assert_eq!(restarted_fingerprints.len(), 2);
+
+        let resumed = reconcile_and_persist_at(
+            &resumed_wiki,
+            &mut MissingStreaks::new(),
+            &mut restarted_fingerprints,
+            &mut restarted_persisted,
+            later + Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resumed.skipped_unchanged, 2,
+            "scope 1's persisted fingerprints must skip reindexing on the resumed pass"
+        );
+        assert_eq!(
+            resumed.indexed, 4,
+            "remaining 4 pages across scopes 2 and 3 must index on the resumed pass"
+        );
+        assert_eq!(
+            store
+                .reader
+                .load_wiki_file_fingerprints()
+                .await
+                .unwrap()
+                .len(),
+            6
+        );
+    }
+
+    struct BlockingReconcileEmbedder {
+        entered: std::sync::Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl ai_memory_llm::Embedder for BlockingReconcileEmbedder {
+        fn provider(&self) -> &'static str {
+            "synthetic"
+        }
+
+        fn model(&self) -> &str {
+            "blocking-reconcile"
+        }
+
+        fn dim(&self) -> u32 {
+            16
+        }
+
+        async fn embed(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            self.entered.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(vec![0.25; 16])
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_stop_halts_in_flight_reconcile_before_reader_pool_closes() {
+        let (logs, _guard, _companion) = crate::markdown::log_capture::capture_warns();
+        let (tmp, store, wiki, ws, proj_a) = setup().await;
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "project-b", None)
+            .await
+            .unwrap();
+        for proj in [proj_a, proj_b] {
+            let dir = proj_dir(&tmp, ws, proj);
+            std::fs::create_dir_all(&dir).unwrap();
+            for idx in 0..4 {
+                std::fs::write(dir.join(format!("page-{idx}.md")), format!("body {idx}\n"))
+                    .unwrap();
+            }
+        }
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let embedder: std::sync::Arc<dyn ai_memory_llm::Embedder> =
+            std::sync::Arc::new(BlockingReconcileEmbedder {
+                entered: entered.clone(),
+            });
+        let wiki = wiki
+            .with_store_reader(store.reader.clone())
+            .with_embedder(embedder);
+
+        let mut handle =
+            WatcherHandle::start_with_interval(wiki, Duration::from_millis(20)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("watcher reconcile should enter in-flight reindex");
+
+        let stop_started = std::time::Instant::now();
+        handle.stop().await;
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "WatcherHandle::stop should cancel in-flight reconcile promptly instead of waiting out the embedder"
+        );
+
+        store.close().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let captured = logs.text();
+        assert!(
+            !captured.contains("read connection pool is closed"),
+            "stopping watcher before store.close() must emit zero ReaderClosed errors; logs:\n{captured}"
+        );
+        assert!(
+            !captured.contains("reconcile reindex failed"),
+            "stopping watcher before store.close() must emit zero reconcile failure warnings; logs:\n{captured}"
         );
     }
 }

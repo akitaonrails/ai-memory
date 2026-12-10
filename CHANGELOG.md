@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Offloaded wiki git checkpoints (`Wiki::commit_all_async`) and bulk background
+  Markdown reads and reindex parsing onto Tokio's blocking pool so multi-scope
+  commits and sweeps cannot starve HTTP routes on CPU-capped hosts (such as
+  systemd `CPUQuota=200%`), persisted watcher reconciliation file fingerprints
+  incrementally per scope with startup/cold-pass progress logging, and stopped
+  the wiki watcher and scheduled maintenance tasks on `SIGTERM` before draining
+  connections and closing the SQLite store. (#2803)
+
 - Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)
