@@ -24,7 +24,7 @@ version in [`docs/changelog/`](docs/changelog/):
   prior handoff, `setup` detects the data directory, and `uninstall` removes the
   entries. mcode fires `SessionEnd` only on archive or after 30 idle minutes, so
   `finalize-session --agent mcode` closes a finished session. Sessions record
-  the new `mcode` agent kind (V123). (#NNN)
+  the new `mcode` agent kind (V123). (#2816)
 
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
