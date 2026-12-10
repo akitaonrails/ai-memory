@@ -38,6 +38,9 @@ version in [`docs/changelog/`](docs/changelog/):
   no longer leaves the workstream blocked on `409 Conflict` while keeping
   concurrent jailed workstreams untouched. (#2795)
 
+- Restored the Windows CLI build with warnings denied by compiling the
+  managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
+
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
   and hookless session finalization, upgrading a linked `<uuid>` run to its

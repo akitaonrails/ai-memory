@@ -51,7 +51,9 @@ use crate::localization::diagnostic;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const SIGNAL_GRACE_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(unix)]
 const SIGINT_FORWARD_DELAY: Duration = Duration::from_millis(75);
 const JAIL_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const JAIL_LEASE_OWNER_ENV: &str = "AI_MEMORY_JAIL_LEASE_OWNER";
@@ -2840,7 +2842,9 @@ async fn capture_interrupts(interrupted: CancellationToken) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InterruptSignal {
     Int,
+    #[cfg(unix)]
     Term,
+    #[cfg(unix)]
     Hup,
 }
 
@@ -2848,7 +2852,9 @@ impl InterruptSignal {
     const fn exit_code(self) -> i32 {
         match self {
             Self::Int => 130,
+            #[cfg(unix)]
             Self::Term => 143,
+            #[cfg(unix)]
             Self::Hup => 129,
         }
     }
