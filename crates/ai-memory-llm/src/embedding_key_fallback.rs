@@ -156,7 +156,7 @@ impl EmbeddingKeyFallback {
             key_position = position,
             error_class = err.class(),
             error_status = ?err.http_status(),
-            cooldown_secs = until.duration_since(now).as_secs(),
+            cooldown_secs = until.saturating_duration_since(now).as_secs(),
             "embedding API key set aside; trying the next configured key"
         );
     }
