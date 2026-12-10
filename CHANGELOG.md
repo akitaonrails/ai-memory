@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept short breaking-change commits (`feat!:`) and capitalised types
+  (`Fix:`) in `ai-memory bootstrap`, like other conventional commits. It
+  dropped them as trivial. (#2784)
 - Kept existing POSIX shell `pre-push` hooks working after the installer added
   ai-memory's managed test block. (#2777)
 - Fixed the systemd user service failing to start with `218/CAPABILITIES` on
