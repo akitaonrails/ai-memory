@@ -449,7 +449,8 @@ impl Bootstrap {
                 PagePath::new("bootstrap.md").expect("hard-coded manifest path is valid");
             if self
                 .wiki
-                .read_page(cfg.workspace_id, cfg.project_id, &manifest_path)
+                .read_page_async(cfg.workspace_id, cfg.project_id, &manifest_path)
+                .await
                 .is_ok()
             {
                 return Err(BootstrapError::AlreadyBootstrapped);
@@ -710,10 +711,14 @@ impl Bootstrap {
         }
 
         let _ids = self.wiki.apply_batch(requests).await?;
-        if let Err(e) = self.wiki.commit_all(&format!(
-            "bootstrap: {llm_chunks} LLM chunk(s), ingested {collected} sources, wrote {} pages",
-            written_paths.len() + 1,
-        )) {
+        if let Err(e) = self
+            .wiki
+            .commit_all_async(format!(
+                "bootstrap: {llm_chunks} LLM chunk(s), ingested {collected} sources, wrote {} pages",
+                written_paths.len() + 1,
+            ))
+            .await
+        {
             warn!(error = %e, "bootstrap auto-commit failed");
         }
 
