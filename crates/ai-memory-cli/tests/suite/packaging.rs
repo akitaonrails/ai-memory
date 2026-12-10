@@ -164,14 +164,18 @@ fn systemd_units_use_explicit_native_paths() {
 fn systemd_user_unit_does_not_touch_the_capability_bounding_set() {
     let user = read_repo("packaging/systemd/ai-memory-user.service");
     for directive in [
+        "AmbientCapabilities=",
         "CapabilityBoundingSet=",
         "PrivateDevices=",
         "ProtectClock=",
+        "ProtectHostname=",
         "ProtectKernelLogs=",
         "ProtectKernelModules=",
     ] {
         assert!(
-            !user.lines().any(|line| line.starts_with(directive)),
+            !user
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
             "{directive} stops the user unit from starting"
         );
     }
