@@ -1866,6 +1866,73 @@ o backfill de transcrição nativa não são oferecidos porque Qoder não docume
 contrato estável de armazenamento de transcrições. Consulte [as notas detalhadas
 de MCP e hooks](mcp-install.md#qoder).
 
+### MiniMax Code
+
+O MiniMax Code (`mcode`, alias `minimax-code`) guarda o `mcp.json` do usuário e
+os plugins locais no seu diretório de dados, `$MINIMAX_DATA_DIR` ou
+`~/.minimax`. Instale MCP, hooks e skills juntos:
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" \
+    --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" \
+    --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent agents
+```
+
+A entrada MCP segue o formato do Claude Code (`type: "http"`, `url` e
+`headers` opcional) no mapa `mcpServers` da raiz de `<data dir>/mcp.json`, que
+o TUI, o `mcode exec` e o `mcode acp` leem. Uma instalação com arquivo de token
+grava uma entrada stdio `ai-memory mcp-bridge --no-session-id`, e o bearer
+nunca entra no `mcp.json`. O mcode não repassa um id de sessão ao MCP, então
+passe `workspace` e `project` explícitos nas chamadas com escopo de projeto.
+
+Os hooks são um plugin local. O `--apply` grava
+`<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (o manifesto) e
+mescla as entradas do ai-memory em `hooks/hooks.json` ao lado dele, mantendo
+qualquer outro hook do arquivo. O mcode descobre e habilita um plugin local
+sozinho, sem `mcode plugin enable`, e carrega os hooks no TUI, no `mcode exec`
+e no `mcode acp`; `mcode plugin list` o mostra como `ai-memory@local`. Cada
+entrada roda o comando nativo `ai-memory hook --event … --agent mcode` com
+matcher vazio e `timeout` de 10 segundos; o mcode descarta um handler cujo
+timeout não seja um inteiro de 1 a 10. São nove eventos: `SessionStart`,
+`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`,
+`SessionEnd`, `SubagentStart` e `SubagentStop`. O hook roda com o ambiente
+limpo, então o bearer vem do arquivo de token no data dir, nunca do shell.
+
+O mcode envia payloads no formato do Claude Code. Ele renomeia `bash`, `read`,
+`write`, `edit` e `task` para `Bash`, `Read`, `Write`, `Edit` e `Agent` quando a
+entrada cabe no schema do Claude Code e mantém o nome nativo em minúsculas nos
+demais casos (`read` e `write` usam `path`). As exclusões de captura leem as
+duas grafias, além de `grep` e `glob`. Com `[capture] ignore_paths` ativo,
+`task_output` e `run_code` ficam só com metadados, porque ambos podem devolver
+um arquivo que a política esconde. O TUI e o `mcode exec` usam por padrão o
+Programmatic Tool Calling, em que o modelo escreve um programa `run_code` que
+chama as outras ferramentas. O mcode dispara `PreToolUse` para o `run_code` e
+`PreToolUse`/`PostToolUse` para cada chamada do programa, com os nomes do
+Claude Code, então as exclusões valem também para essas chamadas.
+
+O hook `SessionStart` imprime o handoff da sessão anterior, que o mcode
+acrescenta à sessão. Sem nada a entregar, `SessionStart` e `UserPromptSubmit`
+não imprimem nada.
+
+**O mcode só dispara `SessionEnd` quando uma sessão é arquivada, ou depois de
+30 minutos ociosa num processo que continua rodando.** Uma execução de
+`mcode exec` e um `session/close` do ACP terminam sem ele. Feche uma sessão
+encerrada com `ai-memory finalize-session --agent mcode`, que grava a página de
+resumo e passa o bastão para a próxima sessão.
+
+O mcode lê `CLAUDE.md` e depois `AGENTS.md`, e carrega Agent Skills do
+`~/.agents/skills` e do `.agents/skills` compartilhados. O `ai-memory setup`
+configura o mcode quando o diretório de dados existe, e o `ai-memory uninstall`
+remove a entrada MCP e as entradas de hook; apague
+`<data dir>/plugins/ai-memory` para remover também o plugin vazio. Não há
+adaptador `ai-memory run mcode` nem backfill de transcrição. Abra uma nova
+sessão do mcode depois de instalar para que ele carregue o plugin. Consulte [os
+detalhes de MCP e hooks do MiniMax Code](mcp-install.md#minimax-code).
+
 ### Kiro CLI
 
 Kiro CLI tem uma superfície MCP e dois formatos incompatíveis de hooks de ciclo de vida.

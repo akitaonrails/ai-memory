@@ -1700,11 +1700,13 @@ fn write_success_response<W: std::io::Write>(
             | AgentKind::IbmBob
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            | AgentKind::MinimaxCode
     ) && matches!(event, HookEvent::SessionStart | HookEvent::UserPrompt)
     {
         // Muse and IBM Bob add SessionStart and UserPromptSubmit stdout to the
         // turn as context, CodeBuddy and WorkBuddy append exit-0 stdout of both
-        // to the session, and Qwen Code injects both as tagged model context, so a
+        // to the session, and Qwen Code injects both as tagged model context,
+        // and MiniMax Code reads both as additional context, so a
         // capture-only reply stays empty rather than put `{}` in front of the
         // model on every prompt.
         Ok(())
@@ -4855,6 +4857,21 @@ mod tests {
             (AgentKind::Qoder, HookEvent::SessionStart, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::UserPrompt, b"".as_slice()),
             (AgentKind::Qoder, HookEvent::PostToolUse, b"{}\n".as_slice()),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::SessionStart,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::UserPrompt,
+                b"".as_slice(),
+            ),
+            (
+                AgentKind::MinimaxCode,
+                HookEvent::PostToolUse,
+                b"{}\n".as_slice(),
+            ),
         ] {
             let mut output = Vec::new();
             write_success_response(&mut output, agent, event).unwrap();
@@ -5204,6 +5221,7 @@ mod tests {
             ("workbuddy", "session-start", serde_json::json!({})),
             ("ibm-bob", "session-start", serde_json::json!({})),
             ("qwen-code", "session-start", serde_json::json!({})),
+            ("mcode", "session-start", serde_json::json!({})),
             ("claude-code", "session-start", serde_json::json!({})),
             ("codex", "session-start", serde_json::json!({})),
             (

@@ -305,6 +305,20 @@ shell names, and the fixture's `tool_families` list carries `pwsh` and
 `run_code`. Removing the DSH arm, the `pwsh` name, or the `run_code`
 classification fails the test. Coverage: **STRONG**.
 
+### MiniMax Code evidence
+
+MiniMax Code extends boundary **11b** through `capture_policy.rs`
+`mcode_tool_calls_honor_capture_exclusions_under_both_spellings`: an ignored
+path is dropped under both of mcode's spellings (Claude Code's `Read`,
+`Bash`, and its own `read`/`write` with `path`, `edit`, `bash`, `grep`,
+`glob`), public-path file and shell controls are kept, and the same body under
+an unknown agent stays unclassified. Removing mcode from `extract` fails the
+test. `mcode_task_output_is_metadata_only_under_a_policy` keeps the output of
+`task_output` and `run_code` out of storage under a policy, with WorkBuddy's
+`task_output` as the control. It extends boundary **4j** through `hook.rs`
+`a_handoff_is_never_claimed_without_a_project_directory`, which now includes an
+mcode `SessionStart` without a `cwd`. Coverage: **STRONG**.
+
 ## Keeping this current (the standing protocol)
 
 1. **Touch a guard, add/extend its adversarial test.** Any change to code in the

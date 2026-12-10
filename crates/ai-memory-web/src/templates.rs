@@ -139,6 +139,7 @@ pub(crate) fn agent_label(kind: ai_memory_core::AgentKind) -> &'static str {
         AgentKind::Cline => "Cline",
         AgentKind::QwenCode => "Qwen Code",
         AgentKind::Qoder => "Qoder",
+        AgentKind::MinimaxCode => "MiniMax Code",
         AgentKind::Other => "Other",
     }
 }

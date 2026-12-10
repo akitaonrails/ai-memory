@@ -1350,6 +1350,10 @@ const fn closed_tool_agent(agent: AgentKind) -> bool {
             | AgentKind::GeminiCli
             | AgentKind::QwenCode
             | AgentKind::Qoder
+            // MiniMax Code's Claude-format plugin hooks carry Claude Code's
+            // `tool_name` / `tool_input` / `tool_use_id`, and PostToolUse a
+            // `tool_response` object (mcode 0.8.3).
+            | AgentKind::MinimaxCode
             // Kimi Code's PreToolUse / PostToolUse / PostToolUseFailure carry
             // Claude Code's snake_case `tool_name` / `tool_input` plus
             // `tool_call_id` (MoonshotAI/kimi-code hooks.md).
@@ -4682,6 +4686,8 @@ mod tests {
         assert_eq!(parse_agent("qwen"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qwencode"), AgentKind::QwenCode);
         assert_eq!(parse_agent("qoder"), AgentKind::Qoder);
+        assert_eq!(parse_agent("mcode"), AgentKind::MinimaxCode);
+        assert_eq!(parse_agent("minimax-code"), AgentKind::MinimaxCode);
         // Anything else is `Other`. Critical for the hook router:
         // a typo in the query string must not crash, it just gets
         // attributed to the catch-all bucket.
@@ -4830,6 +4836,66 @@ mod tests {
             HookQuery {
                 event: "post-tool-use".into(),
                 agent: Some("workbuddy-2".into()),
+                ..Default::default()
+            },
+            raw,
+        );
+        assert_eq!(unknown.agent, AgentKind::Other);
+        assert!(unknown.title_hint.is_none());
+        assert!(unknown.body_excerpt.is_none());
+    }
+
+    /// MiniMax Code's PostToolUse, as its Claude-format plugin hook received
+    /// it from mcode 0.8.3 in `mcode acp` (paths rewritten): the native
+    /// lowercase `bash` name, `tool_input` with mcode's own `description`, a
+    /// `{stdout, stderr, interrupted, rawOutputPath}` response and the
+    /// provider's `call_…` id. Under `agent=mcode` it is a closed tool
+    /// observation; under an unknown agent the same body stays capture-only.
+    #[test]
+    fn mcode_post_tool_use_uses_the_claude_shaped_parser() {
+        let raw = serde_json::json!({
+            "tool_name": "bash",
+            "tool_input": {"command": "echo hi-acp", "description": "echo"},
+            "tool_response": {
+                "stdout": "hi-acp\n",
+                "stderr": "",
+                "interrupted": false,
+                "rawOutputPath": "/home/u/.minimax/background-tasks/bg_1/output.log"
+            },
+            "tool_use_id": "call_1",
+            "duration_ms": 14,
+            "hook_event_name": "PostToolUse",
+            "session_id": "mvs_2d5be09e19f945b8b27c3e525ede5aa0",
+            "prompt_id": "e50ac718-9092-4b09-89f2-647b4c283a39",
+            "transcript_path": "/tmp/minimax-plugin-hooks/transcripts/d15b.compatible.jsonl",
+            "cwd": "/repo",
+            "permission_mode": "auto",
+            "effort": {"level": "medium"}
+        });
+        let env = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("mcode".into()),
+                ..Default::default()
+            },
+            raw.clone(),
+        );
+        assert_eq!(env.agent, AgentKind::MinimaxCode);
+        assert_eq!(
+            env.session_id.as_deref(),
+            Some("mvs_2d5be09e19f945b8b27c3e525ede5aa0")
+        );
+        assert_eq!(env.cwd.as_deref(), Some("/repo"));
+        assert_eq!(env.title_hint.as_deref(), Some("tool non-file"));
+        let body = env.body_excerpt.expect("structured tool body");
+        assert!(body.starts_with("tool_family: non-file\n"), "{body}");
+        assert!(body.contains("tool_call_id: call_1"), "{body}");
+        assert!(body.contains("hi-acp"), "{body}");
+
+        let unknown = HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: "post-tool-use".into(),
+                agent: Some("mcode-2".into()),
                 ..Default::default()
             },
             raw,

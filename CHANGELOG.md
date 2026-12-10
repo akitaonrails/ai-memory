@@ -13,6 +13,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
+  `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
+  `<data dir>/mcp.json` (`$MINIMAX_DATA_DIR`, else `~/.minimax`), or the
+  session-less stdio bridge for a token-file install. `install-hooks --agent
+  mcode` installs a local plugin, `<data dir>/plugins/ai-memory/`, whose nine
+  native `ai-memory hook` handlers mcode enables on its own and runs in the
+  TUI, `mcode exec` and `mcode acp`. Capture exclusions cover both mcode's
+  Claude Code tool names and its own lowercase ones, `SessionStart` delivers the
+  prior handoff, `setup` detects the data directory, and `uninstall` removes the
+  entries. mcode fires `SessionEnd` only on archive or after 30 idle minutes, so
+  `finalize-session --agent mcode` closes a finished session. Sessions record
+  the new `mcode` agent kind (V123). (#NNN)
+
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same

@@ -317,6 +317,12 @@ fn build_plan(
                 install_hooks::qoder_settings_path()?,
                 HookConfigShape::NestedHooksKey,
             ),
+            // MiniMax Code's local plugin keeps its hooks under the usual
+            // `hooks` key of `plugins/ai-memory/hooks/hooks.json`.
+            (
+                install_hooks::mcode_hooks_path_in(env.var_os(install_mcp::MINIMAX_DATA_DIR_ENV))?,
+                HookConfigShape::NestedHooksKey,
+            ),
         ]);
         if let Some(home) = home.as_deref() {
             // Sweep legacy `~/.devin/{hooks.v1.json,config.json}` written by
@@ -552,6 +558,7 @@ fn build_plan(
             QwenCode,
             Qoder,
             WorkBuddy,
+            Mcode,
             CopilotCli,
             Droid,
             Swival,
@@ -1958,6 +1965,7 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::KimiCode

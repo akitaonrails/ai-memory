@@ -241,7 +241,7 @@ metadata.
 > **One-shot tip:** every snippet below is also reachable from the
 > CLI (add `--tool-profile core` to register the compact 12-tool `/mcp?profile=core` surface):
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
+> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / mcode / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
 > ```
 
 ---
@@ -1084,6 +1084,72 @@ native transcript-store contract is documented.
 
 Sources: [Qoder hooks](https://docs.qoder.com/cli/hooks) and
 [Qoder MCP](https://docs.qoder.com/cli/mcp-reference).
+
+---
+
+## MiniMax Code
+
+**Status:** MCP and lifecycle hooks are supported. Managed workstreams and
+transcript backfill are not claimed.
+
+**Data directory:** `$MINIMAX_DATA_DIR`, else `~/.minimax`. **Config file
+(MCP):** `<data dir>/mcp.json`, servers under the root `mcpServers` map.
+**Hooks:** the local plugin `<data dir>/plugins/ai-memory/`
+(`.claude-plugin/plugin.json` and `hooks/hooks.json`). **Skills:** the shared
+`~/.agents/skills`.
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" --auth-token "$TOKEN"
+```
+
+The alias `minimax-code` is accepted by both commands. mcode reads `stdio`,
+`http`, `streamable-http` and `sse` servers from `mcp.json` and infers the type
+from `command` or `url` when it is missing. ai-memory writes Claude Code's
+`type: "http"` entry with `url` and an `Authorization: Bearer …` header when an
+explicit token is given. When the install's token lives in
+`[auth].bearer_token_file`, `install-mcp` writes the session-less `mcp-bridge`
+stdio entry instead. Either way mcode forwards no session id, so pass explicit
+`workspace` and `project` on project-scoped calls.
+
+mcode loads Claude Code-format plugins from `<data dir>/plugins/<name>/` and
+enables a local plugin without a registration step. Plugin hooks load in the
+TUI, `mcode exec` and `mcode acp`. Only synchronous `type: "command"` handlers
+run; `timeout` must be a whole number of seconds from 1 to 10 (default 5), and
+a handler outside that range is dropped. ai-memory sets 10. The hook process
+gets a cleared environment (`PATH`, `HOME`, the locale and temp variables, plus
+`CLAUDE_PROJECT_DIR`/`MINIMAX_PROJECT_DIR` and the plugin root), so the
+installed command reads its bearer from the token file under the data dir.
+
+The payload is Claude Code's: `hook_event_name`, `session_id` (`mvs_…`),
+`transcript_path`, `cwd`, and per event `prompt`, `tool_name`, `tool_input`,
+`tool_use_id` and `tool_response`. A subagent reports under its parent's
+`session_id`. mcode's own tools keep lowercase names (`bash`, `read`, `write`,
+`edit`, `grep`, `glob`, `task_output`, `run_code`) unless their input fits
+Claude Code's schema, in which case they arrive as `Bash`, `Read`, `Write`,
+`Edit` and `Agent`; capture exclusions handle both. With Programmatic Tool
+Calling, the default in the TUI and `mcode exec`, a `run_code` program's own
+`tools.bash(…)` and `tools.read(…)` calls each fire `PreToolUse` and
+`PostToolUse` (as `Bash` and `Read`, with an absolute `file_path`), while
+`run_code` itself fires only `PreToolUse`. `SessionStart` stdout is added to
+the session inside a `<plugin-hook-context>` block, so a pending handoff is
+delivered there.
+
+**`SessionEnd` fires only when a session is archived, or after 30 idle minutes
+in a running process.** One-shot `mcode exec` runs and an ACP `session/close`
+never fire it, so close a finished session yourself:
+
+```bash
+ai-memory finalize-session --agent mcode
+```
+
+`ai-memory setup` detects mcode when its data directory exists, and
+`ai-memory uninstall` removes the MCP entry and the hook entries. There is no
+`ai-memory run mcode` adapter and no native transcript backfill.
+
+Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/package/@minimax-ai/code)): its README and the hook, plugin and MCP loaders in its bundle, each checked against a live `mcode exec` and `mcode acp` run.
 
 ---
 
