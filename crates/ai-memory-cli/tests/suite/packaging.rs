@@ -3183,13 +3183,25 @@ fn pre_push_hook_reinstall_keeps_user_content_and_one_managed_block() {
 fn pre_push_hook_extends_an_existing_dash_hook() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let dash = Path::new("/bin/dash");
-    if !is_executable_candidate(dash) {
+    let ambient_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(dash) = resolve_in_path(&ambient_path, "dash").or_else(|| {
+        ["/bin/dash", "/usr/bin/dash"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|candidate| is_executable_candidate(candidate))
+    }) else {
         if cfg!(target_os = "linux") {
-            let _ = skip_pre_push_tests::<()>("/bin/dash is not installed");
+            let on_github_actions = std::env::var_os("GITHUB_ACTIONS")
+                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+            assert!(
+                !on_github_actions,
+                "the pre-push dash hook regression must run on Linux GitHub Actions, \
+                 but dash was not found on PATH or at /bin/dash or /usr/bin/dash"
+            );
         }
+        eprintln!("skipping pre-push dash hook test: dash is not installed");
         return;
-    }
+    };
     let Some(fixture) = PrePushFixture::new() else {
         return;
     };
@@ -3201,11 +3213,11 @@ fn pre_push_hook_extends_an_existing_dash_hook() {
     .unwrap();
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let before = "#!/bin/dash\nprintf 'order-before\\n'\n";
-    std::fs::write(&fixture.hook, before).unwrap();
+    let before = format!("#!{}\nprintf 'order-before\\n'\n", dash.display());
+    std::fs::write(&fixture.hook, &before).unwrap();
     fixture.install_hook();
     let installed = std::fs::read_to_string(&fixture.hook).unwrap();
-    assert!(installed.starts_with(before));
+    assert!(installed.starts_with(&before));
     std::fs::write(
         &fixture.hook,
         format!("{installed}printf 'order-after\\n'\n"),
