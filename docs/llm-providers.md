@@ -59,7 +59,7 @@ Recommended defaults:
 | `gemini` | `gemini-3.5-flash` | Google-hosted option with a generous free tier. |
 | `vertex` | `gemini-3.5-flash` | The same Gemini models through Vertex AI, billed to a Google Cloud project (Cloud credits apply). Uses `gcloud` Application Default Credentials; no API key. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go or Zen via `OPENCODE_API_KEY`. Go is the default endpoint; `AI_MEMORY_LLM_BASE_URL` selects Zen. Set `AI_MEMORY_LLM_MODEL` to an id the chosen endpoint serves. |
-| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio, and other compatible endpoints. |
+| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Nodecode, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio, and other compatible endpoints. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | no default (recommended: `anthropic/claude-haiku-4.5`) | Hosted access to a large model catalogue through one key. See [OpenRouter](#openrouter) below and the empirical comparison in [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` stores a refresh token in `<data_dir>/auth.json` and talks to
@@ -197,7 +197,7 @@ ai-memory llm-test --provider opencode --model claude-sonnet-5-5 --prompt "Reply
 
 <a id="openrouter"></a>
 [OpenRouter](https://openrouter.ai) is used through the generic `openai-compat`
-provider, the same wiring as Atlas Cloud, OrcaRouter, Ollama, vLLM, and LM
+provider, the same wiring as Atlas Cloud, OrcaRouter, Nodecode, Ollama, vLLM, and LM
 Studio. There is no dedicated `openrouter` provider name, and setting
 `AI_MEMORY_LLM_PROVIDER=openrouter` fails at startup with
 `AI_MEMORY_LLM_PROVIDER=openrouter is not one of anthropic|openai|gemini|openai-compat|...`.
@@ -216,6 +216,17 @@ AI_MEMORY_LLM_MODEL=deepseek/deepseek-v4-flash
 AI_MEMORY_LLM_COMPAT_STRICT=true
 # Set only when the endpoint defaults an omitted field to SSE:
 AI_MEMORY_LLM_COMPAT_STREAM=false
+```
+
+For [Nodecode](https://nodecode.ai/docs/cyber) (Cyber v1, memory-only zero data
+retention, operated by Foresight Labs in the EU), point the same `openai-compat`
+wiring at `https://api.nodecode.ai/v1` with your `sk-nc-...` key:
+
+```bash
+AI_MEMORY_LLM_PROVIDER=openai-compat
+AI_MEMORY_LLM_BASE_URL=https://api.nodecode.ai/v1
+AI_MEMORY_LLM_MODEL=nodecode-cyber-v1
+LLM_API_KEY=sk-nc-...
 ```
 
 Then verify:
@@ -738,7 +749,7 @@ higher-recall English; all 384-dim), with the model fetched once into
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 See [`docs/install.md#llm-provider-tiers`](install.md#llm-provider-tiers)
-for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse
+for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Nodecode/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse
 examples, and
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 for the empirical model comparison.
