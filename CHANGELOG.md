@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped the OMP extension from freezing OMP's screen for up to half a
+  second on hooks: it ran `git config` for the repository remote on every
+  event and now reads it once per directory. It also registers only
+  `session_compact` for compaction: `session_before_compact` kept OMP from
+  preparing compaction in the background, and `session.compacting` could
+  fire on discarded speculative snapshots. (#2785)
 - Bounded the HTTP and MCP response bodies that `ai-memory-importer` and
   `ai-memory-wikisync` will buffer, so a hostile or broken server can no longer
   exhaust either companion's memory by replying with an arbitrarily large body.
