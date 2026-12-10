@@ -484,6 +484,7 @@ checkpoint if they need to repair `_meta.md` drift.
 Failure modes:
 
 - **Source `from` not found** → 404.
+- **Source `from` is `default`** → 422.
 - **`to` name already exists or is invalid** → 422.
 - **Manifest refresh failed after commit** → 200 with `manifest_warning` and
   committed DB rename.

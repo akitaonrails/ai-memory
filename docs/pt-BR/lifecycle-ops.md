@@ -485,6 +485,7 @@ de verificação emitido se precisarem reparar desvios no `_meta.md`.
 Modos de falha:
 
 - **Origem `from` não encontrada** → 404.
+- **Origem `from` é `default`** → 422.
 - **Nome `to` já existe ou é inválido** → 422.
 - **Atualização de manifesto falhou após a confirmação** → 200 com `manifest_warning` e
   renomeação confirmada no banco de dados.
