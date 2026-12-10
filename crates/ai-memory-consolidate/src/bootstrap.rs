@@ -304,8 +304,8 @@ pub struct BootstrapConfig {
     pub include_docs: bool,
     /// Include Rust `//!` module-level doc-comments.
     pub include_code: bool,
-    /// git-log `--since` filter; supports "N days ago" / "N years
-    /// ago" / YYYY-MM-DD.
+    /// git-log `--since` filter; supports "N days ago" / "N weeks ago" /
+    /// "N months ago" / "N years ago" / YYYY-MM-DD.
     pub since: Option<String>,
     /// Collect + estimate + prompt, but DON'T call the LLM and
     /// DON'T write to the wiki. Useful for pre-flight verification.
@@ -788,6 +788,10 @@ pub fn collect_sources(
     include_docs: bool,
     include_code: bool,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    if let Some(s) = since {
+        let _ =
+            parse_since_to_epoch(s).ok_or_else(|| BootstrapError::InvalidSince(s.to_string()))?;
+    }
     let mut sources = Vec::<BootstrapSource>::new();
     if include_git {
         sources.extend(collect_git_commits(repo_path, since)?);
@@ -2108,6 +2112,23 @@ mod tests {
         }
         let recent = collect_git_commits(tmp.path(), Some("30 days ago")).unwrap();
         assert_eq!(recent.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_since_is_refused_when_git_collection_is_disabled() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), "# Project\nHello world.\n").unwrap();
+        for since in ["yesterday", "6 hours ago", "2.weeks"] {
+            let err = collect_sources(tmp.path(), Some(since), false, true, false, false)
+                .expect_err("collect_sources must refuse an unsupported --since without git");
+            assert!(
+                matches!(&err, BootstrapError::InvalidSince(raw) if raw == since),
+                "{since}: {err:?}"
+            );
+        }
+        let sources =
+            collect_sources(tmp.path(), Some("30 days ago"), false, true, false, false).unwrap();
+        assert_eq!(sources.len(), 1);
     }
 
     /// Conventional Commits marks a breaking change with `!` before the

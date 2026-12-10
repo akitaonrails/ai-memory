@@ -2874,7 +2874,7 @@ async fn handle_bootstrap(
 /// same budget-pruning logic that `Bootstrap::process_sources` would use.
 /// Map a [`BootstrapError`] to the appropriate HTTP status code.
 ///
-/// - `NoSources` / `AlreadyBootstrapped` → 422 (validation failures).
+/// - `NoSources` / `AlreadyBootstrapped` / `InvalidSince` → 422 (validation failures).
 /// - `Llm` → 502 (upstream provider failure).
 /// - Everything else → 500 (unexpected server-side error).
 fn bootstrap_error_response(
@@ -2882,9 +2882,9 @@ fn bootstrap_error_response(
 ) -> (StatusCode, Json<serde_json::Value>) {
     use ai_memory_consolidate::BootstrapError;
     let status = match &e {
-        BootstrapError::NoSources | BootstrapError::AlreadyBootstrapped => {
-            StatusCode::UNPROCESSABLE_ENTITY
-        }
+        BootstrapError::NoSources
+        | BootstrapError::AlreadyBootstrapped
+        | BootstrapError::InvalidSince(_) => StatusCode::UNPROCESSABLE_ENTITY,
         BootstrapError::Llm(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
