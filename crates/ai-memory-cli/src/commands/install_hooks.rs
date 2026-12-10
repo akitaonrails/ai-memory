@@ -7187,6 +7187,7 @@ fn build_pi_extension_with_options(
     postPreCompact(ctx);
   });"#;
     let omp = build_omp_extension(server_url, auth_token, project_strategy, capture_mode);
+    debug_assert_eq!(omp.matches(OMP_NEW_SESSION_HOOKS).count(), 1);
     debug_assert_eq!(omp.matches(OMP_COMPACT_HOOK).count(), 1);
     let mut lifecycle = omp
         .replacen(OMP_NEW_SESSION_HOOKS, "", 1)
@@ -18174,6 +18175,8 @@ process.stdout.write(JSON.stringify({
         assert!(extension.contains("pi.on(\"session_before_compact\""));
         assert!(extension.contains("pi.on(\"session_compact\""));
         assert!(!extension.contains("pi.on(\"session.compacting\""));
+        assert!(!extension.contains("session_before_switch"));
+        assert!(!extension.contains("session_switch"));
         assert!(extension.contains("pi.on(\"agent_end\""));
         assert!(extension.contains("pi.on(\"session_shutdown\""));
         assert!(extension.contains("postHook(\"session-start\""));
