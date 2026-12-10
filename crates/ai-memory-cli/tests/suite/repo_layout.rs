@@ -264,3 +264,127 @@ fn codeql_workflow_loads_local_models() {
         );
     }
 }
+
+fn parse_okf_family_match(
+    source: &str,
+    fn_marker: &str,
+    match_marker: &str,
+) -> (std::collections::BTreeMap<String, String>, String) {
+    let fn_tail = source
+        .split_once(fn_marker)
+        .unwrap_or_else(|| panic!("missing `{fn_marker}`"))
+        .1;
+    let match_tail = fn_tail
+        .split_once(match_marker)
+        .unwrap_or_else(|| panic!("missing `{match_marker}` under `{fn_marker}`"))
+        .1;
+    let block = match_tail
+        .split_once('}')
+        .expect("unclosed family match block")
+        .0;
+
+    let mut arms = std::collections::BTreeMap::new();
+    let mut default = None;
+    for raw_line in block.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        let (lhs, rhs) = line
+            .split_once("=>")
+            .unwrap_or_else(|| panic!("unexpected match line `{line}` under `{fn_marker}`"));
+        let okf_type = rhs
+            .trim()
+            .trim_end_matches(',')
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("expected string literal RHS in `{line}`"))
+            .to_string();
+        for pat in lhs.split('|') {
+            let pat = pat.trim();
+            if pat == "_" {
+                default = Some(okf_type.clone());
+            } else {
+                let family = pat
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or_else(|| panic!("expected string literal family in `{line}`"));
+                arms.insert(family.to_string(), okf_type.clone());
+            }
+        }
+    }
+    assert!(
+        !arms.is_empty(),
+        "parsed zero explicit path-family arms under `{fn_marker}`"
+    );
+    let default = default.unwrap_or_else(|| panic!("missing `_` default arm under `{fn_marker}`"));
+    (arms, default)
+}
+
+/// `ai-memory-wikisync` refuses repository edits that would overwrite a custom
+/// OKF `type` with the path family's default on `memory_write_page`. Because
+/// `companions/ai-memory-wikisync` does not depend on `ai-memory-core`, verify
+/// that every path family mapped in `okf::derive_type` and
+/// `bidi::imported_okf_type` resolves to the exact same default OKF `type`.
+#[test]
+fn wikisync_imported_okf_types_match_core_derive_type() {
+    let repo_root = crates_dir()
+        .parent()
+        .expect("crates/ lives in the repository root")
+        .to_path_buf();
+    let okf_src = fs::read_to_string(crates_dir().join("ai-memory-core/src/okf.rs"))
+        .expect("read ai-memory-core/src/okf.rs");
+    let bidi_src = fs::read_to_string(repo_root.join("companions/ai-memory-wikisync/src/bidi.rs"))
+        .expect("read companions/ai-memory-wikisync/src/bidi.rs");
+
+    let (core_arms, core_default) =
+        parse_okf_family_match(&okf_src, "pub fn derive_type(", "match family {");
+    let (bidi_arms, bidi_default) = parse_okf_family_match(
+        &bidi_src,
+        "fn imported_okf_type(",
+        "match paths::family_of(path) {",
+    );
+
+    assert_eq!(
+        bidi_default, core_default,
+        "wildcard default OKF type drifted between wikisync and ai-memory-core"
+    );
+    assert_eq!(
+        ai_memory_core::okf::derive_type("unmapped-family/page.md", &serde_json::json!({})),
+        bidi_default,
+        "runtime okf::derive_type wildcard drifted from wikisync"
+    );
+
+    let mut families: std::collections::BTreeSet<&str> = core_arms
+        .keys()
+        .chain(bidi_arms.keys())
+        .map(String::as_str)
+        .collect();
+    families.extend(["notes", "misc"]);
+
+    for family in families {
+        let core_expected = core_arms
+            .get(family)
+            .map(String::as_str)
+            .unwrap_or(core_default.as_str());
+        let bidi_expected = bidi_arms
+            .get(family)
+            .map(String::as_str)
+            .unwrap_or(bidi_default.as_str());
+        let runtime_actual = ai_memory_core::okf::derive_type(
+            &format!("{family}/example.md"),
+            &serde_json::json!({}),
+        );
+        assert_eq!(
+            bidi_expected, core_expected,
+            "path family `{family}` drifted between okf::derive_type ({core_expected:?}) \
+             and wikisync bidi::imported_okf_type ({bidi_expected:?})"
+        );
+        assert_eq!(
+            runtime_actual, bidi_expected,
+            "runtime okf::derive_type for `{family}/example.md` ({runtime_actual:?}) \
+             drifted from wikisync ({bidi_expected:?})"
+        );
+    }
+}
