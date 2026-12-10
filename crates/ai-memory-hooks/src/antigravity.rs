@@ -783,19 +783,43 @@ pub fn read_transcript_usage(path: &Path, remaining_budget: u64) -> Option<serde
         .or_else(|| usage_from_one_transcript(&path.with_file_name(sibling), &mut budget))
 }
 
+fn parse_json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())
+}
+
+fn optional_json_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Option<u64>> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(v) => parse_json_u64(v).map(Some),
+    }
+}
+
+fn parse_bounded_model(value: &serde_json::Value) -> Option<String> {
+    let raw = value
+        .as_str()
+        .or_else(|| value.as_object()?.get("id")?.as_str())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let end = raw.floor_char_boundary(64);
+    (!raw[..end].is_empty()).then(|| raw[..end].to_owned())
+}
+
 fn usage_from_one_transcript(path: &Path, budget: &mut u64) -> Option<serde_json::Value> {
-    #[derive(Deserialize)]
-    struct Step {
-        #[serde(rename = "type")]
-        kind: String,
-        status: Option<String>,
-        source: Option<String>,
-        step_index: Option<u64>,
-        input_tokens: Option<u64>,
-        output_tokens: Option<u64>,
-        cache_read_tokens: Option<u64>,
+    struct MeasuredStep {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
         model: Option<String>,
     }
+
     let file = open_regular_file(path)?;
     let len = file.metadata().ok()?.len();
     *budget = budget.checked_sub(len)?;
@@ -804,51 +828,103 @@ fn usage_from_one_transcript(path: &Path, budget: &mut u64) -> Option<serde_json
     let mut steps = std::collections::BTreeMap::new();
     let mut bytes = 0;
     while bytes < len {
-        match read_bounded_line(&mut reader, &mut line, len - bytes + 1).ok()? {
-            LineRead::Complete(n) | LineRead::Unterminated(n) => bytes += n,
+        let n = match read_bounded_line(&mut reader, &mut line, len - bytes + 1).ok()? {
+            LineRead::Complete(n) | LineRead::Unterminated(n) => {
+                bytes += n;
+                n
+            }
             LineRead::Eof | LineRead::OutOfBudget(_) => return None,
+        };
+        // An oversized line leaves `line` empty and could hide a measured step.
+        if line.is_empty() && n > MAX_TRANSCRIPT_LINE_BYTES as u64 {
+            return None;
         }
-        // An oversized or incomplete line could contain a measured step.
-        let step: Step = serde_json::from_slice(&line).ok()?;
-        if step.status.as_deref() != Some("DONE") {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let measured_planner = step.kind == "PLANNER_RESPONSE"
-            && step
-                .source
+        let value = serde_json::from_slice::<serde_json::Value>(&line).ok()?;
+        let obj = value.as_object()?;
+        let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !status.trim().eq_ignore_ascii_case("DONE") {
+            continue;
+        }
+        let Some(raw_kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let upper_kind = raw_kind.trim().to_ascii_uppercase();
+        let is_planner_kind =
+            upper_kind == "PLANNER_RESPONSE" || upper_kind.ends_with("_PLANNER_RESPONSE");
+        let is_checkpoint_kind = upper_kind == "CHECKPOINT" || upper_kind.ends_with("_CHECKPOINT");
+        if !is_planner_kind && !is_checkpoint_kind {
+            continue;
+        }
+        let source_upper = match obj.get("source") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_str()?.trim().to_ascii_uppercase()),
+        };
+        let measured_planner = is_planner_kind
+            && source_upper
                 .as_deref()
-                .is_none_or(|source| source == "MODEL");
+                .is_none_or(|source| source == "MODEL" || source.ends_with("_MODEL"));
         // A /compact summary is a billed call. Ordinary system checkpoints
         // carry no counters and contribute nothing.
-        let measured_checkpoint = step.kind == "CHECKPOINT"
-            && step.source.as_deref() == Some("SYSTEM")
-            && (step.input_tokens.is_some()
-                || step.output_tokens.is_some()
-                || step.cache_read_tokens.is_some());
-        if measured_planner || measured_checkpoint {
-            steps.insert(step.step_index?, step);
+        let has_any_counter = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ]
+        .into_iter()
+        .any(|key| obj.get(key).is_some_and(|v| !v.is_null()));
+        let measured_checkpoint = is_checkpoint_kind
+            && source_upper
+                .as_deref()
+                .is_some_and(|source| source == "SYSTEM" || source.ends_with("_SYSTEM"))
+            && has_any_counter;
+        if !measured_planner && !measured_checkpoint {
+            continue;
         }
+        let step_index = obj.get("step_index").and_then(parse_json_u64)?;
+        let input_tokens = optional_json_u64(obj, "input_tokens")??;
+        let output_tokens = optional_json_u64(obj, "output_tokens")??;
+        let cache_read_tokens = optional_json_u64(obj, "cache_read_tokens")?.unwrap_or(0);
+        let cache_write_tokens = optional_json_u64(obj, "cache_write_tokens")?.unwrap_or(0);
+        let model = obj.get("model").and_then(parse_bounded_model);
+        steps.insert(
+            step_index,
+            MeasuredStep {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                model,
+            },
+        );
     }
     let mut input = 0_u64;
     let mut output = 0_u64;
     let mut cached = 0_u64;
+    let mut cache_write = 0_u64;
     let mut model = None;
     // The last completed revision of a step replaces its earlier snapshots.
     for step in steps.into_values() {
-        input = input.checked_add(step.input_tokens?)?;
-        output = output.checked_add(step.output_tokens?)?;
-        cached = cached.checked_add(step.cache_read_tokens.unwrap_or_default())?;
-        if let Some(name) = step
-            .model
-            .filter(|name| !name.trim().is_empty() && name.len() <= 64)
-        {
+        input = input.checked_add(step.input_tokens)?;
+        output = output.checked_add(step.output_tokens)?;
+        cached = cached.checked_add(step.cache_read_tokens)?;
+        cache_write = cache_write.checked_add(step.cache_write_tokens)?;
+        if let Some(name) = step.model {
             model = Some(name);
         }
     }
-    (input != 0 || output != 0 || cached != 0).then(|| {
+    (input != 0 || output != 0 || cached != 0 || cache_write != 0).then(|| {
         serde_json::json!({
-            "input_tokens": input, "output_tokens": output,
-            "cache_read_tokens": cached, "cache_write_tokens": 0, "model": model,
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_tokens": cached,
+            "cache_write_tokens": cache_write,
+            "model": model,
         })
     })
 }
@@ -2674,6 +2750,52 @@ mod tests {
         }
         fs::write(&compact, zero.to_string()).unwrap();
         assert!(read_transcript_usage(&compact, MAX_TRANSCRIPT_SCAN_BYTES).is_none());
+    }
+
+    #[test]
+    fn antigravity_usage_tolerates_proto3_shapes_blank_lines_and_cache_write_tokens() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let long_model = format!("{}é-extra", "m".repeat(63));
+        let lines = [
+            "",
+            "   \t\r",
+            // Non-planner and IN_PROGRESS steps with unusual shapes must not
+            // abort the scan.
+            r#"{"step_index":"1","type":"CORTEX_STEP_TYPE_RUN_COMMAND","status":"DONE","model":{"nested":["array"]},"input_tokens":"not-a-counter"}"#,
+            r#"{"step_index":"2","type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"IN_PROGRESS","model":{"bad":true},"input_tokens":"pending"}"#,
+            // Proto3 string step_index + counters, enum prefix, cache_write_tokens,
+            // and object model `{"id": "..."}`.
+            r#"{"step_index":"2","type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","source":"CORTEX_STEP_SOURCE_MODEL","status":"done","input_tokens":"120","output_tokens":"45","cache_read_tokens":"300","cache_write_tokens":"80","model":{"id":"gemini-2.5-pro"}}"#,
+            // Compaction checkpoint with proto3 enum names and UTF-8 model over
+            // 64 bytes (capped on a char boundary).
+            &serde_json::json!({
+                "step_index": "7",
+                "type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                "status": "DONE",
+                "input_tokens": 30,
+                "output_tokens": 15,
+                "cache_read_tokens": 10,
+                "cache_write_tokens": 20,
+                "model": {"id": long_model},
+            })
+            .to_string(),
+            "",
+        ];
+        fs::write(&compact, lines.join("\n")).unwrap();
+
+        let usage = read_transcript_usage(&compact, MAX_TRANSCRIPT_SCAN_BYTES).unwrap();
+        assert_eq!(usage["input_tokens"], 150);
+        assert_eq!(usage["output_tokens"], 60);
+        assert_eq!(usage["cache_read_tokens"], 310);
+        assert_eq!(usage["cache_write_tokens"], 100);
+        let capped_model = usage["model"].as_str().unwrap();
+        assert!(capped_model.len() <= 64);
+        // 63 ASCII 'm' bytes + 2-byte 'é' would be 65 bytes, so UTF-8 boundary
+        // capping stops cleanly at 63 bytes without panicking.
+        assert_eq!(capped_model, "m".repeat(63));
     }
 
     #[test]

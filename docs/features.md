@@ -75,7 +75,8 @@ Pi also reports cumulative session totals through its updated generated
 extension, but not individual response records. OpenCode 2 reports measured
 response usage keyed by native message ID through its updated generated plugin,
 and Antigravity CLI reports cumulative session totals through its `statusLine`
-observer while preserving any existing user `statusLine` command. See
+observer (preserving any existing user `statusLine` command) or from the
+conversation's transcript when `statusLine` does not run (such as `agy acp`). See
 [capture and accounting details](usage.md#investigate-token-usage-in-the-dashboard)
 for setup, included history and fork behavior.
 
