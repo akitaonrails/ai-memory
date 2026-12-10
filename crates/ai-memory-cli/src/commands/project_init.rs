@@ -204,6 +204,30 @@ mod tests {
         }
     }
 
+    /// A fixture that is its own checkout root.
+    ///
+    /// `initialize` writes at `discover_repo_root(start)`, so a fixture without
+    /// a `.git` of its own does not contain that write: the walk finds whichever
+    /// repository encloses the OS temp dir — the operator's own checkout when
+    /// `TMPDIR` points inside it — and the marker lands there. The stray marker
+    /// then decides scope for every other test that walks up from a temp path,
+    /// which is how one escaped write turned 55 unrelated tests red
+    /// (`marker::tests::find_marker_returns_none_without_one`).
+    fn fixture_checkout() -> tempfile::TempDir {
+        fixture_checkout_in(&std::env::temp_dir())
+    }
+
+    /// [`fixture_checkout`], created inside `parent` so a test can prove the
+    /// write does not climb out of its own fixture.
+    fn fixture_checkout_in(parent: &Path) -> tempfile::TempDir {
+        let temp = tempfile::Builder::new()
+            .prefix("ai-memory-fixture-")
+            .tempdir_in(parent)
+            .unwrap();
+        git(temp.path(), &["init", "-q"]);
+        temp
+    }
+
     /// The suggestion is the scope the CLI and hooks already resolve. A
     /// checkout whose remote is `github.com/acme/api` is `default`/`acme-api`
     /// everywhere, so a marker suggesting `acme`/`api` would split its memory.
@@ -248,7 +272,7 @@ mod tests {
 
     #[test]
     fn initialize_writes_a_new_marker_from_entered_values() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_checkout();
         let mut input = Cursor::new(b"team\napi\n");
         let mut output = Vec::new();
 
@@ -266,18 +290,21 @@ mod tests {
             render_marker("team", "api")
         );
         assert!(String::from_utf8(output).unwrap().contains("Created "));
-        // No temporary sibling is left behind.
+        // No temporary sibling is left behind. The fixture's own `.git` is the
+        // checkout boundary `fixture_checkout` created, not a leftover.
+        let marker = temp.path().join(MARKER_FILENAME);
+        let git_dir = temp.path().join(".git");
         let leftovers: Vec<_> = std::fs::read_dir(temp.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.file_name() != MARKER_FILENAME)
+            .filter(|e| e.path() != marker && e.path() != git_dir)
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
     fn initialize_accepts_the_suggested_values_on_empty_input() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_checkout();
         let mut input = Cursor::new(b"\n\n");
         let mut output = Vec::new();
 
@@ -334,7 +361,7 @@ mod tests {
 
     #[test]
     fn initialize_reprompts_for_names_that_need_escaping() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_checkout();
         let mut input = Cursor::new(b"team/api\nmy team\nteam\napi\\x\napi\n");
         let mut output = Vec::new();
 
@@ -362,7 +389,7 @@ mod tests {
 
     #[test]
     fn initialize_refuses_to_overwrite_an_existing_marker() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_checkout();
         let marker = temp.path().join(MARKER_FILENAME);
         std::fs::write(&marker, "workspace = \"original\"\n").unwrap();
         let mut input = Cursor::new(b"team\napi\n");
@@ -400,7 +427,7 @@ mod tests {
 
     #[test]
     fn initialize_aborts_on_end_of_input_without_creating_a_marker() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = fixture_checkout();
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut output = Vec::new();
 
@@ -415,6 +442,39 @@ mod tests {
 
         assert_eq!(error.to_string(), "aborted (no input)");
         assert!(!temp.path().join(MARKER_FILENAME).exists());
+    }
+
+    /// An enclosing checkout above the fixture must not receive the marker.
+    ///
+    /// `TMPDIR` inside a repository has exactly this shape: the fixture is a
+    /// temp directory and the operator's checkout sits above it. With a bare
+    /// `tempfile::tempdir()` the write lands in that enclosing repository, and
+    /// the marker left there then decides scope for every other test that walks
+    /// up from a temp path.
+    #[test]
+    fn initialize_never_writes_a_marker_into_an_enclosing_checkout() {
+        let enclosing = fixture_checkout();
+        let fixture = fixture_checkout_in(enclosing.path());
+        let mut input = Cursor::new(b"team\napi\n");
+        let mut output = Vec::new();
+
+        initialize(
+            &ai_memory_core::i18n::Localizer::default(),
+            fixture.path(),
+            &suggest("default", "x"),
+            &mut input,
+            &mut output,
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(fixture.path().join(MARKER_FILENAME)).unwrap(),
+            render_marker("team", "api")
+        );
+        assert!(
+            !enclosing.path().join(MARKER_FILENAME).exists(),
+            "the marker escaped into the enclosing checkout"
+        );
     }
 
     fn git(cwd: &Path, args: &[&str]) {

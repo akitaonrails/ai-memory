@@ -16,16 +16,15 @@ use tar::Archive;
 use tracing::info;
 
 use crate::cli::{AgentBackupScope, McpClient, RestoreAgentsArgs};
-use crate::commands::backup_agents::matches_agent_filter;
+use crate::commands::backup_agents::{
+    MAX_ARCHIVE_ENTRIES, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, checked_archive_payload_size,
+    matches_agent_filter,
+};
 use crate::commands::path_util::{
     agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
 };
 use crate::config::Config;
 
-const MAX_ARCHIVE_ENTRIES: usize = 20_000;
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
@@ -313,10 +312,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
         if size > limit {
             bail!("archive entry {:?} exceeds the {} byte limit", path, limit);
         }
-        total_bytes = total_bytes
-            .checked_add(size)
-            .filter(|total| *total <= MAX_ARCHIVE_BYTES)
-            .ok_or_else(|| anyhow!("archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"))?;
+        total_bytes = checked_archive_payload_size(total_bytes, size)?;
 
         if path == "manifest.json" {
             if manifest_bytes.is_some() {

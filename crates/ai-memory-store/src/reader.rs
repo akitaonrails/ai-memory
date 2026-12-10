@@ -3232,13 +3232,14 @@ struct Inner {
     pool: Mutex<Pool>,
     in_flight: std::sync::Arc<tokio::sync::Semaphore>,
     soft_cap: usize,
+    stats_generation: std::sync::atomic::AtomicU64,
 }
 
 /// The idle connections and whether the pool still hands out new ones. One
 /// lock covers both, so a checkout or a return cannot interleave with
 /// [`ReaderPool::close`] between reading the flag and touching the idle list.
 struct Pool {
-    idle: Vec<Connection>,
+    idle: Vec<(Connection, u64)>,
     closed: bool,
 }
 
@@ -3344,6 +3345,7 @@ impl ReaderPool {
                 }),
                 in_flight: std::sync::Arc::new(tokio::sync::Semaphore::new(soft_cap.max(1))),
                 soft_cap: soft_cap.max(1),
+                stats_generation: std::sync::atomic::AtomicU64::new(0),
             }),
             tuning: RetrievalTuning::default(),
             fts_stopwords: FtsStopwords::default(),
@@ -3365,6 +3367,25 @@ impl ReaderPool {
         pool.closed = true;
         pool.idle.clear();
         self.inner.in_flight.close();
+    }
+
+    /// Recycle pooled read-only connections so subsequent reads load refreshed
+    /// `sqlite_stat1` planner statistics written by
+    /// [`crate::WriterHandle::optimize_planner_stats`] (`#2706`).
+    ///
+    /// SQLite caches `sqlite_stat1` inside each connection's in-memory schema
+    /// and does not reload it on an open read-only connection after another
+    /// connection updates statistics. Bumping the generation drops idle
+    /// connections immediately and retires any in-flight connection when it
+    /// returns.
+    pub fn refresh_planner_stats(&self) {
+        let next = self
+            .inner
+            .stats_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        let mut pool = self.inner.pool.lock();
+        pool.idle.retain(|(_, generation)| *generation >= next);
     }
 
     /// Configure the opt-in ranking signals used by [`Self::hybrid_search`].
@@ -3461,9 +3482,9 @@ impl ReaderPool {
             .map_err(|_| StoreError::ReaderClosed)?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let conn = checkout(&inner)?;
-            let result = f(&conn);
-            checkin(&inner, conn);
+            let checked_out = checkout(&inner)?;
+            let result = f(&checked_out.0);
+            checkin(&inner, checked_out);
             result
         })
         .await
@@ -8071,6 +8092,56 @@ impl ReaderPool {
         .await
     }
 
+    /// Load matching vectors for a caller-bounded set of latest page IDs.
+    /// Unlike [`Self::load_embeddings`], this never decodes unrelated vectors.
+    ///
+    /// # Errors
+    /// Propagates SQL, pool, and malformed embedding errors.
+    pub async fn embedding_vectors_for_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_ids: Vec<PageId>,
+        provider: String,
+        model: String,
+        dim: u32,
+    ) -> StoreResult<std::collections::HashMap<PageId, Vec<f32>>> {
+        if page_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.with_conn(move |conn| {
+            let (values_clause, mut sql_params) = id_values_clause(&page_ids);
+            sql_params.extend([
+                Value::Blob(workspace_id.as_bytes().to_vec()),
+                Value::Blob(project_id.as_bytes().to_vec()),
+                Value::Text(provider),
+                Value::Text(model),
+                Value::Integer(i64::from(dim)),
+            ]);
+            // Drive both primary-key lookups from the small requested set.
+            let sql = format!(
+                "WITH requested(id) AS (VALUES {values_clause}) \
+                 SELECT pages.id, page_embeddings.vector \
+                 FROM requested \
+                 CROSS JOIN pages ON pages.id = requested.id \
+                 CROSS JOIN page_embeddings ON page_embeddings.page_id = pages.id \
+                 WHERE pages.workspace_id = ? AND pages.project_id = ? AND pages.is_latest = 1 \
+                   AND page_embeddings.provider = ? AND page_embeddings.model = ? \
+                   AND page_embeddings.dim = ?"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(sql_params.iter()))?;
+            let mut out = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let id = PageId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                let vector = bytes_to_f32_vec(&row.get::<_, Vec<u8>>(1)?, dim)?;
+                out.insert(id, vector);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Return page ids that already have a matching embedding row.
     ///
     /// This is cheaper than [`ReaderPool::load_embeddings`] for backfill paths
@@ -8520,7 +8591,12 @@ impl ReaderPool {
             );
             let n: i64 = conn.query_row(
                 &sql,
-                params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us],
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    cutoff_us,
+                    now_us(),
+                ],
                 |row| row.get(0),
             )?;
             Ok(usize::try_from(n).unwrap_or(0))
@@ -13565,13 +13641,14 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, false).await
+        self.list_latest_pages(workspace, project, false, None)
+            .await
     }
 
     /// [`Self::list_pages`] without the pages whose `expires_at` TTL has
-    /// passed. The web tree, the namespace listing and the `/api/v1` page
-    /// lists read this, so a listing hides an expired page the way search
-    /// and recent do; an exact-path read still returns it.
+    /// passed. The web tree and the `/api/v1` page lists use this, so a
+    /// listing hides an expired page the way search and recent do; an
+    /// exact-path read still returns it.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -13580,18 +13657,39 @@ impl ReaderPool {
         workspace: &str,
         project: &str,
     ) -> StoreResult<Vec<PageSummary>> {
-        self.list_latest_pages(workspace, project, true).await
+        self.list_latest_pages(workspace, project, true, None).await
     }
 
-    /// The query behind both listings; `hide_expired` adds the TTL guard.
+    /// Latest unexpired pages under a literal directory path in one project.
+    ///
+    /// `namespace` omits the trailing slash. Matching is case-sensitive and
+    /// includes nested directories.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_unexpired_namespace_pages(
+        &self,
+        workspace: &str,
+        project: &str,
+        namespace: &str,
+    ) -> StoreResult<Vec<PageSummary>> {
+        self.list_latest_pages(workspace, project, true, Some(namespace))
+            .await
+    }
+
     async fn list_latest_pages(
         &self,
         workspace: &str,
         project: &str,
         hide_expired: bool,
+        namespace: Option<&str>,
     ) -> StoreResult<Vec<PageSummary>> {
         let workspace = workspace.to_owned();
         let project = project.to_owned();
+        // In binary path order, every string starting with "dir/" is below
+        // "dir0": `0` immediately follows `/`. SQLite can seek between these
+        // bounds using idx_pages_latest_path, including for non-ASCII names.
+        let bounds = namespace.map(|name| (format!("{name}/"), format!("{name}0")));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pg.path", "pg.frontmatter_json");
             let ttl = if hide_expired {
@@ -13599,67 +13697,34 @@ impl ReaderPool {
             } else {
                 String::new()
             };
+            // The range parameters follow the TTL one when it is bound.
+            let range = match (bounds.is_some(), hide_expired) {
+                (false, _) => "",
+                (true, true) => " AND pg.path >= ?4 AND pg.path < ?5",
+                (true, false) => " AND pg.path >= ?3 AND pg.path < ?4",
+            };
             let mut stmt = conn.prepare(&format!(
                 "SELECT pg.path, pg.title, {kind_expr} AS kind, \
                         pg.tier, pg.updated_at \
                  FROM pages pg \
                  JOIN projects p ON p.id = pg.project_id \
                  JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
+                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl}{range} \
                  ORDER BY pg.path ASC"
             ))?;
             let now = now_us();
-            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3);
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(5);
             bound.push(&workspace);
             bound.push(&project);
             if hide_expired {
                 bound.push(&now);
             }
+            if let Some((start, end)) = &bounds {
+                bound.push(start);
+                bound.push(end);
+            }
             let rows = stmt.query_map(params_from_iter(bound.iter()), PageSummary::from_row)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
-        .await
-    }
-
-    /// Whether `(workspace, project)` holds a live page whose path starts with
-    /// `prefix`.
-    ///
-    /// The `/web` namespace route answers a directory-shaped path with a
-    /// listing and everything else with a 404. Deciding which by loading the
-    /// project's whole page table made any unmatched path, including a stale
-    /// link or a probe, cost a full read of every page in the project. The
-    /// question is asked on its own here, with `LIMIT 1`.
-    ///
-    /// `prefix` is a literal path prefix, normally `"<namespace>/"`. The
-    /// pattern escapes `%`, `_` and `\`, so a namespace like `notes_2026`
-    /// matches its own name and not `notesX2026`. Expired pages do not count,
-    /// the same way [`Self::list_unexpired_pages`] hides them.
-    ///
-    /// # Errors
-    /// Propagates any SQL or pool error.
-    pub async fn has_unexpired_page_under_prefix(
-        &self,
-        workspace: &str,
-        project: &str,
-        prefix: &str,
-    ) -> StoreResult<bool> {
-        let workspace = workspace.to_owned();
-        let project = project.to_owned();
-        let pattern = format!("{}%", like_escape(prefix));
-        self.with_conn(move |conn| {
-            let ttl = not_expired("pg", "?4");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT 1 FROM pages pg \
-                 JOIN projects p ON p.id = pg.project_id \
-                 JOIN workspaces w ON w.id = pg.workspace_id \
-                 WHERE w.name = ?1 AND p.name = ?2 AND pg.is_latest = 1{ttl} \
-                   AND pg.path LIKE ?3 ESCAPE '\\' \
-                 LIMIT 1"
-            ))?;
-            let now = now_us();
-            let bound: Vec<&dyn rusqlite::ToSql> = vec![&workspace, &project, &pattern, &now];
-            let found = stmt.exists(params_from_iter(bound.iter()))?;
-            Ok(found)
         })
         .await
     }
@@ -14937,6 +15002,47 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             crate::project_coordinates::resolve(conn, workspace_id, &name)
                 .map(|matched| matched.map(|matched| matched.id))
+        })
+        .await
+    }
+
+    /// Check whether another project UUID in `workspace` already claims `name`
+    /// or `repository` (for example after `adopt_project_identity`), so a stale
+    /// peer manifest on an archived UUID is repaired rather than preserved.
+    pub async fn project_manifest_conflicts(
+        &self,
+        workspace: WorkspaceId,
+        project: ProjectId,
+        name: String,
+        repository: Option<ai_memory_core::repository_identity::RepositoryIdentity>,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            let identity = repository
+                .as_ref()
+                .map_or("", |repo| repo.identity.as_str());
+            let canonical = repository
+                .as_ref()
+                .and_then(ai_memory_core::repository_identity::path_style_name)
+                .unwrap_or_default();
+            let conflict: bool = conn.query_row(
+                "SELECT EXISTS( \
+                     SELECT 1 FROM projects \
+                     WHERE workspace_id = ?1 AND id <> ?2 \
+                       AND (name = ?3 \
+                            OR (canonical_name <> '' AND canonical_name = ?3) \
+                            OR (?4 <> '' AND identity <> '' AND identity = ?4) \
+                            OR (?5 <> '' AND (name = ?5 OR (canonical_name <> '' AND canonical_name = ?5)))) \
+                 )",
+                params![
+                    workspace.as_bytes(),
+                    project.as_bytes(),
+                    name,
+                    identity,
+                    canonical,
+                ],
+                |row| row.get(0),
+            )?;
+            Ok(conflict)
         })
         .await
     }
@@ -17938,7 +18044,7 @@ pub(crate) fn normalize_cwd(p: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn is_windows_style_path(path: &str) -> bool {
+pub(crate) fn is_windows_style_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         || path.starts_with("//")
@@ -18586,25 +18692,33 @@ fn has_trailing_path_separator(path: &str) -> bool {
     path.len() > 1 && path.ends_with(['/', '\\'])
 }
 
-fn checkout(inner: &Inner) -> StoreResult<Connection> {
+fn checkout(inner: &Inner) -> StoreResult<(Connection, u64)> {
+    let current_gen = inner
+        .stats_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     {
         let mut pool = inner.pool.lock();
         if pool.closed {
             return Err(StoreError::ReaderClosed);
         }
-        if let Some(conn) = pool.idle.pop() {
-            return Ok(conn);
+        while let Some((conn, generation)) = pool.idle.pop() {
+            if generation == current_gen {
+                return Ok((conn, generation));
+            }
         }
     }
-    open_read_only(&inner.db_path)
+    Ok((open_read_only(&inner.db_path)?, current_gen))
 }
 
-fn checkin(inner: &Inner, conn: Connection) {
+fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     let mut pool = inner.pool.lock();
-    // A connection returned after `close` is dropped, not pooled: pooling it
-    // would revive a reader the shutdown just released.
-    if !pool.closed && pool.idle.len() < inner.soft_cap {
-        pool.idle.push(conn);
+    let current_gen = inner
+        .stats_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    // A connection returned after `close` or from an older planner-stats
+    // generation is dropped, not pooled.
+    if !pool.closed && generation == current_gen && pool.idle.len() < inner.soft_cap {
+        pool.idle.push((conn, generation));
     }
 }
 
@@ -18947,6 +19061,35 @@ mod tests {
             Err(StoreError::ReaderClosed)
         ));
         pool.close();
+    }
+
+    #[test]
+    fn refresh_planner_stats_drops_idle_and_retires_in_flight_connections() {
+        use super::{ReaderPool, checkin, checkout};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("pool.sqlite");
+        rusqlite::Connection::open(&path).unwrap();
+        let pool = ReaderPool::new(&path, 4).unwrap();
+
+        let idle_conn = checkout(&pool.inner).unwrap();
+        let in_flight_conn = checkout(&pool.inner).unwrap();
+        checkin(&pool.inner, idle_conn);
+        assert_eq!(pool.inner.pool.lock().idle.len(), 1);
+
+        pool.refresh_planner_stats();
+        assert_eq!(pool.inner.pool.lock().idle.len(), 0);
+
+        checkin(&pool.inner, in_flight_conn);
+        assert_eq!(
+            pool.inner.pool.lock().idle.len(),
+            0,
+            "stale-generation in-flight connection must not re-enter the pool"
+        );
+
+        let fresh = checkout(&pool.inner).unwrap();
+        checkin(&pool.inner, fresh);
+        assert_eq!(pool.inner.pool.lock().idle.len(), 1);
     }
 
     /// The percentage is what an operator actually reads, and it divides by a

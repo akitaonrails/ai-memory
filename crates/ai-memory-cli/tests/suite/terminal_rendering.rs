@@ -699,6 +699,162 @@ async fn page_readers_accept_a_closed_stdout(
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 
+#[rstest::rstest]
+#[case::checkpoints(
+    "/admin/checkpoints",
+    json!([{"oid": "oid", "short_oid": "abc", "time": 0, "summary": "checkpoint"}]),
+    &["checkpoints"],
+)]
+#[case::handoffs(
+    "/admin/handoffs",
+    json!({"handoffs": [{"id": ID, "from_agent": "codex", "created_at_ms": 0}]}),
+    &["handoffs", "--workspace", "ws", "--project", "proj"],
+)]
+#[case::workstreams(
+    "/workstream/recent",
+    json!([{"workstream_id": ID, "name": "fixture", "created_at": "2026-01-01T00:00:00Z",
+        "last_active_at": "2026-01-01T00:00:00Z", "current": true}]),
+    &["workstreams", "--workspace", "ws", "--project", "proj"],
+)]
+#[case::workstream_search(
+    "/workstream/11111111-2222-4333-8444-555555555555/events",
+    json!([{"sequence": 1, "event_id": "event", "agent": "codex", "native_session_id": "native",
+        "kind": "message", "role": "user", "content": "sample"}]),
+    &["workstream-search", "--workstream-id", ID],
+)]
+#[tokio::test]
+async fn history_reports_accept_a_closed_stdout(
+    #[case] path: &str,
+    #[case] body: Value,
+    #[case] args: &[&str],
+    #[values(false, true)] json: bool,
+) {
+    let fixture = Fixture::json(path, body).await;
+    let mut args = args.to_vec();
+    if json {
+        args.push("--json");
+    }
+    let output = run_with_closed_stdout(&fixture.url, &args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// The rest of the read-only reports (#2753), plus the `--expire-all` summary,
+/// which prints after the expiry already happened: a panic there would turn a
+/// completed sweep into exit 101. `call` is left out because it needs a live
+/// MCP endpoint rather than a JSON route.
+#[rstest::rstest]
+#[case::auto_improve_report(
+    &["auto-improve-report", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/auto-improve/report", telemetry_report())])]
+#[case::auto_improve_report_json(
+    &["auto-improve-report", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/auto-improve/report", telemetry_report())])]
+#[case::auto_improve_report_staged(
+    &["auto-improve-report", "--workspace", "ws", "--project", "proj", "--stage"],
+    vec![("/admin/auto-improve/report", json!({"run_id": "run", "proposal_ids": ["p"],
+        "sidecar_paths": ["s"], "report": telemetry_report()}))])]
+#[case::curator(
+    &["curator", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/curator", curator_report())])]
+#[case::curator_json(
+    &["curator", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/curator", curator_report())])]
+#[case::curator_staged(
+    &["curator", "--workspace", "ws", "--project", "proj", "--stage"],
+    vec![("/admin/curator", json!({"run_id": "run", "proposal_ids": ["p"],
+        "sidecar_paths": ["s"], "report": curator_report()}))])]
+#[case::pending_writes_list(
+    &["pending-writes", "list", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/pending-writes", json!([{"id": "p", "status": "pending",
+        "operation": "create", "target_path": "notes/a.md", "kind": "rule",
+        "title": "title", "confidence": 0.9}]))])]
+#[case::pending_writes_list_json(
+    &["pending-writes", "list", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/pending-writes", json!([]))])]
+#[case::pending_writes_show(
+    &["pending-writes", "show", "proposal", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/pending-writes/proposal", json!({"summary": {"id": "proposal",
+        "status": "pending", "operation": "create", "target_path": "notes/a.md",
+        "kind": "rule", "title": "title", "confidence": 0.9}, "rationale": "why",
+        "body_markdown": "body", "events": []}))])]
+#[case::pending_writes_diff(
+    &["pending-writes", "diff", "proposal", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/pending-writes/proposal/diff", json!({"diff": "+line\n"}))])]
+#[case::message_list(
+    &["message", "list", "--workspace", "ws", "--project", "proj"],
+    vec![("/admin/messages", json!({"messages": [message()]}))])]
+#[case::message_list_json(
+    &["message", "list", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/messages", json!({"messages": [message()]}))])]
+#[case::audit_contamination(
+    &["audit-contamination"],
+    vec![("/admin/audit-contamination", json!({"findings": [{"check": "session_wrong_bucket",
+        "confidence": "high", "entity_kind": "session", "entity_id": "s",
+        "landed_workspace": "ws", "landed_project": "proj"}]}))])]
+#[case::audit_contamination_json(
+    &["audit-contamination", "--json"],
+    vec![("/admin/audit-contamination", json!({}))])]
+#[case::user_list(
+    &["user", "list"],
+    vec![("/admin/users", json!({"users": [{"id": "user", "username": "user",
+        "name": "Name", "role": "member", "created_at": 0}]}))])]
+#[case::user_list_json(
+    &["user", "list", "--json"],
+    vec![("/admin/users", json!({"users": []}))])]
+#[case::api_key_list(
+    &["api-key", "list"],
+    vec![("/admin/api-credentials", json!({"credentials": [{"id": "key",
+        "user_id": "user", "label": "label", "preview": "aim_", "created_at": 0}]}))])]
+#[case::api_key_list_json(
+    &["api-key", "list", "--json"],
+    vec![("/admin/api-credentials", json!({"credentials": []}))])]
+#[case::user_grants(
+    &["user", "grants"],
+    vec![("/admin/projects/grants", json!({"grants": [{"username": "user",
+        "workspace": "ws", "project": "proj", "level": "read"}]}))])]
+#[case::project_grants_json(
+    &["project", "grants", "--workspace", "ws", "--project", "proj", "--json"],
+    vec![("/admin/projects/grants", json!({"grants": []}))])]
+#[case::show_json(
+    &["show", "--json", "--no-scan"],
+    vec![("/api/v1/projects", json!([{"workspace_name": "ws", "project_name": "proj",
+        "page_count": 1}]))])]
+#[case::profile_status(
+    &["profile", "status"], vec![("/admin/profile/status", profile_status())])]
+#[case::profile_list(
+    &["profile", "list"],
+    vec![("/admin/profile/list", json!({"scope": {"workspace": "ws", "project": "proj"},
+        "entries": [{"path": "p", "statement": "s", "applies_to": [], "enforced_by": false}]}))])]
+#[case::profile_show(
+    &["profile", "show", "notes/a.md"],
+    vec![("/admin/profile/status", profile_status()),
+        ("/admin/read-page", json!({"path": "notes/a.md", "body": "body"}))])]
+#[case::profile_review(
+    &["profile", "review"],
+    vec![("/admin/profile/review", json!({"share": "local", "entries": [],
+        "waiting": [], "pending_updates": [], "hand_edited": [], "forgotten": []}))])]
+#[case::handoffs_expire_all(
+    &["handoffs", "--workspace", "ws", "--project", "proj", "--expire-all", "--confirm"],
+    vec![("/admin/handoffs/expire", json!({"expired": 2}))])]
+#[tokio::test]
+async fn read_only_reports_accept_a_closed_stdout(
+    #[case] args: &[&str],
+    #[case] routes: Vec<(&'static str, Value)>,
+) {
+    let fixture = Fixture::start(|_| {
+        routes
+            .into_iter()
+            .fold(Router::new(), |router, (path, body)| {
+                router.route(path, any(move || async { Json(body) }))
+            })
+    })
+    .await;
+    let output = run_with_closed_stdout(&fixture.url, args).await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 async fn run_with_closed_stdout(url: &str, args: &[&str]) -> Output {
     let root = tempfile::tempdir().unwrap();
     // Close the reader before spawning the CLI so the first write fails every time.

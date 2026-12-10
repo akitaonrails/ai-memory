@@ -229,28 +229,14 @@ async fn namespace_or_not_found(
     if namespace.is_empty() {
         return not_found_response(i18n);
     }
-    let prefix = format!("{namespace}/");
-    // Ask whether the namespace holds a live page before loading the
-    // project's pages. The answer for an unmatched path is no, and answering
-    // "not found" by listing every page in the project made each stale link
-    // or probe cost a full read.
-    match state
+    let mut under = match state
         .reader
-        .has_unexpired_page_under_prefix(workspace, project, &prefix)
+        .list_unexpired_namespace_pages(workspace, project, namespace)
         .await
     {
-        Ok(true) => {}
-        Ok(false) => return not_found_response(i18n),
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-    let all = match state.reader.list_unexpired_pages(workspace, project).await {
         Ok(p) => p,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let mut under: Vec<_> = all
-        .into_iter()
-        .filter(|p| p.path.starts_with(&prefix))
-        .collect();
     if under.is_empty() {
         return not_found_response(i18n);
     }
@@ -291,7 +277,7 @@ async fn namespace_or_not_found(
         .collect();
     // Resolved against the injected `<base href>`, so a bare `?sort=`
     // would land on the web root.
-    let href = page_href(workspace, project, &prefix);
+    let href = page_href(workspace, project, &format!("{namespace}/"));
     let sort = if sort_title { "title" } else { "updated" };
     let page_link = |n: usize| format!("{href}?sort={sort}&page={n}");
     match (NamespaceView {

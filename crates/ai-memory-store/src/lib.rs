@@ -293,8 +293,9 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         migrations::run(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "analysis_limit", 400)?;
-        conn.execute_batch("PRAGMA optimize;")?;
+        // A fresh connection has no query history. Include tables that grew
+        // since their last analysis when SQLite checks which statistics to refresh.
+        ops::optimize_planner_stats(&conn)?;
 
         // One-shot, idempotent entity-index backfill (docs/temporal.md).
         // Populates entities/entity_page_links from existing frontmatter
@@ -448,6 +449,156 @@ mod tests {
                 .mode()
                 & 0o777,
             0o600
+        );
+    }
+
+    #[tokio::test]
+    async fn reopening_refreshes_observation_statistics_after_growth() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "planner-stats").await;
+        aged_open_session(&store, ws, proj, 1, 1).await;
+        store.close().await;
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute_batch(
+            "ANALYZE observations;
+             WITH RECURSIVE copies(n) AS (
+                 VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 256
+             )
+             INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+             SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+             FROM observations CROSS JOIN copies;",
+        )
+        .unwrap();
+        let stale: i64 = conn.query_row(estimate_sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(stale, 1);
+        drop(conn);
+
+        let reopened = Store::open(tmp.path()).unwrap();
+        let estimate: i64 = reopened
+            .reader
+            .with_conn(|conn| Ok(conn.query_row(estimate_sql, [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(
+            estimate > stale,
+            "observation count still estimated at {estimate}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_store_refreshes_planner_statistics_across_open_reader_pool() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "live-planner-stats").await;
+        aged_open_session(&store, ws, proj, 1, 1).await;
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let plan_sql = "EXPLAIN QUERY PLAN \
+                        SELECT COUNT(*) FROM observations_fts \
+                        CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                        WHERE observations_fts MATCH 'obs'";
+
+        // Snapshot statistics at 1 observation while `store` stays live.
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute_batch("ANALYZE observations;").unwrap();
+        }
+
+        // Use a 1-slot reader pool alongside `store.reader` so we deterministically
+        // hit the exact same pooled read-only connection before and after growth.
+        let single_reader = ReaderPool::new(store.db_path(), 1).unwrap();
+        let explain = |conn: &Connection| -> StoreResult<Vec<String>> {
+            let mut stmt = conn.prepare(plan_sql)?;
+            let details = stmt
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(details)
+        };
+
+        let (stale_est, stale_plan) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                Ok((est, explain(conn)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale_est, 1);
+        assert!(
+            stale_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "expected stale 1-row stats to plan an observations scan, got {stale_plan:?}"
+        );
+
+        let initial_single_plan = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            initial_single_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "expected pooled reader to cache stale 1-row stats, got {initial_single_plan:?}"
+        );
+
+        // Grow `observations` 512x while `store` and `single_reader` remain open.
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE copies(n) AS (
+                     VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 512
+                 )
+                 INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+                 SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+                 FROM observations CROSS JOIN copies;",
+            )
+            .unwrap();
+        }
+
+        // Refreshing `sqlite_stat1` on the writer alone leaves an already-open
+        // pooled read-only connection planning with its cached stale statistics.
+        store.writer.optimize_planner_stats().await.unwrap();
+        let before_pool_refresh = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            before_pool_refresh
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "open read-only connection should retain cached stale stats until recycled: {before_pool_refresh:?}"
+        );
+
+        // Bumping the reader pool generation recycles pooled connections so both
+        // pools immediately plan with the refreshed `sqlite_stat1` without restart.
+        single_reader.refresh_planner_stats();
+        store.reader.refresh_planner_stats();
+
+        let after_single_plan = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            after_single_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "recycled pooled reader must switch to rowid lookup, got {after_single_plan:?}"
+        );
+
+        let (fresh_est, fresh_plan) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                Ok((est, explain(conn)?))
+            })
+            .await
+            .unwrap();
+        assert!(
+            fresh_est > stale_est,
+            "observation count still estimated at {fresh_est}"
+        );
+        assert!(
+            fresh_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "store.reader must switch to rowid lookup without restart, got {fresh_plan:?}"
         );
     }
 
@@ -7366,13 +7517,10 @@ mod tests {
         );
     }
 
-    /// The `/web` namespace route asks this before it loads a listing, so an
-    /// unmatched path costs one indexed probe instead of a full project read.
-    /// The answer has to respect the scope, the TTL and `LIKE`
-    /// metacharacters in a path, and a foreign project or workspace must not
-    /// be able to satisfy it.
+    /// Namespace reads stay in scope, hide expired pages, and treat
+    /// wildcard characters in directory names as ordinary path characters.
     #[tokio::test]
-    async fn prefix_probe_is_scoped_ttl_aware_and_escapes_like() {
+    async fn namespace_reads_are_scoped_ttl_aware_and_literal() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let ws = store
@@ -7403,10 +7551,17 @@ mod tests {
         let now = jiff::Timestamp::now().as_second();
         for (workspace, project, path) in [
             (ws, scratch, "notes/a.md"),
+            (ws, scratch, "notes/nested/report.md"),
             (ws, scratch, "notes_deep/b.md"),
             (ws, scratch, "notesX2026/z.md"),
+            (ws, scratch, "Notes/case.md"),
+            (ws, scratch, "notes0/sibling.md"),
+            (ws, scratch, "café_%/literal.md"),
+            (ws, scratch, "caféXY/sibling.md"),
             (ws, other, "sibling/c.md"),
+            (ws, other, "notes/sibling-project.md"),
             (elsewhere, elsewhere_scratch, "solo/d.md"),
+            (elsewhere, elsewhere_scratch, "notes/sibling-workspace.md"),
         ] {
             store
                 .writer
@@ -7417,35 +7572,44 @@ mod tests {
         let mut expired = sample_page(ws, scratch, "stale/e.md", "body");
         expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
         store.writer.upsert_page(expired).await.unwrap();
+        let mut expired = sample_page(ws, scratch, "notes/expired.md", "body");
+        expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
+        store.writer.upsert_page(expired).await.unwrap();
 
-        let probe = |project: &'static str, prefix: &'static str| {
+        let list = |namespace: &'static str| {
             store
                 .reader
-                .has_unexpired_page_under_prefix("default", project, prefix)
+                .list_unexpired_namespace_pages("default", "scratch", namespace)
         };
-        // Control: the namespace the route is about to list.
-        assert!(
-            probe("scratch", "notes/").await.unwrap(),
-            "notes/ holds a live page"
+        let paths =
+            |rows: Vec<PageSummary>| rows.into_iter().map(|row| row.path).collect::<Vec<_>>();
+        assert_eq!(
+            paths(list("notes").await.unwrap()),
+            ["notes/a.md", "notes/nested/report.md"]
         );
-        // An unmatched path answers without a listing.
-        assert!(!probe("scratch", "missing/").await.unwrap());
-        // A namespace whose only page expired is not a namespace.
-        assert!(!probe("scratch", "stale/").await.unwrap());
-        // A sibling namespace answers for itself, not for `notes/`.
-        assert!(probe("scratch", "notes_deep/").await.unwrap());
-        // `_` is a LIKE wildcard, so an unescaped pattern would treat
-        // `notes_2026/` as a match for `notesX2026/z.md`.
-        assert!(
-            !probe("scratch", "notes_2026/").await.unwrap(),
-            "the underscore in a namespace name is a literal, not a wildcard"
+        assert_eq!(paths(list("café_%").await.unwrap()), ["café_%/literal.md"]);
+        // A sibling namespace answers for itself, not for `notes`.
+        assert_eq!(
+            paths(list("notes_deep").await.unwrap()),
+            ["notes_deep/b.md"]
         );
-        // Another project's namespace does not answer for this one, and the
-        // owning project still does.
-        assert!(!probe("scratch", "sibling/").await.unwrap());
-        assert!(probe("other", "sibling/").await.unwrap());
-        // Same project name, different workspace.
-        assert!(!probe("scratch", "solo/").await.unwrap());
+        // `_` would be a LIKE wildcard; the range read treats it literally, so
+        // `notes_2026` does not match `notesX2026/z.md`.
+        assert!(list("notes_2026").await.unwrap().is_empty());
+        // The owning project still sees its namespace.
+        assert_eq!(
+            paths(
+                store
+                    .reader
+                    .list_unexpired_namespace_pages("default", "other", "sibling")
+                    .await
+                    .unwrap()
+            ),
+            ["sibling/c.md"]
+        );
+        for empty in ["missing", "stale", "sibling", "solo"] {
+            assert!(list(empty).await.unwrap().is_empty(), "{empty}");
+        }
     }
 
     #[tokio::test]

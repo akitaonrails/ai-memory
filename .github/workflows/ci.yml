@@ -473,8 +473,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: scripts/check-changelog-sections.sh
-      - name: documented tool count matches the registered tools
-        run: scripts/check-tool-count.sh
+      - name: documented tool count and names match the registered tools
+        run: |
+          python3 -m unittest tests/test_check_tool_count.py
+          scripts/check-tool-count.sh
       - name: every shipped config key is documented
         run: |
           python3 -m unittest tests/test_check_config_docs.py

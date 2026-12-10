@@ -460,10 +460,8 @@ fn print_json(
             .map(|choice| harness_name(*choice))
             .collect(),
     };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    serde_json::to_writer_pretty(&mut out, &output).context("rendering project list JSON")?;
-    writeln!(out)?;
+    let json = serde_json::to_string_pretty(&output).context("rendering project list JSON")?;
+    crate::terminal::outln!("{json}")?;
     Ok(())
 }
 

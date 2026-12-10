@@ -11,9 +11,196 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Expired the older automatic handoff when the next session ended in the
+  same Windows directory spelled with different casing or path separators.
+  `memory_handoff_list` showed both, and the older one could still be
+  claimed. (#2768)
+- Stopped `memory_patch_page` sections, and approved auto-improve patches,
+  at unnamed Markdown headings such as a bare `##` (auto-improve also at
+  indented or tab-separated headings). Replacing the preceding section could
+  delete the text under that heading. An unnamed heading is still not an
+  edit target. (#2749)
+- Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest. (#2751)
+- Preserved Markdown frontmatter in OMC and agentmemory vault imports when
+  the opening and closing delimiters use different LF or CRLF line endings. (#2758)
+- Preserved wiki page metadata and body text when the opening and closing
+  Markdown frontmatter fences use different line endings. A page indexed
+  before the fix is re-read the next time it is saved. (#2759)
+- Fixed the LongMemEval hook replay to keep the first occurrence of each
+  session ID per question, matching page ingest and grep. Repeated turns
+  could otherwise appear under two dates on one session page. (#2770)
+- Loaded only pages inside the requested namespace when opening a wiki
+  directory in the web browser. Large projects no longer load unrelated
+  page summaries for each directory view. (#2757)
+- Limited the `memory_lint` similarity scan to reading embeddings for its
+  60 coldest eligible pages. A malformed vector outside that set could
+  suppress valid findings, and large projects loaded every vector. (#2769)
+- Made the read-only reports exit quietly when a pipe reader such as `head`
+  closes stdout early, in both text and `--json` output: `checkpoints`,
+  `handoffs` listings, `workstreams`, `workstream-search`,
+  `auto-improve-report`, `curator`, `pending-writes list`/`show`/`diff`,
+  `message list`, `audit-contamination`, `call`, `user list`, `user grants`,
+  `project grants`, `api-key list`, `show --json` and `profile`
+  `status`/`list`/`show`/`review`. The summary `handoffs --expire-all` prints
+  after the expiry also exits quietly now. They previously panicked with exit
+  code 101, or for the tables and `show --json` failed with a broken-pipe
+  error. (#2753)
+- Rejected agent backups that exceed the restore size or entry limits before
+  publishing the archive, preserving any previous backup at the destination. (#2756)
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
+  launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
+  on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
+  keep the token file's token. An install with no token file still wires its
+  env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
+  with that server. (#2763)
+- Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
+  upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
+  a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
+  env token still refreshes with it, so a rotated token reaches the hooks.
+  (#2762)
+
+## [3.7.4] - 2026-12-07
+
+### Fixed
+
+- Kept fenced code blocks and inline code spans literal when `agentmemory-vault`
+  rewrites Obsidian wikilinks, and let a rerun conditionally upgrade untouched
+  pages written by the earlier rewriter without overwriting edited pages.
+  (#2748)
+
+- Refreshed SQLite planner statistics (`PRAGMA optimize = 0x10002` with
+  `analysis_limit = 400`) both when opening a store and during periodic live
+  server maintenance, and recycled pooled read-only `ReaderPool` connections so
+  long-lived servers pick up updated table counts without restarting instead of
+  scanning `observations` per FTS match after growth from a near-empty store.
+  (#2706, #2712)
+
+- Preserved valid peer `_meta.md` scope manifests in a shared wiki when a peer
+  still tracks the project under its pre-promotion legacy folder name or a
+  different host-local `repo_path`, preventing restart and first-write manifest
+  churn across peers while still repairing conflicted or renamed scopes. (#2724)
+
+- Restored empty workspaces from their wiki manifests during reindex,
+  preserving their names and UUIDs. (#2744)
+
+- Clarified that startup restores missing reindex scope manifests from the
+  original SQLite scope records. (#2707)
+
+- Re-resolved links affected by `rename-project` and `move-session`
+  (`--pages move`), including scoped links naming a renamed project's old or
+  new coordinate and bare or scoped links from and to a moved
+  `sessions/<id>.md` page, so the live link graph matches a clean reindex of
+  the wiki. (#2709)
+
+- Re-resolved the links a project merge changes, so after `merge-project` a
+  bare `[[path]]` written in either project reaches the page the other one
+  held at that path, a link naming the target reaches the pages the source
+  brought, and a link naming the removed source goes unresolved, matching a
+  clean reindex of the merged wiki. Graph-neighbor retrieval, backlinks and
+  the lint's dangling cross-project link check read these edges. Run
+  `reindex` to reconcile links from merges made before this fix. (#2727)
+
+- Re-resolved workspace-qualified links that name a renamed workspace, so after
+  `/admin/rename-workspace` a `[[<old-name>/<project>:path]]` link no longer
+  resolves to the workspace's page and `[[<new-name>/<project>:path]]` does,
+  matching a clean reindex. A rename that involves the name `default` treats
+  `[[_global:path]]` links the same way. Run `reindex` to reconcile links from
+  renames made before this fix. (#2731)
+
+- Fixed the secret scrubber in `ai-memory-core` letting OAuth client secrets
+  reach storage verbatim when their key is written in camelCase, PascalCase or
+  kebab-case. The env rules caught `client_secret`, but the `auth_header` rule
+  took `secret` only before `key` or `token`, so `clientSecret` (the
+  `AZURE_CREDENTIALS` JSON of `azure/login`), `ClientSecret` (a .NET
+  `appsettings.json`) and `client-secret` (a Spring Boot client registration)
+  were stored as written. `secret` is now a third suffix after the same auth
+  words, so these, `consumerSecret`, `appSecret` and `apiSecret` are redacted
+  as `auth_header`, while a bare `secret:` and `existingSecret` stay as
+  written. (#2729)
+
+- Kept the selected versions and page of the history listing when comparing
+  versions from different pages. (#2740)
+
+- Included `memory_message_list`, `memory_message_pop`, `memory_message_send`,
+  and `memory_message_cancel` in the `core` MCP tool profile (`/mcp?profile=core`,
+  `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and
+  `serve --mcp-tool-profile core`), so inbox notices and MCP initialization
+  instructions no longer point `core` sessions at tools that profile refuses.
+  (#2722)
+
+- Updated `serde_json` to 1.0.157 in the root and all five Rust companion
+  lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
+
+- Checked that the server supports every planned Wikisync mutation before
+  applying the batch, so an unavailable MCP tool leaves pages and the
+  sync baseline unchanged. (#2739)
+
+- Preserved multiline page titles in Wikisync when importing repository edits
+  to previously exported pages. (#2708)
+
+- Fixed relative tarball and log paths in the scheduled backup example so it
+  writes and rotates files in the directories selected by the operator. (#2738)
+
+- Kept XLSX values under their headers when an imported row starts with cells
+  that omit their addresses and later supplies an explicit column reference
+  (follow-up to #2463). (#2711)
+
+- Recorded Claude Code `Interrupt` events as turn ends. Claude Code fires
+  `Interrupt` instead of `Stop` when a turn is interrupted (since v2.1.335),
+  and `Stop` does not run then, so such a turn never reached the stop handler:
+  no turn-end row and no turn-end drain. `install-hooks --agent claude-code`
+  and the Claude Code marketplace plugin now wire `Interrupt` to the stop
+  handler, storing the turn end as `interrupt` with `reason` and `source`
+  (`user`, `session`, or `system`). Claude Code older than v2.1.335 ignores the
+  event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
+  to add the entry. (#2717)
+
+- Discovered alternate harnesses in the managed-run exit menu from the launch
+  search path, including overrides from run profiles, `--env-file`, and `--env`.
+  (#2710)
+
+- Restricted the Windows wrapper (`bin/ai-memory.ps1`) host copy of the volume's
+  root bearer to the current account only, matching the POSIX wrapper's `0600`
+  copy and the native writers' `restrict_to_owner`. A read grant inherited from
+  a folder above `%LOCALAPPDATA%` no longer reaches a bearer that spooled hook
+  entries carry, and the copy is written only after the restriction succeeds.
+  (#2723)
+
+- Stopped the Cursor LLM provider's own calls from creating projects and
+  sessions through ai-memory hooks or queuing more consolidation work.
+  Upgrade the native hook binary and refresh any copied script hooks so
+  SessionStart also skips handoff lookups in the temporary workspace.
+  (#2718, #2720)
+
+- Bounded native `PostToolUse` (and multi-MiB `PreToolUse`) tool-output and bulk
+  body fields to scrubbed 4 KiB excerpts before writing local hook-spool files,
+  preserving structured harness output shapes, failure outcomes, file-path
+  indexing, and `bashEditDiff` path exclusions instead of writing multi-MiB
+  spool entries or dropping >10 MiB tool observations. (#2735)
+
+- Documented using `AI_MEMORY_CAPTURE_OWNER` in automated harness launchers to
+  skip lifecycle capture across reinstalls without consuming pending interactive
+  handoffs. (#2737)
+
+- Corrected the cookbook's `check-diff` example to pass the Git range as
+  `--base` and documented the API setting needed to report source-file
+  drift. (#2750)
+
+- Kept raw observations when their session's summary has expired, even if the
+  forget sweep has yet to remove the summary. The dry run now excludes those
+  observations from the prune count. (#2752)
+
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose. (#2754)
+
 ### Changed
 
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
+  (#2721)
 
 ## [3.7.3] - 2026-12-05
 
@@ -7429,7 +7616,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1

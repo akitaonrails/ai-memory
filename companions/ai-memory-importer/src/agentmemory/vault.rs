@@ -18,12 +18,12 @@ use walkdir::WalkDir;
 use super::{
     DEFAULT_DEST_PREFIX, Destination, MAX_EXPLICIT_TITLE_CHARS, Manifest, PlannedPage,
     PlannedVersion, apply_pages, ingest_key, link_target, memory_kind_tier, one_line, preflight,
-    print_done, print_plan, provenance_line, rewrite_wikilinks, tags_from, validate_dest_prefix,
-    validate_id, validate_planned_path,
+    print_done, print_plan, provenance_line, rewrite_wikilinks, rewrite_wikilinks_legacy,
+    tags_from, validate_dest_prefix, validate_id, validate_planned_path,
 };
 use crate::{
-    DEFAULT_SERVER_URL, ImportClient, YamlMap, first_h1_line, sha256_hex, sha256_parts, slugify,
-    split_frontmatter, validate_label, validate_source_rel, yaml_string,
+    DEFAULT_SERVER_URL, ImportClient, YamlMap, first_h1_line, reject_manifest_input, sha256_hex,
+    sha256_parts, slugify, split_frontmatter, validate_label, validate_source_rel, yaml_string,
 };
 
 const IMPORT_VERSION: &str = "agentmemory-vault-v1";
@@ -109,7 +109,12 @@ pub(crate) async fn run(args: VaultArgs) -> Result<()> {
         .to_owned(),
     };
     let prefix = validate_dest_prefix(&args.dest_prefix)?;
-    let plan = plan(&args.dir, &destination, &prefix)?;
+    let plan = plan(
+        &args.dir,
+        &destination,
+        &prefix,
+        args.manifest_out.as_deref(),
+    )?;
     let mut manifest = Manifest::new(
         IMPORT_VERSION,
         args.dir.to_string_lossy().into_owned(),
@@ -148,12 +153,18 @@ pub(crate) struct VaultPlan {
 }
 
 /// Read, validate and plan a whole vault. No network, no writes.
-pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Result<VaultPlan> {
+pub(crate) fn plan(
+    dir: &Path,
+    destination: &Destination,
+    prefix: &str,
+    manifest_out: Option<&Path>,
+) -> Result<VaultPlan> {
     let root =
         fs::canonicalize(dir).with_context(|| format!("read vault dir {}", dir.display()))?;
     if !root.is_dir() {
         bail!("--dir must be a directory");
     }
+    let manifest = manifest_out.and_then(|path| path.canonicalize().ok());
     let mut dropped: BTreeMap<String, usize> = BTreeMap::new();
     count_unexported(&root, &mut dropped)?;
 
@@ -201,6 +212,7 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
                 *dropped.entry("non-markdown files".into()).or_default() += 1;
                 continue;
             }
+            reject_manifest_input(manifest.as_deref(), entry.path())?;
             if entry.metadata()?.len() > MAX_FILE_BYTES {
                 bail!("vault page {rel} is larger than {MAX_FILE_BYTES} bytes");
             }
@@ -280,9 +292,9 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
 
     let mut planned = Vec::with_capacity(pages.len());
     for page in pages {
-        let linked = rewrite_wikilinks(&page.body, |target| {
-            links.get(target.trim_end_matches(".md")).cloned()
-        });
+        let resolve = |target: &str| links.get(target.trim_end_matches(".md")).cloned();
+        let linked = rewrite_wikilinks(&page.body, resolve);
+        let legacy_linked = rewrite_wikilinks_legacy(&page.body, resolve);
         let body = ai_memory_client::sanitize_external_text(&linked);
         let title = first_h1_line(&body)
             .map(|title| one_line(title, MAX_EXPLICIT_TITLE_CHARS))
@@ -303,11 +315,16 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
             .get("version")
             .and_then(serde_json::Value::as_u64);
         let key = ingest_key(&format!("vault-{}", page.record), &page.id);
-        let body = format!(
-            "{}\n\n---\n{}\n",
-            body.trim_end(),
-            provenance_line(page.record, &page.id, version, &key)
-        );
+        let provenance = provenance_line(page.record, &page.id, version, &key);
+        let body = format!("{}\n\n---\n{provenance}\n", body.trim_end());
+        let mut previous_bodies = Vec::new();
+        if legacy_linked != linked {
+            let legacy_sanitized = ai_memory_client::sanitize_external_text(&legacy_linked);
+            let legacy_body = format!("{}\n\n---\n{provenance}\n", legacy_sanitized.trim_end());
+            if legacy_body != body {
+                previous_bodies.push(legacy_body);
+            }
+        }
         planned.push(PlannedPage {
             record: page.record,
             destination: destination.clone(),
@@ -322,7 +339,7 @@ pub(crate) fn plan(dir: &Path, destination: &Destination, prefix: &str) -> Resul
                 tier,
                 tags: tags_from(tags.iter().map(String::as_str)),
                 expires_at: None,
-                previous_bodies: Vec::new(),
+                previous_bodies,
             }],
         });
     }
@@ -431,7 +448,7 @@ pub(crate) mod tests {
     fn plan_counts_equal_the_fixture_and_paths_stay_under_the_prefix() {
         let td = tempdir().unwrap();
         fixture_vault(td.path());
-        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap();
+        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
         let manifest = Manifest::new(IMPORT_VERSION, String::new(), String::new(), &plan.pages);
         assert_eq!(manifest.planned["memory_pages"], 2);
         assert_eq!(manifest.planned["lesson_pages"], 1);
@@ -455,7 +472,7 @@ pub(crate) mod tests {
     fn links_point_at_imported_paths_or_become_plain_text() {
         let td = tempdir().unwrap();
         fixture_vault(td.path());
-        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap();
+        let plan = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
         let alpha = plan
             .pages
             .iter()
@@ -488,7 +505,7 @@ pub(crate) mod tests {
         }
         // Two files whose slugs collide.
         put(td.path(), "memories/Mem Alpha.md", "# Dup");
-        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap_err();
+        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap_err();
         assert!(error.to_string().contains("collision"), "{error}");
 
         // A credential-shaped id in frontmatter.
@@ -502,7 +519,7 @@ pub(crate) mod tests {
                 "1234567890abcdefghijklmnopqrstuvwxyzAB\"\n---\n# M"
             ),
         );
-        assert!(plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).is_err());
+        assert!(plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).is_err());
 
         // A frontmatter id with traversal never names a path: the file name
         // does, slugged.
@@ -512,7 +529,7 @@ pub(crate) mod tests {
             "memories/m.md",
             "---\nid: \"../../_rules/evil\"\n---\n# M",
         );
-        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap();
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
         assert_eq!(planned.pages[0].path, "imported/agentmemory/memories/m.md");
     }
 
@@ -528,12 +545,12 @@ pub(crate) mod tests {
             td.path().join("memories/link.md"),
         )
         .unwrap();
-        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap_err();
+        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap_err();
         assert!(error.to_string().contains("symlink"), "{error}");
 
         let td = tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), td.path().join("lessons")).unwrap();
-        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap_err();
+        let error = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap_err();
         assert!(error.to_string().contains("symlink"), "{error}");
     }
 
@@ -545,7 +562,7 @@ pub(crate) mod tests {
             "memories/m.md",
             "---\nid: \"m\"\n---\n# M\n\ntoken=github_pat_1234567890abcdefghijklmnop",
         );
-        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX).unwrap();
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
         let body = &planned.pages[0].versions[0].body;
         assert!(
             !body.contains("github_pat_1234567890abcdefghijklmnop"),
@@ -570,6 +587,36 @@ pub(crate) mod tests {
 
     fn read_manifest(path: &Path) -> serde_json::Value {
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn vault_manifest_cannot_replace_a_nested_source_page() {
+        let td = tempdir().unwrap();
+        let root = td.path().join("vault");
+        let server = MockServer::start(&[("w", "p")]);
+        put(&root, "memories/first.md", "# First page\n");
+        let rel = "sessions/archive/session.md";
+        let original = "# Keep this session\n";
+        put(&root, rel, original);
+        let page = root.join(rel);
+        for apply in [false, true] {
+            let mut options = args(&root, &server.url, &page);
+            options.apply = apply;
+            let error = run(options).await.unwrap_err();
+            assert!(error.to_string().contains("--manifest-out"), "{error:#}");
+            assert_eq!(fs::read_to_string(&page).unwrap(), original);
+        }
+        #[cfg(unix)]
+        {
+            let alias = td.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let error = run(args(&root, &server.url, &alias.join(rel)))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("--manifest-out"), "{error:#}");
+            assert_eq!(fs::read_to_string(&page).unwrap(), original);
+        }
+        assert!(server.state().requests.is_empty());
     }
 
     #[tokio::test]
@@ -759,6 +806,104 @@ pub(crate) mod tests {
                 .unwrap()
                 .iter()
                 .all(|page| page["versions"][0]["status"] == "planned")
+        );
+    }
+
+    #[tokio::test]
+    async fn code_spans_stay_literal_and_rerun_upgrades_earlier_vault_output_only_when_unedited() {
+        let td = tempdir().unwrap();
+        put(
+            td.path(),
+            "memories/alpha.md",
+            "---\nid: \"alpha\"\n---\n# Deployment\n\nSee [[beta|Beta]] and [[missing|fallback]].\n\n```bash\nif [[ -f \"$file\" ]]; then echo \"[[beta|Beta]]\"; fi\n```\n\n~~~json\n[[1,2],[3,4]]\n~~~\n\nUse `[[ -z \"$var\" ]]` for emptiness.\n",
+        );
+        put(
+            td.path(),
+            "memories/beta.md",
+            "---\nid: \"beta\"\n---\n# Beta\n",
+        );
+        let planned = plan(td.path(), &dest(), DEFAULT_DEST_PREFIX, None).unwrap();
+        let alpha = planned
+            .pages
+            .iter()
+            .find(|p| p.path.ends_with("alpha.md"))
+            .unwrap();
+        let new_body = &alpha.versions[0].body;
+        assert!(
+            new_body.contains("See [[imported/agentmemory/memories/beta|Beta]] and fallback."),
+            "{new_body}"
+        );
+        assert!(
+            new_body.contains("if [[ -f \"$file\" ]]; then echo \"[[beta|Beta]]\"; fi"),
+            "{new_body}"
+        );
+        assert!(new_body.contains("[[1,2],[3,4]]"), "{new_body}");
+        assert!(
+            new_body.contains("Use `[[ -z \"$var\" ]]` for emptiness."),
+            "{new_body}"
+        );
+        assert_eq!(alpha.versions[0].previous_bodies.len(), 1);
+        let legacy_body = alpha.versions[0].previous_bodies[0].clone();
+
+        // Seed the pre-3.7.4 mangled output on the server: rerun must repair it
+        // conditionally via expected_page_id and keep the old version in history.
+        let server = MockServer::start(&[("w", "p")]);
+        server.state().pages.insert(
+            (
+                "w".into(),
+                "p".into(),
+                "imported/agentmemory/memories/alpha.md".into(),
+            ),
+            vec![crate::agentmemory::mock::StoredVersion {
+                page_id: "legacy-v1".into(),
+                body: legacy_body.clone(),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+        let manifest = td.path().join("manifest.json");
+        run(args(td.path(), &server.url, &manifest)).await.unwrap();
+        let chain = server
+            .state()
+            .chain("w", "p", "imported/agentmemory/memories/alpha.md");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].page_id, "legacy-v1");
+        assert_eq!(chain[1].body, *new_body);
+        assert_eq!(chain[1].arguments["expected_page_id"], "legacy-v1");
+
+        // A third rerun sees the repaired body and writes nothing.
+        run(args(td.path(), &server.url, &manifest)).await.unwrap();
+        assert_eq!(
+            server
+                .state()
+                .chain("w", "p", "imported/agentmemory/memories/alpha.md")
+                .len(),
+            2
+        );
+
+        // An edited earlier page is still refused.
+        let server_edited = MockServer::start(&[("w", "p")]);
+        server_edited.state().pages.insert(
+            (
+                "w".into(),
+                "p".into(),
+                "imported/agentmemory/memories/alpha.md".into(),
+            ),
+            vec![crate::agentmemory::mock::StoredVersion {
+                page_id: "edited-v1".into(),
+                body: format!("{legacy_body}\nHand note.\n"),
+                arguments: serde_json::Value::Null,
+            }],
+        );
+        let error = run(args(td.path(), &server_edited.url, &manifest))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("did not write"), "{error:#}");
+        assert_eq!(
+            server_edited
+                .state()
+                .chain("w", "p", "imported/agentmemory/memories/alpha.md")
+                .len(),
+            1
         );
     }
 }
