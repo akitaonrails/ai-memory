@@ -558,17 +558,28 @@ the operator can keep that text for this one write:
 ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
 ```
 
-- `--allow-text` can repeat. Each value works like a `[sanitize].allowlist`
-  entry, so a match that contains it is kept, but only while this request is
-  sanitized. Nothing is written to `config.toml`, and the next write is
-  redacted as usual.
+- `--allow-text` can repeat up to 16 distinct entries per write. Each entry
+  works like a `[sanitize].allowlist` entry, so a match that contains it is
+  kept, but only while this request is sanitized. Nothing is written to
+  `config.toml`.
 - Only the operator's write path takes it: the CLI and the `allow_text` field
-  of `POST /admin/write-page`, which is root-only once the server has DB
-  users. `memory_write_page` and the hook ingress have no such field.
+  of `POST /admin/write-page`, which always requires root authentication (even
+  on a single-user server with no DB users). `memory_write_page`,
+  `memory_patch_page`, and the hook ingress have no such field.
+- The exemption applies to that single `write-page` call only. Passive file
+  watcher and `reindex` passes preserve the file as written, while any later
+  `memory_patch_page`, auto-improve patch, consolidation rewrite, or
+  `restore-page` runs normal sanitization across the page. Agents therefore
+  cannot launder secret-shaped text by patching an exempted page; editing the
+  page later requires running `ai-memory write-page --allow-text` again.
 - A private key is never exempted.
-- A blank value, or one that keeps no redaction in the page (a typo, text the
-  global allowlist already keeps, or part of a private key), refuses the write
-  and creates nothing.
+- Each entry must contain no control characters, trim to 4–256 bytes (at least
+  4 characters) after removing invisible formatting characters, include at
+  least one ASCII letter or digit, and strictly reduce the page's redaction
+  count. A blank, overly short, punctuation-only, or unmatched value (a typo,
+  text the global allowlist already keeps, a match another tier still redacts,
+  or part of a private key) refuses the write with 422 before creating any
+  scope.
 - The response lists what was kept by kind (`kept_redactions`), the CLI
   prints it, and the page's checkpoint in history ends with
   `(--allow-text kept: auth_header x1)`. A later reader can tell the text was

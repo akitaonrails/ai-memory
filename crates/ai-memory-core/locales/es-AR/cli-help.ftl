@@ -191,6 +191,7 @@ cli-help-root-write-page-tier-help = { "Nivel (`working`, `episodic`, `semantic`
 cli-help-root-write-page-pinned-help = { "Fijar la página para que la futura limpieza por decaimiento la omita" }
 cli-help-root-write-page-applies-to-help = { "Solo para entradas de perfil (rutas `profile/...`): etiqueta de stack repetible (`rust`, `typescript`, ...) que limita la entrada a los proyectos con ese stack" }
 cli-help-root-write-page-enforced-by-help = { "Solo para entradas de perfil: qué hace cumplir ya la entrada (por ejemplo, `pre-push hook`), lo que la deja fuera del resumen de inicio de sesión" }
+cli-help-root-write-page-allow-text-help = { "Repetible: texto revisado que se mantiene sin ocultar solo en esta escritura. Funciona como una entrada de `[sanitize].allowlist`; un valor que no evita ningún ocultamiento hace fallar la escritura" }
 cli-help-root-write-page-workspace-help = { "Nombre del espacio de trabajo (se crea automáticamente si no existe)" }
 cli-help-root-write-page-project-help = { "Nombre del proyecto dentro del espacio de trabajo. Si se omite, se detecta a partir del proyecto actual con el mismo resolvedor que read-page/search" }
 cli-help-root-delete-page-about = { "Borrar una sola página de la wiki. El servidor resuelve el alcance con `resolve_ws_proj`, así que un borrado dirigido a un proyecto que existe en varios espacios de trabajo nunca termina en silencio en el lugar equivocado (el `memory_delete_page` de MCP tenía ese hueco hasta esta compilación)" }

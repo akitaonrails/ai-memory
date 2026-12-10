@@ -558,18 +558,30 @@ revisar uma página assim, o operador pode manter esse texto nesta gravação:
 ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
 ```
 
-- `--allow-text` pode se repetir. Cada valor funciona como uma entrada de
-  `[sanitize].allowlist`: um trecho que o contém é mantido, mas só enquanto
-  esta requisição é sanitizada. Nada é gravado no `config.toml`, e na próxima
-  gravação o texto volta a ser ocultado como de costume.
+- `--allow-text` pode se repetir em até 16 entradas distintas por gravação.
+  Cada valor funciona como uma entrada de `[sanitize].allowlist`: um trecho
+  que o contém é mantido, mas só enquanto esta requisição é sanitizada. Nada é
+  gravado no `config.toml`.
 - Só o caminho de gravação do operador aceita a opção: a CLI e o campo
-  `allow_text` de `POST /admin/write-page`, que passa a ser exclusivo do root
-  assim que o servidor tem usuários no banco. `memory_write_page` e a entrada
-  de hooks não têm esse campo.
+  `allow_text` de `POST /admin/write-page`, que sempre exige autenticação root
+  (mesmo em um servidor monousuário sem usuários no banco). `memory_write_page`,
+  `memory_patch_page` e a entrada de hooks não têm esse campo.
+- A isenção vale somente para essa chamada `write-page`. Passagens passivas do
+  observador de arquivos e do `reindex` preservam o arquivo como foi gravado,
+  enquanto qualquer `memory_patch_page`, patch de autoaprimoramento,
+  reescrita de consolidação ou `restore-page` subsequente aplica a sanitização
+  normal à página inteira. Assim, agentes não conseguem preservar texto com
+  formato de segredo editando uma página isenta; editar a página depois exige
+  executar `ai-memory write-page --allow-text` novamente.
 - Uma chave privada nunca é isenta.
-- Um valor em branco, ou que não evita nenhuma ocultação na página (um erro de
-  digitação, um texto que a allowlist global já mantém ou parte de uma chave
-  privada), recusa a gravação e não cria nada.
+- Cada entrada não pode conter caracteres de controle e, depois de remover
+  caracteres invisíveis de formatação, precisa ter entre 4 e 256 bytes (ao
+  menos 4 caracteres) após `trim`, incluir pelo menos uma letra ou dígito ASCII
+  e reduzir estritamente o total de ocultações da página. Um valor em branco,
+  curto demais, formado apenas por pontuação ou sem correspondência efetiva (um
+  erro de digitação, texto já mantido pela allowlist global, trecho que outra
+  camada ainda oculta ou parte de uma chave privada) recusa a gravação com 422
+  antes de criar qualquer escopo.
 - A resposta lista o que foi mantido, por tipo (`kept_redactions`), a CLI
   mostra isso, e o checkpoint da página no histórico termina com
   `(--allow-text kept: auth_header x1)`. Quem ler depois sabe que o texto foi

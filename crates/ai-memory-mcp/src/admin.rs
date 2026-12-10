@@ -9514,9 +9514,10 @@ struct WritePageAdminRequest {
     #[serde(default)]
     pinned: bool,
     /// Reviewed text to keep from redaction in this write only (#2704). Each
-    /// entry works like a `[sanitize].allowlist` entry. A blank entry, or one
-    /// that keeps no redaction, refuses the write. Only this operator route
-    /// takes it: `memory_write_page` and the hook ingress have no such field.
+    /// entry works like a `[sanitize].allowlist` entry. Always requires root
+    /// authentication; an invalid entry, or one that reduces no redactions in
+    /// the page, refuses the write. Only this operator route takes it:
+    /// `memory_write_page` and the hook ingress have no such field.
     #[serde(default)]
     allow_text: Vec<String>,
 }
@@ -9587,6 +9588,21 @@ async fn handle_write_page(
     headers: HeaderMap,
     Json(req): Json<WritePageAdminRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    if !req.allow_text.is_empty() {
+        let level = level_ext
+            .as_ref()
+            .map(|axum::Extension(level)| *level)
+            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
+        level
+            .authorize(ai_memory_core::Capability::RedactionExemption, true)
+            .map_err(|e| {
+                (
+                    authz_status(e),
+                    Json(serde_json::json!({ "error": e.message() })),
+                )
+            })?;
+    }
+
     let metadata = req.metadata.into_frontmatter().map_err(|e| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -9628,15 +9644,16 @@ async fn handle_write_page(
 
     // A reviewed exemption from redaction, for this write only (#2704).
     // Checked before the scope exists, so a refused value creates nothing.
+    // Raw `allow_text` entries are never written to tracing logs.
     let exemption = if req.allow_text.is_empty() {
         None
     } else {
-        if req.allow_text.iter().any(|entry| entry.trim().is_empty()) {
-            return Err((
+        let allow_text = ai_memory_core::validate_allow_text(&req.allow_text).map_err(|err| {
+            (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                Json(serde_json::json!({ "error": "allow_text entries must not be blank" })),
-            ));
-        }
+                Json(serde_json::json!({ "error": err.message() })),
+            )
+        })?;
         let texts = write_page_texts(
             &req.body,
             req.title.as_deref(),
@@ -9645,7 +9662,7 @@ async fn handle_write_page(
             &metadata,
         );
         let sanitizer = state.wiki.sanitizer();
-        let report = sanitizer.exemption_report(&req.allow_text, &texts);
+        let report = sanitizer.exemption_report(&allow_text, &texts);
         if !report.unmatched.is_empty() {
             return Err((
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -9657,7 +9674,7 @@ async fn handle_write_page(
                 })),
             ));
         }
-        Some((sanitizer.with_extra_allowlist(&req.allow_text), report.kept))
+        Some((sanitizer.with_extra_allowlist(&allow_text), report.kept))
     };
 
     let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
