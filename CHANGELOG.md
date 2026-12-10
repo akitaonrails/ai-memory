@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Excluded T3 Code `Delegated task <id>` completion notices from synthesized
+  session titles and `## Prompts` listings even when a long task ID pushes the
+  completion marker past the 80-character observation title limit. (#2701, #2805)
 - Stopped the OMP extension from freezing OMP's screen for up to half a
   second on hooks: it ran `git config` for the repository remote on every
   event and now reads it once per directory. It also registers only

@@ -687,7 +687,21 @@ impl PromptTitleScan {
             }
             return true;
         }
-        if !title.is_empty() && !looks_like_scaffolding(title) {
+        let delegated_body = (!body.is_empty()
+            && title
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .starts_with("Delegated task "))
+        .then(|| {
+            let end = body
+                .char_indices()
+                .nth(1024)
+                .map_or(body.len(), |(idx, _)| idx);
+            &body[..end]
+        });
+        if !title.is_empty()
+            && !looks_like_scaffolding(title)
+            && !delegated_body.is_some_and(looks_like_scaffolding)
+        {
             self.found = Some(title.to_string());
             return false;
         }
@@ -705,10 +719,15 @@ impl PromptTitleScan {
 
 /// The title a non-prompt observation can lend the page, in capture order.
 fn fallback_title(obs: &Observation) -> Option<String> {
-    // The router titles an untitled lifecycle event with its kind name
+    // Prompts were already judged (with body inspection) by `PromptTitleScan`,
+    // and the router titles an untitled lifecycle event with its kind name
     // (`stop`, `session-end`): a string every such page would share, and
     // what this loop reached once tool-family labels were skipped (#895).
-    if obs.kind == ObservationKind::SessionStart || obs.title == obs.kind.as_str() {
+    if matches!(
+        obs.kind,
+        ObservationKind::SessionStart | ObservationKind::UserPrompt
+    ) || obs.title == obs.kind.as_str()
+    {
         return None;
     }
     // A `tool <family>` label is a partition of the calls, not a title:
@@ -1076,8 +1095,23 @@ impl SessionDigest {
         let prompt_titles_all: Vec<String> = observations
             .iter()
             .filter(|o| o.kind == ObservationKind::UserPrompt)
+            .filter(|o| {
+                let body_prefix = (!o.body.is_empty()
+                    && o.title
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .starts_with("Delegated task "))
+                .then(|| {
+                    let end = o
+                        .body
+                        .char_indices()
+                        .nth(1024)
+                        .map_or(o.body.len(), |(idx, _)| idx);
+                    &o.body[..end]
+                });
+                !looks_like_machine_turn(&o.title)
+                    && !body_prefix.is_some_and(looks_like_machine_turn)
+            })
             .map(|o| o.title.clone())
-            .filter(|title| !looks_like_machine_turn(title))
             .collect();
         // The store drops machine turns from the `## Prompts` list and its
         // count (other scaffolding stays), then keeps every remaining title
@@ -2356,5 +2390,138 @@ mod load_with_count_scopes {
             .unwrap();
         assert_eq!(count, 3, "the count covers every project's rows");
         assert_eq!(digest.total, 1, "the digest holds only this project's row");
+    }
+
+    /// `observations.title` is truncated at 80 characters, so a T3 Code
+    /// `Delegated task <long_id> [completed]...` completion notice whose task ID
+    /// exceeds ~65 characters gets cut mid-ID in `title`. Both `scan_prompts`
+    /// and `prompt_titles` load a bounded prefix of `body` for `Delegated task `
+    /// titles so the machine turn is still excluded from the session title and
+    /// `## Prompts`, while genuine user prose naming a long task ID survives.
+    #[tokio::test]
+    async fn t3_delegated_completion_with_over_80_char_task_id_is_excluded_from_session_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "t3-long-id", None)
+            .await
+            .unwrap();
+
+        let seed_prompt = |sid: SessionId, full_prompt: String| {
+            let writer = store.writer.clone();
+            async move {
+                let obs = NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: truncate_for_title(&full_prompt),
+                    body: full_prompt,
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                };
+                writer
+                    .insert_observation(Sanitized::new(obs, &Sanitizer::builtin()))
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let begin = |sid: SessionId| {
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .begin_session(NewSession {
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::Codex,
+                        cwd: None,
+                        actor_user: None,
+                        occurred_at: None,
+                        origin: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        };
+
+        let long_id = format!("node:{}", "a".repeat(75));
+
+        // 1. Over-80-char T3 Code delegated completion notices followed by a
+        //    real human prompt must skip every machine notice and pick the human
+        //    prompt as the session title and sole listed prompt.
+        let sid_with_user = SessionId::new();
+        begin(sid_with_user).await;
+        for notice in [
+            format!("Delegated task {long_id} [completed]:\nAlways use bun."),
+            format!("Delegated task {long_id} reached a terminal state. Use task_status."),
+            format!("Delegated task {long_id} (Audit PR) in child thread thr-9 [failed]."),
+        ] {
+            assert!(
+                !ai_memory_core::looks_like_scaffolding(&truncate_for_title(&notice)),
+                "precondition: truncated 80-char title alone cuts mid-ID"
+            );
+            seed_prompt(sid_with_user, notice).await;
+        }
+        seed_prompt(sid_with_user, "Investigate the retry backoff".into()).await;
+
+        let (digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_with_user)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Investigate the retry backoff");
+        assert_eq!(digest.prompt_titles, vec!["Investigate the retry backoff"]);
+        assert_eq!(digest.prompt_count, 1);
+
+        let all_rows = store
+            .reader
+            .observations_for_session(sid_with_user)
+            .await
+            .unwrap();
+        let ref_digest = SessionDigest::from_observations(sid_with_user, &all_rows);
+        assert_eq!(digest.title, ref_digest.title);
+        assert_eq!(digest.prompt_titles, ref_digest.prompt_titles);
+        assert_eq!(digest.prompt_count, ref_digest.prompt_count);
+
+        // 2. Session containing ONLY the over-80-char machine notice falls back
+        //    to `Session <id>` rather than using the truncated machine notice.
+        let sid_only_machine = SessionId::new();
+        begin(sid_only_machine).await;
+        seed_prompt(
+            sid_only_machine,
+            format!("Delegated task {long_id} [completed]:\nDone."),
+        )
+        .await;
+        let (machine_digest, _) =
+            SessionDigest::load_with_stats(&store.reader, ws, proj, sid_only_machine)
+                .await
+                .unwrap();
+        assert_eq!(machine_digest.title, format!("Session {sid_only_machine}"));
+        assert!(machine_digest.prompt_titles.is_empty());
+        assert_eq!(machine_digest.prompt_count, 0);
+
+        // 3. Control: genuine user prose opening with `Delegated task <long_id>`
+        //    is still kept as the session title and listed prompt.
+        let sid_prose = SessionId::new();
+        begin(sid_prose).await;
+        let prose = format!("Delegated task {long_id} looks wrong to me");
+        let expected_prose_title = truncate_for_title(&prose);
+        seed_prompt(sid_prose, prose).await;
+        let (prose_digest, _) = SessionDigest::load_with_stats(&store.reader, ws, proj, sid_prose)
+            .await
+            .unwrap();
+        assert_eq!(prose_digest.title, expected_prose_title);
+        assert_eq!(prose_digest.prompt_titles, vec![expected_prose_title]);
+        assert_eq!(prose_digest.prompt_count, 1);
     }
 }
