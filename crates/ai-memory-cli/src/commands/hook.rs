@@ -1458,6 +1458,8 @@ struct AntigravityPromptEvents {
     events: Vec<(String, String)>,
     /// Turn-final `PLANNER_RESPONSE` reply when `include_reply` was true.
     reply: Option<ai_memory_hooks::TranscriptReply>,
+    /// Session totals from a complete transcript when the status line was absent.
+    usage: Option<serde_json::Value>,
     /// Previous `last_reply_step` before this read, so `last_reply_step` is
     /// persisted only once the `Stop` entry itself is spooled.
     prior_last_reply_step: Option<u64>,
@@ -1555,6 +1557,7 @@ fn antigravity_transcript_prompt_events(
     raw: &serde_json::Value,
     extra_roots: Vec<PathBuf>,
     include_reply: bool,
+    include_usage: bool,
 ) -> Option<AntigravityPromptEvents> {
     let conversation = ai_memory_hooks::antigravity_conversation_id(raw)?.to_owned();
     let declared = raw.get("transcriptPath")?.as_str()?.to_owned();
@@ -1564,7 +1567,8 @@ fn antigravity_transcript_prompt_events(
     });
     let home = home?.to_owned();
     let cursor_path = antigravity_transcript_cursor_path(data_dir, &conversation);
-    let (cursor_path, prior_last_reply_step, prior_reply_offset, read) =
+    let started = std::time::Instant::now();
+    let (cursor_path, prior_last_reply_step, prior_reply_offset, read, transcript) =
         run_before_deadline(ANTIGRAVITY_TRANSCRIPT_READ_BUDGET, move || {
             let transcript = ai_memory_hooks::antigravity_transcript_path_with_roots(
                 &request,
@@ -1575,8 +1579,28 @@ fn antigravity_transcript_prompt_events(
             let prior_last_reply_step = cursor.last_reply_step;
             let prior_reply_offset = cursor.reply_offset;
             let read = ai_memory_hooks::read_transcript_turn(&transcript, &cursor, include_reply)?;
-            Some((cursor_path, prior_last_reply_step, prior_reply_offset, read))
+            Some((
+                cursor_path,
+                prior_last_reply_step,
+                prior_reply_offset,
+                read,
+                transcript,
+            ))
         })??;
+    // Preserve prompt and reply delivery even if the optional usage scan
+    // exhausts the remainder of this hook's existing transcript deadline.
+    let remaining_scan_bytes = read.remaining_scan_bytes;
+    let usage = (include_usage && remaining_scan_bytes > 0)
+        .then(|| {
+            let remaining = ANTIGRAVITY_TRANSCRIPT_READ_BUDGET.checked_sub(started.elapsed())?;
+            run_before_deadline(remaining, move || {
+                ai_memory_hooks::antigravity::read_transcript_usage(
+                    &transcript,
+                    remaining_scan_bytes,
+                )
+            })?
+        })
+        .flatten();
     let mut events = Vec::with_capacity(read.prompts.len());
     for prompt in &read.prompts {
         let mut body = serde_json::Map::new();
@@ -1599,6 +1623,7 @@ fn antigravity_transcript_prompt_events(
     Some(AntigravityPromptEvents {
         events,
         reply: read.reply,
+        usage,
         prior_last_reply_step,
         prior_reply_offset,
         cursor_path,
@@ -2800,9 +2825,22 @@ where
                 &json,
                 extra_roots,
                 want_antigravity_reply,
+                hook_event == HookEvent::Stop
+                    && !antigravity_turn_only
+                    && !metadata_only
+                    && json.get("_ai_memory_usage").is_none()
+                    && ai_memory_hooks::antigravity_conversation_id(&json)
+                        == canonical_session_id.as_deref(),
             )
         })
         .flatten();
+        if let Some(usage) = antigravity_prompts
+            .as_mut()
+            .and_then(|prompts| prompts.usage.take())
+        {
+            json["_ai_memory_usage"] = usage;
+            payload_dirty = true;
+        }
         let mut pending_stop_cursor: Option<PendingStopCursor> = None;
         if want_antigravity_reply
             && let Some(prompts) = antigravity_prompts.as_mut()
@@ -13696,6 +13734,93 @@ mod tests {
                 .expect("chained statusline must still update usage");
         assert_eq!(updated.input_tokens, 2000);
         assert_eq!(updated.output_tokens, 900);
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_stop_reports_only_its_measured_transcript_steps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("project");
+        fs::create_dir_all(&proj).unwrap();
+        let path = agy_transcript(&home, "agy-acp");
+        append_user_input(&path, 50, "A short prompt");
+        let response = |step, status, input, cached, output| {
+            serde_json::json!({
+                "step_index": step, "type": "PLANNER_RESPONSE", "status": status,
+                "input_tokens": input, "cache_read_tokens": cached, "output_tokens": output,
+                "model": "gemini-4-carbon-medium", "thinking": "PRIVATE STEP TEXT"
+            })
+        };
+        let steps = [
+            response(52, "DONE", 3000, 71000, 593),
+            response(52, "DONE", 2979, 71901, 594),
+            response(55, "IN_PROGRESS", 75725, 0, 1),
+            response(55, "DONE", 75725, 0, 381),
+            serde_json::json!({
+                "step_index": 57, "source": "SYSTEM", "type": "CHECKPOINT", "status": "DONE",
+                "input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 25
+            }),
+        ];
+        fs::write(
+            path.with_file_name("transcript_full.jsonl"),
+            steps.map(|s| s.to_string()).join("\n"),
+        )
+        .unwrap();
+        for (session, expected) in [("agy-acp", true), ("agy-acp", true), ("other", false)] {
+            let payload = agy_event_payload(
+                session,
+                &proj,
+                &path,
+                serde_json::json!({
+                    "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+                }),
+            );
+            run_agy_hook(&data, &home, "stop", payload).await;
+            let entries = take_spooled_entries(&data);
+            let stop = entries
+                .iter()
+                .find(|e| query_param(&e.url, "event") == Some("stop"))
+                .unwrap();
+            assert!(!stop.body.contains("PRIVATE STEP TEXT"));
+            let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+            if expected {
+                assert_eq!(
+                    body["_ai_memory_usage"],
+                    serde_json::json!({
+                        "input_tokens": 78804, "cache_read_tokens": 71901,
+                        "output_tokens": 1000, "cache_write_tokens": 0,
+                        "model": "gemini-4-carbon-medium"
+                    })
+                );
+            } else {
+                assert!(body.get("_ai_memory_usage").is_none());
+            }
+        }
+        let statusline = serde_json::json!({
+            "session_id": "agy-acp",
+            "context_window": { "total_input_tokens": 123, "total_output_tokens": 7 }
+        });
+        assert!(
+            crate::commands::session_usage::record_antigravity_statusline_usage(&data, &statusline)
+        );
+        let payload = agy_event_payload(
+            "agy-acp",
+            &proj,
+            &path,
+            serde_json::json!({
+                "fullyIdle": true, "terminationReason": "NO_TOOL_CALL"
+            }),
+        );
+        run_agy_hook(&data, &home, "stop", payload).await;
+        let entries = take_spooled_entries(&data);
+        let stop = entries
+            .iter()
+            .find(|e| query_param(&e.url, "event") == Some("stop"))
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&stop.body).unwrap();
+        assert_eq!(body["_ai_memory_usage"]["input_tokens"], 123);
+        assert_eq!(body["_ai_memory_usage"]["output_tokens"], 7);
     }
 
     #[tokio::test]

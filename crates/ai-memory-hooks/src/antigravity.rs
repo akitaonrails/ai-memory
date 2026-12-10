@@ -383,6 +383,9 @@ pub struct TranscriptTurnRead {
     /// Final eligible `PLANNER_RESPONSE` in the scanned turn when
     /// `include_reply` was true.
     pub reply: Option<TranscriptReply>,
+    /// Remaining transcript scan budget for optional token accounting after
+    /// prompt and reply recovery has finished.
+    pub remaining_scan_bytes: u64,
     /// The cursor to store once `prompts` (and `reply`, if spooled) are delivered.
     pub cursor: TranscriptCursor,
 }
@@ -650,6 +653,7 @@ pub fn read_transcript_turn(
             return Some(TranscriptTurnRead {
                 prompts,
                 reply: None,
+                remaining_scan_bytes: 0,
                 cursor: next,
             });
         }
@@ -670,11 +674,13 @@ pub fn read_transcript_turn(
                 if !serde_json::from_slice::<serde_json::Value>(&line)
                     .is_ok_and(|value| value.is_object())
                 {
+                    scanned += consumed;
                     break;
                 }
                 consumed
             }
             LineRead::OutOfBudget(consumed) => {
+                scanned += consumed;
                 // A line longer than a whole read is skipped in pieces;
                 // otherwise the next read starts on it with a full budget.
                 if line_offset == scan_start && scan_start == prompt_floor {
@@ -725,15 +731,15 @@ pub fn read_transcript_turn(
         }
     }
 
+    let mut remaining_scan_bytes = MAX_TRANSCRIPT_SCAN_BYTES.saturating_sub(scanned);
     let reply = if include_reply {
         next.reply_offset = Some(pos);
-        let remaining_budget = MAX_TRANSCRIPT_SCAN_BYTES.saturating_sub(scanned);
         finalize_transcript_reply(
             path,
             &name,
             candidate_reply,
             saw_oversized_line,
-            remaining_budget,
+            &mut remaining_scan_bytes,
             &mut next,
         )
     } else {
@@ -743,6 +749,7 @@ pub fn read_transcript_turn(
     Some(TranscriptTurnRead {
         prompts,
         reply,
+        remaining_scan_bytes,
         cursor: next,
     })
 }
@@ -755,6 +762,171 @@ enum LineRead {
     Unterminated(u64),
     /// The budget ran out inside a line.
     OutOfBudget(u64),
+}
+
+/// Build the cumulative `_ai_memory_usage` marker from measured planner and
+/// compaction steps in a conversation's validated transcript. ACP sessions can record
+/// per-response counters here without invoking the terminal status line.
+/// Read a bounded snapshot from the beginning. A partial scan cannot supply
+/// a session total, even when the tail contains a completed response.
+#[must_use]
+pub fn read_transcript_usage(path: &Path, remaining_budget: u64) -> Option<serde_json::Value> {
+    let mut budget = remaining_budget.min(MAX_TRANSCRIPT_SCAN_BYTES);
+    let sibling = match path.file_name()?.to_str()? {
+        "transcript.jsonl" => "transcript_full.jsonl",
+        "transcript_full.jsonl" => "transcript.jsonl",
+        _ => return None,
+    };
+    // Both files describe the same steps. Prefer the hook's declared file,
+    // then its guarded sibling when the declared copy lacks complete counters.
+    usage_from_one_transcript(path, &mut budget)
+        .or_else(|| usage_from_one_transcript(&path.with_file_name(sibling), &mut budget))
+}
+
+fn parse_json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str()?.trim().parse::<u64>().ok())
+}
+
+fn optional_json_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Option<u64>> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Some(None),
+        Some(v) => parse_json_u64(v).map(Some),
+    }
+}
+
+fn parse_bounded_model(value: &serde_json::Value) -> Option<String> {
+    let raw = value
+        .as_str()
+        .or_else(|| value.as_object()?.get("id")?.as_str())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let end = raw.floor_char_boundary(64);
+    (!raw[..end].is_empty()).then(|| raw[..end].to_owned())
+}
+
+fn usage_from_one_transcript(path: &Path, budget: &mut u64) -> Option<serde_json::Value> {
+    struct MeasuredStep {
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        model: Option<String>,
+    }
+
+    let file = open_regular_file(path)?;
+    let len = file.metadata().ok()?.len();
+    *budget = budget.checked_sub(len)?;
+    let mut reader = BufReader::new(file.take(len));
+    let mut line = Vec::new();
+    let mut steps = std::collections::BTreeMap::new();
+    let mut bytes = 0;
+    while bytes < len {
+        let n = match read_bounded_line(&mut reader, &mut line, len - bytes + 1).ok()? {
+            LineRead::Complete(n) | LineRead::Unterminated(n) => {
+                bytes += n;
+                n
+            }
+            LineRead::Eof | LineRead::OutOfBudget(_) => return None,
+        };
+        // An oversized line leaves `line` empty and could hide a measured step.
+        if line.is_empty() && n > MAX_TRANSCRIPT_LINE_BYTES as u64 {
+            return None;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let value = serde_json::from_slice::<serde_json::Value>(&line).ok()?;
+        let obj = value.as_object()?;
+        let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !status.trim().eq_ignore_ascii_case("DONE") {
+            continue;
+        }
+        let Some(raw_kind) = obj.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let upper_kind = raw_kind.trim().to_ascii_uppercase();
+        let is_planner_kind =
+            upper_kind == "PLANNER_RESPONSE" || upper_kind.ends_with("_PLANNER_RESPONSE");
+        let is_checkpoint_kind = upper_kind == "CHECKPOINT" || upper_kind.ends_with("_CHECKPOINT");
+        if !is_planner_kind && !is_checkpoint_kind {
+            continue;
+        }
+        let source_upper = match obj.get("source") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_str()?.trim().to_ascii_uppercase()),
+        };
+        let measured_planner = is_planner_kind
+            && source_upper
+                .as_deref()
+                .is_none_or(|source| source == "MODEL" || source.ends_with("_MODEL"));
+        // A /compact summary is a billed call. Ordinary system checkpoints
+        // carry no counters and contribute nothing.
+        let has_any_counter = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+        ]
+        .into_iter()
+        .any(|key| obj.get(key).is_some_and(|v| !v.is_null()));
+        let measured_checkpoint = is_checkpoint_kind
+            && source_upper
+                .as_deref()
+                .is_some_and(|source| source == "SYSTEM" || source.ends_with("_SYSTEM"))
+            && has_any_counter;
+        if !measured_planner && !measured_checkpoint {
+            continue;
+        }
+        let step_index = obj.get("step_index").and_then(parse_json_u64)?;
+        let input_tokens = optional_json_u64(obj, "input_tokens")??;
+        let output_tokens = optional_json_u64(obj, "output_tokens")??;
+        let cache_read_tokens = optional_json_u64(obj, "cache_read_tokens")?.unwrap_or(0);
+        let cache_write_tokens = optional_json_u64(obj, "cache_write_tokens")?.unwrap_or(0);
+        let model = obj.get("model").and_then(parse_bounded_model);
+        steps.insert(
+            step_index,
+            MeasuredStep {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                model,
+            },
+        );
+    }
+    let mut input = 0_u64;
+    let mut output = 0_u64;
+    let mut cached = 0_u64;
+    let mut cache_write = 0_u64;
+    let mut model = None;
+    // The last completed revision of a step replaces its earlier snapshots.
+    for step in steps.into_values() {
+        input = input.checked_add(step.input_tokens)?;
+        output = output.checked_add(step.output_tokens)?;
+        cached = cached.checked_add(step.cache_read_tokens)?;
+        cache_write = cache_write.checked_add(step.cache_write_tokens)?;
+        if let Some(name) = step.model {
+            model = Some(name);
+        }
+    }
+    (input != 0 || output != 0 || cached != 0 || cache_write != 0).then(|| {
+        serde_json::json!({
+            "input_tokens": input,
+            "output_tokens": output,
+            "cache_read_tokens": cached,
+            "cache_write_tokens": cache_write,
+            "model": model,
+        })
+    })
 }
 
 /// Read one line into `out` (without its newline). A line longer than
@@ -1062,13 +1234,13 @@ fn finalize_transcript_reply(
     name: &str,
     candidate: Option<ParsedTranscriptReply>,
     saw_oversized_line: bool,
-    remaining_budget: u64,
+    remaining_budget: &mut u64,
     next: &mut TranscriptCursor,
 ) -> Option<TranscriptReply> {
     if let Some(mut candidate) = candidate {
         if name == "transcript.jsonl"
             && candidate.content_truncated
-            && remaining_budget > 0
+            && *remaining_budget > 0
             && let Some(target_step) = candidate.step_index
         {
             let full_path = path.with_file_name("transcript_full.jsonl");
@@ -1100,7 +1272,7 @@ fn finalize_transcript_reply(
     // If `transcript_full.jsonl` had a `> MAX_TRANSCRIPT_LINE_BYTES` line in
     // the current turn, fall back to sibling `transcript.jsonl` (~4 KB per
     // truncated field) so an extra-long reply still yields a sanitized excerpt.
-    if name == "transcript_full.jsonl" && saw_oversized_line && remaining_budget > 0 {
+    if name == "transcript_full.jsonl" && saw_oversized_line && *remaining_budget > 0 {
         let compact_path = path.with_file_name("transcript.jsonl");
         if let Some(mut fallback) =
             lookup_compact_transcript_reply(&compact_path, next.last_reply_step, remaining_budget)
@@ -1123,22 +1295,33 @@ fn finalize_transcript_reply(
     None
 }
 
-/// Look up a specific `PLANNER_RESPONSE` `step_index` in sibling
-/// `transcript_full.jsonl` within `budget` bytes, opening through
-/// [`open_regular_file`]. Scans the tail window when the file exceeds `budget`.
-fn lookup_full_transcript_step(path: &Path, target_step: u64, budget: u64) -> Option<String> {
-    let file = open_regular_file(path)?;
+/// Reserve the sibling's readable window from the shared turn budget. Limit
+/// the reader to that snapshot even if the harness appends while we read it.
+fn sibling_reply_window(path: &Path, remaining_budget: &mut u64) -> Option<(impl BufRead, u64)> {
+    let mut file = open_regular_file(path)?;
     let len = file.metadata().ok()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
-    let mut scanned = 0_u64;
+    let budget = *remaining_budget;
+    let window = len.min(budget);
     if len > budget {
-        reader.seek(SeekFrom::Start(len - budget)).ok()?;
-        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
-        scanned += consumed;
-        if !found {
-            return None;
-        }
+        file.seek(SeekFrom::Start(len - budget)).ok()?;
     }
+    *remaining_budget -= window;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(window));
+    if len > budget {
+        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
+        return found.then_some((reader, budget - consumed));
+    }
+    Some((reader, budget))
+}
+
+/// Look up a specific `PLANNER_RESPONSE` in sibling `transcript_full.jsonl`.
+fn lookup_full_transcript_step(
+    path: &Path,
+    target_step: u64,
+    remaining_budget: &mut u64,
+) -> Option<String> {
+    let (mut reader, budget) = sibling_reply_window(path, remaining_budget)?;
+    let mut scanned = 0_u64;
     let mut line = Vec::new();
     let mut matched = None;
     loop {
@@ -1171,20 +1354,10 @@ fn lookup_full_transcript_step(path: &Path, target_step: u64, budget: u64) -> Op
 fn lookup_compact_transcript_reply(
     path: &Path,
     last_reply_step: Option<u64>,
-    budget: u64,
+    remaining_budget: &mut u64,
 ) -> Option<ParsedTranscriptReply> {
-    let file = open_regular_file(path)?;
-    let len = file.metadata().ok()?.len();
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let (mut reader, budget) = sibling_reply_window(path, remaining_budget)?;
     let mut scanned = 0_u64;
-    if len > budget {
-        reader.seek(SeekFrom::Start(len - budget)).ok()?;
-        let (consumed, found) = skip_through_newline(&mut reader, budget).ok()?;
-        scanned += consumed;
-        if !found {
-            return None;
-        }
-    }
     let mut line = Vec::new();
     let mut candidate = None;
     loop {
@@ -2481,6 +2654,148 @@ mod tests {
             ),
             ["acp prompt"]
         );
+    }
+
+    #[test]
+    fn sibling_reply_lookup_leaves_room_for_measured_usage() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let full = dir.join("transcript_full.jsonl");
+        let mut step = serde_json::json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "content": "excerpt", "truncated_fields": ["content"],
+            "input_tokens": 7, "output_tokens": 3
+        });
+        fs::write(&compact, format!("{step}\n")).unwrap();
+        step.as_object_mut().unwrap().remove("truncated_fields");
+        for (declared, full_text, expected_reply) in [
+            (&compact, "complete reply".to_owned(), "complete reply"),
+            (&full, "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 1), "excerpt"),
+        ] {
+            step["content"] = full_text.into();
+            fs::write(&full, format!("{step}\n")).unwrap();
+            let turn = read_transcript_turn(declared, &TranscriptCursor::default(), true).unwrap();
+            assert_eq!(turn.reply.unwrap().text, expected_reply);
+            let file_bytes =
+                fs::metadata(&compact).unwrap().len() + fs::metadata(&full).unwrap().len();
+            assert_eq!(
+                turn.remaining_scan_bytes,
+                MAX_TRANSCRIPT_SCAN_BYTES - file_bytes
+            );
+            let usage = read_transcript_usage(declared, turn.remaining_scan_bytes).unwrap();
+            assert_eq!(usage["input_tokens"], 7);
+            assert_eq!(usage["output_tokens"], 3);
+        }
+
+        // The tail of a large sibling can resolve the reply but exhaust the
+        // shared budget. Leave the measured total unknown in that case.
+        let row = format!(
+            "{}\n",
+            serde_json::json!({
+                "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+                "status": "DONE", "content": "tail"
+            })
+        );
+        fs::write(&full, format!("earlier line\n{row}")).unwrap();
+        let mut budget = row.len() as u64 + 1;
+        assert_eq!(
+            lookup_full_transcript_step(&full, 1, &mut budget).as_deref(),
+            Some("tail")
+        );
+        assert_eq!(budget, 0);
+        assert!(read_transcript_usage(&compact, budget).is_none());
+    }
+
+    #[test]
+    fn antigravity_usage_requires_a_complete_measured_transcript_within_the_budget() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let full = dir.join("transcript_full.jsonl");
+        let compact = dir.join("transcript.jsonl");
+        let row = serde_json::json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE",
+            "input_tokens": 3, "cache_read_tokens": 8, "output_tokens": 2
+        });
+        // A large full transcript can have a small, complete compact copy.
+        let file = fs::File::create(&full).unwrap();
+        file.set_len(MAX_TRANSCRIPT_SCAN_BYTES + 1).unwrap();
+        let bookkeeping = serde_json::json!({
+            "step_index": 2, "type": "CHECKPOINT", "source": "SYSTEM", "status": "DONE"
+        });
+        let complete = format!("{row}\n{bookkeeping}\n");
+        fs::write(&compact, &complete).unwrap();
+        let usage = read_transcript_usage(&full, complete.len() as u64).unwrap();
+        assert_eq!(usage["input_tokens"], 3);
+        assert_eq!(usage["output_tokens"], 2);
+        assert_eq!(usage["cache_read_tokens"], 8);
+        assert!(read_transcript_usage(&full, complete.len() as u64 - 1).is_none());
+
+        // Do not publish the known prefix when a later measured step is still
+        // being written, is oversized or is missing its output counter.
+        let mut missing = row.clone();
+        missing["step_index"] = 3.into();
+        missing.as_object_mut().unwrap().remove("output_tokens");
+        for suffix in [
+            "{".to_owned(),
+            " ".repeat(MAX_TRANSCRIPT_LINE_BYTES + 1),
+            missing.to_string(),
+        ] {
+            fs::write(&compact, format!("{complete}{suffix}")).unwrap();
+            assert!(read_transcript_usage(&compact, MAX_TRANSCRIPT_SCAN_BYTES).is_none());
+        }
+        let mut zero = row;
+        for key in ["input_tokens", "cache_read_tokens", "output_tokens"] {
+            zero[key] = 0.into();
+        }
+        fs::write(&compact, zero.to_string()).unwrap();
+        assert!(read_transcript_usage(&compact, MAX_TRANSCRIPT_SCAN_BYTES).is_none());
+    }
+
+    #[test]
+    fn antigravity_usage_tolerates_proto3_shapes_blank_lines_and_cache_write_tokens() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let compact = dir.join("transcript.jsonl");
+        let long_model = format!("{}é-extra", "m".repeat(63));
+        let lines = [
+            "",
+            "   \t\r",
+            // Non-planner and IN_PROGRESS steps with unusual shapes must not
+            // abort the scan.
+            r#"{"step_index":"1","type":"CORTEX_STEP_TYPE_RUN_COMMAND","status":"DONE","model":{"nested":["array"]},"input_tokens":"not-a-counter"}"#,
+            r#"{"step_index":"2","type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","status":"IN_PROGRESS","model":{"bad":true},"input_tokens":"pending"}"#,
+            // Proto3 string step_index + counters, enum prefix, cache_write_tokens,
+            // and object model `{"id": "..."}`.
+            r#"{"step_index":"2","type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","source":"CORTEX_STEP_SOURCE_MODEL","status":"done","input_tokens":"120","output_tokens":"45","cache_read_tokens":"300","cache_write_tokens":"80","model":{"id":"gemini-2.5-pro"}}"#,
+            // Compaction checkpoint with proto3 enum names and UTF-8 model over
+            // 64 bytes (capped on a char boundary).
+            &serde_json::json!({
+                "step_index": "7",
+                "type": "CORTEX_STEP_TYPE_CHECKPOINT",
+                "source": "CORTEX_STEP_SOURCE_SYSTEM",
+                "status": "DONE",
+                "input_tokens": 30,
+                "output_tokens": 15,
+                "cache_read_tokens": 10,
+                "cache_write_tokens": 20,
+                "model": {"id": long_model},
+            })
+            .to_string(),
+            "",
+        ];
+        fs::write(&compact, lines.join("\n")).unwrap();
+
+        let usage = read_transcript_usage(&compact, MAX_TRANSCRIPT_SCAN_BYTES).unwrap();
+        assert_eq!(usage["input_tokens"], 150);
+        assert_eq!(usage["output_tokens"], 60);
+        assert_eq!(usage["cache_read_tokens"], 310);
+        assert_eq!(usage["cache_write_tokens"], 100);
+        let capped_model = usage["model"].as_str().unwrap();
+        assert!(capped_model.len() <= 64);
+        // 63 ASCII 'm' bytes + 2-byte 'é' would be 65 bytes, so UTF-8 boundary
+        // capping stops cleanly at 63 bytes without panicking.
+        assert_eq!(capped_model, "m".repeat(63));
     }
 
     #[test]
