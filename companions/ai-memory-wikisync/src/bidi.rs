@@ -43,6 +43,25 @@ const RECREATED_KEYS: &[&str] = &[
     "last_modified_by",
 ];
 
+/// The OKF type the server's `okf::derive_type` would assign to a full
+/// `memory_write_page` here. Imports cannot carry a semantic `kind` or
+/// `slot_kind` override; the existing metadata check refuses those keys.
+fn imported_okf_type(path: &str) -> &'static str {
+    match paths::family_of(path) {
+        "sessions" => "Session Summary",
+        "_rules" => "Rule",
+        "gotchas" => "Gotcha",
+        "decisions" => "Decision",
+        "procedures" => "Procedure",
+        "concepts" => "Concept",
+        "runbooks" => "Runbook",
+        "_slots" => "State",
+        "_lint" => "Lint Report",
+        "_pending" => "Pending Note",
+        _ => "Note",
+    }
+}
+
 /// Which side wins a page changed on both sides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Prefer {
@@ -657,6 +676,20 @@ fn plan_import(
                     "cannot import: the server page carries metadata a write would clear \
                      ({}); edit it through ai-memory instead",
                     lost.join(", ")
+                ),
+            });
+            return;
+        }
+        let default_type = imported_okf_type(&path);
+        if let Some(okf_type) = page.frontmatter.get("type").and_then(Value::as_str)
+            && !okf_type.trim().is_empty()
+            && okf_type != default_type
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!(
+                    "cannot import: a full write would replace OKF type {okf_type:?} with \
+                     {default_type:?}; edit this page through ai-memory instead"
                 ),
             });
             return;
