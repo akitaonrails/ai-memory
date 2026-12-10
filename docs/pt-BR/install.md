@@ -3755,6 +3755,25 @@ lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/in
 para detalhes. Este exemplo configura apenas o LLM; configure embeddings
 separadamente.
 
+O [Infer](https://infer.flow7.org) é uma API pré-paga compatível com a OpenAI
+para modelos GPT, Claude, Gemini e Grok e também usa o provedor `openai-compat`
+existente. Crie uma chave em https://infer.flow7.org/app#/keys e passe-a pela
+credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Ids de modelo usam o formato `infer/model:route`, por exemplo
+`infer/claude-opus-5-5:low-cost` ou `infer/grok-4.7:official`. O sufixo seleciona
+a rota (`:low-cost`, `:balanced`, `:stable` ou `:official`);
+https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
+[documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
+configura apenas o LLM; configure embeddings separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
@@ -4083,7 +4102,8 @@ remoto ou usar um host/porta personalizado.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)

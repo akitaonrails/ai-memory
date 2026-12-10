@@ -3760,6 +3760,25 @@ lists the current ids. See the [Morse docs](https://trymorse.ai/inference/docs)
 for details. This example configures the LLM only; configure embeddings
 separately.
 
+[Infer](https://infer.flow7.org) is a prepaid OpenAI-compatible API for GPT,
+Claude, Gemini and Grok models and also uses the existing `openai-compat`
+provider. Create a key at https://infer.flow7.org/app#/keys and pass it
+through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Model ids use the `infer/model:route` format, e.g.
+`infer/claude-opus-5-5:low-cost` or `infer/grok-4.7:official`. The suffix
+selects the route (`:low-cost`, `:balanced`, `:stable`, or `:official`);
+https://infer.flow7.org/models lists the current model IDs. See the
+[Infer docs](https://infer.flow7.org/docs) for details. This example configures
+the LLM only; configure embeddings separately.
+
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the
 `openai-compat` embedder. Create a key at
@@ -4110,7 +4129,8 @@ remote or uses a custom host/port.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)
