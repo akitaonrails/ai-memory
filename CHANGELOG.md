@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Kept existing POSIX shell `pre-push` hooks working after the installer added
+  ai-memory's managed test block. (#2777)
 - Fixed the systemd user service failing to start with `218/CAPABILITIES` on
   systemd 259, which made `ai-memory setup` fail its self-check. The user unit
   no longer sets `ProtectKernelModules=` or `ProtectKernelLogs=`. Re-run
