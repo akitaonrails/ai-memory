@@ -11950,6 +11950,28 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Hook capture, the global preferences scope and the profiles find the
+    /// default workspace by name, so renaming it would strand them (#2811).
+    #[test]
+    fn rename_workspace_refuses_the_default_workspace() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+
+        let refused = rename_workspace(&mut conn, &default_ws, "home");
+        assert!(matches!(refused, Err(StoreError::InvalidWorkspaceName(_))));
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = ?1",
+                rusqlite::params![default_ws.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "default", "a refused rename leaves the name alone");
+
+        // Control: any other workspace still renames.
+        rename_workspace(&mut conn, &team, "crew").unwrap();
+    }
+
     #[test]
     fn rename_workspace_reresolves_links_naming_either_name() {
         let (_tmp, mut conn, default_ws, scratch) = fresh_db();
