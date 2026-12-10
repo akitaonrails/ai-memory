@@ -308,13 +308,12 @@ pub(crate) async fn run(args: DocumentArgs) -> Result<()> {
             let current = match client
                 .mcp_read_page(&plan.workspace, &plan.project, None, &plan.destination_path)
                 .await
+                .with_context(|| format!("reading {} after a refused write", plan.destination_path))
             {
                 Ok(current) => current,
                 Err(error) => {
-                    let context =
-                        anyhow!("reading {} after a refused write", plan.destination_path);
-                    manifest.fail(manifest_path, &context)?;
-                    return Err(error.context(context));
+                    manifest.fail(manifest_path, &error)?;
+                    return Err(error);
                 }
             };
             if let Some(error) = current.unverifiable(&plan.destination_path) {
@@ -2915,6 +2914,10 @@ mod tests {
         let failure = recorded();
         assert_eq!(failure["status"], "failed");
         assert!(failure["error"].as_str().unwrap().contains("refused write"));
+        assert!(
+            failure["error"].as_str().unwrap().contains("503"),
+            "{failure}"
+        );
         assert_eq!(server.state().stored_versions(), 1);
 
         server.state().fail_read_page = false;
