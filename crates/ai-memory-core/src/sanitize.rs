@@ -3041,6 +3041,63 @@ mod tests {
         }
     }
 
+    /// Python prints a dict, and `console.log` an object, with its strings in
+    /// single quotes. The rule took only double quotes around a key or value,
+    /// so a credential printed that way matched no pattern and was stored as
+    /// written.
+    #[test]
+    fn scrubs_single_quoted_auth_values() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEfake0123456789abcdef";
+        for input in [
+            // A Python dict as `print` writes it.
+            format!("{{'user': 'admin', 'password': '{secret}'}}"),
+            // A Node object as `console.log` writes it.
+            format!("{{ user: 'admin', password: '{secret}', port: 5432 }}"),
+            format!("{{ apiKey: '{secret}', accessToken: '{secret}' }}"),
+            // Python keyword arguments and Django's `DATABASES`.
+            format!("psycopg2.connect(host='db', password='{secret}')"),
+            format!("        'PASSWORD': '{secret}',"),
+            // Single-quoted YAML and shell.
+            format!("password: '{secret}'"),
+            format!("export PASSWORD='{secret}'"),
+            // A scheme inside the quotes.
+            format!("headers: {{ Authorization: 'Basic {secret}' }}"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:auth_header]"), "{input} -> {out}");
+        }
+        // The value ends at its closing quote, so the rest of the dict stays.
+        let dict = format!("{{'user': 'admin', 'password': '{secret}', 'port': 5432}}");
+        assert_eq!(
+            s().scrub(&dict),
+            "{'user': 'admin', '[REDACTED:auth_header]', 'port': 5432}"
+        );
+        // A lone Tier-2 marker keeps its specific label, as in double quotes.
+        assert_eq!(
+            s().scrub("{ apiKey: 'sk-leak-0123456789abcdef0123' }"),
+            "{ apiKey: '[REDACTED:api_key]' }"
+        );
+    }
+
+    /// The control: a value under the floor, an auth word that is the value
+    /// or only part of a longer name, and an apostrophe in prose stay as
+    /// written.
+    #[test]
+    fn single_quoted_values_without_a_secret_survive() {
+        for keep in [
+            "fetch(url, { credentials: 'include' })",
+            "{ password: '' }",
+            "{ type: 'password', name: 'password', autocomplete: 'current-password' }",
+            "input[type='password']",
+            "passwordHint: 'Use 8 or more characters'",
+            "the user's password isn't 'hunter2'",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
     /// Page bodies and observations are replayed to a terminal by
     /// `ai-memory read-page` / `search`, and a NUL makes the markdown file
     /// binary, so `grep` skips it and git stops diffing it.
