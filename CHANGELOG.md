@@ -20,7 +20,7 @@ version in [`docs/changelog/`](docs/changelog/):
   concurrent jailed workstreams untouched. (#2795)
 
 - Restored the Windows CLI build with warnings denied by compiling the
-  managed launcher's Unix signal variants and deadlines only on Unix.
+  managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
 
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
