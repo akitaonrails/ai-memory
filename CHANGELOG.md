@@ -39,6 +39,16 @@ version in [`docs/changelog/`](docs/changelog/):
 - Limited the `memory_lint` similarity scan to reading embeddings for its
   60 coldest eligible pages. A malformed vector outside that set could
   suppress valid findings, and large projects loaded every vector. (#2769)
+- Fixed the secret scrubber in `ai-memory-core` storing a credential verbatim
+  when its value is in single quotes, as Python prints a dict
+  (`{'password': '…'}`) and `console.log` prints an object
+  (`{ password: '…' }`). The `auth_header` rule, which knows `password`,
+  `apiKey`, `accessToken`, `Authorization` and its other auth-word names,
+  took only double quotes around a key or value, while the bare `token` rule,
+  the env rules and the `ai-memory-client` scrub already took single ones. A
+  single quote now works like a double one, so these, Python keyword
+  arguments, Django's `'PASSWORD': '…'` and single-quoted YAML and shell
+  assignments are redacted as `auth_header`. (#2807)
 - Made the read-only reports exit quietly when a pipe reader such as `head`
   closes stdout early, in both text and `--json` output: `checkpoints`,
   `handoffs` listings, `workstreams`, `workstream-search`,
