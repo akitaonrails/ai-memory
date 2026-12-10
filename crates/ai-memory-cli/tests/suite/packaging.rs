@@ -157,6 +157,30 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+// Each of these makes systemd drop capabilities from the bounding set, which an
+// unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
+// exits 218/CAPABILITIES before the binary runs (#2781).
+#[test]
+fn systemd_user_unit_does_not_touch_the_capability_bounding_set() {
+    let user = read_repo("packaging/systemd/ai-memory-user.service");
+    for directive in [
+        "AmbientCapabilities=",
+        "CapabilityBoundingSet=",
+        "PrivateDevices=",
+        "ProtectClock=",
+        "ProtectHostname=",
+        "ProtectKernelLogs=",
+        "ProtectKernelModules=",
+    ] {
+        assert!(
+            !user
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "{directive} stops the user unit from starting"
+        );
+    }
+}
+
 const LAUNCHD_AGENT_PLIST: &str = "packaging/launchd/com.github.akitaonrails.ai-memory.plist";
 
 #[test]
