@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused an `ai-memory bootstrap --since` value it cannot read, such as
+  `yesterday` or `6 hours ago`. It used to drop the filter silently and send
+  the whole git history to the LLM. (#2783)
 - Kept short breaking-change commits (`feat!:`) and capitalised types
   (`Fix:`) in `ai-memory bootstrap`, like other conventional commits. It
   dropped them as trivial. (#2784)
