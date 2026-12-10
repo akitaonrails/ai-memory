@@ -25,6 +25,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
   Markdown page selected for import. Even a dry run could replace that
   source page with a JSON manifest. (#2751)
+- Kept wikisync from replacing a custom OKF type with the default for its
+  page family when importing a repository edit. (#2799)
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 - Preserved wiki page metadata and body text when the opening and closing
