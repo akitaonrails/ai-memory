@@ -1078,6 +1078,10 @@ pub fn process_actor() -> String {
 /// Derive the required OKF `type` from the page's path family, with an
 /// explicit `kind`/`slot_kind` frontmatter value taking precedence over
 /// the path default.
+///
+/// Keep the path-family default table synchronized with
+/// `companions/ai-memory-wikisync/src/bidi.rs::imported_okf_type` (enforced by
+/// `repo_layout::wikisync_imported_okf_types_match_core_derive_type`).
 #[must_use]
 pub fn derive_type(path: &str, frontmatter: &Value) -> String {
     if let Some(kind) = frontmatter.get("kind").and_then(Value::as_str) {

@@ -13,6 +13,18 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped the OMP extension from freezing OMP's screen for up to half a
+  second on hooks: it ran `git config` for the repository remote on every
+  event and now reads it once per directory. It also registers only
+  `session_compact` for compaction: `session_before_compact` kept OMP from
+  preparing compaction in the background, and `session.compacting` could
+  fire on discarded speculative snapshots. (#2785)
+- Bounded the HTTP and MCP response bodies that `ai-memory-importer` and
+  `ai-memory-wikisync` will buffer, so a hostile or broken server can no longer
+  exhaust either companion's memory by replying with an arbitrarily large body.
+  The relay already caps its ack body the same way. (#2790)
+- Recorded a failed document import in its manifest when a rerun could not
+  read the existing page to verify that it matched the import. (#2796)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
@@ -25,6 +37,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
   Markdown page selected for import. Even a dry run could replace that
   source page with a JSON manifest. (#2751)
+- Kept wikisync from replacing a custom OKF type with the default for its
+  page family when importing a repository edit. (#2799)
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
 - Preserved wiki page metadata and body text when the opening and closing
@@ -33,6 +47,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the LongMemEval hook replay to keep the first occurrence of each
   session ID per question, matching page ingest and grep. Repeated turns
   could otherwise appear under two dates on one session page. (#2770)
+- Closed the outgoing OMP session on a successful `/new` so its wiki summary
+  is written while OMP stays open. (#2792)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
