@@ -710,8 +710,17 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // string (`\\\"`) still reaches the rule with backslashes before its
     // quotes, so the quote around a key or value accepts them; a `.env`
     // nested that deep is not covered (#1963).
+    //
+    // A single quote works like an unescaped double one around a key or a
+    // value, as it does in the bare `token` rule and the env rules below, and
+    // the value still ends at the closing quote. Python prints a dict's
+    // strings in single quotes, and `console.log` formats an object with
+    // `util.inspect`, which does the same, so a script that prints its
+    // settings writes `{'password': '…'}` or `{ password: '…' }`.
+    // <https://docs.python.org/3/tutorial/datastructures.html#dictionaries>
+    // <https://nodejs.org/api/util.html#utilinspectobject-options>
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
