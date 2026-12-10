@@ -25,6 +25,8 @@ use crate::page_file::PageMeta;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a tool error echoed to the terminal.
 const ERROR_PREVIEW: usize = 300;
+/// Bound on an MCP response body buffered from the server (4 MiB).
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// JSON-RPC `invalid_request`, the code a failed precondition carries.
 const INVALID_REQUEST: i64 = -32600;
 /// The server release that added conditional writes and deletes.
@@ -305,21 +307,37 @@ impl McpClient {
             );
         }
         if !status.is_success() {
-            let text = response
-                .text()
-                .await
-                .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+            let text = read_capped_body(response, method).await?;
             bail!("MCP {method} returned HTTP {status}: {}", preview(&text));
         }
         Ok(response)
     }
 }
 
+async fn read_capped_body(mut response: reqwest::Response, method: &str) -> Result<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+    {
+        bail!("MCP {method} response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+        let Some(chunk) = chunk else { break };
+        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            bail!("MCP {method} response exceeds {MAX_RESPONSE_BYTES} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| anyhow!("MCP {method} response was not UTF-8: {e}"))
+}
+
 async fn rpc_result(method: &str, response: reqwest::Response) -> Result<Value> {
-    let text = response
-        .text()
-        .await
-        .map_err(|e| anyhow!("reading the MCP {method} response failed: {e}"))?;
+    let text = read_capped_body(response, method).await?;
     let mut message = json_rpc_message(&text)
         .ok_or_else(|| anyhow!("MCP {method} answered with no JSON-RPC message"))?;
     if let Some(error) = message.get("error") {
@@ -432,5 +450,124 @@ mod tests {
         }
         let client = McpClient::new("http://127.0.0.1:49374", Some("  tok  ".into())).unwrap();
         assert_eq!(client.token.as_deref(), Some("tok"));
+    }
+
+    #[tokio::test]
+    async fn mcp_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        const HUGE: usize = 5 * 1024 * 1024;
+        let init_ok = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "serverInfo": {"name": "mock", "version": "3.7.4"}
+            }
+        })
+        .to_string();
+
+        // (1) Content-Length over cap on initialize.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = stream.read(&mut scratch).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {HUGE}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        let err = client.ensure_conditional_tools(&[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("MCP initialize response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (2) Post-initialize chunked stream over cap on tools/list.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let init_body = init_ok.clone();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = s1.read(&mut scratch).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{init_body}",
+                init_body.len()
+            );
+            let _ = s1.write_all(resp.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut scratch).await;
+            if s2
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .is_ok()
+            {
+                let chunk = [b'x'; 64 * 1024];
+                let prefix = format!("{:x}\r\n", chunk.len());
+                let mut sent = 0;
+                while sent < HUGE {
+                    if s2.write_all(prefix.as_bytes()).await.is_err()
+                        || s2.write_all(&chunk).await.is_err()
+                        || s2.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                    sent += chunk.len();
+                }
+            }
+            let _ = s2.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        let err = client.ensure_conditional_tools(&[]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("MCP tools/list response exceeds"),
+            "{err}"
+        );
+        server.await.unwrap();
+
+        // (3) Control: under-cap tools/list succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut scratch = [0_u8; 4096];
+            let _ = s1.read(&mut scratch).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{init_ok}",
+                init_ok.len()
+            );
+            let _ = s1.write_all(resp.as_bytes()).await;
+            let _ = s1.shutdown().await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut scratch).await;
+            let tools = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": []}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{tools}",
+                tools.len()
+            );
+            let _ = s2.write_all(resp.as_bytes()).await;
+            let _ = s2.shutdown().await;
+        });
+        let client = McpClient::new(&format!("http://{addr}"), None).unwrap();
+        client.ensure_conditional_tools(&[]).await.unwrap();
+        server.await.unwrap();
     }
 }

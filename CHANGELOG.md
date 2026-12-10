@@ -13,10 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Bounded the response body the `ai-memory-importer`'s MCP client will buffer,
-  so a hostile or broken server can no longer exhaust the importer's memory by
-  replying with an arbitrarily large body. The relay already caps its ack body
-  the same way. (#2790)
+- Bounded the HTTP and MCP response bodies that `ai-memory-importer` and
+  `ai-memory-wikisync` will buffer, so a hostile or broken server can no longer
+  exhaust either companion's memory by replying with an arbitrarily large body.
+  The relay already caps its ack body the same way. (#2790)
 - Recorded a failed document import in its manifest when a rerun could not
   read the existing page to verify that it matched the import. (#2796)
 - Expired the older automatic handoff when the next session ended in the
