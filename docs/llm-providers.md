@@ -611,13 +611,25 @@ Leave `min_relevance` unset globally, in project markers and on individual calls
 The existing filter behavior is unchanged; a fixed floor can remove different hits as the pool size changes.
 For an external judge endpoint instead, see the [Jev adapter](jev-reranker-adapter.md).
 
+To reach Decisions through a gateway, add a [`[rerank_endpoint]`](config-properties.md#rerank_endpoint) table with the gateway's full `url`, the `model` (or alias) to request and `api_key_env`, the name of the variable holding the gateway's credential.
+The URL is used as written, path included, and must be `https`, or `http` to a loopback IP; `api_key_env` is required unless it is a loopback IP.
+On this path only the named credential is sent, `OPENAI_API_KEY` and `llm_model` are not read, and a response naming a different model than the requested alias is accepted (gateways resolve aliases) and logged at debug level.
+Without the table nothing changes: the key still goes only to `https://api.openai.com:443` and the response model must match `llm_model`.
+
+`reranker = "rerank-api"` (or `AI_MEMORY_RERANKER=rerank-api`) sends one `POST` per eligible query to the URL `[rerank_endpoint]` names, in the shape Cohere's v2 rerank API documents: `{"model", "query", "documents", "top_n"}`, where each document is the bounded title and snippet and `top_n` is the pool size.
+Jina, vLLM (`/rerank`, `/v1/rerank`, `/v2/rerank`) and OpenRouter (`/api/v1/rerank`) accept the same shape; Voyage's own API and Text Embeddings Inference's native `/rerank` use other field names, so reach them through a compatible gateway.
+The response's `results[].index` and `results[].relevance_score` become the scores.
+Cohere documents `relevance_score` as normalized to `[0, 1]`, so `min_relevance` works with it; a score outside that range (raw logits from a model served without its sigmoid activation), or a missing, duplicate or out-of-range index, fails the call and keeps the local order.
+The table needs `url` and `model`; `api_key_env` is required unless the URL is a loopback IP, and no other provider's key is ever substituted.
+The adapter uses the same request bounds, 1 MiB response cap, `rerank_timeout_secs`, foreground LLM slot, `rerank` workload telemetry, proxy bypass and redirect refusal as Decisions Choice.
+
 `reranker = "local"` (alias `"hs-rerank-1"`, or `AI_MEMORY_RERANKER=local`) runs the MIT-licensed `hindsight-ai/hs-rerank-1` 114M multilingual ModernBERT cross-encoder (98M embedding table plus 15M 8-layer transformer across `en`, `es`, `fr`, `de`, `pt`, `ja`, `ko`, and `zh`, pinned to revision `6bc7caf42bfcd5873ed76309cd0785cb1f550f51`) in process on CPU via safe Candle. It needs no API key, generative provider, or data egress. When enabled, `ai-memory serve` fetches the ~250 MB bundle (`model.safetensors`, `tokenizer.json`, `config.json`) once into `<data_dir>/models/hs-rerank-1/` and verifies all three SHA-256 digests in memory before constructing the model; offline hosts can place the three pinned files there directly, while default `reranker = unset` downloads nothing. Each `(query, title + snippet)` pair uses the same byte budgets as `llm` (`1,000` / `200` / `600` bytes, capped at `1,024` tokens) and produces a calibrated `[0, 1]` sigmoid relevance score compatible with `min_relevance`, matching the upstream `CrossEncoder` reference to four decimal places (`0.9647` vs `0.0003`) at `123 ms` median for 10 candidates and `208 ms` median for 20 candidates on an AMD Ryzen 9 7950X3D CPU. Calls record in the `rerank` workload row and `recent_runs` ring even when no generative provider is configured.
 
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
-includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
-Choice and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
+includes `providers.llm_workloads` whenever a generative provider is configured or after a direct Decisions Choice, `rerank-api` or local rerank call, alongside `providers.llm_scheduler` (slot capacity, in-flight foreground/background counts, saturation events) and the bounded 50-entry `providers.recent_runs` ring (also surfaced on `/web/health`).
+Choice, `rerank-api` and `reranker = "local"` record their calls in the existing `rerank` row even without a generative provider.
 Validated reported usage remains counted when the answer is refused or invalid; an invalid model or usage envelope supplies no trusted token count.
 The closed labels are `unspecified`, `consolidation`, `rerank`, `auto-improve`,
 `bootstrap`, `query-answer`, `lint`, `profile`, `dream`, and `experience`.
@@ -666,6 +678,12 @@ the embedding provider's default endpoint. Both the FTS-only and
 hybrid paths apply the same bounded page-authority adjustment after candidate
 generation; embeddings improve relevance recall but do not decide which source
 is canonical.
+
+When a key runs out of credit or hits its rate limit, the embedder can move to
+reserve keys for the same provider: list their environment variable names in
+`embedding_fallback_api_key_envs`. The vectors keep the same
+`{provider, model, dim}` identity, so nothing is re-embedded. See
+[Embedding API key fallback](llm-provider-fallback.md#embedding-api-key-fallback).
 
 Asymmetric embedding models, trained with a different instruction for
 queries than for the text being indexed, need that instruction added to the

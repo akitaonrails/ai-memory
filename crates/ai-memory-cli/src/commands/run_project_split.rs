@@ -174,10 +174,7 @@ pub(crate) fn confirm_repair(
     if input.read_line(&mut line)? == 0 {
         return Ok(false);
     }
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "" | "y" | "yes" | "s" | "sim"
-    ))
+    Ok(line.trim().is_empty() || crate::localization::is_affirmative(&line))
 }
 
 /// Join the projects on the server and point this checkout at the result
@@ -382,7 +379,14 @@ mod tests {
     #[test]
     fn the_prompt_defaults_to_yes_and_accepts_no() {
         let i18n = ai_memory_core::i18n::Localizer::default();
-        for (answer, expected) in [("\n", true), ("y\n", true), ("n\n", false), ("no\n", false)] {
+        for (answer, expected) in [
+            ("\n", true),
+            ("y\n", true),
+            ("sim\n", true),
+            ("SÍ\n", true),
+            ("n\n", false),
+            ("no\n", false),
+        ] {
             let mut output = Vec::new();
             let decided =
                 confirm_repair(&i18n, &split(), &mut answer.as_bytes(), &mut output).unwrap();

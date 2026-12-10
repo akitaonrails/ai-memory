@@ -129,7 +129,7 @@ fn run_value_flags() -> Vec<String> {
 #[derive(Debug, Parser)]
 #[command(name = "ai-memory", version, about, long_about = None)]
 pub struct Cli {
-    /// Language for human output (en or pt-BR).
+    /// Language for human output (en, pt-BR or es-AR).
     #[arg(long, global = true)]
     pub language: Option<ai_memory_core::i18n::Language>,
     /// Override the data directory.
@@ -197,8 +197,9 @@ pub enum Command {
     Resume(ResumeArgs),
     /// List open cross-agent handoffs so a stale one can be cancelled by id.
     Handoffs(HandoffsArgs),
-    /// Send, list, pop, or cancel cross-project agent messages (a directed,
-    /// claim-once mailbox between two projects — see `docs/agent-messaging.md`).
+    /// Send, list, pop, cancel, or purge cross-project agent messages (a
+    /// directed, claim-once mailbox between two projects — see
+    /// `docs/agent-messaging.md`).
     Message(MessageArgs),
     /// List recent managed workstreams selectable from the current checkout.
     Workstreams(WorkstreamsArgs),
@@ -411,6 +412,8 @@ pub enum Command {
     /// Remove ai-memory's wiring (hooks, MCP, instructions, and default-root
     /// managed skills) from all detected agents. Dry-run unless `--apply`.
     Uninstall(UninstallArgs),
+    /// Disconnect standalone wiring in one exclusive relocated Claude profile.
+    DisconnectProfile(DisconnectProfileArgs),
     /// Upgrade a GitHub-release native install: download the matching
     /// release asset, verify its `.sha256`, atomically replace this
     /// binary (and sibling `hooks/` when present), then re-stage hooks
@@ -641,6 +644,9 @@ pub enum RunHarnessChoice {
     /// Google Gemini CLI (`gemini`).
     #[value(name = "gemini", alias = "gemini-cli")]
     Gemini,
+    /// Qwen Code (`qwen`).
+    #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
+    Qwen,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -857,6 +863,8 @@ pub enum MessageCommand {
     Pop(MessagePopArgs),
     /// Retract still-pending messages this project has sent.
     Cancel(MessageCancelArgs),
+    /// Delete claimed and cancelled messages older than a number of days (a preview unless `--confirm`).
+    Purge(MessagePurgeArgs),
 }
 
 /// Arguments for `message send`.
@@ -877,6 +885,9 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// Only this session of the recipient project may collect the message.
+    #[arg(long)]
+    pub to_session: Option<String>,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -925,6 +936,9 @@ pub struct MessagePopArgs {
     /// Pop this specific message instead of the oldest pending one.
     #[arg(long)]
     pub id: Option<String>,
+    /// Receive mail addressed to this session (your own session id).
+    #[arg(long)]
+    pub session: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,
@@ -947,6 +961,26 @@ pub struct MessageCancelArgs {
     #[arg(long, conflicts_with = "id")]
     pub all: bool,
     /// Emit JSON instead of a human confirmation.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `message purge`.
+#[derive(Debug, Args)]
+pub struct MessagePurgeArgs {
+    /// Purge messages claimed or cancelled at least this many days ago.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub older_than_days: u32,
+    /// Only purge messages sent from or to this workspace (default: every workspace).
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// With `--workspace`, only purge messages sent from or to this project.
+    #[arg(long, requires = "workspace")]
+    pub project: Option<String>,
+    /// Delete the messages. Without it the command only reports what it would delete.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Emit JSON instead of the human report.
     #[arg(long)]
     pub json: bool,
 }
@@ -3037,12 +3071,12 @@ impl SchemaFlavor {
     }
 }
 
-/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 8 daily tools).
+/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 12 daily tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ToolProfileArg {
     /// Default 27-tool MCP surface.
     Full,
-    /// Compact 8-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`).
+    /// Compact 12-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`, `message_list`, `message_pop`, `message_send`, `message_cancel`).
     Core,
 }
 
@@ -3829,7 +3863,7 @@ pub struct InstallMcpArgs {
     /// wants `gemini`. Kimi Code and Kiro already get theirs; this overrides.
     #[arg(long, value_enum)]
     pub flavor: Option<SchemaFlavor>,
-    /// Pin the MCP tool surface in the installed entry (`core` exposes the 8-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
+    /// Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
     #[arg(long = "tool-profile", value_enum)]
     pub tool_profile: Option<ToolProfileArg>,
     /// Reference the token by the `AI_MEMORY_AUTH_TOKEN` variable name
@@ -3882,7 +3916,7 @@ pub struct McpBridgeArgs {
     /// is explicit.
     #[arg(long, value_enum)]
     pub channel: Option<BridgeChannel>,
-    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 8-tool allowlist locally; `full` keeps all 27 tools).
+    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools).
     #[arg(long = "profile", alias = "tool-profile", value_enum)]
     pub profile: Option<ToolProfileArg>,
 }
@@ -4034,7 +4068,7 @@ pub struct ServeArgs {
     /// credentials + wildcard). Empty = same-origin only.
     #[arg(long = "cors-allow-origin")]
     pub cors_allow_origin: Vec<String>,
-    /// Restrict the server-wide MCP tool surface (`core` exposes only the 8-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
+    /// Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
     #[arg(long = "mcp-tool-profile", value_enum)]
     pub mcp_tool_profile: Option<ToolProfileArg>,
 }
@@ -6460,4 +6494,30 @@ mod tests {
             );
         }
     }
+}
+
+/// Arguments for a scoped, offline profile disconnect.
+#[derive(Debug, Args)]
+pub struct DisconnectProfileArgs {
+    /// Agent whose relocated profile is selected.
+    #[arg(long, value_parser = ["claude-code"])]
+    pub agent: String,
+    /// Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback.
+    #[arg(long)]
+    pub config_dir: std::path::PathBuf,
+    /// MCP endpoint installed in this profile.
+    #[arg(long, default_value = "http://127.0.0.1:49374/mcp")]
+    pub mcp_url: String,
+    /// Emit the versioned machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply the confirmed preview; otherwise inspect without writing.
+    #[arg(long, requires_all = ["yes", "expected_plan_digest"])]
+    pub apply: bool,
+    /// Confirm removal of persisted wiring for future sessions.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Digest returned by the preview; changed profiles are refused.
+    #[arg(long, requires = "apply")]
+    pub expected_plan_digest: Option<String>,
 }

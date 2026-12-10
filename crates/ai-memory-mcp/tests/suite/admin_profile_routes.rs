@@ -61,6 +61,7 @@ async fn prompt(fx: &Fixture, project: &str, body: &str) -> ProjectId {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

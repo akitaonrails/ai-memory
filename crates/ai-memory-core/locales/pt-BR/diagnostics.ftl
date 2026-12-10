@@ -72,6 +72,10 @@ diag-syncing-output-archive-at = sincronizando o arquivo de saída em { $value0 
 diag-opencode-config-path-has-no-parent-directory = o caminho da configuração do OpenCode não tem diretório pai
 diag-inspecting = inspecionando { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = recusando arquivar { $value0 }: { $value1 } bytes excedem o limite por item de { $value2 }
+diag-refusing-to-archive-stored-size-exceeds-the-per = recusando arquivar { $value0 }: o tamanho armazenado de { $size } bytes excede o limite por item de { $max_asset_bytes }
+diag-agent-backup-would-exceed-entries-including-manifest = o backup de agentes excederia { $max_archive_entries } entradas, incluindo o manifest.json. Selecione menos itens com --agents ou --scope.
+diag-agent-backup-exceeds-the-restore-payload-limit = o backup de agentes excede o limite de conteúdo aceito pela restauração. Selecione menos itens com --agents ou --scope.
+diag-backup-manifest-exceeds-the-byte-limit = o manifesto do backup excede o limite de { $max_manifest_bytes } bytes. Selecione menos itens com --agents ou --scope.
 diag-archiving = arquivando { $value0 }
 diag-serializing-agent-backup-manifest = serializando o manifesto de backup dos agentes
 diag-archiving-manifest-json = arquivando manifest.json
@@ -605,6 +609,7 @@ diag-scheduled-forget-sweep-had-scope-errors = a limpeza agendada de esqueciment
 diag-scheduled-rule-based-lint-had-scope-errors = o lint agendado baseado em regras teve { $value0 } erro(s) de escopo
 diag-scheduled-llm-lint-had-scope-errors = o lint agendado com LLM teve { $value0 } erro(s) de escopo
 diag-building-embedder-from-config = criando o embedder a partir da configuração
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs está definido, mas embedding_provider não está, então o padrão local sem chave rodaria e ignoraria essas chaves; defina embedding_provider como o provedor dessas chaves ou remova embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm exige AI_MEMORY_LLM_PROVIDER: o reranker avalia candidatos com o provedor LLM configurado. Defina um provedor ou remova AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = montando a cadeia de provedores LLM a partir da configuração
 diag-llm-provider-configured-but-chain-construction-returned = há um provedor LLM configurado, mas a montagem da cadeia não retornou nenhum
@@ -1022,6 +1027,9 @@ diag-profile-api-key-unsupported = provedor não configurado: api_key_env não �
 diag-building-llm-provider-chains = criando cadeias de provedores LLM a partir da configuração
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requer AI_MEMORY_LLM_PROVIDER ou um provedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requer OPENAI_API_KEY e llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api precisa de uma rerank_endpoint.url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requer [rerank_endpoint] com url e model (e api_key_env para uma url que não seja de loopback); nenhum endpoint ou chave é inferido
 diag-jail-encoding-choices = codificando as escolhas do jail
 diag-jail-checklist-header = 🔒 ai-jail: o que o agente pode acessar
 diag-jail-checklist-enter-keeps = (Enter mantém as marcas)
@@ -1096,3 +1104,9 @@ diag-about-to-migrate-the-database-schema-without-a = prestes a migrar o esquema
 diag-restore-skipped-pre-migration-non-data = ai-memory: { $value0 } entrada(s) que não são de dados do pacote de pré-migração foram ignoradas
 diag-loading-local-cross-encoder-reranker = carregando reranker cross-encoder local (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = caminho de página inválido: { $value0 }
+
+diag-profile-disconnect-incomplete = o desligamento do perfil não foi concluído
+
+diag-profile-hook-unsupported = o hook do perfil não é um comando gerado compatível
+
+diag-profile-instruction-quoted = o marcador de propriedade das instruções do perfil está em uma citação

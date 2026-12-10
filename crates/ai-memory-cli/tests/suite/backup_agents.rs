@@ -40,7 +40,8 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
         .env_remove("KIMI_CODE_HOME")
-        .env_remove("KIRO_HOME");
+        .env_remove("KIRO_HOME")
+        .env_remove("QWEN_HOME");
     #[cfg(windows)]
     command
         .env("APPDATA", home.join("AppData/Roaming"))
@@ -94,6 +95,54 @@ fn empty_agent_backup_reports_reserved_status_only_when_requested() {
     let written = run_backup(true, false);
     assert!(written.status.success(), "{written:?}");
     assert!(fs::read(&destination).unwrap().starts_with(&[0x1f, 0x8b]));
+}
+
+// Sparse files keep this cheap: the selection is refused from metadata
+// before any asset is read, so the 525 MiB are never touched.
+#[cfg(unix)]
+#[test]
+fn oversized_agent_backup_keeps_the_previous_archive() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let destination = home.path().join("agents.tar.gz");
+    let backup = || {
+        command_with_env(home.path(), project.path())
+            .args([
+                "--language",
+                "en",
+                "backup-agents",
+                "--agents",
+                "claude",
+                "--scope",
+                "project",
+                "--to",
+            ])
+            .arg(&destination)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(project.path().join("CLAUDE.md"), "# Test instructions").unwrap();
+    assert!(backup().status.success());
+    let previous_archive = fs::read(&destination).unwrap();
+
+    let skills = project.path().join(".claude/skills/example");
+    fs::create_dir_all(&skills).unwrap();
+    // Each sparse file fits the per-asset limit, but the payload as a
+    // whole exceeds the restore limit even though gzip makes it small.
+    for index in 0..5 {
+        fs::File::create(skills.join(format!("resource-{index}.bin")))
+            .unwrap()
+            .set_len(105 * 1024 * 1024)
+            .unwrap();
+    }
+
+    let rejected = backup();
+    assert!(!rejected.status.success(), "{rejected:?}");
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("restore payload limit"));
+    assert!(!String::from_utf8_lossy(&rejected.stdout).contains("Backed up"));
+    assert_eq!(fs::read(&destination).unwrap(), previous_archive);
 }
 
 fn claude_desktop_config_in(home: &Path) -> PathBuf {
@@ -571,6 +620,55 @@ fn gemini_assets_follow_gemini_cli_home_on_backup_and_restore() {
         "# Example Gemini skill"
     );
     assert!(!restored_home.path().join(".gemini").exists());
+}
+
+/// `install-hooks` and `install-mcp` write Qwen Code's settings under
+/// `QWEN_HOME`, so backup reads them there and restore puts them back there.
+#[test]
+fn qwen_assets_follow_qwen_home_on_backup_and_restore() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let qwen_home = home.path().join("active Qwen home");
+    let fixtures = [
+        ("settings.json", r#"{"mcpServers":{}}"#),
+        ("skills/example/SKILL.md", "# Example Qwen skill"),
+    ];
+    for (relative, body) in fixtures {
+        let path = qwen_home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let stale = home.path().join(".qwen/skills/stale/SKILL.md");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(stale, "# Stale skill").unwrap();
+
+    let archive = project.path().join("qwen-home.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("QWEN_HOME", &qwen_home)
+        .args(backup_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup");
+
+    let restored_home = tempfile::tempdir().unwrap();
+    let restored_project = tempfile::tempdir().unwrap();
+    let destination = restored_home.path().join("destination Qwen home");
+    let restore = command_with_env(restored_home.path(), restored_project.path())
+        .env("QWEN_HOME", &destination)
+        .args(restore_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore");
+
+    for (relative, body) in fixtures {
+        assert_eq!(
+            fs::read_to_string(destination.join(relative)).unwrap(),
+            body
+        );
+    }
+    assert!(!restored_home.path().join(".qwen").exists());
+    assert!(!destination.join("skills/stale").exists());
 }
 
 #[test]

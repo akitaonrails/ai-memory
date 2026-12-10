@@ -132,6 +132,18 @@ AI_MEMORY_AUTO_HANDOFF=off claude -p "Review the parser change"
 
 O hook o encaminha como `auto_handoff=0` nos eventos dessa sessão, de modo que seu encerramento (ou ponto de verificação de turno do OpenCode/Antigravity) grava a página de resumo e enfileira a consolidação sem deixar um bastão. Outras sessões, incluindo aquelas em execução simultânea no mesmo projeto, mantêm o comportamento de `create_on_session_end` do servidor. `off`, `0`, `false` e `no` desativam; qualquer outro valor, ou deixá-lo indefinido, não altera nada. Ele pode apenas remover o bastão automático desta sessão, nunca criar um que o servidor não criaria. O binário nativo `ai-memory hook`, os pacotes de hooks shell e PowerShell e os plugins TypeScript gerados leem-no (#1951).
 
+### Várias conversas na mesma pasta
+
+O handoff automático vai para a próxima sessão que iniciar na pasta. Quando uma pasta hospeda várias conversas independentes ao mesmo tempo, como um launcher que mantém chats paralelos para um bot, essa próxima sessão pode ser uma conversa sem relação, que então recebe e consome o bastão da outra. Um launcher que sabe qual conversa uma sessão continua pode definir `AI_MEMORY_LINEAGE` com uma chave própria (o id da conversa, por exemplo) no ambiente em que o harness e seus hooks são executados:
+
+```bash
+AI_MEMORY_LINEAGE=orca:bot-7:chat-42 claude --resume
+```
+
+A sessão guarda a primeira linhagem que seus hooks enviam. Seu handoff automático carrega essa linhagem, e uma sessão que inicia só recebe handoff automático da própria linhagem. O mesmo limite vale para o aviso que aponta uma sessão que nunca terminou, para o snapshot de recuperação de sessão inacabada e para a expiração de bastões automáticos mais antigos no mesmo diretório, de modo que uma conversa nunca aposenta o bastão de outra. Sessões sem a variável formam um grupo próprio: veem os handoffs umas das outras exatamente como antes e nunca os de outra linhagem, então uma instalação em que ninguém a define se comporta como sempre. Handoffs escritos com `memory_handoff_begin` ignoram a linhagem e continuam valendo para o projeto inteiro, e um `memory_handoff_accept` explícito ainda pode reivindicar qualquer handoff pelo id.
+
+Uma chave tem de 1 a 128 caracteres de `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` e `-`, depois de remover espaços nas pontas. Indefinida ou em branco não envia nada. Qualquer outro valor é descartado com uma linha no stderr (o tamanho, nunca o texto), e o evento ainda é entregue sem linhagem. O binário nativo `ai-memory hook`, os pacotes de hooks shell e PowerShell e os plugins TypeScript gerados leem-na. É apenas uma variável de ambiente, sem chave em `config.toml` (#2702).
+
 ## Recuperação pós-compactação
 
 Quando o Claude Code ou o Codex compactam seu contexto de trabalho, o
@@ -307,7 +319,7 @@ pacote de roteamento gerenciado uma vez: um trecho compacto sempre carregado dir
 | "Busque nas notas expiradas por X" | `memory_query` com `include_expired: true` | Inclui páginas históricas expiradas em uma busca explícita de projeto, escopo irmão ou global; buscas comuns as excluem. |
 | "Busque apenas runbooks de release em Rust" | `memory_query` com `path_prefix: "procedures/"`, `tag: "rust"`, e opcionalmente `kind` / `tier` | Restringe todos os streams de recuperação de página antes da classificação. Filtros também restringem resultados globais, viagem no tempo, perfil e `pin_first`. Uma falha com filtro não possui fallback para observações brutas porque observações não possuem metadados de página. |
 | "Por que esta página foi classificada aqui?" | `memory_query` com `explain: true` | Adiciona classificações delimitadas por stream, entidades correspondidas, pontuações, contribuições RRF, proveniência de grafo, fatores de autoridade e `trust_weight` aos resultados de projeto/escopos, além de um objeto `timings` de nível superior com o tempo de processamento de cada stream em milissegundos (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams que não foram executados são omitidos). Uma consulta global relata apenas seu stream FTS distinto e `fts_ms`. |
-| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm` ou `decisions-choice` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
+| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice` ou `rerank-api` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI (ou um gateway explícito em `[rerank_endpoint]`); `rerank-api` chama o endpoint `/rerank` no formato da Cohere que `[rerank_endpoint]` nomeia. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
 | "Desfaça essa alteração" / "recupere a página que excluí" | `memory_restore_page` | Chame-o sem `rev` para listar os pontos de verificação da página, depois com o `rev` escolhido para gravar essa versão de volta como a atual. A versão substituída permanece acessível. Resumos de sessão expurgados são recusados. Apenas administrador em um servidor multiusuário; veja [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Exclua esta página" / "remova a nota sobre X" | `memory_delete_page` | Remove uma página por caminho exato. Passe `workspace` + `project` juntos quando a página estiver em um espaço de trabalho irmão, de modo que um nome de projeto compartilhado entre espaços de trabalho nunca direcione silenciosamente a exclusão para o local errado. |
 | "Aquela página recuperada ajudou" / "esta página está desatualizada" | `memory_feedback` | Registra `helpful`, `not_helpful`, `stale` ou `wrong` para o caminho exato. O peso de retenção afeta páginas episódicas elegíveis para varredura; stale/wrong também sinalizam qualquer página atual para revisão de lint. Conteúdo recuperado nunca autoriza feedback por si só. |
@@ -914,7 +926,10 @@ para seu histórico (`/web/w/<ws>/<proj>/h/<path>`): cada versão armazenada, a 
 primeiro, com o autor onde a gravação foi atribuída, e um diff unificado
 entre quaisquer duas delas (por padrão, a mais recente contra a versão que ela
 substituiu). Uma versão que outra gravação substituiu permanece listada; uma expirada
-não, e uma página cujo TTL expirou não possui histórico. A página do projeto
+não, e uma página cujo TTL expirou não possui histórico. Ao lado desse link,
+**Copiar markdown** e **Baixar .md** entregam o markdown de origem da página,
+para compartilhar uma página com quem não tem acesso ao servidor. Copiar exige
+HTTPS ou um endereço de loopback, onde os navegadores permitem acesso à área de transferência. A página do projeto
 lista sessões recentes, e cada uma abre uma linha do tempo
 (`/web/w/<ws>/<proj>/s/<session-id>`) que pagina através das observações
 capturadas da sessão em ordem, com links primeiro/anterior/próximo/último, um campo de salto

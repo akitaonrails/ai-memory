@@ -668,7 +668,21 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // `Idempotency-Key`, `Continuation-Token` and storage partition keys use
     // it for values that carry no credential and stay useful when reading
     // captured output, so that suffix must be qualified by an auth word.
-    // Unambiguous words (`password`, `secret`, `authorization`) stand alone.
+    // Unambiguous words (`password`, `authorization`) stand alone.
+    //
+    // `secret` is a third suffix and takes an auth word too. Alone, it names a
+    // secret rather than holding one: a Kubernetes secret volume writes
+    // `secret:` with `secretName:` on the next line, which `\s*` would read
+    // as the value, and Helm charts take `existingSecret: <name>`. Qualified,
+    // it is how OAuth clients spell their secret outside snake_case, the only
+    // spelling the env rules below catch: `clientSecret` in the
+    // `AZURE_CREDENTIALS` JSON `azure/login` reads, `ClientSecret` in
+    // Microsoft.Identity.Web's `appsettings.json`, and `client-secret` in a
+    // Spring Boot client registration.
+    // <https://kubernetes.io/docs/concepts/configuration/secret/>
+    // <https://learn.microsoft.com/en-us/azure/developer/github/connect-from-azure-secret>
+    // <https://learn.microsoft.com/en-us/entra/msidweb/authentication/client-secrets>
+    // <https://docs.spring.io/spring-boot/reference/security/oauth2.html>
     //
     // The hyphen between the auth word and the suffix is optional: JSON keys
     // and connection strings write the two as one word. `sts assume-role` and
@@ -697,7 +711,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // quotes, so the quote around a key or value accepts them; a `.env`
     // nested that deep is not covered (#1963).
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*")?\s*[=:]\s*(?:\\*")?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
@@ -3096,6 +3110,49 @@ mod tests {
             r#"<a href="/" accesskey="s">Home</a>"#,
             "accessToken: string;",
             "const accessToken = await auth.getAccessToken();",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// OAuth client configuration names its secret in camelCase, PascalCase or
+    /// kebab-case. The rule took `secret` only before `key` or `token`, and the
+    /// env rules need an underscore, so only `client_secret` was redacted.
+    #[test]
+    fn scrubs_auth_word_secret_names() {
+        // Fixtures are FAKE shapes, not real values.
+        let secret = "FAKEfake0123456789abcdef";
+        let id = "00000000-0000-0000-0000-000000000000";
+        for input in [
+            // The `AZURE_CREDENTIALS` JSON `azure/login` reads.
+            format!(r#"{{"clientId":"{id}","clientSecret":"{secret}","tenantId":"{id}"}}"#),
+            // Microsoft.Identity.Web's `appsettings.json`, pretty-printed.
+            format!(r#"    "ClientSecret": "{secret}","#),
+            // A Spring Boot client registration in YAML and in properties.
+            format!("            client-secret: {secret}"),
+            format!("spring.security.oauth2.client.registration.github.client-secret={secret}"),
+            // The other auth words, in a JavaScript client's JSON.
+            format!(r#"{{"consumerSecret":"{secret}","appSecret":"{secret}"}}"#),
+            format!(r#"{{"apiSecret":"{secret}"}}"#),
+            // Inside a Bash `tool_response` string.
+            format!(r#"{{"stdout":"{{\n  \"clientSecret\": \"{secret}\"\n}}\n"}}"#),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(secret), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:auth_header]"), "{input} -> {out}");
+        }
+    }
+
+    /// The control: alone, `secret` names a Kubernetes Secret rather than
+    /// holding one, a Helm chart's `existingSecret` takes a Secret's name, and
+    /// a type annotation or an unexpanded placeholder carries no value.
+    #[test]
+    fn secret_names_without_an_auth_word_survive() {
+        for keep in [
+            "      secret:\n        secretName: tls-certificates",
+            "  existingSecret: my-release-postgresql",
+            "  clientSecret: string;",
+            r#"  "clientSecret": "${CLIENT_SECRET}","#,
         ] {
             assert_eq!(s().scrub(keep), keep);
         }

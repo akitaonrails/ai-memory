@@ -219,8 +219,15 @@ fn build_items(q: &Question, prefix: DatePrefix) -> Vec<BatchItem> {
         items.push(BatchItem { url, body });
     };
 
+    // Match page ingest and grep. A repeated ID can carry a different date,
+    // so replaying it twice would mix two dates on the same session page.
+    let mut seen = std::collections::HashSet::new();
     for (idx, session) in q.haystack_sessions.iter().enumerate() {
-        let sid = &stored_session_uuid(q, &q.haystack_session_ids[idx]).to_string();
+        let raw = q.haystack_session_ids[idx].as_str();
+        if !seen.insert(raw) {
+            continue;
+        }
+        let sid = &stored_session_uuid(q, raw).to_string();
         let date = &q.haystack_dates[idx];
         let mut start = json!({ "hook_event_name": "SessionStart", "source": "startup" });
         if prefix == DatePrefix::SessionStart {
@@ -480,6 +487,33 @@ mod tests {
             );
             assert!(item.url.contains(&format!("session_id={a}")));
         }
+    }
+
+    #[test]
+    fn hook_replay_keeps_only_the_first_occurrence_of_each_session() {
+        let mut question = q();
+        // Distinct IDs with identical turns still represent separate sessions.
+        question.haystack_session_ids.push("other".into());
+        question.haystack_dates.push("another date".into());
+        question
+            .haystack_sessions
+            .push(question.haystack_sessions[0].clone());
+        let expected = build_items(&question, DatePrefix::Turn);
+
+        // LongMemEval-S repeats the same ID and turns under a later date.
+        question
+            .haystack_session_ids
+            .push(question.haystack_session_ids[0].clone());
+        question.haystack_dates.push("later date".into());
+        question
+            .haystack_sessions
+            .push(question.haystack_sessions[0].clone());
+        let actual = build_items(&question, DatePrefix::Turn);
+        assert_eq!(actual.len(), 8);
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
     }
 
     #[test]

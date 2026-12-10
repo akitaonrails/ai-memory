@@ -256,6 +256,7 @@ a second header.)
                                              //   should refuse to drop its own copy.
     "message_id": "019a6e…",                 // message_send only: the queued message's id
     "to_agent": "codex",                     // message_send only: addressed harness; omitted for shared mail
+    "to_session": "5f0c…",                   // message_send only: addressed session; omitted unless the mail names one
     "from_workspace": "default",             // message_send only: sender's workspace name
     "from_project": "orchestrator"           // message_send only: sender's project name
   }
@@ -263,11 +264,14 @@ a second header.)
 ```
 
 A `message_send` payload names the message but never carries its text: the
-subject and body still reach an agent only through `memory_message_pop`. The
-four fields are filled on every path that queues a message (the
+subject and body still reach an agent only through `memory_message_pop`. These
+fields are filled on every path that queues a message (the
 `memory_message_send` tool, `POST /admin/messages/send`, the `/web` composer
 and a saved `/web` edit, which requeues the same id) and are absent from every
-other op.
+other op. `to_agent` and `to_session` appear only when the message is
+addressed: a policy can tell mail for one session (`to_session`, possibly with
+`to_agent`) from mail for any session of a harness (`to_agent` alone) and from
+shared project mail (neither).
 
 The `WebhookRequestBody` / `WebhookPagePayload` / `ActorContext` /
 `AdmissionContext` types in

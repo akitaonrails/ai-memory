@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use ai_memory_core::AgentKind;
 use ai_memory_hooks::CaptureDisposition;
 use ai_memory_workstream::{
-    ManagedHarness, build_launch_plan, list_native_sessions, native_memory_dir,
+    LaunchRoots, ManagedHarness, build_launch_plan_with_env_lookup, list_native_sessions,
+    native_memory_dir,
 };
 
 use super::show::terminal_text;
@@ -63,6 +64,7 @@ pub(crate) const SCANNED_HARNESSES: &[ManagedHarness] = &[
     ManagedHarness::Antigravity,
     ManagedHarness::Copilot,
     ManagedHarness::Gemini,
+    ManagedHarness::Qwen,
 ];
 
 /// Cap the per-harness enumeration. A project with more local sessions than
@@ -337,15 +339,39 @@ pub(crate) fn build_rows(
 /// Read-only. A harness whose store is unreadable, absent, or unsupported
 /// simply contributes nothing — the command never invents a gap it cannot see.
 pub(crate) async fn scan_local(home: &Path, cwd: &Path, since_days: u32) -> Vec<LocalScan> {
-    scan_local_with(home, cwd, since_days, relocated_session_dir).await
+    scan_local_with(home, cwd, since_days, |harness| {
+        relocated_session_dir(harness, home, cwd)
+    })
+    .await
 }
 
 /// Where `harness` keeps its sessions when the environment relocates its home
 /// (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`, …), via the same
 /// launch-plan resolver `ai-memory run` uses. `None` means the default
 /// `$HOME`-relative store.
-pub(crate) fn relocated_session_dir(harness: ManagedHarness) -> Option<PathBuf> {
-    build_launch_plan(harness, None, Vec::new(), None)
+pub(crate) fn relocated_session_dir(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+) -> Option<PathBuf> {
+    relocated_session_dir_at(harness, home, cwd, |name: &str| std::env::var_os(name))
+}
+
+/// [`relocated_session_dir`] with the environment passed in.
+///
+/// Qwen Code also moves its store through settings files read against the
+/// checkout, and resolves `~` and relative paths in its variables, so it gets
+/// the launch roots `run` passes; without them doctor and backfill would look
+/// somewhere `run` does not. Every other adapter keeps its environment-only
+/// resolution here.
+fn relocated_session_dir_at(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString> + Copy,
+) -> Option<PathBuf> {
+    let roots = (harness == ManagedHarness::Qwen).then_some(LaunchRoots { home, cwd });
+    build_launch_plan_with_env_lookup(harness, None, Vec::new(), None, env, roots)
         .ok()
         .and_then(|plan| plan.session_dir)
 }
@@ -442,7 +468,7 @@ fn native_memory_reports(home: &Path, cwd: &Path) -> Vec<NativeMemoryReport> {
     };
     let mut reports = Vec::new();
     for &harness in HARNESSES_WITH_KNOWN_NATIVE_MEMORY {
-        let session_dir = relocated_session_dir(harness);
+        let session_dir = relocated_session_dir(harness, home, &repo_root);
         let Some(memory_dir) = native_memory_dir(harness, home, &repo_root, session_dir.as_deref())
         else {
             continue;
@@ -2088,6 +2114,112 @@ mod tests {
         let empty_home = tempfile::tempdir().unwrap();
         let none = scan_local_with(empty_home.path(), cwd.path(), 0, |_| None).await;
         assert!(none.is_empty(), "no stores should mean no scans: {none:?}");
+    }
+
+    /// `doctor` and `backfill` must find a Qwen Code store wherever `run`
+    /// does: moved by `advanced.runtimeOutputDir` in the user settings, or by
+    /// a `~`-relative `QWEN_HOME`. Neither is visible from the environment
+    /// alone, so both need the launch roots.
+    #[tokio::test]
+    async fn qwen_store_relocations_reach_doctor_and_backfill() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let home = root.join("home");
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let session_id = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let plant = |store: &Path| {
+            let chats = store.join("projects").join("fixture").join("chats");
+            std::fs::create_dir_all(&chats).unwrap();
+            let record = serde_json::json!({
+                "uuid": "u1",
+                "parentUuid": null,
+                "sessionId": session_id,
+                "timestamp": "2026-12-08T00:21:56.803Z",
+                "cwd": cwd,
+                "type": "user",
+                "message": {"role": "user", "parts": [{"text": "hello"}]},
+            });
+            std::fs::write(
+                chats.join(format!("{session_id}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        };
+        // No machine-wide Qwen settings may leak into the fixture.
+        let missing = root.join("no-system-settings.json");
+        let base_env = vec![
+            (
+                "QWEN_CODE_SYSTEM_SETTINGS_PATH",
+                missing.clone().into_os_string(),
+            ),
+            ("QWEN_CODE_SYSTEM_DEFAULTS_PATH", missing.into_os_string()),
+        ];
+
+        let settings_store = home.join("qwen-runtime");
+        plant(&settings_store);
+        std::fs::create_dir_all(home.join(".qwen")).unwrap();
+        std::fs::write(
+            home.join(".qwen/settings.json"),
+            "{\n  // moved by the user\n  \"advanced\": {\"runtimeOutputDir\": \"~/qwen-runtime\"}\n}\n",
+        )
+        .unwrap();
+
+        let mut qwen_home_env = base_env.clone();
+        qwen_home_env.push(("QWEN_HOME", "~/relocated-qwen".into()));
+        let qwen_home_store = home.join("relocated-qwen");
+
+        for (vars, store) in [
+            (&base_env, &settings_store),
+            (&qwen_home_env, &qwen_home_store),
+        ] {
+            if store == &qwen_home_store {
+                std::fs::remove_dir_all(&settings_store).unwrap();
+                plant(&qwen_home_store);
+            }
+            let env = |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.clone())
+            };
+            let session_dir_for = |harness| relocated_session_dir_at(harness, &home, &cwd, env);
+            assert_eq!(
+                session_dir_for(ManagedHarness::Qwen),
+                Some(store.join("projects")),
+                "the doctor/backfill lookup must resolve {}",
+                store.display()
+            );
+
+            let scans = scan_local_with(&home, &cwd, 0, session_dir_for).await;
+            let qwen = scans
+                .iter()
+                .find(|scan| scan.agent == AgentKind::QwenCode)
+                .unwrap_or_else(|| panic!("doctor must see {}: {scans:?}", store.display()));
+            assert_eq!(qwen.total, 1);
+
+            let (listed, _) = super::super::backfill::collect_local_sessions_with(
+                &home,
+                &cwd,
+                None,
+                session_dir_for,
+            )
+            .await;
+            assert!(
+                listed
+                    .iter()
+                    .any(|s| s.harness == ManagedHarness::Qwen
+                        && s.native_session_id == session_id),
+                "backfill must list the session in {}",
+                store.display()
+            );
+
+            // Control: the unmoved default store holds nothing for this checkout.
+            let unmoved = scan_local_with(&home, &cwd, 0, |_| None).await;
+            assert!(
+                unmoved.iter().all(|scan| scan.agent != AgentKind::QwenCode),
+                "{unmoved:?}"
+            );
+        }
     }
 
     /// Plants a Claude Code session (for `cwd`) with a sibling `memory/`

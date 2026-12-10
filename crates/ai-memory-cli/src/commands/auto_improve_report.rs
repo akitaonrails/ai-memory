@@ -9,6 +9,7 @@ use super::show::{terminal_body, terminal_text};
 use crate::cli::AutoImproveReportArgs;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, post_json};
+use crate::terminal::outln;
 
 #[derive(Serialize)]
 struct AutoImproveReportRequest {
@@ -55,11 +56,11 @@ pub async fn run(config: &Config, args: AutoImproveReportArgs) -> Result<()> {
         let response: AutoImproveReportStageResponse =
             post_json(&endpoint, "/admin/auto-improve/report", &request).await?;
         if args.json {
-            println!("{}", serde_json::to_string_pretty(&response)?);
+            outln!("{}", serde_json::to_string_pretty(&response)?)?;
         } else {
-            println!("{}", render_stage_human(&response, &project));
-            println!("{}", i18n.text("cli-auto-improve-report-machine-readable"));
-            println!("{}", serde_json::to_string_pretty(&response)?);
+            outln!("{}", render_stage_human(&response, &project))?;
+            outln!("{}", i18n.text("cli-auto-improve-report-machine-readable"))?;
+            outln!("{}", serde_json::to_string_pretty(&response)?)?;
         }
         return Ok(());
     }
@@ -67,11 +68,11 @@ pub async fn run(config: &Config, args: AutoImproveReportArgs) -> Result<()> {
     let report: AutoImproveTelemetryReport =
         post_json(&endpoint, "/admin/auto-improve/report", &request).await?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        outln!("{}", serde_json::to_string_pretty(&report)?)?;
     } else {
-        print_human_report(i18n, &report, &project);
-        println!("{}", i18n.text("cli-auto-improve-report-machine-readable"));
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        print_human_report(i18n, &report, &project)?;
+        outln!("{}", i18n.text("cli-auto-improve-report-machine-readable"))?;
+        outln!("{}", serde_json::to_string_pretty(&report)?)?;
     }
     Ok(())
 }
@@ -98,30 +99,30 @@ fn print_human_report(
     i18n: &ai_memory_core::i18n::Localizer,
     report: &AutoImproveTelemetryReport,
     project: &str,
-) {
-    println!(
+) -> std::io::Result<()> {
+    outln!(
         "{}",
         crate::localization::format(
             i18n,
             "cli-auto-improve-report-auto-improve-telemetry-for-project",
             &[("value0", project.to_string())]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-summary",
             &[("value0", terminal_body(&report.summary))]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-terminal-denominator",
             &[("value0", format!("{}", report.terminal_rates.denominator))]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-rates-approved-1-rejected-1-conflict-1-failed-1",
@@ -144,8 +145,8 @@ fn print_human_report(
                 )
             ]
         )
-    );
-    println!(
+    )?;
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-runs-with-learning-proposals",
@@ -157,39 +158,40 @@ fn print_human_report(
                 )
             ]
         )
-    );
+    )?;
 
     if !report.aggregate.top_targets.is_empty() {
-        println!("{}", i18n.text("cli-auto-improve-report-top-targets"));
+        outln!("{}", i18n.text("cli-auto-improve-report-top-targets"))?;
         for row in report.aggregate.top_targets.iter().take(10) {
-            println!("  - {}: {}", terminal_text(&row.key), row.count);
+            outln!("  - {}: {}", terminal_text(&row.key), row.count)?;
         }
     }
 
-    println!(
+    outln!(
         "{}",
         i18n.format(
             "cli-auto-improve-report-findings",
             &[("value0", format!("{}", report.findings.len()))]
         )
-    );
+    )?;
     for finding in report.findings.iter().take(10) {
-        println!(
+        outln!(
             "  - {} [{}]: {}",
             terminal_text(&finding.kind),
             terminal_text(&finding.severity),
             terminal_body(&finding.message)
-        );
+        )?;
     }
     if report.findings.len() > 10 {
-        println!(
+        outln!(
             "{}",
             i18n.format(
                 "cli-auto-improve-report-more",
                 &[("value0", format!("{}", report.findings.len() - 10))]
             )
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

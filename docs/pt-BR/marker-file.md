@@ -49,7 +49,8 @@ marcadores contendo apenas o espaço de trabalho resolvam o projeto canônico pe
 Um marcador cujo único conteúdo seja uma seção `[capture]` (veja
 [Exclusões de captura](#exclusões-de-captura) abaixo) é **transparente** para essa
 busca: `workspace`, `project`, `project_strategy` e as outras configurações
-encaminhadas (`drop_subagent_captures`, `[recall] default_global`, `[briefing]`,
+encaminhadas (`drop_subagent_captures`, `[recall] default_global` e
+`extra_scopes`, `[briefing]`,
 `[profile]`, `[retrieval] default_result_limit`, `[retrieval] min_relevance`,
 chaves de `[handoff]`, `[recovery]`, `[messaging]` e `[workstream]`) são resolvidas a partir do marcador ancestral
 mais próximo que declare ao menos uma delas, ignorando qualquer marcador
@@ -64,8 +65,8 @@ integrações geradas em TypeScript do OpenCode / OMP / Pi / OpenClaw. Em todos 
 a captura de hook e a busca de handoff enviam os mesmos parâmetros de consulta `cwd`, `workspace`, `project`,
 `project_strategy`, `drop_subagent`, `default_global`, `briefing`,
 `briefing_budget`, `profile_contribute`, `profile_consume`,
-`default_result_limit`, `min_relevance`, `handoff`,
-`recovery`, `ws_attach`, `ws_select` e `ws_idle` para o servidor conforme aplicável;
+`default_result_limit`, `min_relevance`, `extra_scopes`,
+`briefing_extra_scopes`, `handoff`, `recovery`, `ws_attach`, `ws_select` e `ws_idle` para o servidor conforme aplicável;
 a busca de handoff também envia `cwd` quando nenhum marcador existe, de modo que a rota padrão
 `project = basename(cwd)` funcione de forma consistente. Todo cliente também envia
 `identity` / `identity_src` quando o checkout possui uma identidade de repositório (veja
@@ -165,6 +166,25 @@ drop_subagent_captures = "true"
 [recall]
 default_global = "true"
 
+# Opcional. Projetos compartilhados que este repositório também lê, numa única
+# string entre aspas com entradas "workspace/project" separadas por vírgula (os
+# parsers do marcador leem linha a linha, então um array TOML ou um valor em
+# várias linhas não é lido). Um `memory_query` de projeto único feito nesta
+# árvore, com o projeto implícito ou nomeado com `workspace`+`project`, também
+# busca cada projeto listado que o CHAMADOR pode ler, com o mesmo ranking das
+# páginas do próprio projeto; esses resultados vêm marcados com
+# `scope: "extra"`, `workspace` e `project`. Um nome que não existe, ou sobre o
+# qual o chamador não tem Read, é pulado sem erro e sem dizer qual dos dois
+# casos ocorreu, então uma lista desatualizada nunca quebra uma consulta.
+# `scopes` explícito, `global=true` e `as_of` ignoram a lista. No máximo 25
+# entradas; uma entrada malformada é descartada (o servidor registra quantas) e
+# as outras ficam. Todo cliente de hook encaminha o valor no início da sessão,
+# e ele só é gravado no projeto quando o chamador da sessão tem Write nele;
+# remover a chave limpa a lista. Use para o projeto de contexto compartilhado
+# de uma organização em vez de `default_global`, que busca em todos os projetos
+# só com ranking por palavras-chave.
+extra_scopes = "default/org-context, default/org-deploy"
+
 # Optional. Inject a compiled project brief at session start (and after a
 # context clear — Claude Code re-fires SessionStart on /clear): the
 # session-start handoff fetch also returns this project's pinned /
@@ -207,6 +227,16 @@ max_chars = 4000
 # route answers 404 and the subagent starts without a brief. Off by default:
 # every subagent pays for the brief in tokens, so opt in per repo.
 inject_on_subagent_start = "true"
+
+# Opcional. Acrescenta ao brief as páginas fixadas e de `_rules/` dos projetos
+# de `[recall] extra_scopes` que o chamador da sessão pode ler, numa seção
+# "shared projects" com sua própria cerca de conteúdo não confiável. A seção
+# usa no máximo um quarto de `max_chars`, e só o que ela ocupa sai da parte do
+# próprio projeto; páginas que não cabem são contadas. Um quarto do menor
+# orçamento não comporta a seção cercada, então aumente `max_chars` (3000 ou
+# mais) ao ligar esta opção. Slots e páginas recentes dos projetos
+# compartilhados nunca entram. Desligado por padrão.
+include_extra_scopes = "true"
 
 # Optional. Override this project's handoff delivery at session start. Only an
 # explicit false / "no" / "off" / "0" turns it off; `true` turns it back on even

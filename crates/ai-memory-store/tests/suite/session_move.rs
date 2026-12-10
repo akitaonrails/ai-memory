@@ -34,6 +34,7 @@ fn hook_session(id: SessionId, ws: WorkspaceId, proj: ProjectId) -> NewSession {
         cwd: Some("/repo/app".into()),
         actor_user: None,
         origin: None,
+        lineage: None,
     }
 }
 

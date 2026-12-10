@@ -402,3 +402,148 @@ async fn local_reranker_selector_refuses_missing_or_tampered_weights_at_startup(
     };
     assert!(tampered_err.contains("does not match"), "{tampered_err}");
 }
+
+const GATEWAY_SENTINEL: &str = "SYNTHETIC_GATEWAY_CREDENTIAL_SENTINEL";
+
+/// Loopback stand-in for a Cohere-shaped `POST /v2/rerank`.
+async fn rerank_api_responder() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let recorded = seen.clone();
+    let app = axum::Router::new().route(
+        "/v2/rerank",
+        axum::routing::post(
+            move |headers: HeaderMap, body: axum::Json<serde_json::Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let authorization = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .map(|value| value.to_str().unwrap_or_default().to_owned());
+                    recorded.lock().unwrap().push((authorization, body.0));
+                    axum::Json(serde_json::json!({"results": [
+                        {"index": 2, "relevance_score": 0.9},
+                        {"index": 1, "relevance_score": 0.4},
+                        {"index": 0, "relevance_score": 0.1},
+                    ]}))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), seen)
+}
+
+fn endpoint_config(reranker: &str, url: String, model: &str) -> Config {
+    Config {
+        reranker: Some(reranker.into()),
+        rerank_endpoint: crate::config::RerankEndpointSettings {
+            url: Some(url),
+            model: Some(model.into()),
+            api_key_env: Some("GATEWAY_TEST_KEY".into()),
+        },
+        // The ambient OpenAI key is present on purpose: it must never be sent.
+        runtime_env: RuntimeEnv::with_process_env_for_tests(&[(
+            "GATEWAY_TEST_KEY",
+            GATEWAY_SENTINEL,
+        )])
+        .and_openai_api_key_for_tests(SENTINEL),
+        ..Config::default()
+    }
+}
+
+/// #2764, adversarial: the rerank-api backend sends only the credential
+/// `[rerank_endpoint].api_key_env` names, never OPENAI_API_KEY.
+#[tokio::test]
+async fn rerank_api_configured_server_reorders_with_only_the_named_credential() {
+    let (url, seen) = rerank_api_responder().await;
+    let health = ProviderHealth::default();
+    let config = endpoint_config("rerank-api", format!("{url}/v2/rerank"), "rerank-v3.5");
+    let setup = configure(&config, fixture().await, &health).unwrap();
+    assert!(setup.llm_providers.default.is_none());
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.reranker().name(), "rerank-api");
+    assert_eq!(stage.reranker().model(), "rerank-v3.5");
+    assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].0.as_deref(),
+        Some(format!("Bearer {GATEWAY_SENTINEL}").as_str())
+    );
+    assert_eq!(seen[0].1["model"], "rerank-v3.5");
+    assert_eq!(seen[0].1["top_n"], 3);
+    let snapshot = health.snapshot();
+    let row = snapshot
+        .llm_workloads
+        .iter()
+        .find(|row| row.workload == LlmWorkload::Rerank)
+        .unwrap();
+    assert_eq!((row.calls, row.successes, row.errors), (1, 1, 0));
+}
+
+#[tokio::test]
+async fn rerank_api_refuses_startup_without_an_explicit_endpoint() {
+    let mut without_endpoint = endpoint_config("rerank-api", String::new(), "m");
+    without_endpoint.rerank_endpoint = crate::config::RerankEndpointSettings::default();
+    let without_url = endpoint_config("rerank-api", String::new(), "m");
+    let remote_without_key = Config {
+        rerank_endpoint: crate::config::RerankEndpointSettings {
+            url: Some("https://rerank.example/v2/rerank".into()),
+            model: Some("m".into()),
+            api_key_env: None,
+        },
+        ..endpoint_config("rerank-api", String::new(), "m")
+    };
+    let plain_http_remote =
+        endpoint_config("rerank-api", "http://rerank.example/v2/rerank".into(), "m");
+    for (config, needle) in [
+        (without_endpoint, "requires [rerank_endpoint]"),
+        (without_url, "rerank_endpoint.url is missing"),
+        (remote_without_key, "requires a credential"),
+        (plain_http_remote, "invalid rerank endpoint"),
+    ] {
+        let error = match configure(&config, fixture().await, &ProviderHealth::default()) {
+            Ok(_) => panic!("rerank-api without an explicit endpoint must refuse startup"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(needle), "{error}");
+        assert!(!error.contains(SENTINEL) && !error.contains(GATEWAY_SENTINEL));
+    }
+}
+
+/// #2765, adversarial: with `[rerank_endpoint]`, decisions-choice calls the
+/// configured gateway path with only the named credential, never
+/// OPENAI_API_KEY, needs no `llm_model`, and accepts a resolved model name.
+#[tokio::test]
+async fn decisions_choice_gateway_sends_only_the_named_credential() {
+    let (url, seen) = responder(Reply::Prefer(vec![("c", 0.7), ("b", 0.2), ("a", 0.1)])).await;
+    let config = endpoint_config(
+        "decisions-choice",
+        format!("{url}/v1/decisions"),
+        "gateway/luna-alias",
+    );
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.reranker().name(), "decisions");
+    assert_eq!(stage.reranker().model(), "gateway/luna-alias");
+    assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].0.as_deref(),
+        Some(format!("Bearer {GATEWAY_SENTINEL}").as_str())
+    );
+    assert_eq!(seen[0].1["model"], "gateway/luna-alias");
+}
+
+#[tokio::test]
+async fn rerank_endpoint_is_ignored_when_no_direct_reranker_uses_it() {
+    let mut config = endpoint_config("llm", "http://rerank.example/x".into(), "m");
+    config.reranker = None;
+    config.rerank_endpoint.api_key_env = Some("ABSENT_RERANK_KEY".into());
+    let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
+    assert!(setup.server.rerank_stage().is_none());
+}

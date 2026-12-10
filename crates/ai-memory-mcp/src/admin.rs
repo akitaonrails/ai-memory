@@ -28,6 +28,8 @@
 //! - `POST /admin/purge-project`  — delete a project's rows and wiki files
 //!   (logical unless `compact` is set; see `ai_memory_store::Compaction`).
 //! - `POST /admin/purge-session`  — delete one session and what it derived.
+//! - `POST /admin/messages/purge` — delete finished (claimed or cancelled)
+//!   agent messages older than a cutoff; a preview unless `confirm` is set.
 //! - `POST /admin/sessions/backfill-summaries` — preview or backfill ended session summaries.
 //! - `POST /admin/repair-session-times` — correct `started_at`/`ended_at` of
 //!   already-imported sessions from caller-supplied candidate times (the CLI
@@ -777,6 +779,7 @@ pub fn admin_router_with_token_tool_retention(
         .route("/admin/messages/send", post(crate::messages::send))
         .route("/admin/messages/pop", post(crate::messages::pop))
         .route("/admin/messages/cancel", post(crate::messages::cancel))
+        .route("/admin/messages/purge", post(handle_purge_messages))
         .route("/admin/pending-writes", get(handle_pending_writes_list))
         .route(
             "/admin/pending-writes/{id}",
@@ -3805,6 +3808,93 @@ async fn handle_expire_handoffs(
                 "expired": expired,
                 "workspace": req.workspace,
                 "project": req.project,
+            })),
+        ),
+        Err(e) => internal_err(e.to_string()),
+    }
+}
+
+/// `POST /admin/messages/purge` request body.
+#[derive(Deserialize)]
+struct PurgeMessagesRequest {
+    /// Purge messages that finished (were claimed or cancelled) at least this
+    /// many days ago. Required, at least 1.
+    older_than_days: u32,
+    /// Limit the purge to messages sent from or to this workspace.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// With `workspace`, limit it to messages sent from or to this project.
+    #[serde(default)]
+    project: Option<String>,
+    /// Without `confirm: true` the server only reports what would go.
+    #[serde(default)]
+    confirm: bool,
+    /// Explicit preview override: `dry_run: true` always wins over `confirm: true`.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+/// `POST /admin/messages/purge` — delete claimed and cancelled agent messages
+/// that finished at least `older_than_days` ago (#2694).
+///
+/// Pending and editing messages are never touched. Without `confirm` (or when
+/// `dry_run` is `true`, which always wins over `confirm`) this is a preview
+/// that deletes nothing. Either way the reply names every project the messages
+/// were sent from or to, with how many each would keep: a project left with
+/// none no longer has mail holding it back from the scheduled empty-project
+/// cleanup.
+async fn handle_purge_messages(
+    State(state): State<Arc<AdminState>>,
+    Json(req): Json<PurgeMessagesRequest>,
+) -> impl IntoResponse {
+    if req.older_than_days == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "older_than_days must be at least 1" })),
+        );
+    }
+    let scope = match (req.workspace.as_deref(), req.project.as_deref()) {
+        (None, None) => ai_memory_store::MessagePurgeScope::All,
+        (Some(workspace), None) => match lookup_ws_no_create(&state, workspace).await {
+            Ok(ws) => ai_memory_store::MessagePurgeScope::Workspace(ws),
+            Err(e) => return e,
+        },
+        (Some(workspace), Some(project)) => {
+            match lookup_ws_proj_no_create(&state, workspace, project).await {
+                Ok((ws, proj)) => ai_memory_store::MessagePurgeScope::Project(ws, proj),
+                Err(e) => return e,
+            }
+        }
+        (None, Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "project requires workspace" })),
+            );
+        }
+    };
+    // Saturating like the other `*_days` windows here: a span past the
+    // timestamp range is "older than anything", not a wrapped future cutoff.
+    let cutoff_us = jiff::Timestamp::now()
+        .as_microsecond()
+        .saturating_sub(i64::from(req.older_than_days).saturating_mul(US_PER_DAY));
+    let dry_run = req.dry_run || !req.confirm;
+    let mode = if dry_run {
+        ai_memory_store::PurgeMode::Preview
+    } else {
+        ai_memory_store::PurgeMode::Commit
+    };
+    match state
+        .writer
+        .purge_finished_messages(scope, cutoff_us, mode)
+        .await
+    {
+        Ok(summary) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "dry_run": dry_run,
+                "older_than_days": req.older_than_days,
+                "removed": summary.removed,
+                "projects": summary.projects,
             })),
         ),
         Err(e) => internal_err(e.to_string()),
@@ -11077,6 +11167,7 @@ mod tests {
             ("POST", "/admin/messages/send"),
             ("POST", "/admin/messages/pop"),
             ("POST", "/admin/messages/cancel"),
+            ("POST", "/admin/messages/purge"),
         ] {
             let request = Request::builder()
                 .method(method)
@@ -11120,6 +11211,7 @@ mod tests {
                     to_workspace_id: ws,
                     to_project_id: recipient,
                     to_agent: None,
+                    to_session: None,
                     subject: None,
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
@@ -11682,6 +11774,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11698,6 +11791,7 @@ mod tests {
                     cwd: None,
                     actor_user: Some(IdentityKey::User(owner.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11924,6 +12018,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11941,6 +12036,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: Some(IdentityKey::User(user.into()).storage_key()),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -12141,6 +12237,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -14031,6 +14128,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14193,6 +14291,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14339,6 +14438,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14463,6 +14563,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14569,6 +14670,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14728,6 +14830,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -14823,6 +14926,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -17147,6 +17251,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -17462,6 +17567,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();

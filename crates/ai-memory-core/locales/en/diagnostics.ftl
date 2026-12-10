@@ -13,6 +13,9 @@ diag-profile-api-key-unsupported = provider not configured: api_key_env is not s
 diag-building-llm-provider-chains = building LLM provider chains from config
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model (and api_key_env for a non-loopback url); no endpoint or key is inferred
 diag-aborted-no-input = aborted (no input)
 diag-aborted = aborted
 diag-reading = reading { $value0 }
@@ -84,6 +87,10 @@ diag-syncing-output-archive-at = syncing output archive at { $value0 }
 diag-opencode-config-path-has-no-parent-directory = OpenCode config path has no parent directory
 diag-inspecting = inspecting { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = refusing to archive { $value0 }: { $value1 } bytes exceeds the per-asset limit of { $value2 }
+diag-refusing-to-archive-stored-size-exceeds-the-per = refusing to archive { $value0 }: stored size of { $size } bytes exceeds the per-asset limit of { $max_asset_bytes }
+diag-agent-backup-would-exceed-entries-including-manifest = agent backup would exceed { $max_archive_entries } entries including manifest.json. Select fewer assets with --agents or --scope.
+diag-agent-backup-exceeds-the-restore-payload-limit = agent backup exceeds the restore payload limit. Select fewer assets with --agents or --scope.
+diag-backup-manifest-exceeds-the-byte-limit = backup manifest exceeds the { $max_manifest_bytes } byte limit. Select fewer assets with --agents or --scope.
 diag-archiving = archiving { $value0 }
 diag-serializing-agent-backup-manifest = serializing agent backup manifest
 diag-archiving-manifest-json = archiving manifest.json
@@ -611,6 +618,7 @@ diag-scheduled-forget-sweep-had-scope-errors = scheduled forget sweep had { $val
 diag-scheduled-rule-based-lint-had-scope-errors = scheduled rule-based lint had { $value0 } scope errors
 diag-scheduled-llm-lint-had-scope-errors = scheduled LLM lint had { $value0 } scope errors
 diag-building-embedder-from-config = building embedder from config
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs is set, but embedding_provider is unset, so the keyless local default would run and ignore those keys; set embedding_provider to the provider the keys belong to, or remove embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER: the reranker judges candidates with the configured LLM provider. Set a provider or unset AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = building LLM provider chain from config
 diag-llm-provider-configured-but-chain-construction-returned = LLM provider configured but chain construction returned none
@@ -1087,3 +1095,9 @@ diag-about-to-migrate-the-database-schema-without-a = about to migrate the datab
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = invalid page path: { $value0 }
+
+diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted

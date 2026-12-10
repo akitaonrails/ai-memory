@@ -376,6 +376,7 @@ async fn digest_inputs_read_entries_stack_and_newness() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -449,6 +450,7 @@ async fn hook_ingest_stamps_origin_on_create_and_on_an_existing_row() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -490,6 +492,7 @@ async fn hook_ingest_stamps_origin_on_create_and_on_an_existing_row() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -507,6 +510,7 @@ async fn hook_ingest_stamps_origin_on_create_and_on_an_existing_row() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin: Some(ai_memory_core::SessionOrigin::Automation),
+            lineage: None,
         };
         let obs = NewObservation {
             occurred_at: None,
@@ -780,6 +784,7 @@ async fn harvest_reads_past_a_batch_of_automation_prompts() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin,
+            lineage: None,
         };
         let obs = NewObservation {
             session_id: session,
@@ -865,6 +870,7 @@ async fn harvest_reads_every_row_of_a_timestamp_group_split_by_the_batch() {
             cwd: Some("/repo/app".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

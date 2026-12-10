@@ -254,6 +254,57 @@ impl SessionOrigin {
     }
 }
 
+/// A launcher-supplied conversation lineage key (`AI_MEMORY_LINEAGE`, #2702).
+///
+/// Several independent conversations can share one folder, and so one
+/// project. A launcher that knows which conversation a session continues sets
+/// the same key for both; automatic handoffs, the cut-off-session notice and
+/// the recovery packet then stay inside that key. Parsed once at the hook
+/// boundary: 1 to [`SessionLineage::MAX_LEN`] characters of ASCII letters,
+/// digits, `.`, `_`, `:` and `-`, after trimming surrounding whitespace.
+/// Anything else is rejected, so the stored column holds a valid key or NULL.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SessionLineage(String);
+
+impl SessionLineage {
+    /// Longest accepted key, in bytes (every accepted byte is ASCII).
+    pub const MAX_LEN: usize = 128;
+
+    /// Parse a client-supplied lineage key. `None` for an empty, overlong or
+    /// malformed value.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let valid = !value.is_empty()
+            && value.len() <= Self::MAX_LEN
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+        valid.then(|| Self(value.to_owned()))
+    }
+
+    /// The stored key.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SessionLineage {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value).ok_or_else(|| "invalid session lineage".to_owned())
+    }
+}
+
+impl From<SessionLineage> for String {
+    fn from(value: SessionLineage) -> Self {
+        value.0
+    }
+}
+
 /// Input for beginning a session row.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewSession {
@@ -284,6 +335,12 @@ pub struct NewSession {
     /// else.
     #[serde(default)]
     pub origin: Option<SessionOrigin>,
+    /// Conversation lineage the launcher declared (#2702). `None` for every
+    /// session whose hook carried no valid `AI_MEMORY_LINEAGE`. Only the hook
+    /// ingest and session-start claim paths set it; the first non-NULL value
+    /// a session row receives is kept.
+    #[serde(default)]
+    pub lineage: Option<SessionLineage>,
 }
 
 /// Reported cumulative token usage for one session (token-cost visibility).
@@ -364,6 +421,48 @@ mod tests {
             assert_eq!(SessionOrigin::parse_wire(unknown), None, "{unknown:?}");
         }
         assert_eq!(SessionOrigin::Automation.as_str(), "automation");
+    }
+
+    #[test]
+    fn session_lineage_accepts_only_the_documented_alphabet_and_length() {
+        let max = "a".repeat(SessionLineage::MAX_LEN);
+        for (raw, stored) in [
+            ("orca:bot-7.chat_42", "orca:bot-7.chat_42"),
+            ("  conv-1\n", "conv-1"),
+            (max.as_str(), max.as_str()),
+        ] {
+            assert_eq!(
+                SessionLineage::parse(raw)
+                    .as_ref()
+                    .map(SessionLineage::as_str),
+                Some(stored),
+                "{raw:?}"
+            );
+        }
+        let too_long = "a".repeat(SessionLineage::MAX_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            "has space",
+            "semi;colon",
+            "slash/x",
+            "back\\slash",
+            "per%cent",
+            "ünï",
+            "line\nbreak",
+            too_long.as_str(),
+        ] {
+            assert_eq!(SessionLineage::parse(bad), None, "{bad:?}");
+        }
+        // The serde form re-validates, so a stored NewSession cannot smuggle
+        // an invalid key past the parser.
+        assert!(serde_json::from_str::<SessionLineage>("\"bad key\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<SessionLineage>("\"conv-1\"")
+                .unwrap()
+                .as_str(),
+            "conv-1"
+        );
     }
 }
 

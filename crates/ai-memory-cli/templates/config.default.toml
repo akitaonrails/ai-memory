@@ -6,7 +6,7 @@
 # `data_dir` is intentionally absent here: it's set by `--data-dir`
 # or `AI_MEMORY_DATA_DIR`, and the config file lives inside it.
 
-# Human-facing terminal language: "en" or "pt-BR". --language overrides this.
+# Human-facing terminal language: "en", "pt-BR" or "es-AR". --language overrides this.
 # JSON, MCP, stored content and technical diagnostics keep their original format.
 language = "en"
 
@@ -118,9 +118,17 @@ log_level = "info"
 #   - "decisions-choice": calls OpenAI Decisions directly (needs OPENAI_API_KEY
 #     and an explicit llm_model, without a generative provider; choice
 #     probabilities are relative to the pool, so leave min_relevance unset).
+#     With a [rerank_endpoint] table it calls that gateway instead, with only
+#     the credential the table names.
+#   - "rerank-api": posts the Cohere-style rerank request (model, query,
+#     documents, top_n) to the [rerank_endpoint] url and reads
+#     results[].index / relevance_score. Works with Cohere /v2/rerank, Jina,
+#     vLLM and OpenRouter /api/v1/rerank. Scores must be normalized to [0, 1];
+#     anything else keeps the local order.
 # reranker = "llm"
 #   reranker = "local"
 #   reranker = "decisions-choice"
+#   reranker = "rerank-api"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
@@ -395,6 +403,14 @@ log_level = "info"
 #   embedding_query_prefix    = "query: "
 #   embedding_document_prefix = "passage: "
 
+# Reserve API keys for the embedding provider above, by environment-variable
+# name. When a key reports exhausted credit, quota or a rate limit, the next one
+# embeds with the same provider, model and dimension, so stored vectors stay
+# valid. A listed variable that is unset stops `serve`. Not for `local`,
+# `copilot` or an unset embedding_provider (the keyless local default). See
+# docs/llm-provider-fallback.md#embedding-api-key-fallback.
+#   embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+
 # --- Session lifecycle (server-side) --------------------------------------
 # [sessions] idle_end_after_hours = N (default 0 = off): the maintenance
 # tick ends open sessions whose last activity is older than N hours
@@ -472,6 +488,19 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 #   model = "gemini-3.5-flash"
 #   api_key_env = "GEMINI_API_KEY"
 #
+# Explicit destination for reranker = "rerank-api", and the opt-in gateway
+# for reranker = "decisions-choice". Nothing here is inferred: url and model are
+# required, and api_key_env names the environment variable holding the bearer
+# credential (never the credential itself, and never borrowed from another
+# provider). url is used as written, path included; it must be https, or http to
+# a loopback IP literal, with no userinfo, query or fragment. api_key_env is
+# required unless the url is a loopback IP. Ignored by the other rerankers.
+# Env form: AI_MEMORY_RERANK_ENDPOINT__URL, __MODEL, __API_KEY_ENV.
+#   [rerank_endpoint]
+#   url = "https://api.cohere.com/v2/rerank"
+#   model = "rerank-v3.5"
+#   api_key_env = "COHERE_API_KEY"
+
 # NOTE: commented example tables stay below the first real table, where the
 # top-level keys have ended. A `[table]` header owns every key after it, so an
 # example table uncommented above a top-level key would silently capture it.

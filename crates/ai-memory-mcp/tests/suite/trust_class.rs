@@ -163,6 +163,7 @@ async fn memory_patch_page_cannot_launder_tool_result_and_query_surfaces_trust_c
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -330,6 +331,7 @@ async fn memory_write_page_and_batch_cannot_launder_overwrites_or_tombstones() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -697,6 +699,7 @@ async fn memory_query_demotes_tool_result_below_operator_authored_by_default() {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -829,6 +832,7 @@ async fn seed_poisoned_session(h: &Harness) -> SessionId {
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

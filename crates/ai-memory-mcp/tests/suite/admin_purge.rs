@@ -126,6 +126,7 @@ async fn seed_ended_session_summary(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -230,6 +231,7 @@ async fn seed_two_projects(store: &Store, wiki: &Wiki) -> (WorkspaceId, ProjectI
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -938,6 +940,7 @@ async fn purge_session_dry_run_and_confirmed_purge_both_report_collateral_damage
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1729,6 +1732,7 @@ async fn purge_project_dry_run_counts_observations_stamped_from_another_projects
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1874,6 +1878,7 @@ async fn purge_project_dry_run_and_confirmed_purge_both_report_collateral_damage
 
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2347,5 +2352,259 @@ async fn purge_project_refuses_a_real_id_from_another_workspace() {
             .unwrap()
             .is_some(),
         "the foreign row must be untouched"
+    );
+}
+
+/// `POST /admin/messages/purge` (#2694): without `confirm` it reports what
+/// would go and deletes nothing; with `confirm` it removes only finished mail
+/// older than the window, never a pending message.
+#[tokio::test]
+async fn purge_messages_previews_then_removes_only_old_finished_mail() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let send = |body: &str| ai_memory_core::NewAgentMessage {
+        from_workspace_id: ws,
+        from_project_id: sender,
+        from_agent: AgentKind::Other,
+        from_session_id: None,
+        from_owner_user: None,
+        to_workspace_id: ws,
+        to_project_id: recipient,
+        to_agent: None,
+        to_session: None,
+        subject: None,
+        body: body.into(),
+        nature: ai_memory_core::MessageNature::Unknown,
+        evidence: None,
+    };
+    let old = store.writer.insert_message(send("old")).await.unwrap();
+    store
+        .writer
+        .cancel_messages(ws, sender, Some(old))
+        .await
+        .unwrap();
+    let recent = store.writer.insert_message(send("recent")).await.unwrap();
+    store
+        .writer
+        .cancel_messages(ws, sender, Some(recent))
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_message(send("still pending"))
+        .await
+        .unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET created_at = 0, cancelled_at = 0 WHERE id = ?1",
+            [old.as_bytes().to_vec()],
+        )
+        .unwrap();
+    let request = |confirm: bool| {
+        json!({
+            "older_than_days": 30,
+            "workspace": "default",
+            "project": "recipient",
+            "confirm": confirm,
+        })
+    };
+
+    let preview = post(state.clone(), "/admin/messages/purge", request(false)).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = body_json(preview).await;
+    assert_eq!(preview["dry_run"], true, "{preview}");
+    assert_eq!(preview["removed"], 1, "{preview}");
+    assert_eq!(
+        preview["projects"],
+        json!([
+            {"workspace": "default", "project": "recipient", "removed": 1, "remaining": 2},
+            {"workspace": "default", "project": "sender", "removed": 1, "remaining": 2},
+        ])
+    );
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_some(),
+        "a preview deletes nothing"
+    );
+
+    let purged = post(state, "/admin/messages/purge", request(true)).await;
+    assert_eq!(purged.status(), StatusCode::OK);
+    let purged = body_json(purged).await;
+    assert_eq!(purged["dry_run"], false, "{purged}");
+    assert_eq!(purged["removed"], 1, "{purged}");
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, recent)
+            .await
+            .unwrap()
+            .is_some(),
+        "mail cancelled inside the window stays"
+    );
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+/// The purge resolves names without creating them, and refuses a request it
+/// cannot scope: a zero-day window, a project without its workspace, or a
+/// project that does not exist.
+#[tokio::test]
+async fn purge_messages_refuses_an_unscoped_or_unknown_target() {
+    let tmp = TempDir::new().unwrap();
+    let (state, _store) = make_state(&tmp).await;
+    for (body, status) in [
+        (json!({ "older_than_days": 0 }), StatusCode::BAD_REQUEST),
+        (
+            json!({ "older_than_days": 30, "project": "any" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({ "older_than_days": 30, "workspace": "default", "project": "missing" }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let resp = post(state.clone(), "/admin/messages/purge", body.clone()).await;
+        assert_eq!(resp.status(), status, "{body}");
+    }
+}
+
+/// Mirrors `purge_project_confirm_true_and_dry_run_true_still_only_previews`:
+/// a direct HTTP caller posting `{"confirm": true, "dry_run": true}` to
+/// `POST /admin/messages/purge` must run the preview branch and never delete
+/// rows; `{"confirm": true, "dry_run": false}` deletes them as the control.
+#[tokio::test]
+async fn purge_messages_confirm_true_and_dry_run_true_still_only_previews() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let old = store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: None,
+            body: "old finished".into(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+        })
+        .await
+        .unwrap();
+    store
+        .writer
+        .cancel_messages(ws, sender, Some(old))
+        .await
+        .unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET created_at = 0, cancelled_at = 0 WHERE id = ?1",
+            [old.as_bytes().to_vec()],
+        )
+        .unwrap();
+
+    let preview = post(
+        state.clone(),
+        "/admin/messages/purge",
+        json!({
+            "older_than_days": 30,
+            "confirm": true,
+            "dry_run": true,
+        }),
+    )
+    .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview = body_json(preview).await;
+    assert_eq!(
+        preview["dry_run"], true,
+        "confirm: true must not defeat dry_run: true: {preview}"
+    );
+    assert_eq!(preview["removed"], 1, "{preview}");
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_some(),
+        "{{confirm: true, dry_run: true}} must not delete finished messages"
+    );
+
+    let committed = post(
+        state,
+        "/admin/messages/purge",
+        json!({
+            "older_than_days": 30,
+            "confirm": true,
+            "dry_run": false,
+        }),
+    )
+    .await;
+    assert_eq!(committed.status(), StatusCode::OK);
+    let committed = body_json(committed).await;
+    assert_eq!(committed["dry_run"], false, "{committed}");
+    assert_eq!(committed["removed"], 1, "{committed}");
+    assert!(
+        store
+            .reader
+            .message_in_mailbox(ws, recipient, old)
+            .await
+            .unwrap()
+            .is_none(),
+        "{{confirm: true, dry_run: false}} control must delete the eligible finished message"
     );
 }

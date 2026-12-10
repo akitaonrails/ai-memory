@@ -13,16 +13,75 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- `memory_write_page` and `memory_write_pages_batch` now accept a checkout
+  directory (`cwd`). A write that names no destination goes to the project
+  that checkout belongs to instead of the active project, using the same
+  lookup as manual handoffs: the match is authorized like a named project and
+  an ambiguous match is refused before writing. When the `cwd` matches no
+  checkout, `memory_write_page` keeps using the active project, but
+  `memory_write_pages_batch` refuses and writes nothing, so a bulk import never
+  lands in a stale active project. Static MCP clients still pass `workspace`
+  and `project` on every project-scoped call. (#2705)
+
+- Added `disconnect-profile` for confirmed, digest-bound removal of standalone
+  wiring from one exclusive relocated Claude profile on macOS and Linux, with
+  private recovery files and no service, credential, or memory-data cleanup. (#2736)
+
+- `ai-memory message purge --older-than-days N [--workspace W [--project P]]
+  [--confirm]` deletes claimed and cancelled agent messages that finished at
+  least N days ago; pending and editing messages are never touched. Without
+  `--confirm` it only reports, per project, how many messages it would remove
+  and how many stay, and marks a project the purge would leave without mail.
+  Cancelling a message now records `cancelled_at` (V119), so cancelled mail ages
+  from its cancellation; mail cancelled earlier falls back to its creation
+  time. Backed by the root-only `POST /admin/messages/purge`. (#2694)
+
+- A message can now be addressed to one session as well as to a harness:
+  `memory_message_send` takes an optional `to_session` (`ai-memory message
+  send --to-session`), and only that session can claim the message, by queue
+  pop or by id. The session must already be registered in the recipient
+  project and visible to the sender; an unknown session, one in another
+  project and another operator's session are refused with the same error and
+  nothing is queued. A session-aware client pops as its own session; a static
+  client passes `session_id` to `memory_message_pop` (`ai-memory message pop
+  --session`). `memory_message_list`, the CLI listing and the `/web` inbox show
+  the addressed session, and the inbox notices count only mail the receiving
+  session can claim, and a `message_send` admission webhook receives it as
+  `ctx.to_session`. Stored as `agent_messages.to_session_id` (V120); mail
+  sent earlier has none and is claimed as before. (#2745, #2760)
+
+- A repository can now also read shared projects. Set `[recall] extra_scopes =
+  "default/org-context, default/org-deploy"` in `.ai-memory.toml` and every
+  hook client records the list on the project at session start, when the
+  session's caller has Write access to it. A single-project `memory_query`
+  then searches each listed project the caller may read through the normal
+  ranking and marks those hits `scope: "extra"` with their workspace and
+  project. A missing or forbidden name is skipped without an error and without
+  saying which, and explicit `scopes`, `global` and `as_of` ignore the list.
+  `[briefing] include_extra_scopes = true` adds the shared projects' pinned
+  and `_rules/` pages to the brief, using at most a quarter of `max_chars`.
+  Existing projects store no list, so nothing changes until a marker sets one.
+  (#2696)
+
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
   brief over the read-only `/api/v1` API, turn and lifecycle capture over
-  `POST /hook`. Its one dependency is `httpx`. (#2183)
+  `POST /hook`. Its one dependency is `httpx`. Install the plugin from the
+  source tree with `python -m pip install ./companions/ai-memory-hermes`. (#2183, #2673)
 
 - `ai-memory doctor` now reports installed Claude Code settings hooks that
   carry no bounded timeout. An install made before `install-hooks` wrote one
   leaves every event on the harness's 600-second default, which no other
   signal shows (#2621).
+
+- Added Argentine Spanish (`es-AR`) as an interface language for the web UI
+  and human CLI output. Select it with `--language es-AR`,
+  `AI_MEMORY_LANGUAGE=es-AR`, `language = "es-AR"` in `config.toml` or the web
+  language selector. Any Spanish browser or locale tag (`es`, `es-MX`,
+  `es_ES.UTF-8`) gets the same catalog. Confirmation prompts now accept
+  `si`/`sí` next to `y`/`yes` and `s`/`sim` in every language. The bundled web
+  guides stay in English under `es-AR`. (#2566)
 
 - `ai-memory doctor` now explains why a Claude Code agent that ran here
   captured nothing under an SDK/ACP host (OpenBot, ACP) launched with
@@ -38,6 +97,22 @@ version in [`docs/changelog/`](docs/changelog/):
   consolidation of the whole session on every run; run the timer with
   `--no-consolidate` and consolidate once by running without it. The flag is
   additive and off by default. (#2672)
+
+- `embedding_fallback_api_key_envs` lists environment variables with reserve
+  API keys for the configured embedding provider. When a key reports exhausted
+  credit, quota or a rate limit, the next key embeds with the same provider,
+  model and dimension, so stored vectors stay valid and a depleted key no
+  longer leaves new pages without a vector. A set-aside key is probed again
+  after `llm_quota_cooldown_secs`, or after the provider's reset hint when that
+  is longer. The list is empty by default. (#2746)
+
+- `ai-memory-importer external-conversation` accepts an optional per-message
+  `author`, so an imported group chat keeps who said what instead of
+  collapsing every message to the importing client. The author is one line of
+  at most 128 bytes, is scrubbed like the message content, and is stored as an
+  `<author>: ` prefix on the message text. It is display text only, never an
+  ai-memory user or a page's `author_id`. Messages without it import exactly
+  as before, with unchanged ingest keys. (#2681)
 
 - Prebuilt `ai-memory-importer` archives now ship in each GitHub release next
   to the server archives for Linux (`x86_64`, `aarch64`) and macOS (`aarch64`,
@@ -56,7 +131,81 @@ version in [`docs/changelog/`](docs/changelog/):
   checkpoint records what was kept. Only the CLI and `POST /admin/write-page`
   (`allow_text`) accept it; MCP tools and hooks do not. (#2704)
 
+- The `/web` page view gained **Copy markdown** and **Download .md** next to
+  its history link, so a page can be sent to someone who has no access to the
+  server. Both hand over the page's markdown source; Copy appears only where
+  the browser allows clipboard access (HTTPS or a loopback address). (#2715)
+
+- `memory_handoff_list` can now read handoff history without claiming
+  anything. `state` picks `open` (the default, so existing callers see no
+  change), `accepted`, `expired` or `all`; accepted rows carry the receiving
+  `accepted_by_session`. `accepted_by_session` also works as a filter applied
+  before the limit, `metadata_only=true` drops the summary, questions, steps,
+  files, cwd and owner fields, and `after` with the returned `next_after` pages
+  through the full history until `has_more` is false. The owner filter applies
+  in every state, so another operator's accepted or expired handoffs stay
+  hidden like their open ones. The `/api/v1` handoff listing now includes
+  `from_session_id`, `accepted_by_session` and `accepted_by_agent`, and the
+  TypeScript SDK adds `handoffs.history`. The tool count stays 27 (#2733).
+
+- `AI_MEMORY_LINEAGE` keeps an automatic handoff inside the conversation that
+  left it when one folder hosts several at once. A launcher sets it per
+  conversation; the session keeps the first key its hooks send, its automatic
+  handoff carries it, and session start delivers an automatic handoff, names a
+  cut-off session or shows a recovery snapshot only within the same lineage.
+  Older automatic batons in the same directory are also expired only within
+  it. Sessions without the variable see each other's handoffs exactly as
+  before, so existing installs are unchanged, and manual handoffs stay
+  project-wide. A key is 1 to 128 characters of `A-Za-z0-9._:-`; an invalid
+  one is ignored with one stderr line. The native hook, the shell and
+  PowerShell bundles and the generated TypeScript plugins all forward it;
+  migration V121 adds the nullable column (#2702).
+
+- `ai-memory run --jail=protect-git-metadata` passes ai-jail 3.8.0's
+  `--protect-git-metadata`, which stops the agent writing `.git/hooks`,
+  `.git/config`, `config.worktree` and `.gitmodules` while objects, refs and
+  the index stay writable. The toggle only switches the protection on: it is
+  not a checklist row, and `--jail=no-protect-git-metadata` is refused, so a
+  jailed run never turns off a protection the user's own ai-jail config
+  enables. An older ai-jail gets the usual "needs ai-jail 3.8.0" error. (#2761)
+
+- `reranker = "rerank-api"` reranks `memory_query` candidates through any
+  Cohere-style `/rerank` endpoint (Cohere `/v2/rerank`, Jina, vLLM, OpenRouter
+  `/api/v1/rerank`). It sends `model`, `query`, the bounded title and snippet
+  of each candidate as `documents`, and `top_n`, and reads
+  `results[].index` and `relevance_score`. A new `[rerank_endpoint]` table
+  names the `url`, `model` and `api_key_env`; nothing is inferred, and a
+  missing piece refuses `ai-memory serve` startup. The credential goes only
+  over `https` or to a loopback IP over `http`, never through a redirect or
+  an inherited proxy. Scores must lie in `[0, 1]`, so `min_relevance` works
+  with them; raw logits, a missing, duplicate or out-of-range index, a
+  timeout or an HTTP error keep the fused order. Calls share the foreground
+  LLM slots and appear in the `rerank` workload row (#2764).
+
+- `reranker = "decisions-choice"` can now go through a gateway. With a
+  `[rerank_endpoint]` table it posts to that URL, path included, sends only
+  the credential `api_key_env` names, and accepts a response that names a
+  different model than the requested alias, logging the resolved name.
+  Without the table the backend behaves exactly as before: `OPENAI_API_KEY`
+  goes only to `https://api.openai.com` and the response model must match
+  `llm_model` (#2765).
+
+- `ai-memory run` accepted `qwen` (aliases `qwen-code`, `qwencode`) and managed
+  Qwen Code as a workstream harness, starting fresh sessions with a generated
+  `--session-id` and resuming returning ones with `--resume <id>`. Prompts as
+  typed, visible assistant text, and tool calls and results were imported
+  read-only from Qwen Code's session store, wherever `QWEN_RUNTIME_DIR`, the
+  settings' `advanced.runtimeOutputDir`, or `QWEN_HOME` put it, limited to the
+  exact checkout. The first managed launch wired Qwen Code's hooks and MCP, and
+  `install-hooks`, `install-mcp`, `setup`, `backup-agents`, `restore-agents`,
+  `doctor`, and transcript backfill followed `QWEN_HOME`. Verified against
+  Qwen Code 0.29.6. (#2771)
+
 ### Fixed
+
+- Preserved the later cooldown deadline when overlapping embedding requests
+  fail on the same API key, so a shorter retry hint does not send traffic
+  back to the key early. (#2776)
 
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
@@ -72,6 +221,189 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Expired the older automatic handoff when the next session ended in the
+  same Windows directory spelled with different casing or path separators.
+  `memory_handoff_list` showed both, and the older one could still be
+  claimed. (#2768)
+- Stopped `memory_patch_page` sections, and approved auto-improve patches,
+  at unnamed Markdown headings such as a bare `##` (auto-improve also at
+  indented or tab-separated headings). Replacing the preceding section could
+  delete the text under that heading. An unnamed heading is still not an
+  edit target. (#2749)
+- Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
+  Markdown page selected for import. Even a dry run could replace that
+  source page with a JSON manifest. (#2751)
+- Preserved Markdown frontmatter in OMC and agentmemory vault imports when
+  the opening and closing delimiters use different LF or CRLF line endings. (#2758)
+- Preserved wiki page metadata and body text when the opening and closing
+  Markdown frontmatter fences use different line endings. A page indexed
+  before the fix is re-read the next time it is saved. (#2759)
+- Fixed the LongMemEval hook replay to keep the first occurrence of each
+  session ID per question, matching page ingest and grep. Repeated turns
+  could otherwise appear under two dates on one session page. (#2770)
+- Loaded only pages inside the requested namespace when opening a wiki
+  directory in the web browser. Large projects no longer load unrelated
+  page summaries for each directory view. (#2757)
+- Limited the `memory_lint` similarity scan to reading embeddings for its
+  60 coldest eligible pages. A malformed vector outside that set could
+  suppress valid findings, and large projects loaded every vector. (#2769)
+- Made the read-only reports exit quietly when a pipe reader such as `head`
+  closes stdout early, in both text and `--json` output: `checkpoints`,
+  `handoffs` listings, `workstreams`, `workstream-search`,
+  `auto-improve-report`, `curator`, `pending-writes list`/`show`/`diff`,
+  `message list`, `audit-contamination`, `call`, `user list`, `user grants`,
+  `project grants`, `api-key list`, `show --json` and `profile`
+  `status`/`list`/`show`/`review`. The summary `handoffs --expire-all` prints
+  after the expiry also exits quietly now. They previously panicked with exit
+  code 101, or for the tables and `show --json` failed with a broken-pipe
+  error. (#2753)
+- Rejected agent backups that exceed the restore size or entry limits before
+  publishing the archive, preserving any previous backup at the destination. (#2756)
+- Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
+  launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
+  on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
+  keep the token file's token. An install with no token file still wires its
+  env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
+  with that server. (#2763)
+- Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
+  upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
+  a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
+  env token still refreshes with it, so a rotated token reaches the hooks.
+  (#2762)
+
+## [3.7.4] - 2026-12-07
+
+### Fixed
+
+- Kept fenced code blocks and inline code spans literal when `agentmemory-vault`
+  rewrites Obsidian wikilinks, and let a rerun conditionally upgrade untouched
+  pages written by the earlier rewriter without overwriting edited pages.
+  (#2748)
+
+- Refreshed SQLite planner statistics (`PRAGMA optimize = 0x10002` with
+  `analysis_limit = 400`) both when opening a store and during periodic live
+  server maintenance, and recycled pooled read-only `ReaderPool` connections so
+  long-lived servers pick up updated table counts without restarting instead of
+  scanning `observations` per FTS match after growth from a near-empty store.
+  (#2706, #2712)
+
+- Preserved valid peer `_meta.md` scope manifests in a shared wiki when a peer
+  still tracks the project under its pre-promotion legacy folder name or a
+  different host-local `repo_path`, preventing restart and first-write manifest
+  churn across peers while still repairing conflicted or renamed scopes. (#2724)
+
+- Restored empty workspaces from their wiki manifests during reindex,
+  preserving their names and UUIDs. (#2744)
+
+- Clarified that startup restores missing reindex scope manifests from the
+  original SQLite scope records. (#2707)
+
+- Re-resolved links affected by `rename-project` and `move-session`
+  (`--pages move`), including scoped links naming a renamed project's old or
+  new coordinate and bare or scoped links from and to a moved
+  `sessions/<id>.md` page, so the live link graph matches a clean reindex of
+  the wiki. (#2709)
+
+- Re-resolved the links a project merge changes, so after `merge-project` a
+  bare `[[path]]` written in either project reaches the page the other one
+  held at that path, a link naming the target reaches the pages the source
+  brought, and a link naming the removed source goes unresolved, matching a
+  clean reindex of the merged wiki. Graph-neighbor retrieval, backlinks and
+  the lint's dangling cross-project link check read these edges. Run
+  `reindex` to reconcile links from merges made before this fix. (#2727)
+
+- Re-resolved workspace-qualified links that name a renamed workspace, so after
+  `/admin/rename-workspace` a `[[<old-name>/<project>:path]]` link no longer
+  resolves to the workspace's page and `[[<new-name>/<project>:path]]` does,
+  matching a clean reindex. A rename that involves the name `default` treats
+  `[[_global:path]]` links the same way. Run `reindex` to reconcile links from
+  renames made before this fix. (#2731)
+
+- Fixed the secret scrubber in `ai-memory-core` letting OAuth client secrets
+  reach storage verbatim when their key is written in camelCase, PascalCase or
+  kebab-case. The env rules caught `client_secret`, but the `auth_header` rule
+  took `secret` only before `key` or `token`, so `clientSecret` (the
+  `AZURE_CREDENTIALS` JSON of `azure/login`), `ClientSecret` (a .NET
+  `appsettings.json`) and `client-secret` (a Spring Boot client registration)
+  were stored as written. `secret` is now a third suffix after the same auth
+  words, so these, `consumerSecret`, `appSecret` and `apiSecret` are redacted
+  as `auth_header`, while a bare `secret:` and `existingSecret` stay as
+  written. (#2729)
+
+- Kept the selected versions and page of the history listing when comparing
+  versions from different pages. (#2740)
+
+- Included `memory_message_list`, `memory_message_pop`, `memory_message_send`,
+  and `memory_message_cancel` in the `core` MCP tool profile (`/mcp?profile=core`,
+  `mcp-bridge --profile core`, `install-mcp --tool-profile core`, and
+  `serve --mcp-tool-profile core`), so inbox notices and MCP initialization
+  instructions no longer point `core` sessions at tools that profile refuses.
+  (#2722)
+
+- Updated `serde_json` to 1.0.157 in the root and all five Rust companion
+  lockfiles to address RUSTSEC-2026-0649 and RUSTSEC-2026-0650. (#2741)
+
+- Checked that the server supports every planned Wikisync mutation before
+  applying the batch, so an unavailable MCP tool leaves pages and the
+  sync baseline unchanged. (#2739)
+
+- Preserved multiline page titles in Wikisync when importing repository edits
+  to previously exported pages. (#2708)
+
+- Fixed relative tarball and log paths in the scheduled backup example so it
+  writes and rotates files in the directories selected by the operator. (#2738)
+
+- Kept XLSX values under their headers when an imported row starts with cells
+  that omit their addresses and later supplies an explicit column reference
+  (follow-up to #2463). (#2711)
+
+- Recorded Claude Code `Interrupt` events as turn ends. Claude Code fires
+  `Interrupt` instead of `Stop` when a turn is interrupted (since v2.1.335),
+  and `Stop` does not run then, so such a turn never reached the stop handler:
+  no turn-end row and no turn-end drain. `install-hooks --agent claude-code`
+  and the Claude Code marketplace plugin now wire `Interrupt` to the stop
+  handler, storing the turn end as `interrupt` with `reason` and `source`
+  (`user`, `session`, or `system`). Claude Code older than v2.1.335 ignores the
+  event with a settings warning. Re-run `install-hooks` (or `ai-memory upgrade`)
+  to add the entry. (#2717)
+
+- Discovered alternate harnesses in the managed-run exit menu from the launch
+  search path, including overrides from run profiles, `--env-file`, and `--env`.
+  (#2710)
+
+- Restricted the Windows wrapper (`bin/ai-memory.ps1`) host copy of the volume's
+  root bearer to the current account only, matching the POSIX wrapper's `0600`
+  copy and the native writers' `restrict_to_owner`. A read grant inherited from
+  a folder above `%LOCALAPPDATA%` no longer reaches a bearer that spooled hook
+  entries carry, and the copy is written only after the restriction succeeds.
+  (#2723)
+
+- Stopped the Cursor LLM provider's own calls from creating projects and
+  sessions through ai-memory hooks or queuing more consolidation work.
+  Upgrade the native hook binary and refresh any copied script hooks so
+  SessionStart also skips handoff lookups in the temporary workspace.
+  (#2718, #2720)
+
+- Bounded native `PostToolUse` (and multi-MiB `PreToolUse`) tool-output and bulk
+  body fields to scrubbed 4 KiB excerpts before writing local hook-spool files,
+  preserving structured harness output shapes, failure outcomes, file-path
+  indexing, and `bashEditDiff` path exclusions instead of writing multi-MiB
+  spool entries or dropping >10 MiB tool observations. (#2735)
+
+- Documented using `AI_MEMORY_CAPTURE_OWNER` in automated harness launchers to
+  skip lifecycle capture across reinstalls without consuming pending interactive
+  handoffs. (#2737)
+
+- Corrected the cookbook's `check-diff` example to pass the Git range as
+  `--base` and documented the API setting needed to report source-file
+  drift. (#2750)
+
+- Kept raw observations when their session's summary has expired, even if the
+  forget sweep has yet to remove the summary. The dry run now excludes those
+  observations from the prune count. (#2752)
+
+- The document importer now strips SubRip font styling tags while keeping the
+  caption text they enclose. (#2754)
 
 ## [3.7.3] - 2026-12-05
 
@@ -7487,7 +7819,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
 [3.7.1]: https://github.com/akitaonrails/ai-memory/compare/v3.7.0...v3.7.1
