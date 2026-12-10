@@ -59,7 +59,7 @@ Padrões recomendados:
 | `gemini` | `gemini-3.5-flash` | Opção hospedada pelo Google com um nível gratuito generoso. |
 | `vertex` | `gemini-3.5-flash` | Os mesmos modelos Gemini via Vertex AI, faturados em um projeto do Google Cloud (créditos do Cloud são aceitos). Usa Application Default Credentials do `gcloud`; sem chave de API. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go ou Zen via `OPENCODE_API_KEY`. Go é o endpoint padrão; `AI_MEMORY_LLM_BASE_URL` seleciona o Zen. Defina `AI_MEMORY_LLM_MODEL` para um id fornecido pelo endpoint escolhido. |
-| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
+| `openai-compat` | sem padrão | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Ollama, vLLM, LM Studio e outros endpoints compatíveis. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | sem padrão (recomendado: `anthropic/claude-haiku-4.5`) | Acesso hospedado a um amplo catálogo de modelos por meio de uma única chave. Veja [OpenRouter](#openrouter) abaixo e a comparação empírica em [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` armazena um token de atualização (refresh token) em `<data_dir>/auth.json` e comunica-se com
@@ -642,7 +642,9 @@ o embedder e é verificado antes de `OPENAI_API_KEY` e `LLM_API_KEY`, de modo qu
 embeddings podem rodar em um provedor diferente do LLM. Como os dois
 endpoints são independentes, `AI_MEMORY_LLM_BASE_URL` redireciona apenas o LLM;
 defina `AI_MEMORY_EMBEDDING_BASE_URL` também ou o tráfego de embeddings continuará indo
-para o endpoint padrão do provedor de embeddings. Tanto o caminho exclusivo por FTS
+para o endpoint padrão do provedor de embeddings. O endpoint de embeddings do
+AssetFeed também funciona com `openai-compat`; consulte
+[`docs/install.md`](install.md#níveis-de-provedor-llm) para a configuração. Tanto o caminho exclusivo por FTS
 quanto o híbrido aplicam o mesmo ajuste delimitado de autoridade de página após a geração
 de candidatos; os embeddings melhoram o recall de relevância, mas não decidem qual fonte
 é canônica.
@@ -718,7 +720,7 @@ revocação em inglês; todos 384-dim), com o modelo baixado uma vez em
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 Consulte [`docs/install.md#llm-provider-tiers`](install.md#níveis-de-provedor-llm)
-para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse,
+para variáveis de ambiente e exemplos de Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse/Infer,
 e
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 para a comparação empírica de modelos.

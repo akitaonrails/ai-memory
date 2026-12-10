@@ -3755,6 +3755,45 @@ lista os ids atuais. Consulte a [documentação do Morse](https://trymorse.ai/in
 para detalhes. Este exemplo configura apenas o LLM; configure embeddings
 separadamente.
 
+O [Infer](https://infer.flow7.org) é uma API pré-paga compatível com a OpenAI
+para modelos GPT, Claude, Gemini e Grok e também usa o provedor `openai-compat`
+existente. Crie uma chave em https://infer.flow7.org/app#/keys e passe-a pela
+credencial genérica de compatibilidade:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://infer.flow7.org/v1
+-e AI_MEMORY_LLM_MODEL=infer/gpt-6.2-sol:low-cost
+-e LLM_API_KEY="$INFER_API_KEY"
+```
+
+Ids de modelo usam o formato `infer/model:route`, por exemplo
+`infer/claude-opus-5-5:low-cost` ou `infer/grok-4.7:official`. O sufixo seleciona
+a rota (`:low-cost`, `:balanced`, `:stable` ou `:official`);
+https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
+[documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
+configura apenas o LLM; configure embeddings separadamente.
+
+O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
+embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
+uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
+A URL base é o endpoint completo, pois o ai-memory usa uma URL base que já
+termina em `/embeddings` sem modificá-la:
+
+```bash
+-e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
+-e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
+-e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
+-e AI_MEMORY_EMBEDDING_DIM=768
+-e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
+```
+
+Mantenha `AI_MEMORY_EMBEDDING_DIM=768` (a dimensão padrão de vetor do endpoint;
+o ai-memory não envia um parâmetro de substituição `dimensions`). Consulte a
+[documentação do AssetFeed](https://assetfeed.com/models/embeddings/api) para
+detalhes. Este exemplo configura apenas os embeddings; configure o LLM
+separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
@@ -4083,7 +4122,8 @@ remoto ou usar um host/porta personalizado.
 --chunk-input-tokens N     (default: 24000; per LLM call, each asking for up
                             to 16K output tokens; 0 = single call asking for
                             up to 64K, so input + 64K must fit the context)
---since "30 days ago"      (git log filter; supports "N days/months/years ago" + YYYY-MM-DD)
+--since "30 days ago"      (git log filter; "N days/weeks/months/years ago" or YYYY-MM-DD,
+                            any other value is refused)
 --exclude-git              (skip commit history)
 --exclude-readme           (skip README)
 --exclude-docs             (skip docs/**/*.md)

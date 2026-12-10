@@ -266,6 +266,42 @@ async fn history_compare_form_keeps_selected_versions_from_other_pages() {
     assert!(html.contains("+third revision"));
 }
 
+/// Following a row's comparison keeps that row on screen even when it is on
+/// an older page of the version listing.
+#[tokio::test]
+async fn history_compare_link_keeps_the_current_listing_page() {
+    let f = Fixture::new().await;
+    let scope = f.scope("default", "app").await;
+    let path = "notes/plan.md";
+    f.write(scope, path, "first revision\n", None).await;
+    let middle = f.write(scope, path, "second revision\n", None).await;
+    f.write(scope, path, "third revision\n", None).await;
+
+    let app = f.web();
+    let (status, listing) = get(&app, &format!("/w/default/app/h/{path}?offset=1&limit=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let row = listing
+        .split_once(&format!("data-version=\"{middle}\""))
+        .unwrap()
+        .1;
+    let (href, _) = row
+        .split_once("href=\"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap();
+    let (status, compared) = get(
+        &app,
+        &format!("/{}", href.replace("&amp;", "&").replace("&#38;", "&")),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(compared.contains("-first revision") && compared.contains("+second revision"));
+    assert_eq!(compared.matches("data-version=").count(), 1);
+    assert!(compared.contains(&format!("data-version=\"{middle}\"")));
+}
+
 /// K supersessions leave K+1 versions, listed newest first in both views, and
 /// the default diff is the latest against the version it replaced.
 #[tokio::test]
