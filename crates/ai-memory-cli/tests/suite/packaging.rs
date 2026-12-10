@@ -157,6 +157,30 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+// Each of these makes systemd drop capabilities from the bounding set, which an
+// unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
+// exits 218/CAPABILITIES before the binary runs (#2781).
+#[test]
+fn systemd_user_unit_does_not_touch_the_capability_bounding_set() {
+    let user = read_repo("packaging/systemd/ai-memory-user.service");
+    for directive in [
+        "AmbientCapabilities=",
+        "CapabilityBoundingSet=",
+        "PrivateDevices=",
+        "ProtectClock=",
+        "ProtectHostname=",
+        "ProtectKernelLogs=",
+        "ProtectKernelModules=",
+    ] {
+        assert!(
+            !user
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "{directive} stops the user unit from starting"
+        );
+    }
+}
+
 const LAUNCHD_AGENT_PLIST: &str = "packaging/launchd/com.github.akitaonrails.ai-memory.plist";
 
 #[test]
@@ -3152,6 +3176,78 @@ fn pre_push_hook_reinstall_keeps_user_content_and_one_managed_block() {
     let failed = fixture.run_hook();
     assert_eq!(failed.status.code(), Some(29));
     assert!(!String::from_utf8_lossy(&failed.stdout).contains("order-after"));
+}
+
+#[test]
+#[cfg(unix)]
+fn pre_push_hook_extends_an_existing_dash_hook() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let ambient_path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(dash) = resolve_in_path(&ambient_path, "dash").or_else(|| {
+        ["/bin/dash", "/usr/bin/dash"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|candidate| is_executable_candidate(candidate))
+    }) else {
+        if cfg!(target_os = "linux") {
+            let on_github_actions = std::env::var_os("GITHUB_ACTIONS")
+                .is_some_and(|v| !v.is_empty() && v != "0" && v != "false");
+            assert!(
+                !on_github_actions,
+                "the pre-push dash hook regression must run on Linux GitHub Actions, \
+                 but dash was not found on PATH or at /bin/dash or /usr/bin/dash"
+            );
+        }
+        eprintln!("skipping pre-push dash hook test: dash is not installed");
+        return;
+    };
+    let Some(fixture) = PrePushFixture::new() else {
+        return;
+    };
+    let cargo = Path::new(&fixture.path).join("cargo");
+    std::fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf 'cargo-test-args:%s\\n' \"$*\"\nexit \"$AI_MEMORY_FIXTURE_CARGO_EXIT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let before = format!("#!{}\nprintf 'order-before\\n'\n", dash.display());
+    std::fs::write(&fixture.hook, &before).unwrap();
+    fixture.install_hook();
+    let installed = std::fs::read_to_string(&fixture.hook).unwrap();
+    assert!(installed.starts_with(&before));
+    std::fs::write(
+        &fixture.hook,
+        format!("{installed}printf 'order-after\\n'\n"),
+    )
+    .unwrap();
+
+    let run = |status: &str| {
+        let mut command = Command::new(&fixture.git);
+        fixture.isolate(&mut command);
+        command
+            .current_dir(&fixture.hook_repo)
+            .env("AI_MEMORY_FIXTURE_CARGO_EXIT", status)
+            .args(["hook", "run", "pre-push"])
+            .output()
+            .unwrap()
+    };
+
+    let success = run("0");
+    assert!(success.status.success(), "{success:?}");
+    // Git routes the hook's output to stderr for `git hook run`.
+    let output = String::from_utf8_lossy(&success.stderr);
+    let before = output.find("order-before").unwrap();
+    let cargo = output
+        .find("cargo-test-args:test --workspace --all-targets")
+        .unwrap();
+    assert!(before < cargo && cargo < output.find("order-after").unwrap());
+
+    let failed = run("29");
+    assert_eq!(failed.status.code(), Some(29), "{failed:?}");
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("order-after"));
 }
 
 #[test]

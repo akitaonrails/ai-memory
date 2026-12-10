@@ -112,8 +112,19 @@ pub fn sanitize_next(raw: Option<&str>, web_root: &str) -> String {
     default
 }
 
+/// Whether any segment is a `.`/`..` path segment.
+///
+/// A URL parser resolves the percent-encoded spellings equivalently (WHATWG
+/// URL: single-dot is `.` or `%2e`; double-dot is `..`, `.%2e`, `%2e.` or
+/// `%2e%2e`), so a redirect target spelled `/web/%2e%2e/admin` escapes exactly
+/// as `/web/../admin` would and must be refused here too.
 fn path_has_dot_segment(path: &str) -> bool {
-    path.split('/').any(|s| s == "." || s == "..")
+    const DOT_SEGMENTS: [&str; 6] = [".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"];
+    path.split('/').any(|segment| {
+        DOT_SEGMENTS
+            .iter()
+            .any(|dot| segment.eq_ignore_ascii_case(dot))
+    })
 }
 
 /// Map a JSON 401, or a 403 marked [`ai_memory_core::PasswordChangeRequired`],
@@ -283,6 +294,33 @@ mod tests {
         // The legitimate control: an ordinary path is still returned verbatim.
         assert_eq!(sanitize_next(Some("/web/w/a"), "/web"), "/web/w/a");
         assert_eq!(sanitize_next(Some("/w/a"), ""), "/w/a");
+    }
+
+    /// WHATWG URL treats `%2e` as `.` when it resolves dot segments, so a
+    /// percent-encoded `..` escapes the same way the literal spelling would.
+    #[test]
+    fn sanitize_next_rejects_percent_encoded_dot_segments() {
+        for raw in [
+            "/web/%2e%2e/admin",
+            "/web/%2E%2E/admin",
+            "/web/%2e/admin",
+            "/web/.%2e/admin",
+            "/web/%2e./admin",
+        ] {
+            assert_eq!(
+                sanitize_next(Some(raw), "/web"),
+                "/web",
+                "{raw:?} must not survive as a redirect target"
+            );
+        }
+        // The root-mounted branch guards the same way.
+        assert_eq!(sanitize_next(Some("/%2e%2e/admin"), ""), "/");
+        // The legitimate control: a segment that merely contains the
+        // characters is not a dot segment.
+        assert_eq!(
+            sanitize_next(Some("/web/w/%2e%2e-note"), "/web"),
+            "/web/w/%2e%2e-note"
+        );
     }
 
     #[test]

@@ -16,6 +16,21 @@ version in [`docs/changelog/`](docs/changelog/):
 - Refused an `ai-memory bootstrap --since` value it cannot read, such as
   `yesterday` or `6 hours ago`. It used to drop the filter silently and send
   the whole git history to the LLM. (#2783)
+- Kept short breaking-change commits (`feat!:`) and capitalised types
+  (`Fix:`) in `ai-memory bootstrap`, like other conventional commits. It
+  dropped them as trivial. (#2784)
+- Kept existing POSIX shell `pre-push` hooks working after the installer added
+  ai-memory's managed test block. (#2777)
+- Fixed the systemd user service failing to start with `218/CAPABILITIES` on
+  systemd 259, which made `ai-memory setup` fail its self-check. The user unit
+  no longer sets `ProtectKernelModules=` or `ProtectKernelLogs=`. Re-run
+  `ai-memory setup` to rewrite an installed unit. (#2781)
+- Fixed inconsistent counts in `memory_read_session_observations` and the
+  session observations API when a hook added a row during a paged read. (#2793)
+- Refused a percent-encoded dot segment (`%2e`) in the `next` redirect target
+  the built-in web UI stores after login. The guard already rejected the
+  literal `.`/`..` spellings, but a URL parser resolves `%2e` the same way, so
+  `/web/%2e%2e/admin` could slip past it. (#2791)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
@@ -36,6 +51,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the LongMemEval hook replay to keep the first occurrence of each
   session ID per question, matching page ingest and grep. Repeated turns
   could otherwise appear under two dates on one session page. (#2770)
+- Refused to pair retrieval comparison rows from different recorded dataset
+  variants, including optional FTS rows. The two LongMemEval-S variants
+  reuse question IDs even when their session histories differ. (#2797)
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
@@ -52,6 +70,8 @@ version in [`docs/changelog/`](docs/changelog/):
   after the expiry also exits quietly now. They previously panicked with exit
   code 101, or for the tables and `show --json` failed with a broken-pipe
   error. (#2753)
+- Kept the current page of wiki history visible when selecting a version's
+  “vs previous” link. (#2800)
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
@@ -65,6 +85,8 @@ version in [`docs/changelog/`](docs/changelog/):
   a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the
   env token still refreshes with it, so a rotated token reaches the hooks.
   (#2762)
+- Kept page links usable for long web searches by omitting recall context
+  that exceeds the page route's limit. (#2798)
 
 ## [3.7.4] - 2026-12-07
 
