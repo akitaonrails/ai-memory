@@ -3774,6 +3774,26 @@ https://infer.flow7.org/models lista os IDs de modelo atuais. Consulte a
 [documentação do Infer](https://infer.flow7.org/docs) para detalhes. Este exemplo
 configura apenas o LLM; configure embeddings separadamente.
 
+O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
+embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
+uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
+A URL base é o endpoint completo, pois o ai-memory usa uma URL base que já
+termina em `/embeddings` sem modificá-la:
+
+```bash
+-e AI_MEMORY_EMBEDDING_PROVIDER=openai-compat
+-e AI_MEMORY_EMBEDDING_BASE_URL=https://api.assetfeed.com/api/v1/models/embeddings
+-e AI_MEMORY_EMBEDDING_MODEL=assetfeed/assetfeed-embed-v1.3
+-e AI_MEMORY_EMBEDDING_DIM=768
+-e EMBEDDING_API_KEY="$ASSETFEED_API_KEY"
+```
+
+Mantenha `AI_MEMORY_EMBEDDING_DIM=768` (a dimensão padrão de vetor do endpoint;
+o ai-memory não envia um parâmetro de substituição `dimensions`). Consulte a
+[documentação do AssetFeed](https://assetfeed.com/models/embeddings/api) para
+detalhes. Este exemplo configura apenas os embeddings; configure o LLM
+separadamente.
+
 Chamadas estruturadas compatíveis com OpenAI usam o JSON Schema da operação por padrão:
 
 ```bash
