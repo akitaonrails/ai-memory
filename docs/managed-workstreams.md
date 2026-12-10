@@ -1009,7 +1009,7 @@ change does not add an atomic disk/SQL seal or change lease/retry policy.
 | Kimi Code | native default creation | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
 | Command Code | native default creation | `--session <uuid>` | `~/.commandcode/projects/*/<uuid>.jsonl` |
 | Kiro CLI v2 | native default creation | `--resume-id <uuid>` | `$KIRO_HOME/sessions/cli/<uuid>.jsonl` (+ sibling `<uuid>.json` metadata) |
-| Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <sess_uuid>` | `$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/messages.jsonl` (+ sibling `session.json` metadata) |
+| Kiro CLI v3 | native default creation with `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ sibling `session.json` metadata; `<v3_id>` is `sess_<uuid>` or v2-migrated `cli_<uuid>_<suffix>`) |
 | OMP | native default creation | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, or the XDG session directory described below |
 | Grok Build CLI | generated `--session-id` | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
 | Antigravity CLI | native default creation | `--conversation <id>` | `~/.gemini/antigravity-cli/conversations/<id>.db` metadata; user prompts from `history.jsonl`, falling back to that conversation's bounded `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` for print mode (assistant and tool steps come from lifecycle-hook capture) |
@@ -1267,8 +1267,9 @@ Kiro's version-aware adapter was live-tested with authenticated Kiro CLI
 2.16.2 in both engines. V2 uses UUID session IDs and the flat
 `$KIRO_HOME/sessions/cli/<uuid>.json` plus `<uuid>.jsonl` store with v1
 `Prompt`, `AssistantMessage`, and `ToolResults` events. V3 uses incompatible
-`sess_<uuid>` IDs and nested
-`$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/session.json` plus
+`sess_<uuid>` IDs (or `cli_<uuid>_<suffix>` for v2 sessions migrated by the v3
+engine) and nested
+`$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/session.json` plus
 `messages.jsonl`; accepted metadata is limited to `schemaVersion = 1.0.0`,
 `dataModelVersion = 1`, an exact directory/id match, and a `workspacePaths`
 entry resolving to the current checkout. The v3 visible-event allowlist is
@@ -1281,8 +1282,10 @@ linked `--resume-id` is injected, and the incompatible engine flavor is also
 stored in the opaque incremental cursor. Explicit `--v3`, v3-only `--mode`,
 or `--agent-engine v3` selects v3. Both `--v2` and `--agent-engine v2` select
 v2, even when the workstream last used v3. An unknown engine value remains
-passthrough. Once a v3 session is linked, a later plain `ai-memory run kiro`
-recovers that engine transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
+passthrough. Once a v3 session is linked (or when Kiro's `chat.agentEngine = "v3"` setting
+creates a v3 session or migrates a linked v2 `<uuid>` into a checkout-verified
+`cli_<uuid>_<suffix>` copy), a later plain `ai-memory run kiro` recovers that
+v3 engine and migrated session ID transparently. Kiro CLI 2.16.2 wrote v3 sessions below the default
 `~/.kiro/sessions` even when `KIRO_HOME` redirected other state, so ai-memory
 checks the configured v3 root first and that default root as a compatibility
 fallback. If a linked session exists only in the fallback, ai-memory removes
@@ -1439,9 +1442,13 @@ the conflict remains and concurrent writers are still rejected.
 
 ### Lease recovery
 
-A launcher that dies without releasing its lease (killed, its terminal
-closed, or a sandbox such as ai-jail torn down) leaves the workstream held
-until that lease lapses. An interactive relaunch (stdin and stderr are
+A launcher that dies abruptly without releasing its lease (`SIGKILL` or a host
+crash) leaves the workstream held until that lease lapses. Normal terminal
+interrupts and termination signals (`SIGINT`, `SIGTERM`, `SIGHUP`) release the
+lease immediately in both `--no-jail` and `--jail` modes: under `--jail`, the
+outer host process supervises `ai-jail` with a per-launch lease identifier and
+expires any still-active lease for that launch if the sandbox tears down the
+inner process before `/finish` can run. An interactive relaunch (stdin and stderr are
 terminals) no longer fails on that: the conflict reports the lease's expiry, so
 ai-memory says who holds it and waits for it to lapse (at most one lease,
 ~90 seconds; `Ctrl+C` aborts), then starts normally. If the holder renews the

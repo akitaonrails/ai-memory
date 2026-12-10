@@ -7,10 +7,11 @@ use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
 use ai_memory_core::{
-    AgentKind, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    AgentKind, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
+    FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
     ManagedNativeSessionReference, ManagedRunContextResponse, ManagedRunStatus,
-    NativeSessionIdentity, PrepareManagedRunRequest, PrepareManagedRunResponse, Sanitizer,
-    SessionId,
+    NativeSessionIdentity, PrepareManagedRunRequest, PrepareManagedRunResponse, ProjectId,
+    Sanitizer, SessionId, truncate_utf8_bytes,
 };
 use ai_memory_workstream::{
     AmbiguousNativeSession, ClaudeContinuation, ExportedTranscript, FORWARDED_ENV_NAMES,
@@ -22,15 +23,16 @@ use ai_memory_workstream::{
     checklist_reason, claude_continued_session, claude_continued_sessions,
     claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
     contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, harness_env_names, has_native_session_selector,
-    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation, jail_checklist,
-    jail_spec, jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
+    discover_native_session, export_transcript, find_kiro_v3_migrated_session, harness_env_names,
+    has_native_session_selector, inside_ai_jail_here, inspect_repository,
+    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
+    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
     kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
-    kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified, list_native_sessions,
-    marked_choices, native_session_exists, native_session_in_checkout, native_store_root,
-    omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status, server_reach,
-    status_refusal, store_override_vars, transcript_baseline, transcript_interval_digests,
-    usable_ai_jail_here, wait_for_transcript_flush,
+    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
+    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
+    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
+    server_reach, status_refusal, store_override_vars, transcript_baseline,
+    transcript_interval_digests, usable_ai_jail_here, wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
 use clap::ValueEnum as _;
@@ -49,6 +51,10 @@ use crate::localization::diagnostic;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const SIGNAL_GRACE_WINDOW: Duration = Duration::from_secs(3);
+const SIGINT_FORWARD_DELAY: Duration = Duration::from_millis(75);
+const JAIL_LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+const JAIL_LEASE_OWNER_ENV: &str = "AI_MEMORY_JAIL_LEASE_OWNER";
 const PREPARE_BUSY_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const PREPARE_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Most an interactive launch waits for another launcher's lease to lapse: one
@@ -387,6 +393,21 @@ struct RunOutcome {
     /// the post-run switch/rerun menu (which reuses the workstream name)
     /// must not be offered.
     degraded: bool,
+}
+
+impl RunOutcome {
+    fn supervised_jail(exit_code: i32, harness: ManagedHarness) -> Self {
+        Self {
+            exit_code,
+            harness,
+            interactive_session: false,
+            mode: LaunchMode::Passthrough,
+            workstream_name: String::new(),
+            executable_path: None,
+            executable_extensions: None,
+            degraded: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -843,9 +864,15 @@ async fn run_once_with_wiring(
                 return Err(anyhow!("aborted: --yolo not confirmed"));
             }
         }
-        return Err(exec_under_ai_jail(
+        let exit_code = exec_under_ai_jail(
             ai_jail,
             config,
+            JailSupervisorScope {
+                cwd: &repository.cwd,
+                workspace: &workspace,
+                project: &project,
+                explicit_project_id: args.project_id,
+            },
             JailLaunch {
                 support: &support,
                 contract: contract.as_ref(),
@@ -855,7 +882,9 @@ async fn run_once_with_wiring(
             jail_facts.project_config,
             &jail_inputs.flag_folders,
             None,
-        ));
+        )
+        .await?;
+        return Ok(RunOutcome::supervised_jail(exit_code, provisional_harness));
     }
     let may_adopt_native_session = args.new_workstream.is_none() && !force_fresh;
     let or_new = args.or_new;
@@ -945,7 +974,7 @@ async fn run_once_with_wiring(
         new_workstream: args.new_workstream,
         force_unlock,
         fresh: force_fresh,
-        lease_owner: lease_owner(),
+        lease_owner: resolve_prepare_lease_owner(jailed, &config.runtime_env),
         repository_identity: project_id
             .is_none()
             .then(|| remote_identity_naming(&repository.cwd, &project, marker_project))
@@ -1126,18 +1155,20 @@ async fn run_once_with_wiring(
     } else {
         provisional_harness
     };
-    let harness = if resolved_harness.agent_kind() == AgentKind::KiroCli {
-        acquired_try!(resolve_kiro_harness(
-            &native_args,
-            prepared.native_session_id.as_deref(),
-            prepared.source_cursor.as_deref(),
-            resolved_harness,
-            &home,
-            &repository.cwd,
-        ))
-    } else {
-        resolved_harness
-    };
+    let (mut harness, effective_linked_session_id) =
+        if resolved_harness.agent_kind() == AgentKind::KiroCli {
+            acquired_try!(resolve_kiro_target(
+                &native_args,
+                prepared.native_session_id.as_deref(),
+                prepared.source_cursor.as_deref(),
+                resolved_harness,
+                &home,
+                &repository.cwd,
+                &child_env,
+            ))
+        } else {
+            (resolved_harness, prepared.native_session_id.clone())
+        };
     if jailed && apply_jail_process_isolation(harness, &mut native_args) {
         eprintln!("{}", config.i18n.diagnostic("ai-memory: OpenCode is running --standalone so its server and tool processes stay inside ai-jail"));
     }
@@ -1160,7 +1191,7 @@ async fn run_once_with_wiring(
     // resolved launch plan, and restarting cleanly under ai-jail before
     // session adoption/linking begins keeps that linking simple (#16: this
     // sits around session-identity resolution, not inside it).
-    acquired_try!(
+    if let Some(exit_code) = acquired_try!(
         confirm_yolo_and_maybe_reexec(
             config,
             &jail_plan,
@@ -1168,20 +1199,30 @@ async fn run_once_with_wiring(
                 ai_jail: ai_jail.as_deref(),
                 harness,
             },
+            JailSupervisorScope {
+                cwd: &repository.cwd,
+                workspace: &workspace,
+                project: &project,
+                explicit_project_id: args.project_id,
+            },
             &jail_facts,
             &jail_inputs,
             Some((&endpoint, &run_path)),
             &interrupted_before_spawn,
         )
         .await
-    );
+    ) {
+        interrupt_task.abort();
+        return Ok(RunOutcome::supervised_jail(exit_code, harness));
+    }
+    let selects_kiro_v2 = kiro_selects_v2_engine(&native_args);
     let native_grok_rules = user_supplied_grok_rules(&native_args);
     let (mut plan, orphaned_session) = acquired_try!(build_preflighted_launch_plan(
         &config.i18n,
         harness,
         executable.clone(),
         native_args.clone(),
-        prepared.native_session_id.as_deref(),
+        effective_linked_session_id.as_deref(),
         force_fresh,
         &home,
         &repository.cwd,
@@ -1190,8 +1231,8 @@ async fn run_once_with_wiring(
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
-        && prepared.native_session_id.is_some()
-        && plan.expected_session_id == prepared.native_session_id
+        && effective_linked_session_id.is_some()
+        && plan.expected_session_id == effective_linked_session_id
         && !has_native_session_selector(harness, &native_args);
     if let Some(orphaned_session) = orphaned_session {
         let recorded = super::project_registry::recorded_session_store(
@@ -1426,7 +1467,7 @@ async fn run_once_with_wiring(
         );
     }
     // A Kiro v3 resume that dropped `KIRO_HOME` runs against the default store.
-    let linked_store = effective_store(
+    let mut linked_store = effective_store(
         harness,
         &home,
         &repository.cwd,
@@ -1436,6 +1477,7 @@ async fn run_once_with_wiring(
             plan.session_dir.as_deref()
         },
     );
+    let mut prelinked_store_key: Option<(ManagedHarness, String)> = None;
     if plan.mode == LaunchMode::Session
         && let Some(native_identity) = &planned_native_identity
     {
@@ -1465,6 +1507,7 @@ async fn run_once_with_wiring(
             native_identity.as_str(),
             &linked_store,
         );
+        prelinked_store_key = Some((harness, native_identity.as_str().to_owned()));
     }
     // Claude refuses `--resume` on a background session that is still running
     // and points at `claude attach`, so open it that way instead. The 2.1.288
@@ -1588,9 +1631,10 @@ async fn run_once_with_wiring(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    // Wrapper-owned: never leak a stale dossier from a parent managed run or
-    // accept an arbitrary path through --env.
+    // Wrapper-owned: never leak a stale dossier or jail lease token into the
+    // spawned harness or untrusted tool subprocesses.
     command.env_remove("AI_MEMORY_PREVIOUS_SESSION_HISTORY");
+    command.env_remove(JAIL_LEASE_OWNER_ENV);
     if let Some(history) = &previous_history {
         command.env("AI_MEMORY_PREVIOUS_SESSION_HISTORY", history.path());
     }
@@ -1607,7 +1651,9 @@ async fn run_once_with_wiring(
     if let Some(context) = &crush_context {
         command.env("CRUSH_GLOBAL_CONFIG", context.path());
     }
+    let mut child_signals = ChildSignalListeners::bind();
     let child = command.spawn();
+    interrupt_task.abort();
 
     let mut child = match child {
         Ok(child) => child,
@@ -1657,6 +1703,7 @@ async fn run_once_with_wiring(
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
+    let mut signal_state = ChildSignalForwarder::default();
     let waited = loop {
         tokio::select! {
             result = child.wait() => break result,
@@ -1667,13 +1714,22 @@ async fn run_once_with_wiring(
                     &mut heartbeat_health,
                 ).await;
             }
+            sig = child_signals.recv() => {
+                signal_state.on_signal(&mut child, sig);
+            }
+            () = signal_state.next_sigint_forward() => {
+                signal_state.forward_pending_sigint(&child);
+            }
+            () = signal_state.next_kill_deadline() => {
+                signal_state.force_kill(&mut child);
+            }
         }
     };
     for notice in heartbeat_health.into_deferred() {
         eprintln!("{}", super::show::terminal_text(&notice));
     }
     let status = acquired_try!(waited.context("waiting for managed harness"));
-    let exit_code = status.code().unwrap_or(1);
+    let exit_code = exit_code_from_status(status, signal_state.observed);
 
     let server_status = if plan.mode == LaunchMode::Session {
         get_json::<ManagedRunStatus>(&endpoint, &run_path, &[])
@@ -1682,6 +1738,58 @@ async fn run_once_with_wiring(
     } else {
         None
     };
+    let mut promoted_migrated_kiro_expected = false;
+    if harness == ManagedHarness::Kiro
+        && !selects_kiro_v2
+        && let Some(linked_v3) = server_status
+            .as_ref()
+            .filter(|status| status.native_session_linked)
+            .and_then(|status| status.native_session_id.as_deref())
+            .filter(|id| is_kiro_v3_session_id(id))
+    {
+        let v3_probe = acquired_try!(build_launch_plan_with_env_lookup(
+            ManagedHarness::KiroV3,
+            None,
+            Vec::new(),
+            None,
+            |name| child_env.get(name).map(OsStr::to_os_string),
+            Some(LaunchRoots {
+                home: &home,
+                cwd: &repository.cwd,
+            }),
+        ));
+        let migrated_expected = plan.expected_session_id.as_deref().is_some_and(|expected| {
+            let expected_uuid = uuid::Uuid::parse_str(expected)
+                .ok()
+                .or_else(|| kiro_v3_migrated_v2_uuid(expected));
+            expected_uuid.is_some() && expected_uuid == kiro_v3_migrated_v2_uuid(linked_v3)
+        });
+        if plan.expected_session_id.is_none() || migrated_expected {
+            harness = ManagedHarness::KiroV3;
+            plan.session_dir = v3_probe.session_dir;
+            if migrated_expected {
+                plan.expected_session_id = None;
+                promoted_migrated_kiro_expected = true;
+            }
+            let uses_default_v3_store = kiro_v3_resume_uses_default_store(
+                &home,
+                &repository.cwd,
+                plan.session_dir.as_deref(),
+                linked_v3,
+            )
+            .unwrap_or(false);
+            linked_store = effective_store(
+                harness,
+                &home,
+                &repository.cwd,
+                if uses_default_v3_store {
+                    None
+                } else {
+                    plan.session_dir.as_deref()
+                },
+            );
+        }
+    }
     let own_session_id = match own_native_session(
         &plan,
         harness,
@@ -1717,6 +1825,9 @@ async fn run_once_with_wiring(
             None
         }
     };
+    if promoted_migrated_kiro_expected && let Some(own) = &own_session_id {
+        plan.expected_session_id = Some(own.clone());
+    }
     let native_session_id = acquired_try!(
         resolve_native_session_after_run(
             &config.i18n,
@@ -1933,7 +2044,9 @@ async fn run_once_with_wiring(
     // linked by the finish request above, so record their store here.
     if plan.mode == LaunchMode::Session
         && let Some(native_session_id) = native_session_id.as_deref()
-        && plan.expected_session_id.as_deref() != Some(native_session_id)
+        && prelinked_store_key
+            .as_ref()
+            .is_none_or(|(h, id)| *h != harness || id != native_session_id)
     {
         remember_session_store(config, &endpoint, harness, native_session_id, &linked_store);
     }
@@ -2074,19 +2187,28 @@ async fn degraded_launch(
     )?;
     // The `--yolo` warning and ai-jail offer still apply; a degraded launch
     // just has no prepared lease for the re-exec to release.
-    confirm_yolo_and_maybe_reexec(
+    if let Some(exit_code) = confirm_yolo_and_maybe_reexec(
         config,
         launch.jail_plan,
         JailOffer {
             ai_jail: launch.ai_jail,
             harness: launch.harness,
         },
+        JailSupervisorScope {
+            cwd: launch.cwd,
+            workspace: launch.workspace,
+            project: launch.project,
+            explicit_project_id: None,
+        },
         launch.jail_facts,
         launch.jail_inputs,
         None,
         interrupted,
     )
-    .await?;
+    .await?
+    {
+        return Ok(RunOutcome::supervised_jail(exit_code, launch.harness));
+    }
     if launch.yolo {
         // Same Kiro caveat as the online path: an engine no adapter models
         // gets no trust flag, and the wrapper says so.
@@ -2135,6 +2257,7 @@ async fn degraded_launch(
     command
         .env_remove("AI_MEMORY_RUN_ID")
         .env_remove("AI_MEMORY_WORKSTREAM_ID")
+        .env_remove(JAIL_LEASE_OWNER_ENV)
         .env("AI_MEMORY_HOOK_URL", launch.endpoint.build_url(""))
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -2177,6 +2300,7 @@ async fn degraded_launch(
         None
     };
     let started_at = SystemTime::now();
+    let mut child_signals = ChildSignalListeners::bind();
     let child = command.spawn().map_err(|spawn_error| {
         let spawn_message = spawn_error.to_string();
         anyhow!(spawn_message).context(format!(
@@ -2186,8 +2310,11 @@ async fn degraded_launch(
         ))
     })?;
     let mut child = child;
-    let status = child.wait().await.context("waiting for managed harness")?;
-    let exit_code = status.code().unwrap_or(1);
+    let (status, observed_signal) =
+        wait_for_child_without_heartbeat(&mut child, &mut child_signals)
+            .await
+            .context("waiting for managed harness")?;
+    let exit_code = exit_code_from_status(status, observed_signal);
     let spool = super::hook_spool::spool_health(&super::hook_spool::spool_dir(&config.data_dir));
     eprintln!(
         "{}",
@@ -2689,23 +2816,225 @@ async fn finalize_hookless_session(
         reopen: true,
         json: false,
     };
-    // Tokio keeps SIGINT once it has been captured, so listen afresh: Ctrl-C
-    // skips a slow finalize instead of being dropped.
+    // Listen afresh so an interrupt skips a slow finalize instead of hanging.
+    let mut signals = ChildSignalListeners::bind();
     let finalized = tokio::select! {
         finalized = tokio::time::timeout(
             FINALIZE_TIMEOUT,
             super::finalize_session::finalize(config, &args),
         ) => finalized
             .unwrap_or_else(|_| Err(anyhow!("timed out after {}s", FINALIZE_TIMEOUT.as_secs()))),
-        Ok(()) = tokio::signal::ctrl_c() => Err(anyhow!("interrupted")),
+        _ = signals.recv() => Err(anyhow!("interrupted")),
     };
     Some((session, finalized.map(|(_, _, ids)| ids)))
 }
 
 async fn capture_interrupts(interrupted: CancellationToken) {
-    while tokio::signal::ctrl_c().await.is_ok() {
+    let mut signals = ChildSignalListeners::bind();
+    loop {
+        let _ = signals.recv().await;
         interrupted.cancel();
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptSignal {
+    Int,
+    Term,
+    Hup,
+}
+
+impl InterruptSignal {
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::Int => 130,
+            Self::Term => 143,
+            Self::Hup => 129,
+        }
+    }
+
+    #[cfg(unix)]
+    const fn sysinfo_signal(self) -> sysinfo::Signal {
+        match self {
+            Self::Int => sysinfo::Signal::Interrupt,
+            Self::Term => sysinfo::Signal::Term,
+            Self::Hup => sysinfo::Signal::Hangup,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ChildSignalListeners {
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+    sighup: Option<tokio::signal::unix::Signal>,
+}
+
+#[cfg(unix)]
+impl ChildSignalListeners {
+    fn bind() -> Self {
+        use tokio::signal::unix::{SignalKind, signal};
+        Self {
+            sigint: signal(SignalKind::interrupt()).ok(),
+            sigterm: signal(SignalKind::terminate()).ok(),
+            sighup: signal(SignalKind::hangup()).ok(),
+        }
+    }
+
+    async fn recv(&mut self) -> InterruptSignal {
+        async fn recv_opt(stream: &mut Option<tokio::signal::unix::Signal>) {
+            match stream {
+                Some(sig) => {
+                    if sig.recv().await.is_none() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        tokio::select! {
+            () = recv_opt(&mut self.sigint) => InterruptSignal::Int,
+            () = recv_opt(&mut self.sigterm) => InterruptSignal::Term,
+            () = recv_opt(&mut self.sighup) => InterruptSignal::Hup,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ChildSignalListeners;
+
+#[cfg(not(unix))]
+impl ChildSignalListeners {
+    fn bind() -> Self {
+        Self
+    }
+
+    async fn recv(&mut self) -> InterruptSignal {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => InterruptSignal::Int,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_signal_to_pid(pid: u32, signal: sysinfo::Signal) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::new(),
+    );
+    system
+        .process(pid)
+        .and_then(|process| process.kill_with(signal))
+        .unwrap_or(false)
+}
+
+#[derive(Default)]
+struct ChildSignalForwarder {
+    observed: Option<InterruptSignal>,
+    pending_sigint_forward: Option<tokio::time::Instant>,
+    kill_deadline: Option<tokio::time::Instant>,
+}
+
+impl ChildSignalForwarder {
+    fn on_signal(&mut self, child: &mut tokio::process::Child, sig: InterruptSignal) {
+        if self.observed.is_none() || sig != InterruptSignal::Int {
+            self.observed = Some(sig);
+        }
+        #[cfg(unix)]
+        match sig {
+            InterruptSignal::Term | InterruptSignal::Hup => {
+                if let Some(pid) = child.id() {
+                    send_signal_to_pid(pid, sig.sysinfo_signal());
+                }
+                if self.kill_deadline.is_none() {
+                    self.kill_deadline = Some(tokio::time::Instant::now() + SIGNAL_GRACE_WINDOW);
+                }
+            }
+            InterruptSignal::Int => {
+                if self.pending_sigint_forward.is_none() {
+                    self.pending_sigint_forward =
+                        Some(tokio::time::Instant::now() + SIGINT_FORWARD_DELAY);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child;
+        }
+    }
+
+    async fn next_sigint_forward(&self) {
+        match self.pending_sigint_forward {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn forward_pending_sigint(&mut self, child: &tokio::process::Child) {
+        self.pending_sigint_forward = None;
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            send_signal_to_pid(pid, sysinfo::Signal::Interrupt);
+        }
+        #[cfg(not(unix))]
+        let _ = child;
+    }
+
+    async fn next_kill_deadline(&self) {
+        match self.kill_deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn force_kill(&mut self, child: &mut tokio::process::Child) {
+        self.kill_deadline = None;
+        let _ = child.start_kill();
+    }
+}
+
+async fn wait_for_child_without_heartbeat(
+    child: &mut tokio::process::Child,
+    signals: &mut ChildSignalListeners,
+) -> io::Result<(std::process::ExitStatus, Option<InterruptSignal>)> {
+    let mut forwarder = ChildSignalForwarder::default();
+    let status = loop {
+        tokio::select! {
+            result = child.wait() => break result?,
+            sig = signals.recv() => {
+                forwarder.on_signal(child, sig);
+            }
+            () = forwarder.next_sigint_forward() => {
+                forwarder.forward_pending_sigint(child);
+            }
+            () = forwarder.next_kill_deadline() => {
+                forwarder.force_kill(child);
+            }
+        }
+    };
+    Ok((status, forwarder.observed))
+}
+
+fn exit_code_from_status(
+    status: std::process::ExitStatus,
+    observed_signal: Option<InterruptSignal>,
+) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = status.signal() {
+            return 128 + sig;
+        }
+    }
+    observed_signal.map_or(1, InterruptSignal::exit_code)
 }
 
 /// The operator-facing line for one failed heartbeat.
@@ -3601,17 +3930,27 @@ struct JailOffer<'a> {
     harness: ManagedHarness,
 }
 
+#[derive(Clone, Copy)]
+struct JailSupervisorScope<'a> {
+    cwd: &'a Path,
+    workspace: &'a str,
+    project: &'a str,
+    explicit_project_id: Option<ProjectId>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn confirm_yolo_and_maybe_reexec(
     config: &Config,
     plan: &JailPlan,
     offer: JailOffer<'_>,
+    scope: JailSupervisorScope<'_>,
     facts: &JailHostFacts,
     inputs: &JailInputs,
     lease: Option<(&ServerEndpoint, &str)>,
     interrupted: &CancellationToken,
-) -> Result<()> {
+) -> Result<Option<i32>> {
     if !plan.warn {
-        return Ok(());
+        return Ok(None);
     }
     if interrupted.is_cancelled() {
         return Err(anyhow!("managed run interrupted before the agent started"));
@@ -3643,7 +3982,7 @@ async fn confirm_yolo_and_maybe_reexec(
     }
     let (true, Some(ai_jail)) = (confirmation.jail, ai_jail) else {
         folders_need_a_jail(inputs)?;
-        return Ok(());
+        return Ok(None);
     };
     let support = ai_jail_support(ai_jail)
         .with_context(|| format!("reading the toggles {} supports", ai_jail.display()))?;
@@ -3751,9 +4090,10 @@ async fn confirm_yolo_and_maybe_reexec(
     if let Some((endpoint, run_path)) = lease {
         cancel_managed_run_after_failure(&config.i18n, endpoint, run_path).await;
     }
-    Err(exec_under_ai_jail(
+    exec_under_ai_jail(
         ai_jail,
         config,
+        scope,
         JailLaunch {
             support: &support,
             contract: contract.as_ref(),
@@ -3763,7 +4103,9 @@ async fn confirm_yolo_and_maybe_reexec(
         facts.project_config,
         &folders,
         next_run,
-    ))
+    )
+    .await
+    .map(Some)
 }
 
 /// The installed ai-jail speaks the wrapper contract for this harness.
@@ -3816,17 +4158,18 @@ struct ContractExec<'a> {
     resolved: &'a [(&'static str, String)],
 }
 
-/// Re-exec under ai-jail 3.0.1+ (docs/design-yolo-safety-ai-jail.md §6):
+/// Supervise an ai-jail 3.0.1+ launch (docs/design-yolo-safety-ai-jail.md §6):
 /// declare the harness, pass what it needs as command-line grants, ask the
-/// read-only `status --json` whether the launch can start, and launch.
-/// Returns only on failure.
-fn exec_under_ai_jail_contract(
+/// read-only `status --json` whether the launch can start, and supervise.
+async fn exec_under_ai_jail_contract(
     ai_jail: &Path,
     config: &Config,
+    scope: JailSupervisorScope<'_>,
+    jail_lease_owner: &str,
     exec: ContractExec<'_>,
     toggles: &[JailToggleChoice],
     folders: &[super::jail_folders::ExtraFolder],
-) -> anyhow::Error {
+) -> Result<i32> {
     let i18n = &config.i18n;
     let reach = server_reach(&config.server_url);
     let folder_pairs: Vec<(&Path, bool)> = folders
@@ -3847,18 +4190,27 @@ fn exec_under_ai_jail_contract(
         exec.resolved,
     );
     if let Some(refusal) = status.as_ref().and_then(status_refusal) {
-        return jail_refusal_error(i18n, ai_jail, exec.contract.harness, refusal);
+        return Err(jail_refusal_error(
+            i18n,
+            ai_jail,
+            exec.contract.harness,
+            refusal,
+        ));
     }
     eprintln!("{}", jail_summary(toggles, false, folders));
     eprintln!(
         "{}",
         contract_summary(i18n, &exec.contract.version, exec.contract.harness, reach)
     );
-    reexec_under_ai_jail(
+    supervise_under_ai_jail(
         ai_jail,
+        config,
+        scope,
+        jail_lease_owner,
         &contract_invocation(&flags, exec.exe, exec.forwarded),
         exec.resolved,
     )
+    .await
 }
 
 /// The error for a launch `status --json` says cannot start, quoting
@@ -3931,31 +4283,31 @@ fn jail_status(
     parse_status(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Re-exec the original invocation under `ai_jail` with `toggles`, after the
-/// one-line summary. Returns only on failure.
-fn exec_under_ai_jail(
+/// Supervise the original invocation under `ai_jail` with `toggles`, after the
+/// one-line summary, releasing any orphaned active lease minted for the jailed
+/// inner run if `ai-jail` is interrupted or exits abnormally (#2795).
+#[allow(clippy::too_many_arguments)]
+async fn exec_under_ai_jail(
     ai_jail: &Path,
     config: &Config,
+    scope: JailSupervisorScope<'_>,
     launch: JailLaunch<'_>,
     toggles: &[JailToggleChoice],
     project_config: bool,
     folders: &[super::jail_folders::ExtraFolder],
     next_run: Option<String>,
-) -> anyhow::Error {
+) -> Result<i32> {
     if !folders.is_empty() && !launch.support.mounts_folders() {
-        return anyhow!(
+        return Err(anyhow!(
             "this ai-jail cannot mount extra folders (--map / --rw-map); update ai-jail or drop --jail-map"
-        );
+        ));
     }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(error) => {
-            return anyhow!(error)
-                .context("resolving the current executable for the ai-jail re-exec");
-        }
-    };
+    let exe = std::env::current_exe()
+        .context("resolving the current executable for the ai-jail re-exec")?;
     let forwarded = jail_forwarded_args(config, std::env::args_os().skip(1));
+    let jail_lease_owner = mint_jail_lease_owner();
     let mut resolved = jail_resolved_env(config);
+    resolved.push((JAIL_LEASE_OWNER_ENV, jail_lease_owner.clone()));
     if let Some(command) = next_run {
         resolved.push((NEXT_RUN_ENV, command));
     }
@@ -3964,6 +4316,8 @@ fn exec_under_ai_jail(
         return exec_under_ai_jail_contract(
             ai_jail,
             config,
+            scope,
+            &jail_lease_owner,
             ContractExec {
                 contract,
                 exe: &exe,
@@ -3973,7 +4327,8 @@ fn exec_under_ai_jail(
             },
             toggles,
             folders,
-        );
+        )
+        .await;
     }
     let jail_args = legacy_jail_argv(
         &exe,
@@ -3985,7 +4340,15 @@ fn exec_under_ai_jail(
         folders,
     );
     eprintln!("{}", jail_summary(toggles, project_config, folders));
-    reexec_under_ai_jail(ai_jail, &jail_args, &resolved)
+    supervise_under_ai_jail(
+        ai_jail,
+        config,
+        scope,
+        &jail_lease_owner,
+        &jail_args,
+        &resolved,
+    )
+    .await
 }
 
 /// Assemble the flag-based ai-jail argv, used when ai-jail predates the
@@ -4132,38 +4495,94 @@ fn ensure_jail_does_not_need_a_server_profile(config: &Config, cwd: &Path) -> Re
     }
 }
 
-/// Replace this process with `<ai_jail> <jail_args>` on Unix (never returns
-/// on success); elsewhere, spawn it, wait, and exit with its status (also
-/// never returns). `ai_jail` is the path [`usable_ai_jail_here`] resolved,
-/// never a bare name re-resolved through `PATH`.
-#[cfg(unix)]
-fn reexec_under_ai_jail(
+/// Spawn `<ai_jail> <jail_args>` as a supervised child inheriting the terminal
+/// streams, forward termination signals, and release any active lease matching
+/// `jail_lease_owner` if `ai-jail` was interrupted or exited non-zero (#2795).
+/// `ai_jail` is the path [`usable_ai_jail_here`] resolved, never a bare name
+/// re-resolved through `PATH`.
+async fn supervise_under_ai_jail(
     ai_jail: &Path,
+    config: &Config,
+    scope: JailSupervisorScope<'_>,
+    jail_lease_owner: &str,
     jail_args: &[OsString],
     env: &[(&'static str, String)],
-) -> anyhow::Error {
-    use std::os::unix::process::CommandExt as _;
-    let error = std::process::Command::new(ai_jail)
+) -> Result<i32> {
+    let mut signals = ChildSignalListeners::bind();
+    let mut child = Command::new(ai_jail)
         .args(jail_args)
         .envs(env.iter().map(|(name, value)| (name, value)))
-        .exec();
-    anyhow!(error).context(format!("re-executing under {}", ai_jail.display()))
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("spawning {}", ai_jail.display()))?;
+    let (status, observed_signal) = wait_for_child_without_heartbeat(&mut child, &mut signals)
+        .await
+        .context("waiting for managed harness")?;
+    if observed_signal.is_some() || !status.success() {
+        release_jail_lease_best_effort(config, scope, jail_lease_owner).await;
+    }
+    Ok(exit_code_from_status(status, observed_signal))
 }
 
-#[cfg(not(unix))]
-fn reexec_under_ai_jail(
-    ai_jail: &Path,
-    jail_args: &[OsString],
-    env: &[(&'static str, String)],
-) -> anyhow::Error {
-    match std::process::Command::new(ai_jail)
-        .args(jail_args)
-        .envs(env.iter().map(|(name, value)| (name, value)))
-        .status()
-    {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => anyhow!(error).context(format!("spawning {}", ai_jail.display())),
-    }
+async fn release_jail_lease_best_effort(
+    config: &Config,
+    scope: JailSupervisorScope<'_>,
+    jail_lease_owner: &str,
+) {
+    let _ = tokio::time::timeout(JAIL_LEASE_RELEASE_TIMEOUT, async {
+        let Ok(endpoint) = ServerEndpoint::for_checkout_at(config, scope.cwd).await else {
+            return;
+        };
+        if let Some(project_id) = scope.explicit_project_id {
+            let _ = post_json::<_, CancelManagedRunsByLeaseResponse>(
+                &endpoint,
+                "/workstream/runs/cancel-by-lease",
+                &CancelManagedRunsByLeaseRequest {
+                    workspace: scope.workspace.to_owned(),
+                    project: String::new(),
+                    project_id: Some(project_id),
+                    lease_owner: jail_lease_owner.to_owned(),
+                },
+            )
+            .await;
+            return;
+        }
+        let by_name = post_json::<_, CancelManagedRunsByLeaseResponse>(
+            &endpoint,
+            "/workstream/runs/cancel-by-lease",
+            &CancelManagedRunsByLeaseRequest {
+                workspace: scope.workspace.to_owned(),
+                project: scope.project.to_owned(),
+                project_id: None,
+                lease_owner: jail_lease_owner.to_owned(),
+            },
+        )
+        .await;
+        if by_name.is_err()
+            && let Ok(Some(bound)) = super::project_registry::project_binding(
+                config,
+                &endpoint,
+                scope.workspace,
+                scope.project,
+                scope.cwd,
+            )
+        {
+            let _ = post_json::<_, CancelManagedRunsByLeaseResponse>(
+                &endpoint,
+                "/workstream/runs/cancel-by-lease",
+                &CancelManagedRunsByLeaseRequest {
+                    workspace: scope.workspace.to_owned(),
+                    project: String::new(),
+                    project_id: Some(bound.project_id),
+                    lease_owner: jail_lease_owner.to_owned(),
+                },
+            )
+            .await;
+        }
+    })
+    .await;
 }
 
 /// The session this run can prove is its own: the one it launched or resumed,
@@ -4507,6 +4926,7 @@ fn no_auto_session_error() -> anyhow::Error {
     )
 }
 
+#[cfg(test)]
 fn resolve_kiro_harness(
     native_args: &[OsString],
     linked_session_id: Option<&str>,
@@ -4515,28 +4935,71 @@ fn resolve_kiro_harness(
     home: &Path,
     cwd: &Path,
 ) -> Result<ManagedHarness> {
-    if kiro_selects_v3_engine(native_args) {
-        return Ok(ManagedHarness::KiroV3);
-    }
+    resolve_kiro_target(
+        native_args,
+        linked_session_id,
+        source_cursor,
+        fallback,
+        home,
+        cwd,
+        &EffectiveChildEnv::default(),
+    )
+    .map(|(harness, _)| harness)
+}
+
+fn resolve_kiro_target(
+    native_args: &[OsString],
+    linked_session_id: Option<&str>,
+    source_cursor: Option<&str>,
+    fallback: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    env: &EffectiveChildEnv,
+) -> Result<(ManagedHarness, Option<String>)> {
     if kiro_selects_v2_engine(native_args) {
-        return Ok(ManagedHarness::Kiro);
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
-    if kiro_selects_non_default_engine(native_args) {
-        return Ok(ManagedHarness::Kiro);
+    if kiro_selects_non_default_engine(native_args) && !kiro_selects_v3_engine(native_args) {
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
 
     let explicit_session_id = kiro_explicit_session_id(native_args);
+    let probe_dir = |harness: ManagedHarness| -> Result<Option<PathBuf>> {
+        let probe = build_launch_plan_with_env_lookup(
+            harness,
+            None,
+            Vec::new(),
+            None,
+            |name| env.get(name).map(OsStr::to_os_string),
+            Some(LaunchRoots { home, cwd }),
+        )?;
+        Ok(probe.session_dir)
+    };
+
+    if explicit_session_id.is_none()
+        && let Some(linked) = linked_session_id
+    {
+        let v3_dir = probe_dir(ManagedHarness::KiroV3)?;
+        if let Some(migrated) = find_kiro_v3_migrated_session(home, cwd, v3_dir.as_deref(), linked)?
+        {
+            return Ok((ManagedHarness::KiroV3, Some(migrated)));
+        }
+    }
+
+    if kiro_selects_v3_engine(native_args) {
+        return Ok((ManagedHarness::KiroV3, linked_session_id.map(str::to_owned)));
+    }
+
     if let Some(session_id) = explicit_session_id.as_deref().or(linked_session_id) {
         let mut found = Vec::new();
         for harness in [ManagedHarness::Kiro, ManagedHarness::KiroV3] {
-            let probe = build_launch_plan(harness, None, Vec::new(), None)?;
-            if native_session_exists(harness, home, cwd, probe.session_dir.as_deref(), session_id)?
-            {
+            let dir = probe_dir(harness)?;
+            if native_session_exists(harness, home, cwd, dir.as_deref(), session_id)? {
                 found.push(harness);
             }
         }
         match found.as_slice() {
-            [harness] => return Ok(*harness),
+            [harness] => return Ok((*harness, linked_session_id.map(str::to_owned))),
             [_, _] => {
                 return Err(anyhow!(
                     "Kiro session {} exists in both incompatible engine stores; use --fresh with an explicit --agent-engine v2 or --v3",
@@ -4551,13 +5014,13 @@ fn resolve_kiro_harness(
     // store is unavailable, keep Kiro's documented v2 default unless the user
     // also selected v3 explicitly above.
     if explicit_session_id.is_some() {
-        return Ok(ManagedHarness::Kiro);
+        return Ok((ManagedHarness::Kiro, linked_session_id.map(str::to_owned)));
     }
 
     if let Some(harness) = source_cursor.and_then(kiro_harness_from_source_cursor) {
-        return Ok(harness);
+        return Ok((harness, linked_session_id.map(str::to_owned)));
     }
-    Ok(fallback)
+    Ok((fallback, linked_session_id.map(str::to_owned)))
 }
 
 fn remove_wrapper_yolo(args: &mut Vec<OsString>) -> bool {
@@ -6319,6 +6782,36 @@ fn lease_owner() -> String {
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|value| !value.trim().is_empty());
     lease_owner_label(host.as_deref(), std::process::id())
+}
+
+fn mint_jail_lease_owner() -> String {
+    let base = truncate_utf8_bytes(&lease_owner(), 200);
+    format!("{base}:jail-{}", uuid::Uuid::new_v4())
+}
+
+fn validated_jail_lease_owner(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || raw.len() > 256
+        || raw.chars().any(char::is_control)
+        || trimmed.eq_ignore_ascii_case("hook-attach")
+        || trimmed
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        return None;
+    }
+    Some(raw)
+}
+
+fn resolve_prepare_lease_owner(jailed: bool, runtime_env: &crate::config::RuntimeEnv) -> String {
+    if jailed
+        && let Some(raw) = runtime_env.var_os(JAIL_LEASE_OWNER_ENV)
+        && let Some(valid) = raw.to_str().and_then(validated_jail_lease_owner)
+    {
+        return valid.to_owned();
+    }
+    lease_owner()
 }
 
 fn lease_owner_label(host: Option<&str>, process_id: u32) -> String {
@@ -14740,5 +15233,374 @@ mod tests {
                 assert_eq!(result.unwrap().as_deref(), Some(id));
             }
         }
+    }
+
+    #[test]
+    fn kiro_v2_v3_coexistence_resumes_migrated_v3_session_unless_v2_is_explicit() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("repo");
+        let kiro_home = temp.path().join("kiro-home");
+        let v2_dir = kiro_home.join("sessions/cli");
+        let v3_bucket = kiro_home.join("sessions/checkout-bucket");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&v2_dir).unwrap();
+
+        let v2_uuid = "486134d2-1111-4222-8333-444455556666";
+        let migrated_id = format!("cli_{v2_uuid}_Ij4kx8Rj");
+        std::fs::write(
+            v2_dir.join(format!("{v2_uuid}.json")),
+            serde_json::json!({
+                "session_id": v2_uuid,
+                "cwd": cwd,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(v2_dir.join(format!("{v2_uuid}.jsonl")), "{}\n").unwrap();
+
+        let migrated_dir = v3_bucket.join(&migrated_id);
+        std::fs::create_dir_all(&migrated_dir).unwrap();
+        std::fs::write(
+            migrated_dir.join("session.json"),
+            serde_json::json!({
+                "schemaVersion": "1.0.0",
+                "dataModelVersion": 1,
+                "id": migrated_id,
+                "workspacePaths": [cwd],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(migrated_dir.join("messages.jsonl"), "{}\n").unwrap();
+
+        let env = EffectiveChildEnv::for_tests([(
+            OsString::from("KIRO_HOME"),
+            kiro_home.as_os_str().to_os_string(),
+        )]);
+
+        // Plain `ai-memory run kiro-cli` with both v2 `<uuid>.jsonl` and v3
+        // `cli_<uuid>_Ij4kx8Rj` present selects KiroV3 and `--v3 --resume-id cli_...`.
+        let (harness, effective_linked) = resolve_kiro_target(
+            &[],
+            Some(v2_uuid),
+            None,
+            ManagedHarness::Kiro,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(harness, ManagedHarness::KiroV3);
+        assert_eq!(effective_linked.as_deref(), Some(migrated_id.as_str()));
+        let (plan, orphaned) = build_preflighted_launch_plan(
+            &ai_memory_core::i18n::Localizer::default(),
+            harness,
+            None,
+            Vec::new(),
+            effective_linked.as_deref(),
+            false,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert!(orphaned.is_none());
+        assert_eq!(
+            plan.expected_session_id.as_deref(),
+            Some(migrated_id.as_str())
+        );
+        assert_eq!(
+            plan.args,
+            [
+                OsString::from("--v3"),
+                OsString::from("--resume-id"),
+                OsString::from(&migrated_id),
+            ]
+        );
+
+        // Explicit `--v2` keeps the v2 engine and resumes the bare UUID.
+        let v2_args = vec![OsString::from("--v2")];
+        let (v2_harness, v2_linked) = resolve_kiro_target(
+            &v2_args,
+            Some(v2_uuid),
+            None,
+            ManagedHarness::KiroV3,
+            temp.path(),
+            &cwd,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(v2_harness, ManagedHarness::Kiro);
+        assert_eq!(v2_linked.as_deref(), Some(v2_uuid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kiro_live_v3_migration_promotes_post_exit_export_and_finalization() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::Mutex;
+
+        use axum::extract::{Query, State};
+        use axum::routing::get;
+
+        use crate::commands::run_autowire::WireOverrides;
+
+        const V2_UUID: &str = "486134d2-1111-4222-8333-444455556666";
+        const MIGRATED_ID: &str = "cli_486134d2-1111-4222-8333-444455556666_Ij4kx8Rj";
+
+        #[derive(Default)]
+        struct ServerSeen {
+            prelinked: Vec<String>,
+            finished: Vec<FinishManagedRunRequest>,
+            finalized_lookups: Vec<String>,
+        }
+
+        let seen = Arc::new(Mutex::new(ServerSeen::default()));
+        let app = Router::new()
+            .route(
+                "/workstream/runs",
+                post(|| async {
+                    axum::Json(PrepareManagedRunResponse {
+                        resolved_project: None,
+                        workstream_id: WorkstreamId::new(),
+                        workstream_name: "kiro-live-mig".into(),
+                        run_id: ManagedRunId::new(),
+                        resolved_agent: None,
+                        native_session_id: Some(V2_UUID.into()),
+                        source_cursor: Some("{\"offset\":999}".into()),
+                        previous_native_session: None,
+                        sync_after: 0,
+                        sync_through: 0,
+                        may_adopt_existing_session: false,
+                        manifest_warning: None,
+                    })
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/link",
+                post(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     axum::Json(req): axum::Json<LinkManagedRunRequest>| async move {
+                        seen.lock().unwrap().prelinked.push(req.native_session_id);
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .route(
+                "/workstream/runs/{run_id}",
+                get(|| async {
+                    // Simulate the server status after Kiro v3 live-migrated the
+                    // resumed v2 session and its hook upgraded `native_session_id`.
+                    axum::Json(ManagedRunStatus {
+                        run_id: ManagedRunId::new(),
+                        workstream_id: WorkstreamId::new(),
+                        agent: AgentKind::KiroCli,
+                        native_session_id: Some(MIGRATED_ID.into()),
+                        native_session_linked: true,
+                        context_delivered: true,
+                        state: "active".into(),
+                    })
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/finish",
+                post(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     axum::Json(req): axum::Json<FinishManagedRunRequest>| async move {
+                        let imported_events = req.events.len();
+                        seen.lock().unwrap().finished.push(req);
+                        axum::Json(FinishManagedRunResponse {
+                            imported_events,
+                            latest_sequence: imported_events as i64,
+                        })
+                    },
+                ),
+            )
+            .route(
+                "/admin/open-sessions",
+                get(
+                    |State(seen): State<Arc<Mutex<ServerSeen>>>,
+                     Query(query): Query<std::collections::HashMap<String, String>>| async move {
+                        let sid = query.get("session_id").cloned().unwrap_or_default();
+                        seen.lock().unwrap().finalized_lookups.push(sid.clone());
+                        axum::Json(serde_json::json!({
+                            "sessions": [{ "session_id": sid, "cwd": "/tmp/repo" }]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/hook/batch",
+                post(|| async { axum::Json(serde_json::json!({ "accepted": 1 })) }),
+            )
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let kiro_home = home.path().join("kiro-home");
+        let v2_dir = kiro_home.join("sessions/cli");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+
+        // Pre-launch: ONLY the v2 session exists on disk.
+        std::fs::write(
+            v2_dir.join(format!("{V2_UUID}.json")),
+            serde_json::json!({
+                "session_id": V2_UUID,
+                "cwd": repo.path(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(v2_dir.join(format!("{V2_UUID}.jsonl")), "{}\n").unwrap();
+
+        // During the run, the fake `kiro-cli` binary migrates `<uuid>` into the
+        // v3 bucket as `cli_<uuid>_Ij4kx8Rj` (matching `chat.agentEngine = "v3"`).
+        let v3_session_dir = kiro_home.join("sessions/live-bucket").join(MIGRATED_ID);
+        let session_meta = serde_json::json!({
+            "schemaVersion": "1.0.0",
+            "dataModelVersion": 1,
+            "id": MIGRATED_ID,
+            "workspacePaths": [repo.path()],
+        })
+        .to_string();
+        let v3_messages = serde_json::json!({
+            "id": "msg_1",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "payload": {"type": "user", "content": "live migrated v3 prompt"}
+        })
+        .to_string();
+        let meta_file = home.path().join("migrated-meta.json");
+        let msg_file = home.path().join("migrated-messages.jsonl");
+        std::fs::write(&meta_file, session_meta).unwrap();
+        std::fs::write(&msg_file, format!("{v3_messages}\n")).unwrap();
+
+        let script = home.path().join("fake-kiro-cli.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\nmkdir -p '{}'\ncp '{}' '{}/session.json'\ncp '{}' '{}/messages.jsonl'\n",
+                v3_session_dir.display(),
+                meta_file.display(),
+                v3_session_dir.display(),
+                msg_file.display(),
+                v3_session_dir.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = launch_config(home.path(), data.path(), address);
+        let env = vec![("KIRO_HOME".into(), kiro_home.display().to_string())];
+        let mut args = run_args(RunHarnessChoice::Kiro, script, env, &[]);
+        args.no_autowire = true;
+        let exit = run_from_with_wiring(&config, args, repo.path(), &WireOverrides::default())
+            .await
+            .expect("live Kiro v3 migration launch completes");
+        assert_eq!(exit, 0);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.prelinked, [V2_UUID], "pre-launch linked the v2 UUID");
+        assert_eq!(seen.finished.len(), 1);
+        let finish = &seen.finished[0];
+        assert_eq!(finish.native_session_id.as_deref(), Some(MIGRATED_ID));
+        assert_eq!(finish.events.len(), 1);
+        assert_eq!(finish.events[0].content, "live migrated v3 prompt");
+        assert_eq!(
+            finish
+                .source_cursor
+                .as_deref()
+                .and_then(kiro_harness_from_source_cursor),
+            Some(ManagedHarness::KiroV3),
+            "post-exit export must persist a kiro-v3 source cursor: {:?}",
+            finish.source_cursor
+        );
+        assert_eq!(
+            seen.finalized_lookups,
+            [SessionId::from_native(MIGRATED_ID).to_string()],
+            "hookless session finalization must close the migrated v3 session id"
+        );
+        drop(seen);
+        server.abort();
+    }
+
+    #[test]
+    fn jail_lease_owner_validates_and_applies_only_inside_ai_jail() {
+        let minted = mint_jail_lease_owner();
+        assert!(minted.contains(":jail-"), "{minted}");
+        assert!(minted.len() <= 256, "len={}", minted.len());
+        assert_eq!(validated_jail_lease_owner(&minted), Some(minted.as_str()));
+
+        let env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            JAIL_LEASE_OWNER_ENV,
+            &minted,
+        )]);
+        assert_eq!(resolve_prepare_lease_owner(true, &env), minted);
+        assert_ne!(
+            resolve_prepare_lease_owner(false, &env),
+            minted,
+            "an unjailed host run must ignore AI_MEMORY_JAIL_LEASE_OWNER"
+        );
+
+        let too_long = "x".repeat(257);
+        for bad in [
+            "",
+            "   ",
+            too_long.as_str(),
+            "host:1:jail-\nspoof",
+            "host:1:jail-\0spoof",
+            "hook-attach",
+            "hook-attach:spoof",
+            "HOOK-ATTACH:spoof",
+            "  hook-attach:spoof",
+        ] {
+            assert_eq!(validated_jail_lease_owner(bad), None, "must reject {bad:?}");
+            let bad_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+                JAIL_LEASE_OWNER_ENV,
+                bad,
+            )]);
+            assert_eq!(resolve_prepare_lease_owner(true, &bad_env), lease_owner());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn jailed_lease_owner_env_is_stripped_from_spawned_harness_child() {
+        use crate::commands::run_autowire::WireOverrides;
+
+        let (address, server) = mock_workstream_server(None).await;
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let (script, captured) = capture_env_script(repo.path(), JAIL_LEASE_OWNER_ENV);
+
+        let mut config = launch_config(home.path(), data.path(), address);
+        config.runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            JAIL_LEASE_OWNER_ENV,
+            "workstation:99:jail-00000000-0000-4000-8000-000000000001",
+        )]);
+        let mut args = run_args(
+            RunHarnessChoice::Claude,
+            script,
+            vec![(
+                JAIL_LEASE_OWNER_ENV.into(),
+                "workstation:99:jail-00000000-0000-4000-8000-000000000002".into(),
+            )],
+            &["--print", "ok"],
+        );
+        args.no_autowire = true;
+        let exit = run_from_with_wiring(&config, args, repo.path(), &WireOverrides::default())
+            .await
+            .expect("launch completes");
+        assert_eq!(exit, 0);
+        assert_eq!(
+            std::fs::read_to_string(&captured).unwrap(),
+            "unset",
+            "untrusted harness child must never inherit AI_MEMORY_JAIL_LEASE_OWNER"
+        );
+        server.abort();
     }
 }

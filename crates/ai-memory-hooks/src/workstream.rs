@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 
 use ai_memory_core::{
-    AgentKind, AuthLevel, Capability, FinishManagedRunRequest, FinishManagedRunResponse,
-    LinkManagedRunRequest, ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
+    AgentKind, AuthLevel, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
+    Capability, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    ListManagedWorkstreamsRequest, ManagedProjectCandidatesRequest,
     ManagedProjectCandidatesResponse, ManagedProjectScope, ManagedRunContextResponse, ManagedRunId,
     ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity, NewWorkstreamEvent,
     PrepareManagedRunRequest, PrepareManagedRunResponse, RenameManagedWorkstreamRequest,
@@ -79,6 +80,10 @@ pub(crate) async fn managed_run_owner_stamp(
 pub fn workstream_router(state: WorkstreamState) -> Router {
     Router::new()
         .route("/workstream/runs", post(prepare_run))
+        .route(
+            "/workstream/runs/cancel-by-lease",
+            post(cancel_runs_by_lease),
+        )
         .route("/workstream/runs/{run_id}", get(run_status))
         .route("/workstream/runs/{run_id}/heartbeat", post(heartbeat_run))
         .route("/workstream/runs/{run_id}/cancel", post(cancel_run))
@@ -659,6 +664,139 @@ async fn cancel_run(
     }
     match state.writer.cancel_managed_run(run_id).await {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(failure) => store_error_response(failure),
+    }
+}
+
+async fn cancel_runs_by_lease(
+    State(state): State<WorkstreamState>,
+    level: Option<Extension<AuthLevel>>,
+    viewer: Option<Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<Extension<ai_memory_core::ActorContext>>,
+    user_id: Option<Extension<ai_memory_core::UserId>>,
+    Json(request): Json<CancelManagedRunsByLeaseRequest>,
+) -> Response {
+    if let Err(response) = authorize(level, Capability::NormalWrite) {
+        return response.into_response();
+    }
+    let workspace = request.workspace.trim();
+    let project = request.project.trim();
+    let trimmed_lease = request.lease_owner.trim();
+    if workspace.is_empty() || trimmed_lease.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "workspace and lease_owner cannot be empty",
+        );
+    }
+    for (label, value) in [
+        ("workspace", request.workspace.as_str()),
+        ("project", request.project.as_str()),
+        ("lease_owner", request.lease_owner.as_str()),
+    ] {
+        if value.len() > MAX_NAME_BYTES {
+            return error(StatusCode::BAD_REQUEST, format!("{label} is too long"));
+        }
+    }
+    if request.lease_owner.chars().any(char::is_control) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner cannot contain control characters",
+        );
+    }
+    if trimmed_lease.eq_ignore_ascii_case("hook-attach")
+        || trimmed_lease
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("hook-attach:"))
+    {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "lease_owner prefix hook-attach: is reserved for hook-attached sessions",
+        );
+    }
+    match (request.project_id.is_some(), project.is_empty()) {
+        (true, false) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "project and project_id are mutually exclusive",
+            );
+        }
+        (false, true) => {
+            return error(StatusCode::BAD_REQUEST, "project cannot be empty");
+        }
+        _ => {}
+    }
+    let caller = scope_caller(level, viewer);
+    let resolved_scope = if let Some(project_id) = request.project_id {
+        lookup_project_id_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project_id,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    } else {
+        lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            workspace,
+            project,
+            caller,
+            ai_memory_store::ProjectAccess::Write,
+        )
+        .await
+    };
+    let scope = match resolved_scope {
+        Ok(scope) => scope,
+        Err(failure) if failure.is_forbidden() => {
+            return error(StatusCode::FORBIDDEN, failure.to_string());
+        }
+        Err(failure) if failure.is_not_found() => {
+            return error(StatusCode::NOT_FOUND, failure.to_string());
+        }
+        Err(failure) if failure.is_bad_request() => {
+            return error(StatusCode::BAD_REQUEST, failure.to_string());
+        }
+        Err(ScopeResolutionError::Store(message)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, message);
+        }
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    let actor_context = actor.map_or_else(
+        ai_memory_core::ActorContext::anonymous,
+        |Extension(actor)| actor,
+    );
+    let authority = ai_memory_store::ManagedRunAuthority::from_auth(
+        level.map_or(AuthLevel::Anonymous, |Extension(level)| level),
+        viewer.map(|Extension(viewer)| viewer),
+        user_id.map(|Extension(user_id)| user_id),
+        &actor_context,
+        state.trusted_proxy_identity,
+    );
+    let identity = actor_context.identity_key();
+    let owner_user = match managed_run_owner_stamp(
+        &state.reader,
+        identity.as_ref(),
+        state.trusted_proxy_identity,
+    )
+    .await
+    {
+        Ok(owner) => owner,
+        Err(failure) => return error(StatusCode::INTERNAL_SERVER_ERROR, failure.to_string()),
+    };
+    match state
+        .writer
+        .cancel_managed_runs_by_lease_owner(
+            Some(authority),
+            scope.workspace_id,
+            scope.project_id,
+            owner_user,
+            request.lease_owner,
+        )
+        .await
+    {
+        Ok(cancelled_runs) => {
+            Json(CancelManagedRunsByLeaseResponse { cancelled_runs }).into_response()
+        }
         Err(failure) => store_error_response(failure),
     }
 }
@@ -6220,5 +6358,265 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored_owner, "launcher:claude");
+    }
+
+    #[tokio::test]
+    async fn cancel_by_lease_enforces_write_grant_operator_scope_and_refuses_hook_attach() {
+        use ai_memory_core::{ActorContext, AuthorizedViewer, IdentityKey, NewUser, UserRole};
+        use ai_memory_store::{AccessMode, GrantLevel};
+        use tower::ServiceExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "restricted-proj", None)
+            .await
+            .unwrap();
+        let other_proj = store
+            .writer
+            .get_or_create_project(ws, "other-proj", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .set_access_mode(proj, AccessMode::Restricted)
+            .await
+            .unwrap();
+
+        let make_user = |name: &str| {
+            let store = &store;
+            let name = name.to_owned();
+            async move {
+                store
+                    .writer
+                    .create_human_user(
+                        NewUser {
+                            username: name,
+                            name: None,
+                            email: None,
+                        },
+                        UserRole::User,
+                        None,
+                        false,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let alice_id = make_user("alice").await;
+        let bob_id = make_user("bob").await;
+        let reader_id = make_user("carol").await;
+        for (uid, role) in [
+            (alice_id, GrantLevel::Write),
+            (bob_id, GrantLevel::Write),
+            (reader_id, GrantLevel::Read),
+        ] {
+            store
+                .writer
+                .grant_memory(uid, proj, role, None)
+                .await
+                .unwrap();
+        }
+        store
+            .writer
+            .grant_memory(alice_id, other_proj, GrantLevel::Write, None)
+            .await
+            .unwrap();
+
+        let alice_owner = IdentityKey::User("alice".into()).storage_key();
+        let bob_owner = IdentityKey::User("bob".into()).storage_key();
+        let jail_a = "host:10:jail-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let jail_b = "host:11:jail-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+        let open_run = |project_id, name: &str, lease: &str, owner: String| {
+            let store = &store;
+            let name = name.to_owned();
+            let lease = lease.to_owned();
+            async move {
+                store
+                    .writer
+                    .prepare_workstream_run_owned(
+                        PrepareWorkstreamRun {
+                            scope_by_id: false,
+                            workspace_id: ws,
+                            project_id,
+                            repo_fingerprint: format!("fp-{name}"),
+                            worktree_fingerprint: format!("wt-{name}"),
+                            cwd: "/repo".into(),
+                            agent: AgentKind::ClaudeCode,
+                            automatic_harness: false,
+                            available_agents: Vec::new(),
+                            selection: WorkstreamSelection::New(name),
+                            lease_owner: lease,
+                        },
+                        Some(owner),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let run_a = open_run(proj, "ws-a", jail_a, alice_owner.clone()).await;
+        let run_sibling = open_run(proj, "ws-sib", jail_b, alice_owner.clone()).await;
+        let run_bob = open_run(proj, "ws-bob", jail_a, bob_owner.clone()).await;
+        let run_other_proj = open_run(other_proj, "ws-other", jail_a, alice_owner.clone()).await;
+
+        let state = test_state(&store, temp.path());
+        let call = |level: AuthLevel,
+                    viewer: Option<ai_memory_core::UserId>,
+                    actor_name: Option<&str>,
+                    project: &str,
+                    lease_owner: &str| {
+            let state = state.clone();
+            let body = serde_json::to_string(&CancelManagedRunsByLeaseRequest {
+                workspace: "default".into(),
+                project: project.into(),
+                project_id: None,
+                lease_owner: lease_owner.into(),
+            })
+            .unwrap();
+            let actor = actor_name.map(|u| ActorContext {
+                user: Some(u.into()),
+                ..ActorContext::anonymous()
+            });
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/workstream/runs/cancel-by-lease")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap();
+                req.extensions_mut().insert(level);
+                if let Some(uid) = viewer {
+                    req.extensions_mut().insert(AuthorizedViewer(uid));
+                }
+                if let Some(actor) = actor {
+                    req.extensions_mut().insert(actor);
+                }
+                workstream_router(state).oneshot(req).await.unwrap()
+            }
+        };
+
+        // Anonymous on a restricted project is refused (403 inside the router, matching
+        // `cancel_run`/`heartbeat_run`; bearer middleware answers 401 before the router);
+        // Read-only viewer is 403; bad/hook-attach lease_owner is 400.
+        assert_eq!(
+            call(AuthLevel::Anonymous, None, None, "restricted-proj", jail_a)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                AuthLevel::User,
+                Some(reader_id),
+                Some("carol"),
+                "restricted-proj",
+                jail_a
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        for bad in ["", "  ", "hook-attach:spoof", "HOOK-ATTACH:spoof", "a\nb"] {
+            assert_eq!(
+                call(
+                    AuthLevel::User,
+                    Some(alice_id),
+                    Some("alice"),
+                    "restricted-proj",
+                    bad
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST,
+                "bad={bad:?}"
+            );
+        }
+
+        // Bob calling cancel-by-lease with `jail_a` cancels ONLY Bob's own run (`run_bob`),
+        // leaving Alice's `run_a` active!
+        let bob_resp = call(
+            AuthLevel::User,
+            Some(bob_id),
+            Some("bob"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(bob_resp.status(), StatusCode::OK);
+        let bob_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(bob_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(bob_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_bob.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+
+        // Alice cancelling `jail_a` in `restricted-proj` expires ONLY `run_a`, leaving
+        // `run_sibling` and `run_other_proj` active!
+        let alice_resp = call(
+            AuthLevel::User,
+            Some(alice_id),
+            Some("alice"),
+            "restricted-proj",
+            jail_a,
+        )
+        .await;
+        assert_eq!(alice_resp.status(), StatusCode::OK);
+        let alice_json: CancelManagedRunsByLeaseResponse =
+            serde_json::from_slice(&to_bytes(alice_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(alice_json.cancelled_runs, 1);
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_a.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "expired"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_sibling.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
+        assert_eq!(
+            store
+                .reader
+                .managed_run_status(run_other_proj.run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "active"
+        );
     }
 }

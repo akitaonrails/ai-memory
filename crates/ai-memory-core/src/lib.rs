@@ -120,7 +120,8 @@ pub use user::{
     validate_username,
 };
 pub use workstream::{
-    AttachedSessionState, FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
+    AttachedSessionState, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,
+    FinishManagedRunRequest, FinishManagedRunResponse, LinkManagedRunRequest,
     ListManagedWorkstreamsRequest, MANAGED_WORKSTREAM_PACKET_MARKER, ManagedNativeSessionReference,
     ManagedProjectCandidatesRequest, ManagedProjectCandidatesResponse, ManagedProjectScope,
     ManagedRunContextResponse, ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity,

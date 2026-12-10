@@ -7437,3 +7437,642 @@ async fn poll_attached_session_isolates_owner_checkout_and_reports_supersession(
         "a superseded session ends unattached"
     );
 }
+
+#[tokio::test]
+async fn managed_kiro_v3_migration_upgrades_same_uuid_and_refuses_foreign_or_non_kiro() {
+    use ai_memory_core::{AuthLevel, NewWorkstreamEvent, Sanitizer, WorkstreamEventKind};
+    use ai_memory_store::{
+        FinishWorkstreamRun, LinkManagedRunSessionInScope, ManagedRunHookIdentity,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other-project", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let bob = operator("bob");
+
+    let uuid_a = "486134d2-1111-4222-8333-444455556666";
+    let uuid_b = "99999999-1111-4222-8333-444455556666";
+    let migrated_a = format!("cli_{uuid_a}_Ij4kx8Rj");
+    let migrated_a_next = format!("cli_{uuid_a}_Zx91AbCd");
+    let migrated_b = format!("cli_{uuid_b}_Ij4kx8Rj");
+
+    // 1. Seed a finished Kiro v2 run on `<uuid_A>` with 2 events (`delivery_cursor = 2`),
+    // followed by a Claude turn adding event #3 (`sync_through = 3`).
+    let v2_run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "kiro-mig-repo".into(),
+                worktree_fingerprint: "tree-main".into(),
+                cwd: "/repo/main".into(),
+                agent: AgentKind::KiroCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::New("kiro-mig".into()),
+                lease_owner: "launcher:kiro-v2".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(v2_run.run_id, AgentKind::KiroCli, uuid_a)
+            .await
+            .unwrap()
+    );
+    let authority = finish_authority(AuthLevel::Root, None, Some("alice"));
+    store
+        .writer
+        .finish_workstream_run(
+            authority.clone(),
+            FinishWorkstreamRun {
+                sanitizer: Sanitizer::builtin(),
+                run_id: v2_run.run_id,
+                native_session_id: Some(uuid_a.into()),
+                source_cursor: Some("{\"offset\":100}".into()),
+                events: vec![
+                    NewWorkstreamEvent {
+                        event_id: "kiro-v2-e1".into(),
+                        agent: AgentKind::KiroCli,
+                        native_session_id: uuid_a.into(),
+                        source_record_id: Some("r1".into()),
+                        kind: WorkstreamEventKind::Message,
+                        role: Some("user".into()),
+                        content: "v2 prompt".into(),
+                        occurred_at: None,
+                        metadata: serde_json::json!({}),
+                    },
+                    NewWorkstreamEvent {
+                        event_id: "kiro-v2-e2".into(),
+                        agent: AgentKind::KiroCli,
+                        native_session_id: uuid_a.into(),
+                        source_record_id: Some("r2".into()),
+                        kind: WorkstreamEventKind::Message,
+                        role: Some("assistant".into()),
+                        content: "v2 reply".into(),
+                        occurred_at: None,
+                        metadata: serde_json::json!({}),
+                    },
+                ],
+                complete: true,
+                segment_path: None,
+                exit_code: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+    let claude_run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "kiro-mig-repo".into(),
+                worktree_fingerprint: "tree-main".into(),
+                cwd: "/repo/main".into(),
+                agent: AgentKind::ClaudeCode,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Named("kiro-mig".into()),
+                lease_owner: "launcher:claude".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    store
+        .writer
+        .accept_managed_run_context(claude_run.run_id)
+        .await
+        .unwrap();
+    store
+        .writer
+        .finish_workstream_run(
+            authority.clone(),
+            FinishWorkstreamRun {
+                sanitizer: Sanitizer::builtin(),
+                run_id: claude_run.run_id,
+                native_session_id: Some("claude-sess-1".into()),
+                source_cursor: None,
+                events: vec![NewWorkstreamEvent {
+                    event_id: "claude-e3".into(),
+                    agent: AgentKind::ClaudeCode,
+                    native_session_id: "claude-sess-1".into(),
+                    source_record_id: Some("c1".into()),
+                    kind: WorkstreamEventKind::Message,
+                    role: Some("assistant".into()),
+                    content: "claude delta only".into(),
+                    occurred_at: None,
+                    metadata: serde_json::json!({}),
+                }],
+                complete: true,
+                segment_path: None,
+                exit_code: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 2. Prepare the Kiro resume run and pre-link `<uuid_A>` (simulating a launch
+    // before Kiro v3 creates `cli_<uuid_A>_Ij4kx8Rj`).
+    let run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "kiro-mig-repo".into(),
+                worktree_fingerprint: "tree-main".into(),
+                cwd: "/repo/main".into(),
+                agent: AgentKind::KiroCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::Named("kiro-mig".into()),
+                lease_owner: "launcher:kiro-v3".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.native_session_id.as_deref(), Some(uuid_a));
+    assert_eq!(run.sync_after, 2);
+    assert_eq!(run.sync_through, 3);
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(run.run_id, AgentKind::KiroCli, uuid_a)
+            .await
+            .unwrap()
+    );
+
+    // 3. Adversarial checks BEFORE legitimate upgrade:
+    // (a) Different UUID `cli_<uuid_B>_...` is refused by both `pinned_hook_scope` and linking.
+    for bad_id in [
+        migrated_b.as_str(),
+        "cli_486134d2-1111-4222-8333-444455556666_bad..suf",
+        "cli_486134d2-1111-4222-8333-444455556666_bad_suf",
+        "sess_486134d2-1111-4222-8333-444455556666",
+    ] {
+        let err = store
+            .reader
+            .managed_run_pinned_scope(ManagedRunHookIdentity {
+                run_id: run.run_id,
+                agent: AgentKind::KiroCli,
+                cwd: Some("/repo/main".into()),
+                native_session_id: bad_id.into(),
+                owner_user: Some(alice.clone()),
+                session_start: true,
+                session_boundary: ManagedSessionBoundary::Other,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::ManagedRunBoundaryRefused),
+            "must refuse {bad_id}: {err:?}"
+        );
+        assert_eq!(
+            store
+                .writer
+                .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                    run_id: run.run_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent: AgentKind::KiroCli,
+                    native_session_id: bad_id.into(),
+                    owner_user: Some(alice.clone()),
+                })
+                .await
+                .unwrap(),
+            ManagedRunSessionLink::NoMatch,
+            "link must refuse {bad_id}"
+        );
+    }
+
+    // (b) Non-Kiro agent with `<uuid_A>` -> `cli_<uuid_A>_...` shape is refused!
+    let gemini_run = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "kiro-mig-repo".into(),
+                worktree_fingerprint: "tree-gemini".into(),
+                cwd: "/repo/gemini".into(),
+                agent: AgentKind::GeminiCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::New("gemini-no-mig".into()),
+                lease_owner: "launcher:gemini".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(gemini_run.run_id, AgentKind::GeminiCli, uuid_a)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .reader
+            .managed_run_pinned_scope(ManagedRunHookIdentity {
+                run_id: gemini_run.run_id,
+                agent: AgentKind::GeminiCli,
+                cwd: Some("/repo/gemini".into()),
+                native_session_id: migrated_a.clone(),
+                owner_user: Some(alice.clone()),
+                session_start: false,
+                session_boundary: ManagedSessionBoundary::Other,
+            })
+            .await,
+        Err(StoreError::ManagedRunBoundaryRefused)
+    ));
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: gemini_run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::GeminiCli,
+                native_session_id: migrated_a.clone(),
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::NoMatch
+    );
+
+    // (c) Cross-project, cross-operator, and other-active-run `cli_<uuid_A>_...` are refused!
+    let foreign_proj_id = format!("cli_{uuid_a}_ProjFour");
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::from_native(&foreign_proj_id),
+            workspace_id: ws,
+            project_id: other_proj,
+            agent_kind: AgentKind::KiroCli,
+            cwd: Some("/repo/other".into()),
+            actor_user: Some(alice.clone()),
+            origin: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::KiroCli,
+                native_session_id: foreign_proj_id,
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::NoMatch,
+        "must refuse migrated id already captured in another project"
+    );
+
+    let foreign_owner_id = format!("cli_{uuid_a}_BobOwner");
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::from_native(&foreign_owner_id),
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::KiroCli,
+            cwd: Some("/repo/main".into()),
+            actor_user: Some(bob.clone()),
+            origin: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::KiroCli,
+                native_session_id: foreign_owner_id,
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::NoMatch,
+        "must refuse migrated id captured by another operator"
+    );
+
+    let held_active_id = format!("cli_{uuid_a}_HeldLive");
+    let parallel_kiro = store
+        .writer
+        .prepare_workstream_run_owned(
+            PrepareWorkstreamRun {
+                scope_by_id: true,
+                workspace_id: ws,
+                project_id: proj,
+                repo_fingerprint: "kiro-mig-repo".into(),
+                worktree_fingerprint: "tree-parallel".into(),
+                cwd: "/repo/parallel".into(),
+                agent: AgentKind::KiroCli,
+                automatic_harness: false,
+                available_agents: Vec::new(),
+                selection: WorkstreamSelection::New("kiro-parallel".into()),
+                lease_owner: "launcher:parallel".into(),
+            },
+            Some(alice.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .link_managed_run_session(parallel_kiro.run_id, AgentKind::KiroCli, &held_active_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::KiroCli,
+                native_session_id: held_active_id,
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::NoMatch,
+        "must refuse migrated id currently held by another active run"
+    );
+
+    // 4. Legitimate `<uuid_A>` -> `cli_<uuid_A>_Ij4kx8Rj` upgrade succeeds, updates
+    // `managed_runs.native_session_id`, and preserves `delivery_cursor = 2` so only
+    // event #3 (`claude delta only`) is delivered!
+    assert_eq!(
+        store
+            .reader
+            .managed_run_pinned_scope(ManagedRunHookIdentity {
+                run_id: run.run_id,
+                agent: AgentKind::KiroCli,
+                cwd: Some("/repo/main".into()),
+                native_session_id: migrated_a.clone(),
+                owner_user: Some(alice.clone()),
+                session_start: true,
+                session_boundary: ManagedSessionBoundary::Other,
+            })
+            .await
+            .unwrap(),
+        Some((ws, proj))
+    );
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::KiroCli,
+                native_session_id: migrated_a.clone(),
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    let status = store
+        .reader
+        .managed_run_status(run.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        status.native_session_id.as_deref(),
+        Some(migrated_a.as_str())
+    );
+
+    let packet = store
+        .reader
+        .managed_run_context(run.run_id, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(packet.sync_after, 2, "must carry prior v2 delivery_cursor");
+    assert_eq!(packet.sync_through, 3);
+    assert_eq!(
+        packet.events.len(),
+        1,
+        "v2 events 1..=2 must not be replayed"
+    );
+    assert_eq!(packet.events[0].content, "claude delta only");
+
+    // Subsequent upgrade from `cli_<uuid_A>_Ij4kx8Rj` -> `cli_<uuid_A>_Zx91AbCd`
+    // (same underlying UUID) is also admitted, while downward `<uuid_A>` is refused.
+    assert!(
+        store
+            .writer
+            .accept_managed_run_context(run.run_id)
+            .await
+            .unwrap()
+    );
+    assert!(matches!(
+        store
+            .reader
+            .managed_run_pinned_scope(ManagedRunHookIdentity {
+                run_id: run.run_id,
+                agent: AgentKind::KiroCli,
+                cwd: Some("/repo/main".into()),
+                native_session_id: uuid_a.into(),
+                owner_user: Some(alice.clone()),
+                session_start: false,
+                session_boundary: ManagedSessionBoundary::Other,
+            })
+            .await,
+        Err(StoreError::ManagedRunBoundaryRefused)
+    ));
+    assert_eq!(
+        store
+            .writer
+            .link_managed_run_session_in_scope(LinkManagedRunSessionInScope {
+                run_id: run.run_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent: AgentKind::KiroCli,
+                native_session_id: migrated_a_next.clone(),
+                owner_user: Some(alice.clone()),
+            })
+            .await
+            .unwrap(),
+        ManagedRunSessionLink::Exact(run.run_id)
+    );
+    let after_second = store
+        .reader
+        .managed_run_context(run.run_id, 64)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_second.sync_after, 3,
+        "accepted delivery cursor 3 must carry forward across suffix migration"
+    );
+}
+
+#[tokio::test]
+async fn cancel_runs_by_lease_owner_expires_only_matching_active_run_in_scope_and_operator() {
+    use ai_memory_core::{AuthLevel, Sanitizer};
+    use ai_memory_store::FinishWorkstreamRun;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other_proj = store
+        .writer
+        .get_or_create_project(ws, "other-project", None)
+        .await
+        .unwrap();
+    let alice = operator("alice");
+    let bob = operator("bob");
+
+    let target_lease = "workstation:101:jail-11111111-1111-4111-8111-111111111111";
+    let sibling_lease = "workstation:102:jail-22222222-2222-4222-8222-222222222222";
+    let finished_lease = "workstation:100:jail-00000000-0000-4000-8000-000000000000";
+
+    let open_run = |project_id, name: &str, lease: &str, owner: String| {
+        let store = &store;
+        let name = name.to_owned();
+        let lease = lease.to_owned();
+        async move {
+            store
+                .writer
+                .prepare_workstream_run_owned(
+                    PrepareWorkstreamRun {
+                        scope_by_id: false,
+                        workspace_id: ws,
+                        project_id,
+                        repo_fingerprint: format!("repo-{name}"),
+                        worktree_fingerprint: format!("tree-{name}"),
+                        cwd: "/repo".into(),
+                        agent: AgentKind::ClaudeCode,
+                        automatic_harness: false,
+                        available_agents: Vec::new(),
+                        selection: WorkstreamSelection::New(name),
+                        lease_owner: lease,
+                    },
+                    Some(owner),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // Cleanly finished run with `finished_lease`.
+    let finished_run = open_run(proj, "ws-finished", finished_lease, alice.clone()).await;
+    store
+        .writer
+        .finish_workstream_run(
+            finish_authority(AuthLevel::Root, None, Some("alice")),
+            FinishWorkstreamRun {
+                sanitizer: Sanitizer::builtin(),
+                run_id: finished_run.run_id,
+                native_session_id: None,
+                source_cursor: None,
+                events: Vec::new(),
+                complete: true,
+                segment_path: None,
+                exit_code: Some(0),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Target active run, sibling concurrent jail run, foreign-operator run with
+    // the SAME `target_lease`, foreign-project run with the SAME `target_lease`,
+    // and a hook-attached run.
+    let target_run = open_run(proj, "ws-target", target_lease, alice.clone()).await;
+    let sibling_run = open_run(proj, "ws-sibling", sibling_lease, alice.clone()).await;
+    let foreign_owner_run = open_run(proj, "ws-bob", target_lease, bob.clone()).await;
+    let foreign_proj_run = open_run(other_proj, "ws-other-proj", target_lease, alice.clone()).await;
+    let attach_run = open_run(proj, "ws-attach", "hook-attach:claude-1", alice.clone()).await;
+
+    // Reserved `hook-attach:*`, empty, and control-char values are rejected.
+    for invalid in [
+        "",
+        "   ",
+        "bad\nlease",
+        "hook-attach",
+        "hook-attach:claude-1",
+        "HOOK-ATTACH:claude-1",
+    ] {
+        assert!(matches!(
+            store
+                .writer
+                .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), invalid)
+                .await,
+            Err(StoreError::InvalidState(_))
+        ));
+    }
+
+    // Cancelling `finished_lease` touches 0 rows and keeps `finished_run` as `finished`.
+    assert_eq!(
+        store
+            .writer
+            .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), finished_lease)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Cancelling `target_lease` as Alice in `(ws, proj)` expires ONLY `target_run`.
+    assert_eq!(
+        store
+            .writer
+            .cancel_managed_runs_by_lease_owner(None, ws, proj, Some(alice.clone()), target_lease)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let state_of = |run_id| {
+        let store = &store;
+        async move {
+            store
+                .reader
+                .managed_run_status(run_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state
+        }
+    };
+    assert_eq!(state_of(target_run.run_id).await, "expired");
+    assert_eq!(state_of(finished_run.run_id).await, "finished");
+    assert_eq!(state_of(sibling_run.run_id).await, "active");
+    assert_eq!(state_of(foreign_owner_run.run_id).await, "active");
+    assert_eq!(state_of(foreign_proj_run.run_id).await, "active");
+    assert_eq!(state_of(attach_run.run_id).await, "active");
+}
