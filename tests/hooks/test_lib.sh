@@ -1018,6 +1018,10 @@ assert_eq "spool entry is 0600" "600" \
 assert_eq "spool filename is <ms>-<pid>-<seq>.json" "ok" \
     "$(basename "$SPOOL_FILE" | grep -Eq '^[0-9]{13}-[0-9]+-[0-9a-f]{16}\.json$' && printf ok || printf bad)"
 
+
+AI_MEMORY_DATA_DIR="$TMP/spool-data"
+export AI_MEMORY_DATA_DIR
+
 # A `\uXXXX` escape means a richer serializer wrote the entry (the native
 # binary). The shell reader declines it rather than mangling the payload, so
 # `ai-memory hook-drain` still delivers it.
@@ -2387,6 +2391,26 @@ print("ok")
 PY
 )
 assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
+
+# --- invariant #5: the capture deadlines the boundary inventory cites ------
+# `docs/security-boundaries.md` row 11c cites these exact budgets and recorded
+# "none" in its test column, so nothing failed when one of them moved. The
+# POSIX capture path is 0.2s; the 1.0s context fetch and the 2.0s detached
+# drain are the separate, larger-budget paths the row names. The PowerShell
+# bundle is the recorded Windows-only exception at 3s (capture POST, spool
+# drain) and 2s (briefing, handoff).
+count_in() {
+    # `-c` counts lines, and `|| true` keeps a budget that disappeared a
+    # reported failure under `set -e` instead of a silent exit.
+    grep -c -F -- "$2" "$1" 2>/dev/null || true
+}
+LIB_SH="$(dirname "$0")/../../hooks/_lib.sh"
+LIB_PS="$(dirname "$0")/../../hooks/lib/ai-memory-hook.ps1"
+assert_eq "posix capture POST budget stays 0.2s" "3" "$(count_in "$LIB_SH" '--max-time 0.2')"
+assert_eq "posix context-fetch budget stays 1.0s" "3" "$(count_in "$LIB_SH" '--max-time 1.0')"
+assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--max-time 2.0')"
+assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
+assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
