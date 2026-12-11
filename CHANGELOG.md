@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Recognised every loopback spelling the Rust companions already accept in the
+  TypeScript SDK's plain-http token guard: any `*.localhost` name, and IPv6
+  loopback including the `::ffff:7f00:1` form `URL` serializes, instead of only
+  `localhost`, `[::1]` and `127.x.x.x`. (#2832)
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to
