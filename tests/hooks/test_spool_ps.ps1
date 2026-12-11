@@ -292,6 +292,21 @@ if (Test-AiMemoryWindows) {
     $windowsChecks = 16
 }
 
+# The spool cap SECURITY.md documents (at most 10,000 entries, the same cap
+# `hook_spool.rs` enforces for the native writer through `MAX_SPOOL_FILES`)
+# holds for this writer too: a spool already at the cap drops the new event
+# instead of growing without bound while the server stays unreachable. Expiry
+# stays the drain's job, so nothing here touches a queued entry.
+$limitsRoot = Join-Path $root "limits"
+$env:AI_MEMORY_DATA_DIR = Join-Path $limitsRoot "data"
+$env:AI_MEMORY_SPOOL_MAX_FILES = "2"
+Write-AiMemorySpoolEvent -Url $RefusedUrl -Body '{"e":"one"}'
+Write-AiMemorySpoolEvent -Url $RefusedUrl -Body '{"e":"two"}'
+Write-AiMemorySpoolEvent -Url $RefusedUrl -Body '{"e":"three"}'
+$capDir = Get-AiMemorySpoolDir
+Assert-True (@(Get-ChildItem -LiteralPath $capDir -Filter "*.json" -File).Count -eq 2) "a spool at the cap refuses the new event"
+Remove-Item Env:\AI_MEMORY_SPOOL_MAX_FILES -ErrorAction SilentlyContinue
+
 Remove-Item -Recurse -Force $root -ErrorAction SilentlyContinue
-Write-Output "spool ps behavioral probe: ok checks=$(31 + $windowsChecks)"
+Write-Output "spool ps behavioral probe: ok checks=$(33 + $windowsChecks)"
 exit 0

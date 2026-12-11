@@ -234,6 +234,20 @@ version in [`docs/changelog/`](docs/changelog/):
   fail on the same API key, so a shorter retry hint does not send traffic
   back to the key early. (#2776)
 
+- Held the POSIX and PowerShell hook spool writers to the documented
+  10,000-entry cap that the native writer already enforced. With the server
+  unreachable, the script hooks kept adding entries to
+  `<data_dir>/hook-spool/` without bound. A full spool now drops the new
+  undelivered event, as the native writer does. (#2822)
+
+- Redacted credentials written with a `=>` separator, such as a Ruby or
+  Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a
+  PHP or Perl array's `'password' => '…'`, in the server sanitizer's
+  `auth_header` and bare `token` rules. The env-variable rules and the client
+  companion's scrub already accepted `=>`, so lowercase keys such as
+  `password`, `apiKey` and `clientSecret` were stored in clear while
+  `DB_PASSWORD => …` was redacted. (#2823)
+
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
   `Copilot`, `Pi`, `OMP`, `Command Code`, `Qwen`, `OpenCode`, `OpenCode 2`, and
