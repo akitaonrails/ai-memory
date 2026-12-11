@@ -9724,15 +9724,25 @@ fn apply_to_mcode_plugin(
         .get("hooks")
         .and_then(serde_json::Value::as_object)
         .context("internal: build_mcode_hooks_payload didn't return a hooks object")?;
-    let manifest_outcome = apply_atomic(&manifest_path, |existing| {
-        mutate_json(existing, |root| {
-            for (key, value) in mcode_plugin_manifest() {
-                root.insert(key.to_owned(), serde_json::Value::from(value));
-            }
-            Ok(())
-        })
-    })?;
-    let hooks_outcome = apply_atomic(hooks_path, |existing| {
+    // mcode loads `<data dir>/plugins/ai-memory/` as a plugin and `uninstall`
+    // deletes only the two files it owns there, so a sibling `.bak-<ts>` would
+    // stay in the plugin and keep its directory from being pruned.
+    let backup = |stem: &str| PrivateBackup {
+        dir: data_dir.join("backups").join("mcode-plugin"),
+        stem: stem.to_owned(),
+    };
+    let manifest_backup = backup("mcode-plugin-manifest");
+    let hooks_backup = backup("mcode-hooks");
+    let manifest_outcome =
+        apply_atomic_with_backup(&manifest_path, Some(&manifest_backup), |existing| {
+            mutate_json(existing, |root| {
+                for (key, value) in mcode_plugin_manifest() {
+                    root.insert(key.to_owned(), serde_json::Value::from(value));
+                }
+                Ok(())
+            })
+        })?;
+    let hooks_outcome = apply_atomic_with_backup(hooks_path, Some(&hooks_backup), |existing| {
         mutate_json(existing, |root| {
             let hooks = root
                 .entry("hooks")
@@ -9745,6 +9755,7 @@ fn apply_to_mcode_plugin(
             Ok(())
         })
     })?;
+    let backup_note = format!("backup written under {}", manifest_backup.dir.display());
     for (path, outcome) in [
         (&manifest_path, manifest_outcome),
         (&hooks_path.to_path_buf(), hooks_outcome),
@@ -9755,7 +9766,7 @@ fn apply_to_mcode_plugin(
             path.display(),
             match outcome {
                 ApplyOutcome::Created => "new file",
-                ApplyOutcome::Updated => "backup written next to it",
+                ApplyOutcome::Updated => backup_note.as_str(),
                 ApplyOutcome::NoOp => "already up to date",
             }
         );

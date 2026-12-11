@@ -1892,7 +1892,10 @@ passe `workspace` e `project` explícitos nas chamadas com escopo de projeto.
 Os hooks são um plugin local. O `--apply` grava
 `<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (o manifesto) e
 mescla as entradas do ai-memory em `hooks/hooks.json` ao lado dele, mantendo
-qualquer outro hook do arquivo. O mcode descobre e habilita um plugin local
+qualquer outro hook do arquivo. Quando uma nova execução muda um dos dois
+arquivos, a cópia anterior vai para `backups/mcode-plugin/` no data dir do
+próprio ai-memory, e não para dentro do plugin, então o `uninstall` ainda
+consegue remover o diretório inteiro. O mcode descobre e habilita um plugin local
 sozinho, sem `mcode plugin enable`, e carrega os hooks no TUI, no `mcode exec`
 e no `mcode acp`; `mcode plugin list` o mostra como `ai-memory@local`. Cada
 entrada roda o comando nativo `ai-memory hook --event … --agent mcode` com
