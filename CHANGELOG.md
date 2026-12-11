@@ -13,15 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Held the POSIX and PowerShell hook spool writers to the documented 10,000
-  entry cap (`AI_MEMORY_SPOOL_MAX_FILES` overrides it). `SECURITY.md` describes
-  the spool as capped there and `hook_spool.rs` enforces it for the native
-  writer, but the two script bundles wrote unconditionally, so a checkout whose
-  server stayed unreachable - the only writer left in that case - grew
+- Held the POSIX and PowerShell hook spool writers to the documented
+  10,000-entry cap that the native writer already enforced. With the server
+  unreachable, the script hooks kept adding entries to
   `<data_dir>/hook-spool/` without bound. A full spool now drops the new
-  undelivered event exactly as the native writer does, and says nothing on that
-  deliberate drop, because a hook's stderr reaches the agent as noise. Expiry
-  remains the drain's job and no queued entry is touched. (#2822)
+  undelivered event, as the native writer does. (#2822)
 
 - Redacted credentials written with a `=>` separator, such as a Ruby or
   Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a

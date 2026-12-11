@@ -1410,10 +1410,14 @@ ai_memory_spool_token() {
 # (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
 # waiting to be delivered. Silent on purpose: a hook's stderr reaches the agent
 # as noise, and `ai-memory status` reports the backlog.
+# `AI_MEMORY_SPOOL_MAX_FILES` exists for the test suite; the native writer
+# keeps its fixed cap.
 ai_memory_spool_make_room() {
     _amsdir_room="$1"
     _amscap=${AI_MEMORY_SPOOL_MAX_FILES:-10000}
-    _amscount=$(LC_ALL=C ls -1 "$_amsdir_room" 2>/dev/null | wc -l | tr -d '[:space:]')
+    # Count finished entries only, like the PowerShell writer: an in-flight
+    # `*.json.tmp` or the drain's recovery directory is not a queued event.
+    _amscount=$(LC_ALL=C ls -1 "$_amsdir_room" 2>/dev/null | grep -c '\.json$' || true)
     [ "$_amscount" -lt "$_amscap" ]
 }
 
