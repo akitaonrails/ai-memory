@@ -194,6 +194,7 @@ cli-help-root-write-page-tier-help = { "Camada (`working`, `episodic`, `semantic
 cli-help-root-write-page-pinned-help = { "Fixar a página para que a futura limpeza por decaimento a ignore" }
 cli-help-root-write-page-applies-to-help = { "Somente entradas de perfil (caminhos `profile/...`): tag de stack repetível (`rust`, `typescript`, ...) que limita a entrada aos projetos dessa stack" }
 cli-help-root-write-page-enforced-by-help = { "Somente entradas de perfil: o que já impõe a entrada (ex.: `pre-push hook`), mantendo-a fora do resumo de início de sessão" }
+cli-help-root-write-page-allow-text-help = { "Repetível: texto revisado que esta gravação mantém sem ocultar. Funciona como uma entrada de `[sanitize].allowlist`; um valor que não evita nenhuma ocultação faz a gravação falhar" }
 cli-help-root-write-page-workspace-help = { "Nome do espaço de trabalho (criado automaticamente se ausente)" }
 cli-help-root-write-page-project-help = { "Nome do projeto no espaço de trabalho. Se omitido, detectado do projeto atual pelo mesmo resolvedor de read-page/search" }
 cli-help-root-delete-page-about = { "Excluir uma página da wiki. O servidor resolve o escopo por `resolve_ws_proj`, impedindo que a exclusão de um projeto existente em vários espaços de trabalho atinja silenciosamente o destino errado (o MCP `memory_delete_page` tinha essa lacuna até esta compilação)" }

@@ -809,6 +809,17 @@ impl Consolidator {
         marker: Option<&str>,
         source_ids: Vec<ai_memory_core::ObservationId>,
     ) -> ConsolidatorResult<PreparedSessionPage> {
+        // Explicit harness session name (#1948/#2805) owned by `(ws, proj)`
+        // takes precedence over the model's invented title, before the
+        // duplicate-title disambiguation backstop runs.
+        if let Some(explicit_title) = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?
+        {
+            page.body_markdown = sync_leading_h1(&page.body_markdown, &explicit_title);
+            page.title = explicit_title;
+        }
         if let Some((new_title, new_body)) = disambiguate_colliding_session_title(
             &page.title,
             &page.body_markdown,
@@ -1345,6 +1356,10 @@ impl Consolidator {
 
         // `dry_run` is always false past the early return above, so every
         // update here is a real write.
+        let explicit_session_title = self
+            .reader
+            .session_display_name_in_scope(ws, proj, session_id)
+            .await?;
         let mut requests = Vec::with_capacity(batch.updates.len());
         let mut outcomes_preview = Vec::with_capacity(batch.updates.len());
         let mut proposed_paths = Vec::with_capacity(batch.updates.len());
@@ -1395,6 +1410,12 @@ impl Consolidator {
             }
             if req.path == anchor {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
+                if let Some(explicit_title) = explicit_session_title.as_deref() {
+                    req.frontmatter["title"] = serde_json::Value::String(explicit_title.to_owned());
+                    req.title = Some(explicit_title.to_owned());
+                    req.body = sync_leading_h1(&req.body, explicit_title);
+                    outcome.new_title = explicit_title.to_owned();
+                }
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
                 disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles, session_id);
@@ -4706,6 +4727,26 @@ fn retitle_leading_h1(body: &str, old: &str, new: &str) -> String {
             format!("# {new}{after}")
         }
         _ => body.to_string(),
+    }
+}
+
+/// Replace a leading `# <heading>` line in `body` with `# {new_title}`,
+/// leaving deeper headings (`## ...`) or bodies without a leading H1 unchanged.
+#[must_use]
+pub fn sync_leading_h1(body: &str, new_title: &str) -> String {
+    let Some(rest) = body.strip_prefix("# ") else {
+        return body.to_string();
+    };
+    match rest.find('\n') {
+        Some(nl) => {
+            let line_ending = if nl > 0 && rest.as_bytes()[nl - 1] == b'\r' {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            format!("# {new_title}{line_ending}{}", &rest[nl + 1..])
+        }
+        None => format!("# {new_title}"),
     }
 }
 
@@ -9598,6 +9639,151 @@ mod tests {
         );
         assert!(stored.frontmatter["relations"].get("fixes").is_none());
         assert!(stored.body.contains("[[notes/missing.md]]"));
+    }
+
+    #[tokio::test]
+    async fn consolidation_prefers_scoped_explicit_session_name_and_keeps_agent_curated_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = batch_fixture(tmp.path()).await;
+        let wiki = wiki.with_store_reader(store.reader.clone());
+
+        // Stamp an explicit `display_name` onto `session` in `(ws, proj)`.
+        let renamed_obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: session,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ai_memory_core::ObservationKind::Stop,
+                title: "stop".into(),
+                body: String::new(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::ModelGenerated),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                ai_memory_core::NewSession {
+                    occurred_at: None,
+                    id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: None,
+                    actor_user: None,
+                    origin: None,
+                    lineage: None,
+                },
+                renamed_obs,
+                ai_memory_core::OwnerFilter::Any,
+                Some("rename-key".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "Inspect\nthe  runtime API".into(),
+                    updated_ns: 42,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Seed a colliding title in the project to verify explicit name -> disambiguation order.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/existing.md").unwrap(),
+            frontmatter: serde_json::json!({ "title": "Inspect the runtime API" }),
+            body: "# Inspect the runtime API\n\nExisting note.\n".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: Some("Inspect the runtime API".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+        let llm_response = serde_json::json!({
+            "title": "Model Invented Title",
+            "body_markdown": "# Slightly Different Model H1\n\nConsolidated body text.\n",
+            "tags": ["runtime"],
+        });
+        let consolidator = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Arc::new(ScriptedLlm(llm_response)),
+            ws,
+            proj,
+        );
+        let outcome = consolidator
+            .consolidate_session(
+                session,
+                false,
+                ai_memory_core::ActorContext::anonymous(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let short: String = session.to_string().chars().take(8).collect();
+        let expected_title = format!("Inspect the runtime API (session {short})");
+        assert_eq!(outcome.new_title, expected_title);
+
+        let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        let stored = wiki.read_page(ws, proj, &path).unwrap();
+        assert_eq!(stored.frontmatter["title"], expected_title);
+        assert!(
+            stored.body.starts_with(&format!("# {expected_title}\n")),
+            "leading H1 must sync to explicit title and disambiguation: {}",
+            stored.body
+        );
+        assert!(stored.body.contains("Consolidated body text."));
+
+        // Agent-curated `consolidated_by: "agent"` page is still kept untouched
+        // by `consolidate_session_keeping_agent_page`.
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: path.clone(),
+            frontmatter: serde_json::json!({
+                "title": "Agent Curated Session Title",
+                "session_id": session.to_string(),
+                "agent": "claude-code",
+                "consolidated": true,
+                "consolidated_by": "agent",
+            }),
+            body: "# Agent Curated Session Title\n\nAgent summary.\n".into(),
+            tier: Tier::Episodic,
+            pinned: false,
+            title: Some("Agent Curated Session Title".into()),
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let res = consolidator
+            .consolidate_session_keeping_agent_page(
+                session,
+                ai_memory_core::ActorContext::anonymous(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(res, SessionPageConsolidation::AgentPageKept));
+        assert_eq!(
+            wiki.read_page(ws, proj, &path).unwrap().frontmatter["title"],
+            "Agent Curated Session Title"
+        );
     }
 }
 

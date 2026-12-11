@@ -598,6 +598,38 @@ impl Wiki {
         self.git.commit_all(message)
     }
 
+    async fn spawn_blocking_traced<F, T>(f: F) -> WikiResult<T>
+    where
+        F: FnOnce() -> WikiResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let span = tracing::Span::current();
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
+        })
+        .await
+        .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))?
+    }
+
+    /// Stage + commit the entire wiki tree on Tokio's blocking pool so the
+    /// recursive confinement walk, synchronous repository mutex, and libgit2
+    /// staging/fsync never block an async runtime worker.
+    ///
+    /// Returns `Ok(None)` if there was nothing to commit.
+    ///
+    /// # Errors
+    /// Propagates [`WikiError`] from confinement checks, the git adapter, or
+    /// blocking-task join failures.
+    pub async fn commit_all_async(
+        &self,
+        message: impl Into<String>,
+    ) -> WikiResult<Option<git2::Oid>> {
+        let wiki = self.clone();
+        let message = message.into();
+        Self::spawn_blocking_traced(move || wiki.commit_all(&message)).await
+    }
+
     /// Stage a consistent online backup as an uncompressed, rewound tar file.
     ///
     /// Page mutations are paused through the SQLite snapshot and wiki copy;

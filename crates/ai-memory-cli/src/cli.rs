@@ -4127,6 +4127,11 @@ pub struct WritePageArgs {
     /// `pre-push hook`), which keeps it out of the session-start digest.
     #[arg(long = "enforced-by")]
     pub enforced_by: Option<String>,
+    /// Repeatable: reviewed text to keep from redaction in this write only.
+    /// Works like a `[sanitize].allowlist` entry; a value that keeps no
+    /// redaction fails the write.
+    #[arg(long = "allow-text")]
+    pub allow_text: Vec<String>,
     /// Workspace name (auto-created if absent).
     #[arg(long)]
     pub workspace: Option<String>,

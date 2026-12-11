@@ -26,6 +26,15 @@ version in [`docs/changelog/`](docs/changelog/):
   `finalize-session --agent mcode` closes a finished session. Sessions record
   the new `mcode` agent kind (V123). (#2816)
 
+- Generated `sessions/<id>.md` wiki pages now prefer the session's scoped
+  harness thread name (`_ai_memory_session_name` and the Codex session index,
+  #1948) for their title and leading `# ` heading across rule-based synthesis
+  and LLM session consolidation. A delayed rename with a newer `updated_at`
+  refreshes an already-generated `sessions/<id>.md` title while preserving LLM
+  prose and citations on consolidated pages, duplicate names disambiguate with
+  `(session <short_id>)`, agent-curated (`consolidated_by: "agent"`) pages stay
+  untouched, and unnamed sessions keep the prompt-derived fallback rules.
+  (#2805, #2815)
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same
@@ -75,7 +84,6 @@ version in [`docs/changelog/`](docs/changelog/):
   and `_rules/` pages to the brief, using at most a quarter of `max_chars`.
   Existing projects store no list, so nothing changes until a marker sets one.
   (#2696)
-
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
@@ -133,6 +141,20 @@ version in [`docs/changelog/`](docs/changelog/):
   needs a Rust toolchain to follow upgrades. The importer also resolves its
   bearer token like the CLI: `AI_MEMORY_AUTH_TOKEN`, then a new
   `--auth-token-file`, then `<--data-dir>/auth-tokens/default` (#2671).
+
+- `ai-memory write-page --allow-text <text>` keeps reviewed text from
+  redaction for that one write, such as a note that says
+  `git credential = keychain helper`, which the auth-header pattern would
+  otherwise store as `[REDACTED:auth_header]`. Each entry (up to 16 distinct
+  entries of 4–256 bytes with at least one ASCII letter or digit and no
+  control characters) works like a `[sanitize].allowlist` entry during that
+  request only, so later writes and patches (`memory_patch_page`,
+  auto-improve, consolidation, `restore-page`) run normal sanitization across
+  the page. A private key is never exempted, an invalid entry or one that does
+  not reduce the page's redaction count refuses the write with 422, and the
+  page's checkpoint records what was kept. Only the CLI and root-authenticated
+  `POST /admin/write-page` (`allow_text`) accept it; MCP tools and hooks do
+  not. (#2704)
 
 - The `/web` page view gained **Copy markdown** and **Download .md** next to
   its history link, so a page can be sent to someone who has no access to the
@@ -205,6 +227,10 @@ version in [`docs/changelog/`](docs/changelog/):
   Qwen Code 0.29.6. (#2771)
 
 ### Fixed
+
+- Preserved the later cooldown deadline when overlapping embedding requests
+  fail on the same API key, so a shorter retry hint does not send traffic
+  back to the key early. (#2776)
 
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store

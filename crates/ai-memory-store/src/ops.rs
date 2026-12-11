@@ -77,6 +77,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was admitted for a session that was still open.
     EndOpen {
@@ -84,6 +86,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was admitted after new observations followed an end.
     ReEnd {
@@ -91,6 +95,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was already fully represented by this persisted session.
     AlreadyEnded {
@@ -4753,7 +4759,7 @@ pub fn admit_hook_session_event_retained(
             ],
         )?;
     }
-    if let Some(label) = display_name
+    let display_name_updated = if let Some(label) = display_name
         && matches!(ingest, IngestObservationOutcome::Inserted(_))
     {
         // An observation can follow cwd into another project. Only the owning
@@ -4769,23 +4775,28 @@ pub fn admit_hook_session_event_retained(
                 session.workspace_id.as_bytes(),
                 session.project_id.as_bytes()
             ],
-        )?;
-    }
+        )? > 0
+    } else {
+        false
+    };
     tx.commit()?;
     if !session_end {
         Ok(HookSessionAdmission::Observation {
             session: guard,
             ingest,
+            display_name_updated,
         })
     } else if ended_at.is_some() {
         Ok(HookSessionAdmission::ReEnd {
             session: guard,
             ingest,
+            display_name_updated,
         })
     } else {
         Ok(HookSessionAdmission::EndOpen {
             session: guard,
             ingest,
+            display_name_updated,
         })
     }
 }

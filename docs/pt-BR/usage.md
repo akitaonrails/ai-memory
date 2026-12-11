@@ -547,6 +547,46 @@ semelhantes no mesmo projeto, sem bloquear a gravação. Veja
 [Alterar uma página apenas se ninguém mais o fez](programmatic-memory.md#altere-uma-página-apenas-se-ninguém-mais-a-tiver-alterado)
 para gravações condicionais.
 
+### Mantendo texto revisado sem ocultar em uma gravação
+
+O sanitizador às vezes oculta texto que não é segredo. Uma nota que diz
+`git credential = keychain helper` casa com o padrão de cabeçalho de
+autenticação e é gravada como `git [REDACTED:auth_header] helper`. Depois de
+revisar uma página assim, o operador pode manter esse texto nesta gravação:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` pode se repetir em até 16 entradas distintas por gravação.
+  Cada valor funciona como uma entrada de `[sanitize].allowlist`: um trecho
+  que o contém é mantido, mas só enquanto esta requisição é sanitizada. Nada é
+  gravado no `config.toml`.
+- Só o caminho de gravação do operador aceita a opção: a CLI e o campo
+  `allow_text` de `POST /admin/write-page`, que sempre exige autenticação root
+  (mesmo em um servidor monousuário sem usuários no banco). `memory_write_page`,
+  `memory_patch_page` e a entrada de hooks não têm esse campo.
+- A isenção vale somente para essa chamada `write-page`. Passagens passivas do
+  observador de arquivos e do `reindex` preservam o arquivo como foi gravado,
+  enquanto qualquer `memory_patch_page`, patch de autoaprimoramento,
+  reescrita de consolidação ou `restore-page` subsequente aplica a sanitização
+  normal à página inteira. Assim, agentes não conseguem preservar texto com
+  formato de segredo editando uma página isenta; editar a página depois exige
+  executar `ai-memory write-page --allow-text` novamente.
+- Uma chave privada nunca é isenta.
+- Cada entrada não pode conter caracteres de controle e, depois de remover
+  caracteres invisíveis de formatação, precisa ter entre 4 e 256 bytes (ao
+  menos 4 caracteres) após `trim`, incluir pelo menos uma letra ou dígito ASCII
+  e reduzir estritamente o total de ocultações da página. Um valor em branco,
+  curto demais, formado apenas por pontuação ou sem correspondência efetiva (um
+  erro de digitação, texto já mantido pela allowlist global, trecho que outra
+  camada ainda oculta ou parte de uma chave privada) recusa a gravação com 422
+  antes de criar qualquer escopo.
+- A resposta lista o que foi mantido, por tipo (`kept_redactions`), a CLI
+  mostra isso, e o checkpoint da página no histórico termina com
+  `(--allow-text kept: auth_header x1)`. Quem ler depois sabe que o texto foi
+  revisado, e não deixado passar.
+
 ### Aplicando patch em uma seção sem substituir a página
 
 `memory_read_page` retorna no máximo 100 títulos Markdown analisados em `sections`,

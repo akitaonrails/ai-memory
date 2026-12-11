@@ -23045,6 +23045,118 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_write_page_does_not_take_allow_text() {
+        // The one-write redaction exemption (#2704) belongs to the operator's
+        // `/admin/write-page` alone: an agent, or text injected into one, cannot
+        // ask MCP to skip redaction.
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());
+        let payload = serde_json::json!({
+            "path": "notes/reviewed.md",
+            "body": "before a merge, run the check script (git credential = keychain helper, read-only)",
+            "allow_text": ["credential = keychain"],
+        });
+        server
+            .memory_write_page(
+                Parameters(serde_json::from_value(payload).unwrap()),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        let path = PagePath::new("notes/reviewed.md").unwrap();
+        let md = server
+            .wiki
+            .as_ref()
+            .unwrap()
+            .read_page(ws, proj, &path)
+            .unwrap();
+        assert!(
+            md.body.contains("git [REDACTED:auth_header] helper"),
+            "{}",
+            md.body
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_patch_page_resanitizes_allow_text_page_and_ignores_allow_text() {
+        // `--allow-text` applies to that one operator `write-page` call only:
+        // a later `memory_patch_page` ignores any `allow_text` JSON key and runs
+        // the normal sanitizer across the full rewritten page so an agent cannot
+        // launder secret-shaped text by patching another section.
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let exempt_wiki = wiki.clone().with_sanitizer(
+            wiki.sanitizer()
+                .with_extra_allowlist(&["credential = keychain".into()]),
+        );
+        let path = PagePath::new("notes/reviewed-sections.md").unwrap();
+        let page_id = exempt_wiki
+            .write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: path.clone(),
+                frontmatter: serde_json::Value::Null,
+                body: "# Merge\n## Check\nbefore a merge, run the check script (git credential = keychain helper, read-only)\n## Followup\npending\n".into(),
+                tier: Tier::Semantic,
+                pinned: false,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+            })
+            .await
+            .unwrap();
+        let initial = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            initial.body.contains("git credential = keychain helper"),
+            "{}",
+            initial.body
+        );
+
+        let section_sha256 = crate::page_patch::section_hashes(&initial.body)
+            .0
+            .into_iter()
+            .find(|section| section.anchor == "Followup")
+            .unwrap()
+            .sha256;
+        let server = server.with_wiki(wiki.clone());
+        let patch_payload = serde_json::json!({
+            "path": path.as_str(),
+            "expected_page_id": page_id.to_string(),
+            "allow_text": ["credential = keychain"],
+            "edits": [{
+                "op": "replace_section",
+                "anchor": "Followup",
+                "section_sha256": section_sha256,
+                "content": "completed",
+            }],
+        });
+        server
+            .memory_patch_page(
+                Parameters(serde_json::from_value(patch_payload).unwrap()),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+
+        let patched = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            patched.body.contains("## Followup\ncompleted"),
+            "{}",
+            patched.body
+        );
+        assert!(
+            patched.body.contains("git [REDACTED:auth_header] helper"),
+            "subsequent memory_patch_page must re-sanitize previously exempted spans: {}",
+            patched.body
+        );
+    }
+
+    #[tokio::test]
     async fn memory_write_page_metadata_preserves_scope_author_and_sanitization() {
         let (_tmp, store, server, ws, proj) = setup_server().await;
         let server = server.with_wiki(Wiki::new(_tmp.path(), store.writer.clone()).unwrap());
@@ -33705,6 +33817,167 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(json(&deleted)["deleted"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_query_finds_session_pages_titled_from_explicit_harness_session_names() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let server = server.with_wiki(wiki.clone());
+
+        let parent_sid = SessionId::from_native("10101010-1010-4010-8010-101010101010");
+        let child_a_sid = SessionId::from_native("20202020-2020-4020-8020-202020202020");
+        let child_b_sid = SessionId::from_native("30303030-3030-4030-8030-303030303030");
+
+        for (sid, agent, explicit_name, machine_prompt) in [
+            (
+                parent_sid,
+                AgentKind::AntigravityCli,
+                "Coordinate runtime audit",
+                "Delegated task node:delegated-task:command%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee",
+            ),
+            (
+                child_a_sid,
+                AgentKind::OpenCode,
+                "Inspect the runtime API",
+                "You are a subagent spawned by another session.",
+            ),
+            (
+                child_b_sid,
+                AgentKind::OpenCode,
+                "Check build and packaging",
+                "You are a subagent spawned by another session.",
+            ),
+        ] {
+            let obs = ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    title: ai_memory_core::truncate_for_title(machine_prompt),
+                    body: machine_prompt.into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 8,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            );
+            store
+                .writer
+                .admit_hook_session_event_with_name(
+                    ai_memory_core::NewSession {
+                        occurred_at: None,
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: agent,
+                        cwd: Some("/repo/app".into()),
+                        actor_user: None,
+                        origin: None,
+                        lineage: None,
+                    },
+                    obs,
+                    ai_memory_core::OwnerFilter::Any,
+                    None,
+                    None,
+                    Some(ai_memory_core::SessionDisplayName {
+                        name: explicit_name.into(),
+                        updated_ns: 100,
+                    }),
+                )
+                .await
+                .unwrap();
+            let digest = ai_memory_hooks::SessionDigest::load(&store.reader, ws, proj, sid)
+                .await
+                .unwrap();
+            let mut page = ai_memory_hooks::synthesize_session_page(ws, proj, sid, agent, &digest);
+            ai_memory_hooks::disambiguate_session_page_title(
+                &store.reader,
+                &ActorContext::anonymous(),
+                sid,
+                &mut page,
+            )
+            .await;
+            wiki.write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: page.path,
+                frontmatter: page.frontmatter_json,
+                body: page.body,
+                tier: page.tier,
+                pinned: page.pinned,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: page.trust_class,
+            })
+            .await
+            .unwrap();
+        }
+
+        for (query, sid, expected_title) in [
+            (
+                "Coordinate runtime audit",
+                parent_sid,
+                "Coordinate runtime audit",
+            ),
+            (
+                "Inspect runtime API",
+                child_a_sid,
+                "Inspect the runtime API",
+            ),
+            (
+                "Check build packaging",
+                child_b_sid,
+                "Check build and packaging",
+            ),
+        ] {
+            let response = call_tool_json(
+                server
+                    .memory_query(
+                        Parameters(QueryArgs {
+                            kind: None,
+                            tier: None,
+                            path_prefix: None,
+                            tag: None,
+                            query: query.into(),
+                            limit: Some(5),
+                            project: None,
+                            workspace: None,
+                            scopes: Vec::new(),
+                            global: None,
+                            include_expired: None,
+                            include_superseded: None,
+                            pin_first: None,
+                            explain: None,
+                            as_of: None,
+                            answer: None,
+                            min_relevance: None,
+                            reasoning: None,
+                        }),
+                        test_optional_parts(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let expected_path = format!("sessions/{sid}.md");
+            let hits = response["hits"].as_array().unwrap();
+            assert!(
+                hits.iter().any(|hit| {
+                    hit["path"].as_str() == Some(expected_path.as_str())
+                        && hit["title"].as_str() == Some(expected_title)
+                }),
+                "memory_query({query:?}) must find {expected_path} titled {expected_title:?}: {response}"
+            );
         }
     }
 }
