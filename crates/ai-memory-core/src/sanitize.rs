@@ -2790,8 +2790,11 @@ mod tests {
         let blank = base.with_extra_allowlist(&[String::new(), "  ".to_string()]);
         assert_eq!(blank.scrub(REVIEWED_NOTE), base.scrub(REVIEWED_NOTE));
 
-        let key =
-            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let key = format!(
+            "{}\n{FAKE_KEY_LINE}\n{}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        );
         let exempt = base.with_extra_allowlist(&["b3Bl".to_string()]);
         assert_eq!(exempt.scrub(&key), "[REDACTED:private_key]");
     }
@@ -2799,8 +2802,11 @@ mod tests {
     #[test]
     fn exemption_report_counts_kept_kinds_and_names_unmatched_entries() {
         let base = Sanitizer::builtin();
-        let key =
-            format!("-----BEGIN PRIVATE KEY-----\n{FAKE_KEY_LINE}\n-----END PRIVATE KEY-----");
+        let key = format!(
+            "{}\n{FAKE_KEY_LINE}\n{}",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        );
         let texts = [REVIEWED_NOTE, key.as_str(), "plain title"];
         let entries = [
             "credential = keychain".to_string(),
