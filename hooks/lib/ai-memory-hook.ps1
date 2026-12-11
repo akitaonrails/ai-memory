@@ -812,6 +812,27 @@ function Get-AiMemorySpoolDir {
     return (Join-Path (Get-AiMemoryStateDir) "hook-spool")
 }
 
+# The spool's documented file cap: at most 10,000 entries. `hook_spool.rs`
+# refuses a new event at the same cap for the native writer
+# (`MAX_SPOOL_FILES`), so the script writers have to enforce it too: a host
+# whose server stays unreachable otherwise grows this directory without bound.
+# Expiry is the drain's job, exactly as it is on the native path
+# (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
+# waiting to be delivered. Silent on purpose, like every other capture failure
+# path: a hook's stderr reaches the agent as noise.
+function Test-AiMemorySpoolRoom {
+    param([Parameter(Mandatory = $true)] [string] $Dir)
+    $cap = 10000
+    if ($env:AI_MEMORY_SPOOL_MAX_FILES) { $cap = [int] $env:AI_MEMORY_SPOOL_MAX_FILES }
+    # The extension re-check keeps an in-flight `*.json.tmp` out of the count,
+    # as `-Filter` alone can match 8.3 short names on Windows.
+    $files = @(
+        Get-ChildItem -LiteralPath $Dir -Filter "*.json" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -eq ".json" }
+    )
+    return ($files.Count -lt $cap)
+}
+
 # Best-effort chmod for the pwsh-on-Unix case: the shell and native writers
 # keep the spool 0700/0600 (the spool holds private capture until it
 # drains). `chmod` is absent or a no-op on Windows; New-AiMemoryPrivateDirectory
@@ -890,6 +911,7 @@ function Write-AiMemorySpoolEvent {
     try {
         $dir = Get-AiMemorySpoolDir
         New-AiMemoryPrivateDirectory -Path $dir
+        if (-not (Test-AiMemorySpoolRoom -Dir $dir)) { return }
         if (-not $script:AiMemorySpoolSeq) { $script:AiMemorySpoolSeq = 0 }
         $script:AiMemorySpoolSeq = $script:AiMemorySpoolSeq + 1
         $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()

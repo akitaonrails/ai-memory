@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Held the POSIX and PowerShell hook spool writers to the documented 10,000
+  entry cap (`AI_MEMORY_SPOOL_MAX_FILES` overrides it). `SECURITY.md` describes
+  the spool as capped there and `hook_spool.rs` enforces it for the native
+  writer, but the two script bundles wrote unconditionally, so a checkout whose
+  server stayed unreachable - the only writer left in that case - grew
+  `<data_dir>/hook-spool/` without bound. A full spool now drops the new
+  undelivered event exactly as the native writer does, and says nothing on that
+  deliberate drop, because a hook's stderr reaches the agent as noise. Expiry
+  remains the drain's job and no queued entry is touched. (#2822)
+
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
   `Copilot`, `Pi`, `OMP`, `Command Code`, `OpenCode`, `OpenCode 2`, and `Crush`)

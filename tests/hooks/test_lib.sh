@@ -1018,6 +1018,21 @@ assert_eq "spool entry is 0600" "600" \
 assert_eq "spool filename is <ms>-<pid>-<seq>.json" "ok" \
     "$(basename "$SPOOL_FILE" | grep -Eq '^[0-9]{13}-[0-9]+-[0-9a-f]{16}\.json$' && printf ok || printf bad)"
 
+# The spool cap SECURITY.md documents (at most 10,000 entries, the same cap
+# `hook_spool.rs` enforces for the native writer through `MAX_SPOOL_FILES`)
+# holds for the script writer too: a spool already at the cap drops the new
+# event instead of growing without bound while the server stays unreachable.
+# Expiry stays the drain's job, so nothing here touches a queued entry.
+AI_MEMORY_DATA_DIR="$TMP/spool-capped"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_SPOOL_MAX_FILES=2
+export AI_MEMORY_SPOOL_MAX_FILES
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":1}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":2}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":3}'
+assert_eq "a spool at the cap refuses the new event" "2" \
+    "$(ls "$TMP/spool-capped/hook-spool/"*.json 2>/dev/null | wc -l | tr -d ' ')"
+unset AI_MEMORY_SPOOL_MAX_FILES
 
 AI_MEMORY_DATA_DIR="$TMP/spool-data"
 export AI_MEMORY_DATA_DIR

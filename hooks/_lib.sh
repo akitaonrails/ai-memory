@@ -1402,6 +1402,21 @@ ai_memory_spool_token() {
         | head -n 1 | tr -d '\r\n'
 }
 
+# The spool's documented file cap: at most 10,000 entries. `hook_spool.rs`
+# refuses a new event at the same cap for the native writer
+# (`MAX_SPOOL_FILES`), so the script writers have to enforce it too: a host
+# whose server stays unreachable otherwise grows this directory without bound.
+# Expiry is the drain's job, exactly as it is on the native path
+# (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
+# waiting to be delivered. Silent on purpose: a hook's stderr reaches the agent
+# as noise, and `ai-memory status` reports the backlog.
+ai_memory_spool_make_room() {
+    _amsdir_room="$1"
+    _amscap=${AI_MEMORY_SPOOL_MAX_FILES:-10000}
+    _amscount=$(LC_ALL=C ls -1 "$_amsdir_room" 2>/dev/null | wc -l | tr -d '[:space:]')
+    [ "$_amscount" -lt "$_amscap" ]
+}
+
 # Persist one undelivered event. Best-effort on top of best-effort capture:
 # every failure path returns 0 so a hook never fails because of the spool.
 ai_memory_spool_event() {
@@ -1410,6 +1425,7 @@ ai_memory_spool_event() {
     _amsdir=$(ai_memory_spool_dir)
     mkdir -p "$_amsdir" 2>/dev/null || return 0
     chmod 700 "$_amsdir" 2>/dev/null || true
+    ai_memory_spool_make_room "$_amsdir" || return 0
     _amstok=$(ai_memory_spool_token)
     _amsnow=$(ai_memory_now_ms)
     AI_MEMORY_SPOOL_SEQ=$((${AI_MEMORY_SPOOL_SEQ:-0} + 1))
