@@ -23,16 +23,16 @@ use ai_memory_workstream::{
     checklist_reason, claude_continued_session, claude_continued_sessions,
     claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
     contract_invocation, contract_status_invocation, crush_global_config_path,
-    discover_native_session, export_transcript, find_kiro_v3_migrated_session, harness_env_names,
-    has_native_session_selector, inside_ai_jail_here, inspect_repository,
-    is_interactive_session_invocation, is_kiro_v3_session_id, jail_checklist, jail_spec,
-    jail_toggle, kiro_explicit_session_id, kiro_harness_from_source_cursor,
-    kiro_selects_non_default_engine, kiro_selects_v2_engine, kiro_selects_v3_engine,
-    kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
-    list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
-    native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
-    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
-    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    discover_native_session, export_transcript, export_transcript_page,
+    find_kiro_v3_migrated_session, harness_env_names, has_native_session_selector,
+    inside_ai_jail_here, inspect_repository, is_interactive_session_invocation,
+    is_kiro_v3_session_id, jail_checklist, jail_spec, jail_toggle, kiro_explicit_session_id,
+    kiro_harness_from_source_cursor, kiro_selects_non_default_engine, kiro_selects_v2_engine,
+    kiro_selects_v3_engine, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
+    kiro_yolo_engine_is_unverified, list_native_sessions, marked_choices, native_session_exists,
+    native_session_in_checkout, native_store_root, omp_profile_flag, omp_profile_flag_env,
+    parse_jail_toggles, parse_status, rewrite_antigravity_continue, server_reach, status_refusal,
+    store_override_vars, transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
     wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
@@ -41,7 +41,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{RunArgs, RunHarnessChoice};
-use crate::commands::transcript_capture::TranscriptCapture;
+use crate::commands::transcript_capture::{TranscriptCapture, TranscriptCaptureState};
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
@@ -69,6 +69,7 @@ const HELD_LEASE_MAX_WAIT: Duration = Duration::from_secs(100);
 const HELD_LEASE_EXPIRY_SLACK: Duration = Duration::from_secs(1);
 const IMPORT_BATCH_EVENTS: usize = 400;
 const IMPORT_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_EXPORT_PAGES_PER_RUN: usize = 16;
 const ADOPTION_CANDIDATE_LIMIT: usize = 8;
 /// Bound on `claude agents --json`, which only reads the daemon's session list.
 const CLAUDE_AGENTS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1880,103 +1881,30 @@ async fn run_once_with_wiring(
     } else {
         Vec::new()
     };
-    let mut left_behind_transcripts = Vec::new();
-    let mut left_behind_losses = Vec::new();
-    for session_id in &left_behind_session_ids {
-        let source_cursor = (prepared.native_session_id.as_deref() == Some(session_id.as_str()))
-            .then_some(prepared.source_cursor.as_deref())
-            .flatten();
-        let mut exported = export_after_flush(
-            &config.i18n,
-            harness,
-            &home,
-            &repository.cwd,
-            plan.session_dir.as_deref(),
-            Some(session_id),
-            source_cursor,
-        )
-        .await;
-        left_behind_losses.extend(exported.losses.drain(..).map(|loss| {
-            format!(
-                "Claude session {} was left behind before continuation: {loss}",
-                display_session_id(session_id)
-            )
-        }));
-        if !exported.events.is_empty() {
-            left_behind_transcripts.push(exported);
-        }
-    }
-    let (mut transcript, exact_export_available) = if plan.mode == LaunchMode::Session
-        && harness.transcript_capability() == ai_memory_workstream::TranscriptCapability::Export
-    {
-        let exported = export_after_flush(
-            &config.i18n,
-            harness,
-            &home,
-            &repository.cwd,
-            plan.session_dir.as_deref(),
-            native_session_id.as_deref(),
-            recovery_start_cursor.as_deref(),
-        )
-        .await;
-        let exact = exported.losses.iter().all(|loss| {
-            !loss.starts_with("native session id could not be discovered")
-                && !loss.starts_with("native transcript import failed")
-        }) && exported.source_cursor.is_some();
-        (exported, exact)
-    } else {
-        (
-            ExportedTranscript {
-                native_session_id: native_session_id.clone().unwrap_or_default(),
-                ..ExportedTranscript::default()
-            },
-            false,
-        )
-    };
-    transcript.losses.extend(left_behind_losses);
-    let recovery_event_digests =
-        exact_export_available.then(|| transcript_interval_digests(&transcript.events));
-    let recovery_cursor = exact_export_available
-        .then(|| transcript.source_cursor.clone())
-        .flatten();
     let checkpoint = inspect_repository(&repository.cwd)
         .map(|identity| identity.checkpoint)
         .unwrap_or(repository.checkpoint);
     let capture = TranscriptCapture::for_checkout(&config.data_dir, &repository.cwd);
-    let mut preliminary_imported = 0;
-    let mut preliminary_error = None;
-    for abandoned in left_behind_transcripts {
-        match import_incomplete_batches(
-            &endpoint,
-            &run_path,
-            abandoned,
-            checkpoint.clone(),
-            &privacy,
-            &capture,
-        )
-        .await
-        {
-            Ok(imported) => preliminary_imported += imported,
-            Err(error) => {
-                preliminary_error = Some(error);
-                break;
-            }
-        }
-    }
-    let import_result = match preliminary_error {
-        Some(error) => Err(error),
-        None => import_batches(
-            &endpoint,
-            &run_path,
-            transcript,
-            checkpoint,
-            Some(exit_code),
-            &privacy,
-            &capture,
-        )
-        .await
-        .map(|imported| preliminary_imported + imported),
-    };
+    let paged_import = import_managed_run_transcripts(
+        &config.i18n,
+        &endpoint,
+        &run_path,
+        harness,
+        plan.mode,
+        &home,
+        &repository.cwd,
+        plan.session_dir.as_deref(),
+        prepared.native_session_id.as_deref(),
+        prepared.source_cursor.as_deref(),
+        &left_behind_session_ids,
+        native_session_id.as_deref(),
+        recovery_start_cursor.as_deref(),
+        checkpoint,
+        exit_code,
+        &privacy,
+        &capture,
+    )
+    .await;
     let outcome = RunOutcome {
         exit_code,
         harness,
@@ -1987,7 +1915,7 @@ async fn run_once_with_wiring(
         executable_extensions: executable_search.extensions.map(OsStr::to_os_string),
         degraded: false,
     };
-    let imported = match import_result {
+    let imported = match paged_import.result {
         Ok(imported) => imported,
         // The child has already exited; an unreachable server must not turn
         // its exit code into an error. The transcript is not recorded, so say
@@ -2033,9 +1961,9 @@ async fn run_once_with_wiring(
                 started_at,
                 exit_code,
                 prepared.run_id,
-                recovery_event_digests.as_deref(),
-                recovery_start_cursor.as_deref(),
-                recovery_cursor.as_deref(),
+                paged_import.recovery_event_digests.as_deref(),
+                paged_import.recovery_start_cursor.as_deref(),
+                paged_import.recovery_end_cursor.as_deref(),
                 &privacy,
             );
             interrupt_task.abort();
@@ -6291,23 +6219,27 @@ async fn export_exact_after_run(
     .await
 }
 
-async fn export_after_flush(
+struct PagedImportOutcome {
+    result: Result<usize>,
+    recovery_start_cursor: Option<String>,
+    recovery_end_cursor: Option<String>,
+    recovery_event_digests: Option<Vec<String>>,
+}
+
+fn push_unique_loss(losses: &mut Vec<String>, loss: String) {
+    if !losses.contains(&loss) {
+        losses.push(loss);
+    }
+}
+
+async fn flush_transcript_best_effort(
     i18n: &ai_memory_core::i18n::Localizer,
     harness: ManagedHarness,
     home: &std::path::Path,
     cwd: &std::path::Path,
     session_dir: Option<&std::path::Path>,
-    native_session_id: Option<&str>,
-    source_cursor: Option<&str>,
-) -> ExportedTranscript {
-    let Some(native_session_id) = native_session_id else {
-        return ExportedTranscript {
-            losses: vec![
-                "native session id could not be discovered; transcript was not imported".into(),
-            ],
-            ..ExportedTranscript::default()
-        };
-    };
+    native_session_id: &str,
+) {
     if let Err(error) =
         wait_for_transcript_flush(harness, home, cwd, session_dir, native_session_id).await
     {
@@ -6319,23 +6251,350 @@ async fn export_after_flush(
             )
         );
     }
-    match export_transcript(
+}
+
+async fn capture_followed_first_page_for_recovery(
+    harness: ManagedHarness,
+    mode: LaunchMode,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    session_dir: Option<&std::path::Path>,
+    followed_session_id: Option<&str>,
+    recovery_start_cursor: Option<&str>,
+) -> (Option<String>, Option<Vec<String>>) {
+    if mode != LaunchMode::Session
+        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
+    {
+        return (None, None);
+    }
+    let Some(followed_id) = followed_session_id else {
+        return (None, None);
+    };
+    let Ok(page) = export_transcript_page(
         harness,
         home,
         cwd,
         session_dir,
-        native_session_id,
-        source_cursor,
+        followed_id,
+        recovery_start_cursor,
     )
     .await
+    else {
+        return (None, None);
+    };
+    let Some(end_cursor) = page.transcript.source_cursor else {
+        return (None, None);
+    };
+    let digests = transcript_interval_digests(&page.transcript.events);
+    (Some(end_cursor), Some(digests))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_managed_run_transcripts(
+    i18n: &ai_memory_core::i18n::Localizer,
+    endpoint: &ServerEndpoint,
+    run_path: &str,
+    harness: ManagedHarness,
+    mode: LaunchMode,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    session_dir: Option<&std::path::Path>,
+    prepared_session_id: Option<&str>,
+    prepared_source_cursor: Option<&str>,
+    left_behind_session_ids: &[String],
+    followed_session_id: Option<&str>,
+    recovery_start_cursor: Option<&str>,
+    checkpoint: ai_memory_core::WorkstreamCheckpoint,
+    exit_code: i32,
+    sanitizer: &Sanitizer,
+    capture: &TranscriptCapture,
+) -> PagedImportOutcome {
+    let mut total_imported = 0_usize;
+    let mut losses = Vec::new();
+
+    for session_id in left_behind_session_ids {
+        flush_transcript_best_effort(i18n, harness, home, cwd, session_dir, session_id).await;
+        let mut cursor = (prepared_session_id == Some(session_id.as_str()))
+            .then(|| prepared_source_cursor.map(str::to_owned))
+            .flatten();
+        let mut session_state = capture.session_state();
+        let mut pages = 0_usize;
+        while pages < MAX_EXPORT_PAGES_PER_RUN {
+            pages += 1;
+            match export_transcript_page(
+                harness,
+                home,
+                cwd,
+                session_dir,
+                session_id,
+                cursor.as_deref(),
+            )
+            .await
+            {
+                Ok(mut page) => {
+                    for loss in page.transcript.losses.drain(..) {
+                        push_unique_loss(
+                            &mut losses,
+                            format!(
+                                "Claude session {} was left behind before continuation: {loss}",
+                                display_session_id(session_id)
+                            ),
+                        );
+                    }
+                    if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                        push_unique_loss(
+                            &mut losses,
+                            format!(
+                                "Claude session {} was left behind before continuation: native transcript import reached the per-run window limit",
+                                display_session_id(session_id)
+                            ),
+                        );
+                    }
+                    let has_more = page.has_more;
+                    let next_cursor = page.transcript.source_cursor.clone();
+                    match import_incomplete_batches_stateful(
+                        endpoint,
+                        run_path,
+                        page.transcript,
+                        checkpoint.clone(),
+                        sanitizer,
+                        capture,
+                        &mut session_state,
+                    )
+                    .await
+                    {
+                        Ok(imported) => total_imported += imported,
+                        Err(error) => {
+                            let (recovery_end_cursor, recovery_event_digests) =
+                                if is_unreachable_error(&error) {
+                                    capture_followed_first_page_for_recovery(
+                                        harness,
+                                        mode,
+                                        home,
+                                        cwd,
+                                        session_dir,
+                                        followed_session_id,
+                                        recovery_start_cursor,
+                                    )
+                                    .await
+                                } else {
+                                    (None, None)
+                                };
+                            return PagedImportOutcome {
+                                result: Err(error),
+                                recovery_start_cursor: recovery_start_cursor.map(str::to_owned),
+                                recovery_end_cursor,
+                                recovery_event_digests,
+                            };
+                        }
+                    }
+                    cursor = next_cursor;
+                    if !has_more || cursor.is_none() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    push_unique_loss(
+                        &mut losses,
+                        format!(
+                            "Claude session {} was left behind before continuation: native transcript import failed: {error}",
+                            display_session_id(session_id)
+                        ),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    if mode != LaunchMode::Session
+        || harness.transcript_capability() != ai_memory_workstream::TranscriptCapability::Export
     {
-        Ok(export) => export,
-        Err(error) => ExportedTranscript {
-            native_session_id: native_session_id.to_string(),
-            source_cursor: source_cursor.map(str::to_string),
-            losses: vec![format!("native transcript import failed: {error}")],
-            events: Vec::new(),
-        },
+        let transcript = ExportedTranscript {
+            native_session_id: followed_session_id.unwrap_or_default().to_owned(),
+            losses,
+            ..ExportedTranscript::default()
+        };
+        let result = import_batches(
+            endpoint,
+            run_path,
+            transcript,
+            checkpoint,
+            Some(exit_code),
+            sanitizer,
+            capture,
+        )
+        .await
+        .map(|imported| total_imported + imported);
+        return PagedImportOutcome {
+            result,
+            recovery_start_cursor: recovery_start_cursor.map(str::to_owned),
+            recovery_end_cursor: None,
+            recovery_event_digests: None,
+        };
+    }
+
+    let Some(followed_id) = followed_session_id else {
+        push_unique_loss(
+            &mut losses,
+            "native session id could not be discovered; transcript was not imported".to_owned(),
+        );
+        let transcript = ExportedTranscript {
+            losses,
+            ..ExportedTranscript::default()
+        };
+        let result = import_batches(
+            endpoint,
+            run_path,
+            transcript,
+            checkpoint,
+            Some(exit_code),
+            sanitizer,
+            capture,
+        )
+        .await
+        .map(|imported| total_imported + imported);
+        return PagedImportOutcome {
+            result,
+            recovery_start_cursor: recovery_start_cursor.map(str::to_owned),
+            recovery_end_cursor: None,
+            recovery_event_digests: None,
+        };
+    };
+
+    let native_identity = match NativeSessionIdentity::parse(followed_id, sanitizer) {
+        Ok(identity) => identity,
+        Err(error) => {
+            return PagedImportOutcome {
+                result: Err(error.into()),
+                recovery_start_cursor: recovery_start_cursor.map(str::to_owned),
+                recovery_end_cursor: None,
+                recovery_event_digests: None,
+            };
+        }
+    };
+
+    flush_transcript_best_effort(i18n, harness, home, cwd, session_dir, followed_id).await;
+
+    let mut capture_state = capture.session_state();
+    let mut last_advanced_cursor = recovery_start_cursor.map(str::to_owned);
+    let mut pages = 0_usize;
+    loop {
+        let page_start_cursor = last_advanced_cursor.clone();
+        pages += 1;
+        match export_transcript_page(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            followed_id,
+            page_start_cursor.as_deref(),
+        )
+        .await
+        {
+            Err(error) => {
+                push_unique_loss(
+                    &mut losses,
+                    format!("native transcript import failed: {error}"),
+                );
+                let request = FinishManagedRunRequest {
+                    native_session_id: Some(native_identity.as_str().to_owned()),
+                    source_cursor: last_advanced_cursor.clone(),
+                    events: Vec::new(),
+                    complete: true,
+                    checkpoint: checkpoint.clone(),
+                    losses,
+                    exit_code: Some(exit_code),
+                };
+                let result = finish_with_retry(endpoint, run_path, &request)
+                    .await
+                    .map(|response| total_imported + response.imported_events);
+                return PagedImportOutcome {
+                    result,
+                    recovery_start_cursor: page_start_cursor,
+                    recovery_end_cursor: None,
+                    recovery_event_digests: None,
+                };
+            }
+            Ok(page) => {
+                for event in &page.transcript.events {
+                    if let Err(error) =
+                        NativeSessionIdentity::parse(&event.native_session_id, sanitizer)
+                    {
+                        return PagedImportOutcome {
+                            result: Err(error.into()),
+                            recovery_start_cursor: page_start_cursor,
+                            recovery_end_cursor: None,
+                            recovery_event_digests: None,
+                        };
+                    }
+                }
+                let page_end_cursor = page.transcript.source_cursor.clone();
+                let raw_digests = page_end_cursor
+                    .is_some()
+                    .then(|| transcript_interval_digests(&page.transcript.events));
+                for loss in page.transcript.losses {
+                    push_unique_loss(&mut losses, loss);
+                }
+                let is_final_page = !page.has_more || pages >= MAX_EXPORT_PAGES_PER_RUN;
+                if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                    push_unique_loss(
+                        &mut losses,
+                        "native transcript import reached the per-run window limit; cursor advanced and remaining events will import on the next run".to_owned(),
+                    );
+                }
+                let filtered_events = capture
+                    .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
+                let page_digests = if pages > 1 && capture_state.is_dropped_codex_memory_agent() {
+                    None
+                } else {
+                    raw_digests
+                };
+                let effective_cursor = page_end_cursor
+                    .clone()
+                    .or_else(|| last_advanced_cursor.clone());
+                let mut batches = event_batches(filtered_events).into_iter().peekable();
+                while let Some(batch) = batches.next() {
+                    let is_last_batch = batches.peek().is_none();
+                    let batch_complete = is_final_page && is_last_batch;
+                    let request = FinishManagedRunRequest {
+                        native_session_id: Some(native_identity.as_str().to_owned()),
+                        source_cursor: is_last_batch.then(|| effective_cursor.clone()).flatten(),
+                        events: batch,
+                        complete: batch_complete,
+                        checkpoint: checkpoint.clone(),
+                        losses: if batch_complete {
+                            losses.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        exit_code: batch_complete.then_some(exit_code),
+                    };
+                    match finish_with_retry(endpoint, run_path, &request).await {
+                        Ok(response) => total_imported += response.imported_events,
+                        Err(error) => {
+                            return PagedImportOutcome {
+                                result: Err(error),
+                                recovery_start_cursor: page_start_cursor,
+                                recovery_end_cursor: page_end_cursor,
+                                recovery_event_digests: page_digests,
+                            };
+                        }
+                    }
+                }
+                if let Some(cursor) = page_end_cursor {
+                    last_advanced_cursor = Some(cursor);
+                }
+                if is_final_page {
+                    return PagedImportOutcome {
+                        result: Ok(total_imported),
+                        recovery_start_cursor: page_start_cursor,
+                        recovery_end_cursor: last_advanced_cursor,
+                        recovery_event_digests: page_digests,
+                    };
+                }
+            }
+        }
     }
 }
 
@@ -6383,6 +6642,7 @@ pub(crate) async fn import_batches(
     Ok(imported)
 }
 
+#[cfg(test)]
 async fn import_incomplete_batches(
     endpoint: &ServerEndpoint,
     run_path: &str,
@@ -6391,11 +6651,27 @@ async fn import_incomplete_batches(
     sanitizer: &Sanitizer,
     capture: &TranscriptCapture,
 ) -> Result<usize> {
+    let mut state = capture.session_state();
+    import_incomplete_batches_stateful(
+        endpoint, run_path, transcript, checkpoint, sanitizer, capture, &mut state,
+    )
+    .await
+}
+
+async fn import_incomplete_batches_stateful(
+    endpoint: &ServerEndpoint,
+    run_path: &str,
+    transcript: ExportedTranscript,
+    checkpoint: ai_memory_core::WorkstreamCheckpoint,
+    sanitizer: &Sanitizer,
+    capture: &TranscriptCapture,
+    state: &mut TranscriptCaptureState,
+) -> Result<usize> {
     let native_identity = NativeSessionIdentity::parse(&transcript.native_session_id, sanitizer)?;
     for event in &transcript.events {
         NativeSessionIdentity::parse(&event.native_session_id, sanitizer)?;
     }
-    let events = capture.filter_ledger_events(transcript.events);
+    let events = capture.filter_ledger_events_stateful(state, transcript.events);
     if events.is_empty() {
         return Ok(0);
     }
@@ -15800,5 +16076,438 @@ mod tests {
         );
         assert_eq!(*linked_requests.lock().unwrap(), [top_level_id]);
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_run_imports_over_4096_events_and_advances_cursor_on_current_and_legacy_servers()
+     {
+        use std::collections::HashSet;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Mutex};
+
+        use crate::commands::run_autowire::WireOverrides;
+        use ai_memory_core::{ManagedRunId, WorkstreamId};
+        use axum::{Router, extract::State, http::StatusCode, routing::post};
+
+        #[derive(Default)]
+        struct MockWorkstreamLedger {
+            legacy_ignore_incomplete_cursor: bool,
+            workstream_id: WorkstreamId,
+            current_session_id: Option<String>,
+            stored_cursor: Option<String>,
+            seen_event_ids: HashSet<String>,
+            events: Vec<(String, String)>,
+            finish_requests: Vec<FinishManagedRunRequest>,
+        }
+
+        for legacy_server in [false, true] {
+            let state = Arc::new(Mutex::new(MockWorkstreamLedger {
+                legacy_ignore_incomplete_cursor: legacy_server,
+                workstream_id: WorkstreamId::new(),
+                ..MockWorkstreamLedger::default()
+            }));
+            let app = Router::new()
+                .route(
+                    "/workstream/runs",
+                    post(|State(state): State<Arc<Mutex<MockWorkstreamLedger>>>| async move {
+                        let guard = state.lock().unwrap();
+                        axum::Json(PrepareManagedRunResponse {
+                            resolved_project: None,
+                            workstream_id: guard.workstream_id,
+                            workstream_name: "paged-import".into(),
+                            run_id: ManagedRunId::new(),
+                            resolved_agent: Some(AgentKind::ClaudeCode),
+                            native_session_id: guard.current_session_id.clone(),
+                            source_cursor: guard.stored_cursor.clone(),
+                            previous_native_session: None,
+                            sync_after: 0,
+                            sync_through: 0,
+                            may_adopt_existing_session: false,
+                            manifest_warning: None,
+                        })
+                    }),
+                )
+                .route(
+                    "/workstream/runs/{run_id}/link",
+                    post(
+                        |State(state): State<Arc<Mutex<MockWorkstreamLedger>>>,
+                         axum::Json(req): axum::Json<LinkManagedRunRequest>| async move {
+                            state.lock().unwrap().current_session_id = Some(req.native_session_id);
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .route(
+                    "/workstream/runs/{run_id}/finish",
+                    post(
+                        |State(state): State<Arc<Mutex<MockWorkstreamLedger>>>,
+                         axum::Json(req): axum::Json<FinishManagedRunRequest>| async move {
+                            let mut guard = state.lock().unwrap();
+                            let mut imported = 0_usize;
+                            for event in &req.events {
+                                if guard.seen_event_ids.insert(event.event_id.clone()) {
+                                    guard
+                                        .events
+                                        .push((event.native_session_id.clone(), event.content.clone()));
+                                    imported += 1;
+                                }
+                            }
+                            if req.complete {
+                                if let Some(sid) = &req.native_session_id {
+                                    guard.current_session_id = Some(sid.clone());
+                                }
+                                guard.stored_cursor = req.source_cursor.clone();
+                            } else if !guard.legacy_ignore_incomplete_cursor
+                                && req.source_cursor.is_some()
+                            {
+                                guard.stored_cursor = req.source_cursor.clone();
+                            }
+                            let latest_sequence = guard.events.len() as i64;
+                            guard.finish_requests.push(req);
+                            axum::Json(FinishManagedRunResponse {
+                                imported_events: imported,
+                                latest_sequence,
+                            })
+                        },
+                    ),
+                )
+                .with_state(state.clone());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let home = tempfile::tempdir().unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(repo.path().join("src")).unwrap();
+            std::fs::create_dir_all(repo.path().join("secrets")).unwrap();
+            std::fs::write(
+                repo.path().join(".ai-memory.toml"),
+                "workspace = \"default\"\nproject = \"paged\"\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+            )
+            .unwrap();
+
+            let fake_claude = repo.path().join("fake-claude.sh");
+            std::fs::write(&fake_claude, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let bucket = ai_memory_workstream::claude_project_dir_name(repo.path());
+            let claude_dir = home.path().join(".claude/projects").join(bucket);
+            std::fs::create_dir_all(&claude_dir).unwrap();
+
+            let sid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+            let transcript_path = claude_dir.join(format!("{sid}.jsonl"));
+
+            // Write 5,144 public events plus a secret Read straddling the 4,096 page split
+            // (4,094 public events + 1 secret ToolCall + 1 public ToolCall = 4,096 events on Page 1;
+            //  1 secret ToolResult + 1 public ToolResult + 1,048 public messages on Page 2 = 5,144 kept!).
+            let mut raw = String::with_capacity(750_000);
+            for i in 0..4_094 {
+                raw.push_str(
+                    &serde_json::json!({
+                        "type": "user",
+                        "uuid": format!("u-{i}"),
+                        "sessionId": sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "user", "content": format!("turn-{i}")}
+                    })
+                    .to_string(),
+                );
+                raw.push('\n');
+            }
+            raw.push_str(
+                &serde_json::json!({
+                    "type": "assistant",
+                    "uuid": "calls-boundary",
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "tool_use", "id": "tu-sec", "name": "Read", "input": {"file_path": repo.path().join("secrets/token.txt")}},
+                            {"type": "tool_use", "id": "tu-pub", "name": "Read", "input": {"file_path": repo.path().join("src/lib.rs")}}
+                        ]
+                    }
+                })
+                .to_string(),
+            );
+            raw.push('\n');
+            raw.push_str(
+                &serde_json::json!({
+                    "type": "user",
+                    "uuid": "results-boundary",
+                    "sessionId": sid,
+                    "cwd": repo.path(),
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "tu-sec", "content": "CROSS_PAGE_SECRET_CANARY"},
+                            {"type": "tool_result", "tool_use_id": "tu-pub", "content": "CROSS_PAGE_PUBLIC_CANARY"}
+                        ]
+                    }
+                })
+                .to_string(),
+            );
+            raw.push('\n');
+            for i in 4_096..5_144 {
+                raw.push_str(
+                    &serde_json::json!({
+                        "type": "assistant",
+                        "uuid": format!("a-{i}"),
+                        "sessionId": sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "assistant", "content": format!("turn-{i}")}
+                    })
+                    .to_string(),
+                );
+                raw.push('\n');
+            }
+            std::fs::write(&transcript_path, &raw).unwrap();
+
+            let config = launch_config(home.path(), data.path(), address);
+            let make_args = |native: &[&str]| {
+                let mut args = run_args(
+                    RunHarnessChoice::Claude,
+                    fake_claude.clone(),
+                    Vec::new(),
+                    native,
+                );
+                args.no_jail = true;
+                args.no_autowire = true;
+                args
+            };
+
+            let exit = run_from_with_wiring(
+                &config,
+                make_args(&["--resume", sid]),
+                repo.path(),
+                &WireOverrides::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(exit, 0, "legacy_server={legacy_server}");
+
+            let cursor_after_run1 = {
+                let guard = state.lock().unwrap();
+                assert_eq!(
+                    guard.events.len(),
+                    5_144,
+                    "legacy_server={legacy_server}: all 5,144 public events across 2 pages must import"
+                );
+                assert!(
+                    guard
+                        .events
+                        .iter()
+                        .any(|(_, c)| c.contains("CROSS_PAGE_PUBLIC_CANARY")),
+                    "legacy_server={legacy_server}: public ToolResult on Page 2 must keep its content"
+                );
+                assert!(
+                    !guard
+                        .events
+                        .iter()
+                        .any(|(_, c)| c.contains("CROSS_PAGE_SECRET_CANARY")
+                            || c.contains("secrets/token.txt")),
+                    "legacy_server={legacy_server}: excluded cross-page Read must never enter the ledger"
+                );
+                let final_req = guard.finish_requests.last().unwrap();
+                assert!(final_req.complete);
+                assert!(final_req.losses.is_empty(), "{:?}", final_req.losses);
+                guard
+                    .stored_cursor
+                    .clone()
+                    .expect("source_cursor must advance on both current and 3.4.7 servers")
+            };
+
+            // Append 2 new delta events and run again; only those 2 new events should be uploaded.
+            let requests_before_run2 = state.lock().unwrap().finish_requests.len();
+            for i in 0..2 {
+                raw.push_str(
+                    &serde_json::json!({
+                        "type": "user",
+                        "uuid": format!("delta-{i}"),
+                        "sessionId": sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "user", "content": format!("delta-turn-{i}")}
+                    })
+                    .to_string(),
+                );
+                raw.push('\n');
+            }
+            std::fs::write(&transcript_path, &raw).unwrap();
+
+            let exit2 = run_from_with_wiring(
+                &config,
+                make_args(&[]),
+                repo.path(),
+                &WireOverrides::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(exit2, 0, "legacy_server={legacy_server}");
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.events.len(), 5_146, "legacy_server={legacy_server}");
+                let run2_uploaded: usize = guard.finish_requests[requests_before_run2..]
+                    .iter()
+                    .map(|r| r.events.len())
+                    .sum();
+                assert_eq!(
+                    run2_uploaded, 2,
+                    "legacy_server={legacy_server}: Run 2 must read from advanced cursor and upload only the 2 new events"
+                );
+                assert_ne!(
+                    guard.stored_cursor.as_deref(),
+                    Some(cursor_after_run1.as_str())
+                );
+            }
+
+            // Pre-`/clear` left-behind session > 4,096 events + post-`/clear` followed session:
+            // during Run 3, Claude appends 4,200 events to `sid` before `/clear` creates `cleared_sid`.
+            let cleared_sid = "88888888-9999-4aaa-8bbb-cccccccccccc";
+            let cleared_path = claude_dir.join(format!("{cleared_sid}.jsonl"));
+            let fake_claude_clear = repo.path().join("fake-claude-clear.sh");
+            let mut pre_clear_append = String::with_capacity(600_000);
+            for i in 0..4_200 {
+                pre_clear_append.push_str(
+                    &serde_json::json!({
+                        "type": "assistant",
+                        "uuid": format!("pre-clear-{i}"),
+                        "sessionId": sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "assistant", "content": format!("pre-clear-msg-{i}")}
+                    })
+                    .to_string(),
+                );
+                pre_clear_append.push('\n');
+            }
+            let pre_clear_stage = repo.path().join("pre-clear.jsonl.part");
+            std::fs::write(&pre_clear_stage, &pre_clear_append).unwrap();
+            let post_clear_stage = repo.path().join("post-clear.jsonl.part");
+            std::fs::write(
+                &post_clear_stage,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::json!({
+                        "type": "user",
+                        "uuid": "clear-cmd",
+                        "session_id": sid,
+                        "sessionId": cleared_sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "user", "content": "<command-name>/clear</command-name>"}
+                    }),
+                    serde_json::json!({
+                        "type": "assistant",
+                        "uuid": "after-clear-1",
+                        "session_id": sid,
+                        "sessionId": cleared_sid,
+                        "cwd": repo.path(),
+                        "message": {"role": "assistant", "content": "post-clear-reply"}
+                    })
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &fake_claude_clear,
+                format!(
+                    "#!/bin/sh\ncat '{}' >> '{}'\ncp '{}' '{}'\n",
+                    pre_clear_stage.display(),
+                    transcript_path.display(),
+                    post_clear_stage.display(),
+                    cleared_path.display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake_claude_clear, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+
+            let mut clear_args =
+                run_args(RunHarnessChoice::Claude, fake_claude_clear, Vec::new(), &[]);
+            clear_args.no_jail = true;
+            clear_args.no_autowire = true;
+            let exit3 =
+                run_from_with_wiring(&config, clear_args, repo.path(), &WireOverrides::default())
+                    .await
+                    .unwrap();
+            assert_eq!(exit3, 0, "legacy_server={legacy_server}");
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(
+                    guard.current_session_id.as_deref(),
+                    Some(cleared_sid),
+                    "legacy_server={legacy_server}"
+                );
+                assert_eq!(
+                    guard.events.len(),
+                    5_146 + 4_200 + 2,
+                    "legacy_server={legacy_server}: all 4,200 pre-/clear events across pages plus 2 post-/clear events must import"
+                );
+            }
+
+            // Page 2 export failure preserves Page 1's advanced cursor on `complete: true`:
+            // append 1 valid record + 1 over-cap (>4,096-block) record to `cleared_path`.
+            let cursor_before_err_run = state.lock().unwrap().stored_cursor.clone().unwrap();
+            let blocks: Vec<serde_json::Value> = (0..4_100)
+                .map(|i| serde_json::json!({"type": "text", "text": format!("b{i}")}))
+                .collect();
+            let valid_delta = serde_json::json!({
+                "type": "user",
+                "uuid": "before-over-cap",
+                "sessionId": cleared_sid,
+                "cwd": repo.path(),
+                "message": {"role": "user", "content": "saved-before-page2-error"}
+            });
+            let over_cap_delta = serde_json::json!({
+                "type": "assistant",
+                "uuid": "over-cap-blocks",
+                "sessionId": cleared_sid,
+                "cwd": repo.path(),
+                "message": {"role": "assistant", "content": blocks}
+            });
+            {
+                use std::io::Write as _;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&cleared_path)
+                    .unwrap();
+                writeln!(f, "{valid_delta}").unwrap();
+                writeln!(f, "{over_cap_delta}").unwrap();
+            }
+            let exit4 = run_from_with_wiring(
+                &config,
+                make_args(&[]),
+                repo.path(),
+                &WireOverrides::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(exit4, 0, "legacy_server={legacy_server}");
+            {
+                let guard = state.lock().unwrap();
+                assert_eq!(
+                    guard.events.len(),
+                    5_146 + 4_200 + 3,
+                    "legacy_server={legacy_server}: Page 1 event before Page 2 error must be preserved"
+                );
+                assert_ne!(
+                    guard.stored_cursor.as_deref(),
+                    Some(cursor_before_err_run.as_str()),
+                    "legacy_server={legacy_server}: Page 2 export error must commit Page 1's advanced cursor on complete: true"
+                );
+                let final_req = guard.finish_requests.last().unwrap();
+                assert!(final_req.complete);
+                assert!(
+                    final_req
+                        .losses
+                        .iter()
+                        .any(|loss| loss.starts_with("native transcript import failed:")),
+                    "{:?}",
+                    final_req.losses
+                );
+            }
+
+            server.abort();
+        }
     }
 }

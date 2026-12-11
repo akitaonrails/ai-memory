@@ -72,6 +72,15 @@ pub struct ExportedTranscript {
     pub losses: Vec<String>,
 }
 
+/// One bounded page of an incremental transcript export.
+#[derive(Debug, Clone, Default)]
+pub struct ExportedTranscriptPage {
+    /// Bounded transcript slice and updated cursor after this page.
+    pub transcript: ExportedTranscript,
+    /// Whether unseen transcript records remain after `transcript.source_cursor`.
+    pub has_more: bool,
+}
+
 /// Ordered semantic identity for a bounded transcript interval.
 #[must_use]
 pub fn transcript_interval_digests(events: &[NewWorkstreamEvent]) -> Vec<String> {
@@ -236,6 +245,34 @@ pub async fn export_transcript(
     .map_err(|error| anyhow!("native transcript reader failed: {error}"))?
 }
 
+/// Export one bounded page of unseen visible transcript records for one native session.
+pub async fn export_transcript_page(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+) -> Result<ExportedTranscriptPage> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    let source_cursor = source_cursor.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        export_transcript_page_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            source_cursor.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript reader failed: {error}"))?
+}
+
 fn export_transcript_blocking(
     harness: ManagedHarness,
     home: &Path,
@@ -245,14 +282,79 @@ fn export_transcript_blocking(
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
-    let transcript = if harness == ManagedHarness::OpenCode {
+    let page = export_transcript_range_blocking(
+        harness,
+        home,
+        cwd,
+        session_dir,
+        native_session_id,
+        source_cursor,
+        final_cursor,
+        false,
+    )?;
+    validate_export_bounds(page.transcript)
+}
+
+fn export_transcript_page_blocking(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+) -> Result<ExportedTranscriptPage> {
+    if harness == ManagedHarness::Antigravity {
+        let transcript = export_transcript_blocking(
+            harness,
+            home,
+            cwd,
+            session_dir,
+            native_session_id,
+            source_cursor,
+            None,
+        )?;
+        return Ok(ExportedTranscriptPage {
+            transcript,
+            has_more: false,
+        });
+    }
+    let page = export_transcript_range_blocking(
+        harness,
+        home,
+        cwd,
+        session_dir,
+        native_session_id,
+        source_cursor,
+        None,
+        true,
+    )?;
+    let transcript = validate_export_bounds(page.transcript)?;
+    Ok(ExportedTranscriptPage {
+        transcript,
+        has_more: page.has_more,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_transcript_range_blocking(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+    allow_partial_page: bool,
+) -> Result<ExportedTranscriptPage> {
+    if harness == ManagedHarness::OpenCode {
         export_opencode_range(
             home,
             session_dir,
             native_session_id,
             source_cursor,
             final_cursor,
-        )?
+            allow_partial_page,
+        )
     } else if harness == ManagedHarness::OpenCode2 {
         export_opencode2_range(
             home,
@@ -260,16 +362,18 @@ fn export_transcript_blocking(
             native_session_id,
             source_cursor,
             final_cursor,
-        )?
+            allow_partial_page,
+        )
     } else if harness == ManagedHarness::Crush {
-        export_crush_range(
+        export_crush_range_paged(
             home,
             cwd,
             session_dir,
             native_session_id,
             source_cursor,
             final_cursor,
-        )?
+            allow_partial_page,
+        )
     } else if harness == ManagedHarness::Antigravity {
         // Bounded recovery ranges are not supported for Antigravity; incremental
         // workstream polling uses `source_cursor`.
@@ -278,14 +382,18 @@ fn export_transcript_blocking(
                 "antigravity transcripts support no bounded recovery range; this session's events come from hook capture"
             ));
         }
-        export_antigravity(
+        let transcript = export_antigravity(
             home,
             cwd,
             session_dir,
             native_session_id,
             source_cursor,
             true,
-        )?
+        )?;
+        Ok(ExportedTranscriptPage {
+            transcript,
+            has_more: false,
+        })
     } else {
         let path = locate_session_file(harness, home, cwd, session_dir, native_session_id)?
             .ok_or_else(|| anyhow!("native transcript for {native_session_id} was not found"))?;
@@ -295,9 +403,9 @@ fn export_transcript_blocking(
             native_session_id,
             source_cursor,
             final_cursor,
-        )?
-    };
-    validate_export_bounds(transcript)
+            allow_partial_page,
+        )
+    }
 }
 
 /// Export only user-prompt records for one native session (used by
@@ -431,6 +539,44 @@ pub async fn export_transcript_delta(
             &native_session_id,
             Some(&source_cursor),
             None,
+        )
+    })
+    .await
+    .map_err(|error| anyhow!("native transcript delta reader failed: {error}"))?
+}
+
+/// Export one bounded page of records after a cursor previously returned for
+/// this exact adapter/session. Invalid or stale cursors fail closed instead of
+/// replaying the complete transcript.
+pub async fn export_transcript_delta_page(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    native_session_id: &str,
+    source_cursor: &str,
+) -> Result<ExportedTranscriptPage> {
+    let home = home.to_path_buf();
+    let cwd = cwd.to_path_buf();
+    let session_dir = session_dir.map(Path::to_path_buf);
+    let native_session_id = native_session_id.to_owned();
+    let source_cursor = source_cursor.to_owned();
+    tokio::task::spawn_blocking(move || {
+        validate_transcript_cursor(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            &source_cursor,
+        )?;
+        export_transcript_page_blocking(
+            harness,
+            &home,
+            &cwd,
+            session_dir.as_deref(),
+            &native_session_id,
+            Some(&source_cursor),
         )
     })
     .await
@@ -586,6 +732,93 @@ fn enforce_parse_bounds(
     }
     *checked_events = events.len();
     Ok(())
+}
+
+enum StagedEventBounds {
+    Fits(usize),
+    Exceeded(anyhow::Error),
+}
+
+fn check_staged_events(
+    events: &[NewWorkstreamEvent],
+    first_event: usize,
+    event_bytes: usize,
+) -> Result<StagedEventBounds> {
+    if events.len() > MAX_EXPORTED_EVENTS {
+        return Ok(StagedEventBounds::Exceeded(anyhow!(
+            "native transcript exceeds the {MAX_EXPORTED_EVENTS} event recovery limit"
+        )));
+    }
+    let mut next_event_bytes = event_bytes;
+    for event in &events[first_event..] {
+        next_event_bytes = next_event_bytes.saturating_add(serde_json::to_vec(event)?.len());
+        if next_event_bytes > MAX_EXPORTED_BYTES {
+            return Ok(StagedEventBounds::Exceeded(anyhow!(
+                "native transcript exceeds the {MAX_EXPORTED_BYTES} byte recovery limit"
+            )));
+        }
+    }
+    Ok(StagedEventBounds::Fits(next_event_bytes))
+}
+
+struct MidStreamSqlCursor {
+    initial_updated: i64,
+    legacy_pair_cursor: bool,
+    last_updated: i64,
+    last_id: String,
+    boundary: Vec<RecordRevision>,
+    committed_new_rows: usize,
+}
+
+impl MidStreamSqlCursor {
+    fn new(
+        source_cursor_present: bool,
+        updated: i64,
+        id: &str,
+        boundary: &[RecordRevision],
+    ) -> Self {
+        Self {
+            initial_updated: updated,
+            legacy_pair_cursor: source_cursor_present && boundary.is_empty() && !id.is_empty(),
+            last_updated: updated,
+            last_id: String::new(),
+            boundary: boundary.to_vec(),
+            committed_new_rows: 0,
+        }
+    }
+
+    fn commit(&mut self, updated: i64, revision: RecordRevision) {
+        if updated != self.last_updated {
+            self.last_updated = updated;
+            self.boundary.clear();
+        }
+        self.last_id.clone_from(&revision.id);
+        if !(self.legacy_pair_cursor && updated == self.initial_updated) {
+            if let Some(existing) = self
+                .boundary
+                .iter_mut()
+                .find(|known| known.id == revision.id)
+            {
+                *existing = revision;
+            } else {
+                self.boundary.push(revision);
+            }
+        }
+        self.committed_new_rows += 1;
+    }
+
+    fn into_parts(mut self, adapter_label: &str) -> Result<(i64, String, Vec<RecordRevision>)> {
+        if self.legacy_pair_cursor && self.last_updated == self.initial_updated {
+            return Ok((self.last_updated, self.last_id, Vec::new()));
+        }
+        if self.boundary.len() > MAX_SOURCE_RECORDS {
+            return Err(anyhow!(
+                "{adapter_label} cursor boundary exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        self.boundary.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok((self.last_updated, self.last_id, self.boundary))
+    }
 }
 
 /// Capture the exact adapter cursor at the current end of one native session.
@@ -1416,7 +1649,10 @@ fn export_jsonl(
     native_session_id: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
-    export_jsonl_range(harness, path, native_session_id, source_cursor, None)
+    Ok(
+        export_jsonl_range(harness, path, native_session_id, source_cursor, None, false)?
+            .transcript,
+    )
 }
 
 fn export_jsonl_range(
@@ -1425,7 +1661,8 @@ fn export_jsonl_range(
     native_session_id: &str,
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
-) -> Result<ExportedTranscript> {
+    allow_partial_page: bool,
+) -> Result<ExportedTranscriptPage> {
     let flavor = file_flavor(harness);
     let compressed = compressed_codex_rollout(harness, path);
     let named_path = cursor_path(harness, path);
@@ -1522,8 +1759,8 @@ fn export_jsonl_range(
     let mut losses = Vec::new();
     let mut records = 0_usize;
     let mut source_bytes = 0_usize;
-    let mut checked_events = 0_usize;
     let mut event_bytes = 0_usize;
+    let mut has_more = false;
     loop {
         line.clear();
         let remaining = len.saturating_sub(offset);
@@ -1537,8 +1774,11 @@ fn export_jsonl_range(
         if read == 0 {
             break;
         }
-        records += 1;
-        if records > MAX_SOURCE_RECORDS {
+        if records + 1 > MAX_SOURCE_RECORDS {
+            if allow_partial_page && committed_offset > start {
+                has_more = true;
+                break;
+            }
             return Err(anyhow!(
                 "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
             ));
@@ -1572,26 +1812,28 @@ fn export_jsonl_range(
                 )?
             };
             let record_bytes = read as u64 + tail;
-            enforce_parse_bounds(
-                &events,
-                &mut checked_events,
-                &mut event_bytes,
-                &mut source_bytes,
-                usize::try_from(record_bytes).unwrap_or(usize::MAX),
-            )?;
-            offset += record_bytes;
+            let record_bytes_usize = usize::try_from(record_bytes).unwrap_or(usize::MAX);
+            if source_bytes.saturating_add(record_bytes_usize) > MAX_SOURCE_BYTES {
+                if allow_partial_page && committed_offset > start {
+                    has_more = true;
+                    break;
+                }
+                return Err(anyhow!(
+                    "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+                ));
+            }
             if !complete {
                 break;
             }
             // The same record id rule as a parsed record, so the marker keeps
             // its event id across a journal rewrite.
             let record_id = if rewrites {
-                prefix_hasher = record_hasher;
                 format!("{:x}", raw_hasher.finalize())
             } else {
                 format!("byte-{record_start}")
             };
-            committed_offset = offset;
+            let first_event = events.len();
+            let first_loss = losses.len();
             losses.push(format!(
                 "{OVERSIZED_RECORD_LOSS} at byte {record_start} ({record_bytes} bytes, over the {MAX_SOURCE_RECORD_BYTES} byte cap)"
             ));
@@ -1611,41 +1853,56 @@ fn export_jsonl_range(
                 None,
                 json!({ SKIPPED_RECORD_KEY: true, "bytes": record_bytes }),
             );
-            enforce_parse_bounds(
-                &events,
-                &mut checked_events,
-                &mut event_bytes,
-                &mut source_bytes,
-                0,
-            )?;
+            let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
+                StagedEventBounds::Fits(bytes) => bytes,
+                StagedEventBounds::Exceeded(error) => {
+                    if allow_partial_page && committed_offset > start {
+                        events.truncate(first_event);
+                        losses.truncate(first_loss);
+                        has_more = true;
+                        break;
+                    }
+                    return Err(error);
+                }
+            };
+            records += 1;
+            source_bytes = source_bytes.saturating_add(record_bytes_usize);
+            event_bytes = next_event_bytes;
+            offset += record_bytes;
+            if rewrites {
+                prefix_hasher = record_hasher;
+            }
+            committed_offset = offset;
             continue;
         }
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            read,
-        )?;
-        offset += read as u64;
+        if source_bytes.saturating_add(read) > MAX_SOURCE_BYTES {
+            if allow_partial_page && committed_offset > start {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+            ));
+        }
         if !line.ends_with(b"\n") {
             break;
         }
-        if journal_rewrites_in_place(harness) {
-            prefix_hasher.update(&line);
-        }
-        committed_offset = offset;
+        let record_start = offset;
         let value: Value = match serde_json::from_slice(&line) {
             Ok(value) => value,
             Err(_) => {
-                losses.push(format!(
-                    "malformed JSONL record at byte {}",
-                    offset - read as u64
-                ));
+                records += 1;
+                source_bytes = source_bytes.saturating_add(read);
+                offset += read as u64;
+                if journal_rewrites_in_place(harness) {
+                    prefix_hasher.update(&line);
+                }
+                committed_offset = offset;
+                losses.push(format!("malformed JSONL record at byte {record_start}"));
                 continue;
             }
         };
-        let record_id = if journal_rewrites_in_place(harness) {
+        let (record_id, pending_occurrence) = if journal_rewrites_in_place(harness) {
             // Kimi wire records and Grok chat-history records carry no
             // envelope id, and both journals can be rewritten wholesale (Kimi
             // on fork/compaction/resume, Grok on rewind) — a byte-offset id
@@ -1665,17 +1922,21 @@ fn export_jsonl_range(
             // re-import a retained duplicate but never drops a distinct turn —
             // the same duplicate-over-loss trade the content-hash identity
             // already makes.
-            let seen = occurrences.entry(base.clone()).or_insert(0);
-            *seen += 1;
-            if *seen == 1 {
-                base
+            let seen = occurrences.get(&base).copied().unwrap_or(0) + 1;
+            let id = if seen == 1 {
+                base.clone()
             } else {
                 format!("{base}#{seen}")
-            }
+            };
+            (id, Some((base, seen)))
         } else {
-            source_id(&value).unwrap_or_else(|| format!("byte-{}", offset - read as u64))
+            (
+                source_id(&value).unwrap_or_else(|| format!("byte-{record_start}")),
+                None,
+            )
         };
         let first_event = events.len();
+        let first_loss = losses.len();
         match harness {
             ManagedHarness::Claude => parse_claude(
                 &value,
@@ -1758,45 +2019,68 @@ fn export_jsonl_range(
                 ));
             }
         }
+        let next_codex_cwd = if harness == ManagedHarness::Codex {
+            codex_context_cwd(&value).map(str::to_owned)
+        } else {
+            None
+        };
         let record_cwd = match harness {
             ManagedHarness::Claude => value.get("cwd").and_then(Value::as_str),
-            ManagedHarness::Codex => {
-                if let Some(cwd) = codex_context_cwd(&value) {
-                    codex_turn_cwd = Some(cwd.to_owned());
-                }
-                codex_turn_cwd.as_deref()
-            }
+            ManagedHarness::Codex => next_codex_cwd.as_deref().or(codex_turn_cwd.as_deref()),
             _ => None,
         };
         stamp_record_cwd(&mut events[first_event..], record_cwd);
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            0,
-        )?;
+        let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
+            StagedEventBounds::Fits(bytes) => bytes,
+            StagedEventBounds::Exceeded(error) => {
+                if allow_partial_page && committed_offset > start {
+                    events.truncate(first_event);
+                    losses.truncate(first_loss);
+                    has_more = true;
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        records += 1;
+        source_bytes = source_bytes.saturating_add(read);
+        event_bytes = next_event_bytes;
+        offset += read as u64;
+        if journal_rewrites_in_place(harness) {
+            prefix_hasher.update(&line);
+        }
+        if let Some((base, seen)) = pending_occurrence {
+            occurrences.insert(base, seen);
+        }
+        if let Some(cwd) = next_codex_cwd {
+            codex_turn_cwd = Some(cwd);
+        }
+        committed_offset = offset;
     }
     if harness == ManagedHarness::Kimi {
         annotate_kimi_subagents(path, &mut losses);
     }
-    Ok(ExportedTranscript {
-        native_session_id: native_session_id.to_string(),
-        source_cursor: Some(serde_json::to_string(&FileCursor {
-            path: named_path.to_string_lossy().into_owned(),
-            offset: committed_offset,
-            flavor,
-            prefix_sha256: if journal_rewrites_in_place(harness) {
-                final_cursor
-                    .and_then(|cursor| cursor.prefix_sha256.clone())
-                    .or_else(|| Some(format!("{:x}", prefix_hasher.finalize())))
-            } else {
-                None
-            },
-            brain: None,
-        })?),
-        events,
-        losses: deduplicate_losses(losses),
+    Ok(ExportedTranscriptPage {
+        transcript: ExportedTranscript {
+            native_session_id: native_session_id.to_string(),
+            source_cursor: Some(serde_json::to_string(&FileCursor {
+                path: named_path.to_string_lossy().into_owned(),
+                offset: committed_offset,
+                flavor,
+                prefix_sha256: if journal_rewrites_in_place(harness) {
+                    (!has_more)
+                        .then(|| final_cursor.and_then(|cursor| cursor.prefix_sha256))
+                        .flatten()
+                        .or_else(|| Some(format!("{:x}", prefix_hasher.finalize())))
+                } else {
+                    None
+                },
+                brain: None,
+            })?),
+            events,
+            losses: deduplicate_losses(losses),
+        },
+        has_more,
     })
 }
 
@@ -1875,14 +2159,23 @@ fn count_prefix_record_occurrences(file: &mut File, len: u64) -> Result<HashMap<
     let mut line = Vec::new();
     while remaining > 0 {
         line.clear();
-        let read = reader
-            .by_ref()
-            .take(remaining)
-            .read_until(b'\n', &mut line)?;
+        let limit = remaining.min((MAX_SOURCE_RECORD_BYTES + 1) as u64);
+        let read = reader.by_ref().take(limit).read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
         }
         remaining -= read as u64;
+        if read > MAX_SOURCE_RECORD_BYTES {
+            if !line.ends_with(b"\n") {
+                let (tail, complete) =
+                    discard_through_newline(&mut reader.by_ref().take(remaining), &mut |_| {})?;
+                remaining -= tail;
+                if !complete {
+                    break;
+                }
+            }
+            continue;
+        }
         // Only a complete, newline-terminated record has a stable identity,
         // matching the main scan's own record boundary.
         if !line.ends_with(b"\n") {
@@ -3862,7 +4155,7 @@ fn export_opencode(
     session: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
-    export_opencode_range(home, session_dir, session, source_cursor, None)
+    Ok(export_opencode_range(home, session_dir, session, source_cursor, None, false)?.transcript)
 }
 
 /// Fingerprint one OpenCode part so a same-millisecond in-place revision is
@@ -3928,7 +4221,8 @@ fn export_opencode_range(
     session: &str,
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
-) -> Result<ExportedTranscript> {
+    allow_partial_page: bool,
+) -> Result<ExportedTranscriptPage> {
     let db = opencode_db(home, session_dir);
     let connection = Connection::open_with_flags(
         &db,
@@ -3983,26 +4277,29 @@ fn export_opencode_range(
     let mut events = Vec::new();
     let mut losses = Vec::new();
     let mut source_bytes = 0_usize;
-    let mut checked_events = 0_usize;
     let mut event_bytes = 0_usize;
     let mut records = 0_usize;
+    let mut mid_cursor = MidStreamSqlCursor::new(
+        source_cursor.is_some(),
+        cursor.updated,
+        &cursor.id,
+        &cursor.boundary,
+    );
+    let mut has_more = false;
     while let Some(row) = rows.next()? {
-        records += 1;
-        if records > MAX_SOURCE_RECORDS {
-            return Err(anyhow!(
-                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
-            ));
-        }
         let updated = row.get::<_, i64>(1)?;
         let message_len = row.get::<_, usize>(2)?;
         let part_len = row.get::<_, usize>(3)?;
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            message_len.saturating_add(part_len),
-        )?;
+        let row_bytes = message_len.saturating_add(part_len);
+        if row_bytes > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+            ));
+        }
         let id = row.get::<_, String>(0)?;
         let message_raw = row.get::<_, String>(4)?;
         let part_raw = row.get::<_, String>(5)?;
@@ -4012,37 +4309,84 @@ fn export_opencode_range(
         {
             continue;
         }
+        if records + 1 > MAX_SOURCE_RECORDS {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        if source_bytes.saturating_add(row_bytes) > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+            ));
+        }
         if updated == upper.updated && !boundary_acknowledges(&upper.boundary, &upper.id, &revision)
         {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(row_bytes);
             continue;
         }
         let Ok(message) = serde_json::from_str::<Value>(&message_raw) else {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(row_bytes);
             losses.push(format!("malformed OpenCode message for part {id}"));
+            mid_cursor.commit(updated, revision);
             continue;
         };
         let Ok(part) = serde_json::from_str::<Value>(&part_raw) else {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(row_bytes);
             losses.push(format!("malformed OpenCode part {id}"));
+            mid_cursor.commit(updated, revision);
             continue;
         };
+        let first_event = events.len();
+        let first_loss = losses.len();
         parse_opencode(&message, &part, session, &id, &mut events, &mut losses);
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            0,
-        )?;
+        let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
+            StagedEventBounds::Fits(bytes) => bytes,
+            StagedEventBounds::Exceeded(error) => {
+                if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                    events.truncate(first_event);
+                    losses.truncate(first_loss);
+                    has_more = true;
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        records += 1;
+        source_bytes = source_bytes.saturating_add(row_bytes);
+        event_bytes = next_event_bytes;
+        mid_cursor.commit(updated, revision);
     }
-    let next_cursor = if final_cursor.is_some() {
+    let next_cursor = if has_more {
+        let (updated, id, boundary) = mid_cursor.into_parts("OpenCode")?;
+        SqlCursor {
+            updated,
+            id,
+            boundary,
+        }
+    } else if final_cursor.is_some() {
         upper
     } else {
         opencode_cursor(&connection, session)?
     };
-    Ok(ExportedTranscript {
-        native_session_id: session.to_string(),
-        source_cursor: Some(serde_json::to_string(&next_cursor)?),
-        events,
-        losses: deduplicate_losses(losses),
+    Ok(ExportedTranscriptPage {
+        transcript: ExportedTranscript {
+            native_session_id: session.to_string(),
+            source_cursor: Some(serde_json::to_string(&next_cursor)?),
+            events,
+            losses: deduplicate_losses(losses),
+        },
+        has_more,
     })
 }
 
@@ -4137,6 +4481,7 @@ fn crush_revision_is_within(cursor: &CrushCursor, revision: &RecordRevision) -> 
     boundary_acknowledges(&cursor.boundary, &cursor.id, revision)
 }
 
+#[cfg(test)]
 fn export_crush_range(
     home: &Path,
     cwd: &Path,
@@ -4145,6 +4490,27 @@ fn export_crush_range(
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
+    Ok(export_crush_range_paged(
+        home,
+        cwd,
+        session_dir,
+        session,
+        source_cursor,
+        final_cursor,
+        false,
+    )?
+    .transcript)
+}
+
+fn export_crush_range_paged(
+    home: &Path,
+    cwd: &Path,
+    session_dir: Option<&Path>,
+    session: &str,
+    source_cursor: Option<&str>,
+    final_cursor: Option<&str>,
+    allow_partial_page: bool,
+) -> Result<ExportedTranscriptPage> {
     export_crush_range_inner(
         home,
         cwd,
@@ -4152,11 +4518,13 @@ fn export_crush_range(
         session,
         source_cursor,
         final_cursor,
+        allow_partial_page,
         #[cfg(test)]
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_crush_range_inner(
     home: &Path,
     cwd: &Path,
@@ -4164,8 +4532,9 @@ fn export_crush_range_inner(
     session: &str,
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
+    allow_partial_page: bool,
     #[cfg(test)] after_rows: Option<&dyn Fn()>,
-) -> Result<ExportedTranscript> {
+) -> Result<ExportedTranscriptPage> {
     let db = crush_db(home, cwd, session_dir);
     let connection = Connection::open_with_flags(
         &db,
@@ -4211,24 +4580,26 @@ fn export_crush_range_inner(
     let mut events = Vec::new();
     let mut losses = Vec::new();
     let mut source_bytes = 0_usize;
-    let mut checked_events = 0_usize;
     let mut event_bytes = 0_usize;
     let mut records = 0_usize;
+    let mut mid_cursor = MidStreamSqlCursor::new(
+        source_cursor.is_some(),
+        cursor.updated,
+        &cursor.id,
+        &cursor.boundary,
+    );
+    let mut has_more = false;
     while let Some(row) = rows.next()? {
-        records += 1;
-        if records > MAX_SOURCE_RECORDS {
+        let parts_len = row.get::<_, usize>(2)?;
+        if parts_len > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
             return Err(anyhow!(
-                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
             ));
         }
-        let parts_len = row.get::<_, usize>(2)?;
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            parts_len,
-        )?;
         let id = row.get::<_, String>(0)?;
         let role = row.get::<_, String>(1)?;
         let parts_raw = row.get::<_, String>(3)?;
@@ -4238,17 +4609,45 @@ fn export_crush_range_inner(
         if updated == cursor.updated && crush_revision_is_known(&cursor, &revision) {
             continue;
         }
+        if records + 1 > MAX_SOURCE_RECORDS {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        if source_bytes.saturating_add(parts_len) > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+            ));
+        }
         if updated == upper.updated && !crush_revision_is_within(&upper, &revision) {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(parts_len);
             continue;
         }
         let Ok(parts) = serde_json::from_str::<Value>(&parts_raw) else {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(parts_len);
             losses.push(format!("malformed Crush message parts for {id}"));
+            mid_cursor.commit(updated, revision);
             continue;
         };
         let Some(parts) = parts.as_array() else {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(parts_len);
             losses.push(format!("malformed Crush message parts for {id}"));
+            mid_cursor.commit(updated, revision);
             continue;
         };
+        let first_event = events.len();
+        let first_loss = losses.len();
         parse_crush_parts(
             &role,
             parts,
@@ -4258,28 +4657,47 @@ fn export_crush_range_inner(
             &mut events,
             &mut losses,
         );
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            0,
-        )?;
+        let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
+            StagedEventBounds::Fits(bytes) => bytes,
+            StagedEventBounds::Exceeded(error) => {
+                if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                    events.truncate(first_event);
+                    losses.truncate(first_loss);
+                    has_more = true;
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        records += 1;
+        source_bytes = source_bytes.saturating_add(parts_len);
+        event_bytes = next_event_bytes;
+        mid_cursor.commit(updated, revision);
     }
     #[cfg(test)]
     if let Some(after_rows) = after_rows {
         after_rows();
     }
-    let next_cursor = if final_cursor.is_some() {
+    let next_cursor = if has_more {
+        let (updated, id, boundary) = mid_cursor.into_parts("Crush")?;
+        CrushCursor {
+            updated,
+            id,
+            boundary,
+        }
+    } else if final_cursor.is_some() {
         upper
     } else {
         crush_cursor(&connection, session)?
     };
-    Ok(ExportedTranscript {
-        native_session_id: session.to_string(),
-        source_cursor: Some(serde_json::to_string(&next_cursor)?),
-        events,
-        losses: deduplicate_losses(losses),
+    Ok(ExportedTranscriptPage {
+        transcript: ExportedTranscript {
+            native_session_id: session.to_string(),
+            source_cursor: Some(serde_json::to_string(&next_cursor)?),
+            events,
+            losses: deduplicate_losses(losses),
+        },
+        has_more,
     })
 }
 
@@ -7156,7 +7574,7 @@ fn export_opencode2(
     session: &str,
     source_cursor: Option<&str>,
 ) -> Result<ExportedTranscript> {
-    export_opencode2_range(home, session_dir, session, source_cursor, None)
+    Ok(export_opencode2_range(home, session_dir, session, source_cursor, None, false)?.transcript)
 }
 
 /// Fingerprint one OpenCode 2 message so a same-millisecond in-place revision is
@@ -7223,7 +7641,8 @@ fn export_opencode2_range(
     session: &str,
     source_cursor: Option<&str>,
     final_cursor: Option<&str>,
-) -> Result<ExportedTranscript> {
+    allow_partial_page: bool,
+) -> Result<ExportedTranscriptPage> {
     let db = opencode_db(home, session_dir);
     let connection = Connection::open_with_flags(
         &db,
@@ -7276,24 +7695,26 @@ fn export_opencode2_range(
     let mut events = Vec::new();
     let mut losses = Vec::new();
     let mut source_bytes = 0_usize;
-    let mut checked_events = 0_usize;
     let mut event_bytes = 0_usize;
     let mut records = 0_usize;
+    let mut mid_cursor = MidStreamSqlCursor::new(
+        source_cursor.is_some(),
+        cursor.updated,
+        &cursor.id,
+        &cursor.boundary,
+    );
+    let mut has_more = false;
     while let Some(row) = rows.next()? {
-        records += 1;
-        if records > MAX_SOURCE_RECORDS {
+        let data_len = row.get::<_, usize>(3)?;
+        if data_len > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
             return Err(anyhow!(
-                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
             ));
         }
-        let data_len = row.get::<_, usize>(3)?;
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            data_len,
-        )?;
         let id = row.get::<_, String>(0)?;
         let updated = row.get::<_, i64>(1)?;
         let message_type = row.get::<_, String>(2)?;
@@ -7304,33 +7725,77 @@ fn export_opencode2_range(
         {
             continue;
         }
+        if records + 1 > MAX_SOURCE_RECORDS {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_RECORDS} source-record limit"
+            ));
+        }
+        if source_bytes.saturating_add(data_len) > MAX_SOURCE_BYTES {
+            if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                has_more = true;
+                break;
+            }
+            return Err(anyhow!(
+                "native transcript exceeds the {MAX_SOURCE_BYTES} source-byte limit"
+            ));
+        }
         if updated == upper.updated && !boundary_acknowledges(&upper.boundary, &upper.id, &revision)
         {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(data_len);
             continue;
         }
         let Ok(data) = serde_json::from_str::<Value>(&data_raw) else {
+            records += 1;
+            source_bytes = source_bytes.saturating_add(data_len);
             losses.push(format!("malformed OpenCode 2 message {id}"));
+            mid_cursor.commit(updated, revision);
             continue;
         };
+        let first_event = events.len();
+        let first_loss = losses.len();
         parse_opencode2(&message_type, &data, session, &id, &mut events, &mut losses);
-        enforce_parse_bounds(
-            &events,
-            &mut checked_events,
-            &mut event_bytes,
-            &mut source_bytes,
-            0,
-        )?;
+        let next_event_bytes = match check_staged_events(&events, first_event, event_bytes)? {
+            StagedEventBounds::Fits(bytes) => bytes,
+            StagedEventBounds::Exceeded(error) => {
+                if allow_partial_page && mid_cursor.committed_new_rows > 0 {
+                    events.truncate(first_event);
+                    losses.truncate(first_loss);
+                    has_more = true;
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        records += 1;
+        source_bytes = source_bytes.saturating_add(data_len);
+        event_bytes = next_event_bytes;
+        mid_cursor.commit(updated, revision);
     }
-    let next_cursor = if final_cursor.is_some() {
+    let next_cursor = if has_more {
+        let (updated, id, boundary) = mid_cursor.into_parts("OpenCode")?;
+        SqlCursor {
+            updated,
+            id,
+            boundary,
+        }
+    } else if final_cursor.is_some() {
         upper
     } else {
         opencode2_cursor(&connection, session)?
     };
-    Ok(ExportedTranscript {
-        native_session_id: session.to_string(),
-        source_cursor: Some(serde_json::to_string(&next_cursor)?),
-        events,
-        losses: deduplicate_losses(losses),
+    Ok(ExportedTranscriptPage {
+        transcript: ExportedTranscript {
+            native_session_id: session.to_string(),
+            source_cursor: Some(serde_json::to_string(&next_cursor)?),
+            events,
+            losses: deduplicate_losses(losses),
+        },
+        has_more,
     })
 }
 
@@ -9788,9 +10253,18 @@ mod tests {
                     .unwrap();
             });
         };
-        let first =
-            export_crush_range_inner(temp.path(), &cwd, None, "s", None, None, Some(&during))
-                .unwrap();
+        let first = export_crush_range_inner(
+            temp.path(),
+            &cwd,
+            None,
+            "s",
+            None,
+            None,
+            false,
+            Some(&during),
+        )
+        .unwrap()
+        .transcript;
         assert_eq!(kinds_and_contents(&first), [("message", "before export")]);
         let cursor: CrushCursor =
             serde_json::from_str(first.source_cursor.as_deref().unwrap()).unwrap();
@@ -15900,5 +16374,766 @@ mod tests {
         .unwrap();
         assert_eq!(exported.native_session_id, migrated);
         assert_eq!(exported.events.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn jsonl_paged_export_advances_cursor_across_event_record_and_byte_caps() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        let docs = cwd.join("docs");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        // 1. Claude JSONL > 4,096 events, with a 3-event `tool_use` record straddling
+        //    the 4,096 boundary (4,095 single-event lines + 3-event line = 4,098 > 4,096).
+        let claude_sid = "11111111-2222-4333-8444-555555555555";
+        let claude_dir = home
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_path = claude_dir.join(format!("{claude_sid}.jsonl"));
+        let mut claude_raw = String::with_capacity(600_000);
+        for i in 0..4_095 {
+            claude_raw.push_str(
+                &json!({
+                    "type": "user",
+                    "uuid": format!("u-{i}"),
+                    "sessionId": claude_sid,
+                    "cwd": cwd,
+                    "message": {"role": "user", "content": format!("msg-{i}")}
+                })
+                .to_string(),
+            );
+            claude_raw.push('\n');
+        }
+        claude_raw.push_str(
+            &json!({
+                "type": "assistant",
+                "uuid": "straddle-tools",
+                "sessionId": claude_sid,
+                "cwd": cwd,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file_path": "a.rs"}},
+                        {"type": "tool_use", "id": "tu-2", "name": "Read", "input": {"file_path": "b.rs"}},
+                        {"type": "tool_use", "id": "tu-3", "name": "Read", "input": {"file_path": "c.rs"}}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        claude_raw.push('\n');
+        for i in 4_098..5_144 {
+            claude_raw.push_str(
+                &json!({
+                    "type": "assistant",
+                    "uuid": format!("a-{i}"),
+                    "sessionId": claude_sid,
+                    "cwd": cwd,
+                    "message": {"role": "assistant", "content": format!("msg-{i}")}
+                })
+                .to_string(),
+            );
+            claude_raw.push('\n');
+        }
+        fs::write(&claude_path, &claude_raw).unwrap();
+
+        // Single-window export still fails closed above 4,096 events.
+        let single_err =
+            export_transcript(ManagedHarness::Claude, &home, &cwd, None, claude_sid, None)
+                .await
+                .unwrap_err();
+        assert!(
+            single_err.to_string().contains("4096 event recovery limit"),
+            "{single_err:#}"
+        );
+
+        let page1 =
+            export_transcript_page(ManagedHarness::Claude, &home, &cwd, None, claude_sid, None)
+                .await
+                .unwrap();
+        assert!(page1.has_more);
+        assert_eq!(page1.transcript.events.len(), 4_095);
+        assert_eq!(page1.transcript.events.last().unwrap().content, "msg-4094");
+        let cur1 = page1.transcript.source_cursor.as_deref().unwrap();
+
+        let page2 = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            claude_sid,
+            cur1,
+        )
+        .await
+        .unwrap();
+        assert!(!page2.has_more);
+        assert_eq!(page2.transcript.events.len(), 3 + (5_144 - 4_098));
+        assert_eq!(page2.transcript.events[0].metadata["tool_use_id"], "tu-1");
+        assert_eq!(page2.transcript.events[1].metadata["tool_use_id"], "tu-2");
+        assert_eq!(page2.transcript.events[2].metadata["tool_use_id"], "tu-3");
+        assert_eq!(page2.transcript.events.last().unwrap().content, "msg-5143");
+        let cur2 = page2.transcript.source_cursor.as_deref().unwrap();
+        assert_ne!(cur1, cur2);
+
+        let empty_tail = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            claude_sid,
+            cur2,
+        )
+        .await
+        .unwrap();
+        assert!(!empty_tail.has_more);
+        assert!(empty_tail.transcript.events.is_empty());
+
+        // 2. Source-record cap (> 32,768 records) and serialized-byte cap (> 32 MiB).
+        let record_cap_sid = "22222222-3333-4444-8555-666666666666";
+        let record_cap_path = claude_dir.join(format!("{record_cap_sid}.jsonl"));
+        let mut many_records = String::with_capacity(2_600_000);
+        many_records.push_str(
+            &json!({
+                "type": "user",
+                "uuid": "head",
+                "sessionId": record_cap_sid,
+                "cwd": cwd,
+                "message": {"role": "user", "content": "head-msg"}
+            })
+            .to_string(),
+        );
+        many_records.push('\n');
+        let meta_line =
+            json!({"type": "user", "isMeta": true, "sessionId": record_cap_sid, "cwd": cwd})
+                .to_string();
+        for _ in 0..32_770 {
+            many_records.push_str(&meta_line);
+            many_records.push('\n');
+        }
+        many_records.push_str(
+            &json!({
+                "type": "assistant",
+                "uuid": "tail",
+                "sessionId": record_cap_sid,
+                "cwd": cwd,
+                "message": {"role": "assistant", "content": "tail-msg"}
+            })
+            .to_string(),
+        );
+        many_records.push('\n');
+        fs::write(&record_cap_path, &many_records).unwrap();
+
+        let rec_p1 = export_transcript_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            record_cap_sid,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(rec_p1.has_more);
+        assert_eq!(exported_texts(&rec_p1.transcript), ["head-msg"]);
+        let rec_p2 = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            record_cap_sid,
+            rec_p1.transcript.source_cursor.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!rec_p2.has_more);
+        assert_eq!(exported_texts(&rec_p2.transcript), ["tail-msg"]);
+
+        let byte_cap_sid = "33333333-4444-4555-8666-777777777777";
+        let byte_cap_path = claude_dir.join(format!("{byte_cap_sid}.jsonl"));
+        let big_payload = "x".repeat(100 * 1024);
+        let mut big_lines = String::with_capacity(36 * 1024 * 1024);
+        for i in 0..340 {
+            big_lines.push_str(
+                &json!({
+                    "type": "assistant",
+                    "uuid": format!("big-{i}"),
+                    "sessionId": byte_cap_sid,
+                    "cwd": cwd,
+                    "message": {"role": "assistant", "content": format!("{i}:{big_payload}")}
+                })
+                .to_string(),
+            );
+            big_lines.push('\n');
+        }
+        fs::write(&byte_cap_path, &big_lines).unwrap();
+        let byte_p1 = export_transcript_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            byte_cap_sid,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(byte_p1.has_more);
+        assert!(byte_p1.transcript.events.len() < 340);
+        let byte_p2 = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            byte_cap_sid,
+            byte_p1.transcript.source_cursor.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!byte_p2.has_more);
+        assert_eq!(
+            byte_p1.transcript.events.len() + byte_p2.transcript.events.len(),
+            340
+        );
+
+        // 3. Rewrite-in-place prefix-hashed journal (Kimi) with >4,096 events, an
+        //    earlier skipped >1 MiB line, and byte-identical records across pages.
+        let (kimi_root, kimi_wire) = kimi_store_fixture(&cwd, &other);
+        let kimi_msg = |role: &str, text: &str| {
+            json!({
+                "type": "context.append_message",
+                "message": {"role": role, "content": [{"type": "text", "text": text}]}
+            })
+            .to_string()
+        };
+        let repeated = kimi_msg("user", "ok");
+        let oversized = kimi_msg("assistant", &"z".repeat(MAX_SOURCE_RECORD_BYTES + 128));
+        let mut kimi_raw = String::with_capacity(1_800_000);
+        kimi_raw.push_str(&repeated);
+        kimi_raw.push('\n');
+        kimi_raw.push_str(&oversized);
+        kimi_raw.push('\n');
+        for i in 0..4_100 {
+            kimi_raw.push_str(&kimi_msg("assistant", &format!("kimi-{i}")));
+            kimi_raw.push('\n');
+        }
+        kimi_raw.push_str(&repeated);
+        kimi_raw.push('\n');
+        fs::write(&kimi_wire, &kimi_raw).unwrap();
+
+        let kimi_p1 = export_transcript_page(
+            ManagedHarness::Kimi,
+            &home,
+            &cwd,
+            Some(kimi_root.path()),
+            "session_aaa",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(kimi_p1.has_more);
+        assert_eq!(kimi_p1.transcript.events.len(), 4_096);
+        let first_ok_event_id = kimi_p1.transcript.events[0].event_id.clone();
+        let kimi_cur1 = kimi_p1.transcript.source_cursor.as_deref().unwrap();
+
+        let kimi_p2 = export_transcript_delta_page(
+            ManagedHarness::Kimi,
+            &home,
+            &cwd,
+            Some(kimi_root.path()),
+            "session_aaa",
+            kimi_cur1,
+        )
+        .await
+        .unwrap();
+        assert!(!kimi_p2.has_more);
+        assert_eq!(kimi_p2.transcript.events.len(), 7);
+        let second_ok_event = kimi_p2.transcript.events.last().unwrap();
+        assert_eq!(second_ok_event.content, "ok");
+        assert_ne!(
+            second_ok_event.event_id, first_ok_event_id,
+            "prefix occurrence counting past an oversized skipped record must keep duplicate Kimi lines distinct across pages"
+        );
+        assert!(
+            second_ok_event
+                .source_record_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with("#2")),
+            "expected #2 occurrence suffix: {:?}",
+            second_ok_event.source_record_id
+        );
+
+        // Mutating a byte before Page 1's cursor must fail closed on delta export.
+        let mut mutated = kimi_raw.into_bytes();
+        let pos = mutated.iter().position(|&b| b == b'o').unwrap();
+        mutated[pos] = b'O';
+        fs::write(&kimi_wire, mutated).unwrap();
+        let rewrite_err = export_transcript_delta_page(
+            ManagedHarness::Kimi,
+            &home,
+            &cwd,
+            Some(kimi_root.path()),
+            "session_aaa",
+            kimi_cur1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            rewrite_err
+                .to_string()
+                .contains("changed before the recovery cursor"),
+            "{rewrite_err:#}"
+        );
+
+        // 4. Codex `turn_context` cwd carries across page splits without re-emission.
+        let codex_sid = "44444444-5555-4666-8777-888888888888";
+        let codex_dir = home.join(".codex/sessions/2026/12/11");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_path = codex_dir.join(format!("rollout-{codex_sid}.jsonl"));
+        let mut codex_raw = String::with_capacity(600_000);
+        codex_raw.push_str(
+            &json!({"type": "session_meta", "payload": {"id": codex_sid, "cwd": cwd}}).to_string(),
+        );
+        codex_raw.push('\n');
+        codex_raw.push_str(&json!({"type": "turn_context", "payload": {"cwd": docs}}).to_string());
+        codex_raw.push('\n');
+        for i in 0..4_110 {
+            codex_raw.push_str(
+                &json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": format!("codex-{i}")}]
+                    }
+                })
+                .to_string(),
+            );
+            codex_raw.push('\n');
+        }
+        fs::write(&codex_path, &codex_raw).unwrap();
+
+        let codex_p1 =
+            export_transcript_page(ManagedHarness::Codex, &home, &cwd, None, codex_sid, None)
+                .await
+                .unwrap();
+        assert!(codex_p1.has_more);
+        assert_eq!(codex_p1.transcript.events.len(), 4_096);
+        let codex_p2 = export_transcript_delta_page(
+            ManagedHarness::Codex,
+            &home,
+            &cwd,
+            None,
+            codex_sid,
+            codex_p1.transcript.source_cursor.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!codex_p2.has_more);
+        assert_eq!(codex_p2.transcript.events.len(), 14);
+        for event in &codex_p2.transcript.events {
+            assert_eq!(
+                event.metadata.get(RECORD_CWD_KEY).and_then(Value::as_str),
+                docs.to_str()
+            );
+        }
+        let codex_tail = export_transcript_delta_page(
+            ManagedHarness::Codex,
+            &home,
+            &cwd,
+            None,
+            codex_sid,
+            codex_p2.transcript.source_cursor.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!codex_tail.has_more);
+        assert!(codex_tail.transcript.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_paged_export_preserves_same_timestamp_boundaries_across_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(cwd.join(".crush")).unwrap();
+
+        let oc_db = opencode_db(&home, None);
+        fs::create_dir_all(oc_db.parent().unwrap()).unwrap();
+        let oc_conn = Connection::open(&oc_db).unwrap();
+        oc_conn
+            .execute_batch(
+                "CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER);\
+                 CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER);\
+                 CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);\
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT,\
+                                   time_updated INTEGER, data TEXT);\
+                 CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,\
+                                             time_updated INTEGER, data TEXT);\
+                 INSERT INTO message VALUES ('m', 's', '{\"role\":\"assistant\"}');",
+            )
+            .unwrap();
+
+        let crush_conn = Connection::open(cwd.join(".crush/crush.db")).unwrap();
+        crush_conn
+            .execute_batch(
+                "CREATE TABLE sessions(id TEXT PRIMARY KEY, parent_session_id TEXT, updated_at INTEGER NOT NULL);\
+                 CREATE TABLE messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,\
+                                       parts TEXT NOT NULL, updated_at INTEGER NOT NULL,\
+                                       is_summary_message INTEGER NOT NULL DEFAULT 0);\
+                 INSERT INTO sessions VALUES ('s', NULL, 100);",
+            )
+            .unwrap();
+
+        for harness in [
+            ManagedHarness::OpenCode,
+            ManagedHarness::OpenCode2,
+            ManagedHarness::Crush,
+        ] {
+            let write_row = |id: &str, updated: i64, text: &str| match harness {
+                ManagedHarness::OpenCode => {
+                    oc_conn
+                        .execute(
+                            "INSERT OR REPLACE INTO part VALUES (?1, 'm', 's', ?2, ?3)",
+                            params![
+                                id,
+                                updated,
+                                json!({"type": "text", "text": text}).to_string()
+                            ],
+                        )
+                        .unwrap();
+                }
+                ManagedHarness::OpenCode2 => {
+                    oc_conn
+                        .execute(
+                            "INSERT OR REPLACE INTO session_message VALUES (?1, 's', 'assistant', ?2, ?3)",
+                            params![
+                                id,
+                                updated,
+                                json!({"content": [{"type": "text", "text": text}]}).to_string()
+                            ],
+                        )
+                        .unwrap();
+                }
+                ManagedHarness::Crush => {
+                    crush_conn
+                        .execute(
+                            "INSERT OR REPLACE INTO messages VALUES (?1, 's', 'assistant', ?2, ?3, 0)",
+                            params![
+                                id,
+                                json!([{"type": "text", "data": {"text": text}}]).to_string(),
+                                updated
+                            ],
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            };
+
+            // Seed initial out-of-order low + high UUIDs at timestamp 100 and capture baseline cursor.
+            write_row("a0000", 100, "seed-low");
+            write_row("z9999", 100, "seed-high");
+            let initial = export_transcript_page(harness, &home, &cwd, None, "s", None)
+                .await
+                .unwrap();
+            assert!(!initial.has_more, "{harness:?}");
+            assert_eq!(
+                exported_texts(&initial.transcript),
+                ["seed-low", "seed-high"],
+                "{harness:?}"
+            );
+            let seed_cursor = initial.transcript.source_cursor.unwrap();
+
+            // Insert 4,200 new rows ALL at the exact same timestamp 100 (between a0000 and z9999),
+            // plus 5 rows at timestamp 200.
+            let tx = match harness {
+                ManagedHarness::OpenCode | ManagedHarness::OpenCode2 => {
+                    oc_conn.unchecked_transaction().unwrap()
+                }
+                ManagedHarness::Crush => crush_conn.unchecked_transaction().unwrap(),
+                _ => unreachable!(),
+            };
+            for i in 0..4_200 {
+                let id = format!("b{i:04}");
+                let text = format!("same-ts-{i}");
+                match harness {
+                    ManagedHarness::OpenCode => {
+                        tx.execute(
+                            "INSERT INTO part VALUES (?1, 'm', 's', 100, ?2)",
+                            params![id, json!({"type": "text", "text": text}).to_string()],
+                        )
+                        .unwrap();
+                    }
+                    ManagedHarness::OpenCode2 => {
+                        tx.execute(
+                            "INSERT INTO session_message VALUES (?1, 's', 'assistant', 100, ?2)",
+                            params![
+                                id,
+                                json!({"content": [{"type": "text", "text": text}]}).to_string()
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    ManagedHarness::Crush => {
+                        tx.execute(
+                            "INSERT INTO messages VALUES (?1, 's', 'assistant', ?2, 100, 0)",
+                            params![
+                                id,
+                                json!([{"type": "text", "data": {"text": text}}]).to_string()
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for i in 0..5 {
+                let id = format!("c{i:04}");
+                let text = format!("later-ts-{i}");
+                match harness {
+                    ManagedHarness::OpenCode => {
+                        tx.execute(
+                            "INSERT INTO part VALUES (?1, 'm', 's', 200, ?2)",
+                            params![id, json!({"type": "text", "text": text}).to_string()],
+                        )
+                        .unwrap();
+                    }
+                    ManagedHarness::OpenCode2 => {
+                        tx.execute(
+                            "INSERT INTO session_message VALUES (?1, 's', 'assistant', 200, ?2)",
+                            params![
+                                id,
+                                json!({"content": [{"type": "text", "text": text}]}).to_string()
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    ManagedHarness::Crush => {
+                        tx.execute(
+                            "INSERT INTO messages VALUES (?1, 's', 'assistant', ?2, 200, 0)",
+                            params![
+                                id,
+                                json!([{"type": "text", "data": {"text": text}}]).to_string()
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            tx.commit().unwrap();
+
+            // Unpaged delta fails closed above 4,096 events.
+            assert!(
+                export_transcript_delta(harness, &home, &cwd, None, "s", &seed_cursor)
+                    .await
+                    .is_err(),
+                "{harness:?}"
+            );
+
+            // Page 1 emits b0000..b4095 at timestamp 100 and keeps z9999 in its boundary
+            // without jumping to timestamp 200!
+            let page1 = export_transcript_delta_page(harness, &home, &cwd, None, "s", &seed_cursor)
+                .await
+                .unwrap();
+            assert!(page1.has_more, "{harness:?}");
+            assert_eq!(page1.transcript.events.len(), 4_096, "{harness:?}");
+            assert_eq!(
+                page1.transcript.events.first().unwrap().content,
+                "same-ts-0",
+                "{harness:?}"
+            );
+            assert_eq!(
+                page1.transcript.events.last().unwrap().content,
+                "same-ts-4095",
+                "{harness:?}"
+            );
+            let page1_cursor = page1.transcript.source_cursor.unwrap();
+            let raw_p1: Value = serde_json::from_str(&page1_cursor).unwrap();
+            assert_eq!(
+                raw_p1["updated"], 100,
+                "{harness:?}: mid-stream cursor must not jump to timestamp 200"
+            );
+            assert_eq!(raw_p1["id"], "b4095", "{harness:?}");
+            assert!(
+                raw_p1["boundary"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["id"] == "z9999"),
+                "{harness:?}: pre-existing out-of-order z9999 must stay acknowledged"
+            );
+
+            // Page 2 emits remaining 104 rows at timestamp 100 + 5 rows at timestamp 200,
+            // without duplicating seed-low or seed-high!
+            let page2 =
+                export_transcript_delta_page(harness, &home, &cwd, None, "s", &page1_cursor)
+                    .await
+                    .unwrap();
+            assert!(!page2.has_more, "{harness:?}");
+            assert_eq!(page2.transcript.events.len(), 104 + 5, "{harness:?}");
+            assert_eq!(
+                page2.transcript.events[0].content, "same-ts-4096",
+                "{harness:?}"
+            );
+            assert_eq!(
+                page2.transcript.events[103].content, "same-ts-4199",
+                "{harness:?}"
+            );
+            assert_eq!(
+                page2.transcript.events[104].content, "later-ts-0",
+                "{harness:?}"
+            );
+            assert_eq!(
+                page2.transcript.events[108].content, "later-ts-4",
+                "{harness:?}"
+            );
+            assert!(
+                !page2
+                    .transcript
+                    .events
+                    .iter()
+                    .any(|e| e.content == "seed-high" || e.content == "seed-low"),
+                "{harness:?}: out-of-order acknowledged rows must not be re-emitted"
+            );
+            let page2_cursor = page2.transcript.source_cursor.unwrap();
+
+            let empty =
+                export_transcript_delta_page(harness, &home, &cwd, None, "s", &page2_cursor)
+                    .await
+                    .unwrap();
+            assert!(!empty.has_more, "{harness:?}");
+            assert!(empty.transcript.events.is_empty(), "{harness:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn paged_export_fails_closed_without_looping_on_single_over_cap_record() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let cwd = temp.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let claude_dir = home
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&cwd));
+        fs::create_dir_all(&claude_dir).unwrap();
+
+        // 1. Two valid records followed by a single > 64 MiB corrupt line:
+        //    Page 1 exports the 2 valid records and advances cursor; Page 2 starts on
+        //    the > 64 MiB line (`committed_offset == start`) and fails closed with Err.
+        let sid_bytes = "55555555-6666-4777-8888-999999999999";
+        let path_bytes = claude_dir.join(format!("{sid_bytes}.jsonl"));
+        {
+            use std::io::Write as _;
+            let mut file = File::create(&path_bytes).unwrap();
+            for i in 0..2 {
+                writeln!(
+                    file,
+                    "{}",
+                    json!({
+                        "type": "user",
+                        "uuid": format!("ok-{i}"),
+                        "sessionId": sid_bytes,
+                        "cwd": cwd,
+                        "message": {"role": "user", "content": format!("valid-{i}")}
+                    })
+                )
+                .unwrap();
+            }
+            let chunk = vec![b'a'; 1024 * 1024];
+            file.write_all(b"{\"corrupt\":\"").unwrap();
+            for _ in 0..65 {
+                file.write_all(&chunk).unwrap();
+            }
+            file.write_all(b"\"}\n").unwrap();
+        }
+
+        let p1 = export_transcript_page(ManagedHarness::Claude, &home, &cwd, None, sid_bytes, None)
+            .await
+            .unwrap();
+        assert!(p1.has_more);
+        assert_eq!(exported_texts(&p1.transcript), ["valid-0", "valid-1"]);
+        let cur1 = p1.transcript.source_cursor.unwrap();
+
+        let p2_err = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            sid_bytes,
+            &cur1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            p2_err.to_string().contains("source-byte limit"),
+            "{p2_err:#}"
+        );
+
+        // 2. Single <= 1 MiB JSONL record that expands to > 4,096 content-block events:
+        //    preceded by 1 valid record -> Page 1 advances past the valid record; Page 2
+        //    starts on the 4,100-block record and fails closed with Err without advancing.
+        let sid_blocks = "66666666-7777-4888-8999-000000000000";
+        let path_blocks = claude_dir.join(format!("{sid_blocks}.jsonl"));
+        let blocks: Vec<Value> = (0..4_100)
+            .map(|i| json!({"type": "text", "text": format!("b{i}")}))
+            .collect();
+        let over_event_line = json!({
+            "type": "assistant",
+            "uuid": "bomb",
+            "sessionId": sid_blocks,
+            "cwd": cwd,
+            "message": {"role": "assistant", "content": blocks}
+        })
+        .to_string();
+        assert!(
+            over_event_line.len() < MAX_SOURCE_RECORD_BYTES,
+            "line must fit within 1 MiB record cap to exercise event-expansion guard"
+        );
+        let valid_first = json!({
+            "type": "user",
+            "uuid": "v0",
+            "sessionId": sid_blocks,
+            "cwd": cwd,
+            "message": {"role": "user", "content": "before-bomb"}
+        })
+        .to_string();
+        fs::write(&path_blocks, format!("{valid_first}\n{over_event_line}\n")).unwrap();
+
+        let bp1 =
+            export_transcript_page(ManagedHarness::Claude, &home, &cwd, None, sid_blocks, None)
+                .await
+                .unwrap();
+        assert!(bp1.has_more);
+        assert_eq!(exported_texts(&bp1.transcript), ["before-bomb"]);
+        let bcur1 = bp1.transcript.source_cursor.unwrap();
+
+        let bp2_err = export_transcript_delta_page(
+            ManagedHarness::Claude,
+            &home,
+            &cwd,
+            None,
+            sid_blocks,
+            &bcur1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            bp2_err.to_string().contains("4096 event recovery limit"),
+            "{bp2_err:#}"
+        );
+
+        // Fresh page starting directly at the 4,100-block record also fails closed immediately.
+        fs::write(&path_blocks, format!("{over_event_line}\n")).unwrap();
+        let fresh_err =
+            export_transcript_page(ManagedHarness::Claude, &home, &cwd, None, sid_blocks, None)
+                .await
+                .unwrap_err();
+        assert!(
+            fresh_err.to_string().contains("4096 event recovery limit"),
+            "{fresh_err:#}"
+        );
     }
 }

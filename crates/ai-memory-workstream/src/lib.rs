@@ -33,11 +33,12 @@ pub use repository::{
     inspect_repository_fingerprints, inspect_repository_fingerprints_with_legacy,
 };
 pub use transcript::{
-    AmbiguousNativeSession, ClaudeContinuation, ExportedTranscript, NativeSessionCandidate,
-    OVERSIZED_RECORD_LOSS, RECORD_CWD_KEY, SKIPPED_RECORD_KEY, claude_continued_session,
-    claude_continued_sessions, claude_live_background_attach_id, claude_project_dir_name,
-    claude_session_ran_in_background, discover_native_session, export_transcript,
-    export_transcript_delta, export_transcript_prompts, export_transcript_range,
+    AmbiguousNativeSession, ClaudeContinuation, ExportedTranscript, ExportedTranscriptPage,
+    NativeSessionCandidate, OVERSIZED_RECORD_LOSS, RECORD_CWD_KEY, SKIPPED_RECORD_KEY,
+    claude_continued_session, claude_continued_sessions, claude_live_background_attach_id,
+    claude_project_dir_name, claude_session_ran_in_background, discover_native_session,
+    export_transcript, export_transcript_delta, export_transcript_delta_page,
+    export_transcript_page, export_transcript_prompts, export_transcript_range,
     find_kiro_v3_migrated_session, find_native_session, is_kiro_v3_session_id,
     kiro_harness_from_source_cursor, kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store,
     list_native_sessions, native_memory_dir, native_session_exists, native_session_in_checkout,

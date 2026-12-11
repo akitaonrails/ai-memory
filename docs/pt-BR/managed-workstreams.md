@@ -123,12 +123,15 @@ presente — `ai-memory run` sempre prevalece):
   continua normalmente sem anexação; se ninguém assumiu o workstream durante a
   pausa, a sessão retoma seu próprio workstream de forma transparente.
 - **Importação incremental em `Stop` e liberação opcional em `SessionEnd`:** ao
-  fim de cada turno (`Stop`), o hook exporta apenas o trecho inédito da
-  transcrição local do Claude (`source_cursor`, filtrado por `[capture]
-  ignore_paths` e sanitizado antes da gravação) para o ledger do workstream, sem
-  depender de `SessionEnd` quando abas do app desktop são arquivadas. Quando
-  `SessionEnd` dispara, importa o delta final, registra o checkpoint Git, libera a
-  concessão imediatamente e suprime um bastão legado duplicado de handoff.
+  fim de cada turno (`Stop`), o hook exporta até uma página limitada (4.096
+  eventos, 32 MiB de eventos serializados, 32.768 registros de origem ou 64 MiB
+  de bytes de origem) do trecho inédito da transcrição local do Claude
+  (`source_cursor`, filtrado por `[capture] ignore_paths` e sanitizado antes da
+  gravação) para o ledger do workstream e avança o `source_cursor`, sem depender
+  de `SessionEnd` quando abas do app desktop são arquivadas e alcançando deltas
+  longos de forma monotônica nos hooks seguintes. Quando `SessionEnd` dispara,
+  importa até quatro páginas do delta restante, registra o checkpoint Git, libera
+  a concessão imediatamente e suprime um bastão legado duplicado de handoff.
 - **Continuidade bidirecional entre harnesses:** um `ai-memory run codex`
   posterior no mesmo checkout recebe os turnos portáteis da sessão desktop do
   Claude, e vice-versa. A anexação exige `ProjectAccess::Write` no projeto
@@ -761,8 +764,13 @@ fork. O workstream conserva o histórico que já importou da sessão original.
    no ledger. Ele também reconhece o cabeçalho de pacote pré-marcador para
    compatibilidade com sessões nativas existentes.
 5. As importações usam IDs de evento determinísticos, cursores de origem incrementais, segmentos
-   JSONL higienizados imutáveis e lotes limitados. Uma nova tentativa não pode duplicar
-   o histórico. O código de saída do processo nativo é preservado.
+   JSONL higienizados imutáveis e lotes limitados. Transcrições longas fluem em páginas
+   limitadas (até 16 páginas de 4.096 eventos, 32 MiB de eventos serializados, 32.768
+   registros de origem ou 64 MiB de bytes de origem por saída gerenciada), avançando o
+   `source_cursor` de forma monotônica a cada página e preservando as exclusões de chamadas
+   de ferramentas de `[capture] ignore_paths` entre fronteiras de página, de modo que o uso
+   de memória permaneça em uma página e execuções futuras retomem de onde a anterior parou.
+   Uma nova tentativa não pode duplicar o histórico. O código de saída do processo nativo é preservado.
 6. Command Code, Kiro CLI e Antigravity CLI não têm hook nativo de término de sessão,
    portanto, para eles, a própria execução finaliza a sessão (novamente após um
    resume), como `ai-memory finalize-session --reopen` faria: resumo, handoff

@@ -123,13 +123,16 @@ always wins):
   nothing else claimed the workstream during the pause, the session resumes its
   workstream seamlessly.
 - **Incremental `Stop` import and optional `SessionEnd` release:** after each
-  turn (`Stop`), the host hook exports only the unseen tail of the local Claude
-  transcript (tracked via `source_cursor`, filtered through `[capture]
-  ignore_paths`, and scrubbed before persistence) into the workstream ledger, so
-  continuity never depends on `SessionEnd` firing when a desktop tab is archived.
-  When `SessionEnd` does fire, it imports any remaining delta, records the Git
-  checkpoint, releases the lease immediately, and suppresses a duplicate legacy
-  handoff baton.
+  turn (`Stop`), the host hook exports up to one bounded page (4,096 events,
+  32 MiB serialized event bytes, 32,768 source records, or 64 MiB source bytes)
+  of the unseen tail of the local Claude transcript (tracked via
+  `source_cursor`, filtered through `[capture] ignore_paths`, and scrubbed
+  before persistence) into the workstream ledger and advances `source_cursor`,
+  so continuity never depends on `SessionEnd` firing when a desktop tab is
+  archived and large backlogs catch up monotonically across subsequent hooks.
+  When `SessionEnd` does fire, it imports up to four pages of any remaining
+  delta, records the Git checkpoint, releases the lease immediately, and
+  suppresses a duplicate legacy handoff baton.
 - **Bidirectional cross-harness continuity:** a later `ai-memory run codex` (or
   any supported `run` harness) in the same checkout receives the desktop Claude
   session's portable turns, and a direct Claude desktop session receives turns
@@ -767,8 +770,13 @@ workstream keeps the history it already imported from the original.
    into the ledger again. It also recognizes the pre-marker packet header for
    compatibility with existing native sessions.
 5. Imports use deterministic event ids, incremental source cursors, immutable
-   sanitized JSONL segments, and bounded batches. A retry cannot duplicate
-   history. The native process's exit code is preserved.
+   sanitized JSONL segments, and bounded batches. Long transcripts stream in
+   bounded pages (up to 16 pages of 4,096 events, 32 MiB serialized event bytes,
+   32,768 source records, or 64 MiB source bytes per managed exit), advancing
+   `source_cursor` monotonically after each page and carrying `[capture]
+   ignore_paths` tool-call exclusions across page boundaries so peak memory
+   stays within one page and later runs resume where the previous run stopped.
+   A retry cannot duplicate history. The native process's exit code is preserved.
 6. Command Code, Kiro CLI and Antigravity CLI have no native session-end hook,
    so for them the run then finalizes the session itself (again after a
    resume), as `ai-memory finalize-session --reopen` would: summary, handoff

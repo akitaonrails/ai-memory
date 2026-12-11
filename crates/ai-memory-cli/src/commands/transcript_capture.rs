@@ -11,7 +11,7 @@
 //! project scope and policy; and each tool result inherits the decision of the
 //! call it answers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ai_memory_core::{AgentKind, NewWorkstreamEvent, WorkstreamEventKind};
@@ -71,6 +71,50 @@ impl EventCapture {
     }
 }
 
+const MAX_ELSEWHERE_CACHE: usize = 256;
+const MAX_TRACKED_CALL_IDS: usize = 8_192;
+
+/// Cross-page state for filtering one session's paged transcript export with
+/// bounded O(1) memory.
+pub(crate) struct TranscriptCaptureState {
+    dropped_codex_memory_agent: bool,
+    elsewhere: HashMap<String, bool>,
+    by_id: HashMap<String, EventCapture>,
+    by_id_order: VecDeque<String>,
+    turn_strictest: Option<EventCapture>,
+}
+
+impl TranscriptCaptureState {
+    /// Whether this session was identified as Codex's background memory-writing
+    /// agent (#1674), latching `true` across subsequent pages.
+    pub(crate) const fn is_dropped_codex_memory_agent(&self) -> bool {
+        self.dropped_codex_memory_agent
+    }
+
+    fn record_call_id(&mut self, id: &str, capture: EventCapture) {
+        if self.by_id.contains_key(id) {
+            self.by_id.insert(id.to_owned(), capture);
+            return;
+        }
+        while self.by_id.len() >= MAX_TRACKED_CALL_IDS {
+            if let Some(oldest) = self.by_id_order.pop_front() {
+                self.by_id.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.by_id_order.push_back(id.to_owned());
+        self.by_id.insert(id.to_owned(), capture);
+    }
+
+    fn record_turn_decision(&mut self, capture: EventCapture) {
+        self.turn_strictest = Some(match self.turn_strictest.take() {
+            Some(previous) => previous.stricter(capture),
+            None => capture,
+        });
+    }
+}
+
 /// The capture policy of the checkout a transcript was recorded in.
 pub(crate) struct TranscriptCapture {
     data_dir: PathBuf,
@@ -101,6 +145,17 @@ impl TranscriptCapture {
         self.admitted
     }
 
+    /// Start bounded cross-page capture state for one native session.
+    pub(crate) fn session_state(&self) -> TranscriptCaptureState {
+        TranscriptCaptureState {
+            dropped_codex_memory_agent: ai_memory_core::is_codex_memory_agent_cwd(&self.cwd),
+            elsewhere: HashMap::new(),
+            by_id: HashMap::new(),
+            by_id_order: VecDeque::new(),
+            turn_strictest: None,
+        }
+    }
+
     /// One decision per event, in transcript order. A checkout the hook's
     /// admission gate refuses drops every event, prompts included, as the
     /// live hook emits none. Otherwise messages are kept, as live prompt
@@ -124,50 +179,60 @@ impl TranscriptCapture {
     /// the turn's calls, so its marker counts as an orphan call there and an
     /// id-less result of that turn fails closed with it.
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
+        let mut state = self.session_state();
+        self.decide_stateful(&mut state, events)
+    }
+
+    /// Decide one page of events while preserving tool-call and turn state
+    /// across page boundaries.
+    pub(crate) fn decide_stateful(
+        &self,
+        state: &mut TranscriptCaptureState,
+        events: &[NewWorkstreamEvent],
+    ) -> Vec<EventCapture> {
         if !self.admitted {
             return vec![EventCapture::Drop; events.len()];
         }
         // Codex's own memory-writing agent is dropped by the live hook (#1674)
         // on checkout cwd, an event's recorded cwd, or the prompt header. An
-        // import of the same run must not reintroduce those events.
-        if self.drops_codex_memory_agent(events) {
+        // import of the same run must not reintroduce those events on this or
+        // any later page.
+        if state.dropped_codex_memory_agent || self.drops_codex_memory_agent(events) {
+            state.dropped_codex_memory_agent = true;
             return vec![EventCapture::Drop; events.len()];
         }
-        let mut elsewhere = HashMap::new();
-        let mut by_id: HashMap<&str, EventCapture> = HashMap::new();
-        let mut turn: Vec<EventCapture> = Vec::new();
         let mut out = Vec::with_capacity(events.len());
         for event in events {
             let cwd = record_cwd(event).unwrap_or(&self.cwd);
-            let admitted = cwd == self.cwd || self.admits_elsewhere(cwd, &mut elsewhere);
+            let admitted = cwd == self.cwd || self.admits_elsewhere(cwd, &mut state.elsewhere);
             let capture = match event.kind {
                 WorkstreamEventKind::ToolCall => {
                     let capture = if admitted {
-                        self.decide_call(event, cwd, &mut elsewhere)
+                        self.decide_call(event, cwd, &mut state.elsewhere)
                     } else {
                         EventCapture::Drop
                     };
                     if let Some(id) = call_id(event) {
-                        by_id.insert(id, capture.clone());
+                        state.record_call_id(id, capture.clone());
                     }
-                    turn.push(capture.clone());
+                    state.record_turn_decision(capture.clone());
                     capture
                 }
                 WorkstreamEventKind::ToolResult if !admitted => EventCapture::Drop,
                 WorkstreamEventKind::ToolResult => match call_id(event) {
-                    Some(id) => by_id
+                    Some(id) => state
+                        .by_id
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| self.orphan_result()),
-                    None => turn
-                        .iter()
-                        .cloned()
-                        .reduce(EventCapture::stricter)
+                    None => state
+                        .turn_strictest
+                        .clone()
                         .unwrap_or_else(|| self.orphan_result()),
                 },
                 WorkstreamEventKind::Message => {
                     if matches!(event.role.as_deref(), Some("user" | "human")) {
-                        turn.clear();
+                        state.turn_strictest = None;
                     }
                     if admitted && !shell_mode_output(event) {
                         EventCapture::Keep
@@ -179,7 +244,7 @@ impl TranscriptCapture {
                 | WorkstreamEventKind::Checkpoint
                 | WorkstreamEventKind::Annotation => {
                     if skipped_record(event) {
-                        turn.push(self.orphan_result());
+                        state.record_turn_decision(self.orphan_result());
                     }
                     if admitted {
                         EventCapture::Keep
@@ -199,7 +264,18 @@ impl TranscriptCapture {
         &self,
         events: Vec<NewWorkstreamEvent>,
     ) -> Vec<NewWorkstreamEvent> {
-        let decisions = self.decide(&events);
+        let mut state = self.session_state();
+        self.filter_ledger_events_stateful(&mut state, events)
+    }
+
+    /// Filter one page of ledger events while preserving tool-call exclusions
+    /// and Codex memory-agent detection across page boundaries.
+    pub(crate) fn filter_ledger_events_stateful(
+        &self,
+        state: &mut TranscriptCaptureState,
+        events: Vec<NewWorkstreamEvent>,
+    ) -> Vec<NewWorkstreamEvent> {
+        let decisions = self.decide_stateful(state, &events);
         events
             .into_iter()
             .zip(decisions)
@@ -239,11 +315,17 @@ impl TranscriptCapture {
     /// checkout's project, so an event the hook would file under another one
     /// is left out rather than misfiled.
     fn admits_elsewhere(&self, cwd: &str, seen: &mut HashMap<String, bool>) -> bool {
-        *seen.entry(cwd.to_owned()).or_insert_with(|| {
-            checkout_admits_capture(&self.data_dir, cwd)
-                && delivers_to_same_server(&self.data_dir, &self.cwd, cwd)
-                && routes_to_same_project(&self.cwd, cwd)
-        })
+        if let Some(&admitted) = seen.get(cwd) {
+            return admitted;
+        }
+        let admitted = checkout_admits_capture(&self.data_dir, cwd)
+            && delivers_to_same_server(&self.data_dir, &self.cwd, cwd)
+            && routes_to_same_project(&self.cwd, cwd);
+        if seen.len() >= MAX_ELSEWHERE_CACHE {
+            seen.clear();
+        }
+        seen.insert(cwd.to_owned(), admitted);
+        admitted
     }
 
     /// Whether this import is Codex's background memory-writing agent (#1674).
@@ -1349,6 +1431,107 @@ mod tests {
         assert_eq!(
             kinds(&capture.decide(&events)),
             ["drop", "drop", "keep", "keep"]
+        );
+    }
+
+    #[test]
+    fn stateful_capture_preserves_ignore_paths_and_codex_memory_agent_across_pages() {
+        let repo = checkout(Some("secrets/**"));
+        let capture = TranscriptCapture::for_checkout(repo.path(), repo.path());
+        let mut state = capture.session_state();
+
+        // Page 1 ends mid-turn with both an excluded Read and a public Read whose
+        // ToolResults do not arrive until Page 2.
+        let page1 = vec![
+            event(
+                WorkstreamEventKind::Message,
+                "user",
+                "inspect files",
+                json!({}),
+            ),
+            read_call(&repo.path().join("secrets/api.key"), Some("call-secret")),
+            read_call(&repo.path().join("src/lib.rs"), Some("call-public")),
+        ];
+        let filtered_p1 = capture.filter_ledger_events_stateful(&mut state, page1);
+        assert_eq!(filtered_p1.len(), 2);
+        assert!(filtered_p1.iter().all(|e| !e.content.contains("secrets")));
+
+        // Page 2 starts with the matching ToolResults. Without stateful `by_id`,
+        // under an active ignore_paths policy `call-public` would be treated as an
+        // orphan and dropped; with stateful `by_id`, `call-secret` drops and
+        // `call-public` keeps its full output.
+        let page2 = vec![
+            result("SECRET_PAGE2_PAYLOAD", Some("call-secret")),
+            result("PUBLIC_PAGE2_PAYLOAD", Some("call-public")),
+            event(WorkstreamEventKind::Message, "assistant", "done", json!({})),
+        ];
+        let filtered_p2 = capture.filter_ledger_events_stateful(&mut state, page2);
+        let p2_contents: Vec<&str> = filtered_p2.iter().map(|e| e.content.as_str()).collect();
+        assert_eq!(p2_contents, ["PUBLIC_PAGE2_PAYLOAD", "done"]);
+
+        // FIFO ring bound: inserting > MAX_TRACKED_CALL_IDS evicts the oldest ID
+        // so `by_id` stays strictly bounded at MAX_TRACKED_CALL_IDS and evicted IDs
+        // fail closed under an active policy.
+        for index in 0..(MAX_TRACKED_CALL_IDS + 16) {
+            let id = format!("ring-{index}");
+            let call = read_call(&repo.path().join("src/main.rs"), Some(&id));
+            let _ = capture.decide_stateful(&mut state, &[call]);
+        }
+        assert_eq!(state.by_id.len(), MAX_TRACKED_CALL_IDS);
+        assert_eq!(state.by_id_order.len(), MAX_TRACKED_CALL_IDS);
+        let evicted_and_recent = [
+            result("OLD_EVICTED_OUTPUT", Some("ring-0")),
+            result(
+                "RECENT_RETAINED_OUTPUT",
+                Some(&format!("ring-{}", MAX_TRACKED_CALL_IDS + 15)),
+            ),
+        ];
+        assert_eq!(
+            kinds(&capture.decide_stateful(&mut state, &evicted_and_recent)),
+            ["drop", "keep"]
+        );
+
+        // Codex memory-writing agent (#1674) detected via prompt header on Page 1
+        // latches across Page 2 even when Page 2 contains only ordinary messages.
+        let codex_repo = checkout(None);
+        let codex_capture = TranscriptCapture::for_checkout(codex_repo.path(), codex_repo.path());
+        let mut codex_state = codex_capture.session_state();
+        assert!(!codex_state.is_dropped_codex_memory_agent());
+
+        let codex_page1 = vec![as_codex(event(
+            WorkstreamEventKind::Message,
+            "user",
+            "## Memory Writing Agent: Phase 1\n\nconsolidate",
+            json!({}),
+        ))];
+        assert!(
+            codex_capture
+                .filter_ledger_events_stateful(&mut codex_state, codex_page1)
+                .is_empty()
+        );
+        assert!(codex_state.is_dropped_codex_memory_agent());
+
+        let codex_page2 = vec![
+            as_codex(event(
+                WorkstreamEventKind::Message,
+                "assistant",
+                "MEMORY_AGENT_PAGE2_LEAK",
+                json!({}),
+            )),
+            as_codex(read_call(&codex_repo.path().join("notes.md"), Some("c1"))),
+            as_codex(result("MEMORY_AGENT_TOOL_LEAK", Some("c1"))),
+        ];
+        // Stateless control on Page 2 alone would keep all 3 events; stateful latch drops all 3.
+        assert_eq!(
+            codex_capture
+                .filter_ledger_events(codex_page2.clone())
+                .len(),
+            3
+        );
+        assert!(
+            codex_capture
+                .filter_ledger_events_stateful(&mut codex_state, codex_page2)
+                .is_empty()
         );
     }
 }

@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Paged managed-run and hook-attached transcript imports across JSONL and
+  SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
+  `Copilot`, `Pi`, `OMP`, `Command Code`, `OpenCode`, `OpenCode 2`, and `Crush`)
+  so intervals exceeding 4,096 events, 32 MiB of serialized events, 32,768
+  source records, or 64 MiB of source bytes stream in bounded pages, advance
+  `source_cursor` monotonically on both current and `3.4.7` servers, preserve
+  `[capture] ignore_paths` tool-call exclusions and Codex memory-agent filtering
+  across page splits, and fail closed when a single record breaches a page cap.
+  (#2814)
+
 - Matched unspaced CJK queries of three or more characters against a bounded,
   deduplicated set of overlapping bigram `OR` terms alongside the contiguous
   bigram phrase in `pages_cjk_fts` and `observations_cjk_fts`, so
@@ -21,7 +31,6 @@ version in [`docs/changelog/`](docs/changelog/):
   observation search, session-page votes, and `/web` search while exact phrases
   continue to outrank partial matches and quoted phrases stay exact on the
   primary stream. (#2817)
-
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory

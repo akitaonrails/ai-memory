@@ -700,6 +700,9 @@ fn attach_event_batches(
     batches
 }
 
+const MAX_ATTACH_PAGES_PER_STOP: usize = 1;
+const MAX_ATTACH_PAGES_PER_SESSION_END: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 async fn sync_attached_claude_transcript(
     data_dir: &Path,
@@ -748,30 +751,6 @@ async fn sync_attached_claude_transcript(
         .or_else(home_dir)
         .unwrap_or_else(|| cwd_path.to_path_buf());
     let session_dir = claude_attach_session_dir(runtime_env, json, session_id);
-    let exported = match poll.source_cursor.as_deref() {
-        Some(cursor) => {
-            ai_memory_workstream::export_transcript_delta(
-                ai_memory_workstream::ManagedHarness::Claude,
-                &home_path,
-                cwd_path,
-                session_dir.as_deref(),
-                session_id,
-                cursor,
-            )
-            .await
-        }
-        None => {
-            ai_memory_workstream::export_transcript(
-                ai_memory_workstream::ManagedHarness::Claude,
-                &home_path,
-                cwd_path,
-                session_dir.as_deref(),
-                session_id,
-                None,
-            )
-            .await
-        }
-    };
     let finish_url = format!("{base}/workstream/runs/{run_id}/finish");
     let checkpoint = if complete {
         ai_memory_workstream::inspect_repository(cwd_path)
@@ -780,34 +759,167 @@ async fn sync_attached_claude_transcript(
     } else {
         ai_memory_core::WorkstreamCheckpoint::default()
     };
-    match exported {
-        Ok(transcript) => {
-            if transcript.events.iter().any(|e| {
-                ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
-                    .is_err()
-            }) {
-                return;
+    let max_pages = if complete {
+        MAX_ATTACH_PAGES_PER_SESSION_END
+    } else {
+        MAX_ATTACH_PAGES_PER_STOP
+    };
+    let capture = super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
+    let mut capture_state = capture.session_state();
+    let mut last_advanced_cursor = poll.source_cursor;
+    let mut losses = Vec::new();
+    let mut pages = 0_usize;
+
+    while pages < max_pages {
+        pages += 1;
+        let exported = match last_advanced_cursor.as_deref() {
+            Some(cursor) => {
+                ai_memory_workstream::export_transcript_delta_page(
+                    ai_memory_workstream::ManagedHarness::Claude,
+                    &home_path,
+                    cwd_path,
+                    session_dir.as_deref(),
+                    session_id,
+                    cursor,
+                )
+                .await
             }
-            let capture =
-                super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
-            let events = capture.filter_ledger_events(transcript.events);
-            if !complete && events.is_empty() && transcript.source_cursor == poll.source_cursor {
-                return;
+            None => {
+                ai_memory_workstream::export_transcript_page(
+                    ai_memory_workstream::ManagedHarness::Claude,
+                    &home_path,
+                    cwd_path,
+                    session_dir.as_deref(),
+                    session_id,
+                    None,
+                )
+                .await
             }
-            let batches = attach_event_batches(events);
-            if batches.is_empty() {
+        };
+        match exported {
+            Ok(page) => {
+                if page.transcript.events.iter().any(|e| {
+                    ai_memory_core::NativeSessionIdentity::parse(&e.native_session_id, &sanitizer)
+                        .is_err()
+                }) {
+                    return;
+                }
+                for loss in page.transcript.losses {
+                    if !losses.contains(&loss) {
+                        losses.push(loss);
+                    }
+                }
+                let is_final_page = !page.has_more || pages >= max_pages;
+                if complete && is_final_page && page.has_more {
+                    let note = "native transcript import reached the per-hook window limit; cursor advanced and remaining events remain in the native transcript".to_string();
+                    if !losses.contains(&note) {
+                        losses.push(note);
+                    }
+                }
+                let events = capture
+                    .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
+                let page_cursor = page
+                    .transcript
+                    .source_cursor
+                    .or_else(|| last_advanced_cursor.clone());
+                if !complete && events.is_empty() && page_cursor == last_advanced_cursor {
+                    return;
+                }
+                let batches = attach_event_batches(events);
+                let final_batch_complete = complete && is_final_page;
+                if batches.is_empty() {
+                    let request = ai_memory_core::FinishManagedRunRequest {
+                        native_session_id: Some(native_identity.as_str().to_owned()),
+                        source_cursor: page_cursor.clone(),
+                        events: Vec::new(),
+                        complete: final_batch_complete,
+                        checkpoint: if final_batch_complete {
+                            checkpoint.clone()
+                        } else {
+                            ai_memory_core::WorkstreamCheckpoint::default()
+                        },
+                        losses: if final_batch_complete {
+                            losses.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        exit_code: final_batch_complete.then_some(0),
+                    };
+                    if !post_workstream_finish(
+                        &client,
+                        &finish_url,
+                        bearer.as_deref(),
+                        handoff_timeout(),
+                        &request,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
+                    let mut iter = batches.into_iter().peekable();
+                    while let Some(batch) = iter.next() {
+                        let is_last = iter.peek().is_none();
+                        let batch_complete = final_batch_complete && is_last;
+                        let request = ai_memory_core::FinishManagedRunRequest {
+                            native_session_id: Some(native_identity.as_str().to_owned()),
+                            source_cursor: is_last.then(|| page_cursor.clone()).flatten(),
+                            events: batch,
+                            complete: batch_complete,
+                            checkpoint: if batch_complete {
+                                checkpoint.clone()
+                            } else {
+                                ai_memory_core::WorkstreamCheckpoint::default()
+                            },
+                            losses: if batch_complete {
+                                losses.clone()
+                            } else {
+                                Vec::new()
+                            },
+                            exit_code: batch_complete.then_some(0),
+                        };
+                        if !post_workstream_finish(
+                            &client,
+                            &finish_url,
+                            bearer.as_deref(),
+                            handoff_timeout(),
+                            &request,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                }
+                last_advanced_cursor = page_cursor;
+                if is_final_page {
+                    return;
+                }
+            }
+            Err(error) if complete => {
+                if last_advanced_cursor.is_some()
+                    || ai_memory_workstream::native_session_exists(
+                        ai_memory_workstream::ManagedHarness::Claude,
+                        &home_path,
+                        cwd_path,
+                        session_dir.as_deref(),
+                        session_id,
+                    )
+                    .unwrap_or(true)
+                {
+                    let loss = format!("native transcript import failed: {error}");
+                    if !losses.contains(&loss) {
+                        losses.push(loss);
+                    }
+                }
                 let request = ai_memory_core::FinishManagedRunRequest {
                     native_session_id: Some(native_identity.into_string()),
-                    source_cursor: transcript.source_cursor.or(poll.source_cursor),
+                    source_cursor: last_advanced_cursor,
                     events: Vec::new(),
-                    complete,
+                    complete: true,
                     checkpoint,
-                    losses: if complete {
-                        transcript.losses
-                    } else {
-                        Vec::new()
-                    },
-                    exit_code: complete.then_some(0),
+                    losses,
+                    exit_code: Some(0),
                 };
                 let _ = post_workstream_finish(
                     &client,
@@ -819,67 +931,8 @@ async fn sync_attached_claude_transcript(
                 .await;
                 return;
             }
-            let mut iter = batches.into_iter().peekable();
-            while let Some(batch) = iter.next() {
-                let is_last = iter.peek().is_none();
-                let batch_complete = complete && is_last;
-                let request = ai_memory_core::FinishManagedRunRequest {
-                    native_session_id: Some(native_identity.as_str().to_owned()),
-                    source_cursor: is_last
-                        .then(|| {
-                            transcript
-                                .source_cursor
-                                .clone()
-                                .or_else(|| poll.source_cursor.clone())
-                        })
-                        .flatten(),
-                    events: batch,
-                    complete: batch_complete,
-                    checkpoint: if batch_complete {
-                        checkpoint.clone()
-                    } else {
-                        ai_memory_core::WorkstreamCheckpoint::default()
-                    },
-                    losses: if batch_complete {
-                        transcript.losses.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    exit_code: batch_complete.then_some(0),
-                };
-                if !post_workstream_finish(
-                    &client,
-                    &finish_url,
-                    bearer.as_deref(),
-                    handoff_timeout(),
-                    &request,
-                )
-                .await
-                {
-                    break;
-                }
-            }
+            Err(_) => return,
         }
-        Err(_) if complete => {
-            let request = ai_memory_core::FinishManagedRunRequest {
-                native_session_id: Some(native_identity.into_string()),
-                source_cursor: poll.source_cursor,
-                events: Vec::new(),
-                complete: true,
-                checkpoint,
-                losses: Vec::new(),
-                exit_code: Some(0),
-            };
-            let _ = post_workstream_finish(
-                &client,
-                &finish_url,
-                bearer.as_deref(),
-                handoff_timeout(),
-                &request,
-            )
-            .await;
-        }
-        Err(_) => {}
     }
 }
 
@@ -15600,5 +15653,394 @@ mod tests {
         );
         assert!(proc_url.contains("session_origin=automation"), "{proc_url}");
         assert!(proc_url.contains("auto_handoff=0"), "{proc_url}");
+    }
+
+    #[tokio::test]
+    async fn hook_attach_claude_stop_and_session_end_catch_up_over_4096_events() {
+        use ai_memory_hooks::{
+            CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates,
+            IngestRateLimiter, ProjectCacheStore, SessionAgents, SubagentSessionSet,
+            WorkstreamState, hook_router, workstream_router,
+        };
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let data_dir = tmp.path().join("data");
+        let server_dir = tmp.path().join("server");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&server_dir).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        fs::write(
+            repo.join(".ai-memory.toml"),
+            "workspace = \"default\"\nproject = \"desktop-paged\"\n\n[workstream]\nattach_direct_launches = true\nlease_idle_secs = 900\n\n[capture]\nignore_paths = [\"secrets/**\"]\n",
+        )
+        .unwrap();
+
+        let store = ai_memory_store::Store::open(&server_dir).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "desktop-paged", None)
+            .await
+            .unwrap();
+        let wiki = ai_memory_wiki::Wiki::new(&server_dir, store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let sanitizer = ai_memory_core::Sanitizer::builtin();
+        let hook_state = HookState {
+            ingest_metrics: Arc::new(ai_memory_core::IngestMetrics::default()),
+            workspace_id: ws,
+            project_id: proj,
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki: wiki.clone(),
+            consolidator: None,
+            sanitizer: sanitizer.clone(),
+            project_cache: Arc::new(tokio::sync::Mutex::new(ProjectCacheStore::default())),
+            active_project: ai_memory_core::ActiveProject::new(),
+            ingest_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT,
+            )),
+            ingest_gates: IngestGates::default(),
+            session_agents: SessionAgents::default(),
+            project_briefs: ai_memory_hooks::ProjectBriefs::default(),
+            cwd_probes: CwdProbes::default(),
+            consolidate_on_session_end: false,
+            session_consolidation_notify: None,
+            profile_notify: None,
+            capture_assistant_enabled: false,
+            assistant_excerpt_max_bytes: 2000,
+            claim_handoff_on_session_start: true,
+            deliver_handoff_on_session_start: true,
+            deliver_recovery_on_session_start: true,
+            create_handoff_on_session_end: true,
+            per_user_slots: false,
+            subagent_sessions: Arc::new(tokio::sync::Mutex::new(SubagentSessionSet::default())),
+            ingest_rate: Arc::new(tokio::sync::Mutex::new(IngestRateLimiter::new(0.0, 1.0))),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+            mid_session_routing: ai_memory_core::MidSessionRouting::default(),
+            profile: ai_memory_core::profile::ProfileSettings::default(),
+            ingest_drop_list: ai_memory_hooks::drop_list::IngestDropList::default(),
+            record_tool_names: false,
+            skip_wiki_checkpoints: true,
+            index_file_paths: false,
+        };
+        let ws_state = WorkstreamState {
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            sanitizer: sanitizer.clone(),
+            wiki,
+            data_dir: server_dir.clone(),
+            home_dir: Some(home.to_string_lossy().into_owned()),
+            trusted_proxy_identity: false,
+        };
+        let app = hook_router(hook_state).merge(workstream_router(ws_state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_url = format!("http://{addr}");
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let claude_args = |event: &str| {
+            let mut args = antigravity_hook_args(event, &server_url);
+            args.agent = "claude-code".to_string();
+            args
+        };
+        let env = RuntimeEnv::with_process_env_for_tests(&[]);
+        let bucket = ai_memory_workstream::claude_project_dir_name(&repo);
+        let transcript_dir = home.join(".claude/projects").join(bucket);
+        fs::create_dir_all(&transcript_dir).unwrap();
+
+        // Part A: `Stop` imports 1 bounded page (4,096 events) and checkpoints
+        // `source_cursor`; the next `Stop` imports the remaining 904 events!
+        let sid_stop = "94e41265-4001-431c-828e-1c54953e59aa";
+        let path_stop = transcript_dir.join(format!("{sid_stop}.jsonl"));
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut raw_stop = String::with_capacity(700_000);
+        for i in 0..5_000 {
+            raw_stop.push_str(
+                &serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("stop-u-{i}"),
+                    "sessionId": sid_stop,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": format!("stop-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_stop.push('\n');
+        }
+        fs::write(&path_stop, &raw_stop).unwrap();
+
+        let fps = ai_memory_workstream::inspect_repository_fingerprints(&repo).unwrap();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let recent = store
+            .reader
+            .recent_workstreams(
+                ws,
+                proj,
+                fps.repo_fingerprint.clone(),
+                fps.worktree_fingerprint.clone(),
+                5,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        let ws_id = recent[0].workstream_id;
+        let tail_after_stop1 = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 1, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tail_after_stop1[0].sequence, 4_096,
+            "first Stop must import Page 1 (4,096 events) and advance source_cursor"
+        );
+        assert_eq!(tail_after_stop1[0].content, "stop-turn-4095");
+
+        // Second Stop catches up the remaining 904 events from Page 1's cursor.
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("stop"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let tail_after_stop2 = store
+            .reader
+            .search_workstream_events(ws_id, String::new(), 1, sanitizer.clone())
+            .await
+            .unwrap();
+        assert_eq!(tail_after_stop2[0].sequence, 5_000);
+        assert_eq!(tail_after_stop2[0].content, "stop-turn-4999");
+
+        // Close `sid_stop` cleanly via SessionEnd (0 remaining delta events + 1 run_finished boundary event).
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-end"),
+            serde_json::json!({
+                "session_id": sid_stop,
+                "cwd": repo,
+                "transcript_path": path_stop,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            store
+                .reader
+                .active_managed_run_native_session_ids()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Part B: `SessionEnd` catches up multiple pages (up to 4) in one invocation
+        // while preserving stateful `[capture] ignore_paths` tool-call pairing across
+        // the 4,096-event page split.
+        let sid_end = "94e41265-4001-431c-828e-1c54953e59bb";
+        let path_end = transcript_dir.join(format!("{sid_end}.jsonl"));
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            serde_json::json!({
+                "session_id": sid_end,
+                "cwd": repo,
+                "transcript_path": path_end,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let mut raw_end = String::with_capacity(700_000);
+        for i in 0..4_094 {
+            raw_end.push_str(
+                &serde_json::json!({
+                    "type": "user",
+                    "uuid": format!("end-u-{i}"),
+                    "sessionId": sid_end,
+                    "cwd": repo,
+                    "message": {"role": "user", "content": format!("end-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_end.push('\n');
+        }
+        raw_end.push_str(
+            &serde_json::json!({
+                "type": "assistant",
+                "uuid": "end-calls",
+                "sessionId": sid_end,
+                "cwd": repo,
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "tool_use", "id": "end-sec", "name": "Read", "input": {"file_path": repo.join("secrets/db.env")}},
+                        {"type": "tool_use", "id": "end-pub", "name": "Read", "input": {"file_path": repo.join("src/main.rs")}}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        raw_end.push('\n');
+        raw_end.push_str(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": "end-results",
+                "sessionId": sid_end,
+                "cwd": repo,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "end-sec", "content": "SESSION_END_SECRET_CANARY"},
+                        {"type": "tool_result", "tool_use_id": "end-pub", "content": "SESSION_END_PUBLIC_CANARY"}
+                    ]
+                }
+            })
+            .to_string(),
+        );
+        raw_end.push('\n');
+        for i in 4_096..5_000 {
+            raw_end.push_str(
+                &serde_json::json!({
+                    "type": "assistant",
+                    "uuid": format!("end-a-{i}"),
+                    "sessionId": sid_end,
+                    "cwd": repo,
+                    "message": {"role": "assistant", "content": format!("end-turn-{i}")}
+                })
+                .to_string(),
+            );
+            raw_end.push('\n');
+        }
+        fs::write(&path_end, &raw_end).unwrap();
+
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-end"),
+            serde_json::json!({
+                "session_id": sid_end,
+                "cwd": repo,
+                "transcript_path": path_end,
+            })
+            .to_string(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+
+        let pub_hits = store
+            .reader
+            .search_workstream_events(
+                ws_id,
+                "SESSION_END_PUBLIC_CANARY".to_string(),
+                10,
+                sanitizer.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_hits.len(),
+            1,
+            "stateful capture across SessionEnd pages must preserve the public cross-page ToolResult"
+        );
+        let sec_hits = store
+            .reader
+            .search_workstream_events(
+                ws_id,
+                "SESSION_END_SECRET_CANARY".to_string(),
+                10,
+                sanitizer.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            sec_hits.is_empty(),
+            "stateful capture across SessionEnd pages must drop the excluded cross-page ToolResult"
+        );
+        let tail_hits = store
+            .reader
+            .search_workstream_events(ws_id, "\"end-turn-4999\"".to_string(), 10, sanitizer)
+            .await
+            .unwrap();
+        assert_eq!(tail_hits.len(), 1);
     }
 }
