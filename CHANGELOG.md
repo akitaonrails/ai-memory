@@ -13,6 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Matched unspaced CJK queries of three or more characters against a bounded,
+  deduplicated set of overlapping bigram `OR` terms alongside the contiguous
+  bigram phrase in `pages_cjk_fts` and `observations_cjk_fts`, so
+  natural-language Chinese, Japanese, and Korean questions score lexical BM25
+  hits across `memory_query`, `global=true`, `as_of`, `similar_existing_pages`,
+  observation search, session-page votes, and `/web` search while exact phrases
+  continue to outrank partial matches and quoted phrases stay exact on the
+  primary stream. (#2817)
+
 - Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
   the newest top-level local Antigravity conversation in the current checkout
   so conversations opened through a symlinked path still resume after directory

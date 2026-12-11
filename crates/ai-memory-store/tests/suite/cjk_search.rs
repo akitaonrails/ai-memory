@@ -692,3 +692,270 @@ async fn arabic_indic_numeral_search_is_non_vacuous() {
     let paths: Vec<_> = hits_era.iter().map(|hit| hit.path.as_str()).collect();
     assert_eq!(paths, vec!["year-era.md"]);
 }
+
+/// Issue #2817: natural-language CJK questions and non-contiguous compounds
+/// arrive without spaces, so requiring every bigram in a run to appear
+/// contiguously returns zero lexical hits. Expanding runs of 3+ CJK scalars
+/// into bounded bigram `OR` terms alongside the contiguous phrase recovers
+/// lexical recall across every CJK search path while keeping exact phrase
+/// matches ranked ahead of partial matches and leaving quoted phrases and Latin
+/// queries unchanged.
+#[tokio::test]
+async fn unspaced_cjk_questions_match_across_streams_and_rank_exact_phrases_first() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, project) = scope(&store, "default", "skills-index").await;
+
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "on-demand-skills.md",
+            "按需加载技能",
+            "对于不在当前列表中的低频技能，代理可以通过检索目录按需加载对应的指令文件。",
+        ))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "role-stack.md",
+            "工程师职责",
+            "工作角色聚焦分布式存储研发，主要技术栈包括 Rust 与 SQLite。",
+        ))
+        .await
+        .unwrap();
+    // Make the exact-phrase page substantially longer than the partial-match
+    // pages so BM25 document-length normalization cannot hand it a free win.
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "exact-env.md",
+            "说明文档",
+            "这里记录详细的系统架构背景、日常维护流程、备份校验步骤、故障排查清单以及配置设备环境说明和后续跟进事项。",
+        ))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "split-env.md",
+            "说明文档",
+            "设备与环境配置说明",
+        ))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "reversed-env.md",
+            "说明文档",
+            "环境与设备",
+        ))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(ws, project, "single-env.md", "说明文档", "仅设备说明"))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            project,
+            "deploy.md",
+            "Deploy guide",
+            "deploy the service after tests pass",
+        ))
+        .await
+        .unwrap();
+
+    // 1. Unspaced natural-language Chinese questions hit FTS (`fts_rank.is_some()`).
+    let question_hits = search(&store, ws, project, "如何按需加载不在当前列表里的低频技能").await;
+    assert!(!question_hits.is_empty());
+    assert_eq!(question_hits[0].0.path.as_str(), "on-demand-skills.md");
+    assert!(
+        question_hits[0].1.fts_rank.is_some(),
+        "expected non-zero FTS rank on unspaced CJK question: {:?}",
+        question_hits[0].1
+    );
+
+    let role_hits = search(&store, ws, project, "我的工作角色和主要技术栈是什么？").await;
+    assert!(!role_hits.is_empty());
+    assert_eq!(role_hits[0].0.path.as_str(), "role-stack.md");
+    assert!(role_hits[0].1.fts_rank.is_some());
+
+    // 2. Non-contiguous compound `设备环境` finds exact, split, reversed, and
+    // single-word pages, with the exact contiguous match strictly ranked #1
+    // and two-word matches strictly outranking the single-word match.
+    let compound_hits = search(&store, ws, project, "设备环境").await;
+    let compound_paths: Vec<_> = compound_hits
+        .iter()
+        .map(|(hit, _)| hit.path.as_str())
+        .collect();
+    assert_eq!(
+        compound_paths[0], "exact-env.md",
+        "exact contiguous match must outrank partial bigram matches: {compound_paths:?}"
+    );
+    let split_pos = compound_paths
+        .iter()
+        .position(|p| *p == "split-env.md")
+        .expect("split-env.md missing");
+    let reversed_pos = compound_paths
+        .iter()
+        .position(|p| *p == "reversed-env.md")
+        .expect("reversed-env.md missing");
+    let single_pos = compound_paths
+        .iter()
+        .position(|p| *p == "single-env.md")
+        .expect("single-env.md missing");
+    assert!(
+        split_pos < single_pos && reversed_pos < single_pos,
+        "two-word bigram hits must outrank single-word hit: {compound_paths:?}"
+    );
+
+    // 3. Quoted CJK phrases stay on the primary exact stream without bigram
+    // widening, and mixed Latin + CJK queries still find both scripts.
+    let quoted = store
+        .reader
+        .search_pages_for_project(ws, project, "\"环境与设备\"".into(), 10, None)
+        .await
+        .unwrap();
+    let quoted_paths: Vec<_> = quoted.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(quoted_paths, vec!["reversed-env.md"]);
+
+    let mixed = search(&store, ws, project, "deploy 设备环境").await;
+    let mixed_paths: Vec<_> = mixed.iter().map(|(hit, _)| hit.path.as_str()).collect();
+    assert!(mixed_paths.contains(&"deploy.md"));
+    assert!(mixed_paths.contains(&"split-env.md"));
+
+    // 4. Sibling call-site parity: `global=true` (`search_pages_with_meta`),
+    // `as_of` (`search_pages_for_project_at`), `similar_existing_pages`, and
+    // `observations_cjk_fts` (raw search, timeline search, R1 session votes).
+    let global = store
+        .reader
+        .search_pages_with_meta(
+            "如何按需加载不在当前列表里的低频技能".into(),
+            10,
+            None,
+            None,
+            ai_memory_store::PageFilter::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!global.is_empty());
+    assert_eq!(global[0].path.as_str(), "on-demand-skills.md");
+
+    let as_of = store
+        .reader
+        .search_pages_for_project_at(
+            ws,
+            project,
+            "如何按需加载不在当前列表里的低频技能".into(),
+            10,
+            i64::MAX / 2,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(!as_of.is_empty());
+    assert_eq!(as_of[0].0.path.as_str(), "on-demand-skills.md");
+
+    let similar = store
+        .reader
+        .similar_existing_pages(
+            ws,
+            project,
+            ai_memory_core::PageId::new(),
+            "notes/new-skill-note.md",
+            "如何按需加载低频技能",
+            None,
+            3,
+        )
+        .await
+        .unwrap();
+    assert!(
+        similar
+            .iter()
+            .any(|hint| hint.path == "on-demand-skills.md"),
+        "similar_existing_pages missed unspaced CJK overlap: {similar:?}"
+    );
+
+    let session_id = session(&store, ws, project).await;
+    observe(
+        &store,
+        ws,
+        project,
+        session_id,
+        "对于不在当前列表中的低频技能，代理按需加载指令",
+    )
+    .await;
+    session_page(
+        &store,
+        ws,
+        project,
+        session_id,
+        "English session summary without CJK terms",
+    )
+    .await;
+
+    let obs_hits = store
+        .reader
+        .search_observations_for_project(
+            ws,
+            project,
+            "如何按需加载不在当前列表里的低频技能".into(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_hits.len(), 1);
+    assert_eq!(obs_hits[0].session_id, session_id);
+
+    let timeline = store
+        .reader
+        .session_observations_scoped(
+            ws,
+            project,
+            session_id,
+            ai_memory_store::ObservationPage {
+                limit: 10,
+                offset: 0,
+                order: ai_memory_store::ObservationOrder::Asc,
+                kinds: None,
+                query: Some("如何按需加载不在当前列表里的低频技能".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(timeline.total, 1);
+
+    let voted = search(&store, ws, project, "如何按需加载不在当前列表里的低频技能").await;
+    assert!(
+        voted
+            .iter()
+            .any(|(hit, _)| hit.path.as_str() == format!("sessions/{session_id}.md")),
+        "R1 observation stream did not vote for its session page on unspaced CJK question: {voted:?}"
+    );
+
+    // 5. >4 KiB distinct-CJK DoS guard runs cleanly through live SQLite FTS5.
+    let huge_cjk: String = (0..2_000u32)
+        .map(|i| char::from_u32(0x4e00 + i).unwrap())
+        .collect();
+    let _ = search(&store, ws, project, &huge_cjk).await;
+    let _ = store
+        .reader
+        .search_observations_for_project(ws, project, huge_cjk, 10)
+        .await
+        .unwrap();
+}
