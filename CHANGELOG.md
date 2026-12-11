@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Changed
+
+- Added a `cargo` Dependabot entry for the workspace root, so the crates and
+  `evals` get reviewed version bumps instead of relying only on the advisory
+  driven `cargo-deny` and `cargo audit` gates. (#2831)
+
 ### Fixed
 
 - Held the POSIX and PowerShell hook spool writers to the documented
