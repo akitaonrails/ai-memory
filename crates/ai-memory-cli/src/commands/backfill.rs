@@ -627,7 +627,10 @@ pub(crate) async fn collect_local_sessions(
     cwd: &Path,
     only_session: Option<&str>,
 ) -> (Vec<SessionRef>, Vec<ManagedHarness>) {
-    collect_local_sessions_with(home, cwd, only_session, relocated_session_dir).await
+    collect_local_sessions_with(home, cwd, only_session, |harness| {
+        relocated_session_dir(harness, home, cwd)
+    })
+    .await
 }
 
 /// [`collect_local_sessions`] with the relocation lookup passed in, for the

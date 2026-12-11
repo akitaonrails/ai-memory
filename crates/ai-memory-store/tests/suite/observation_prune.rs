@@ -305,6 +305,30 @@ async fn resumed_capture_is_protected_before_its_next_job_exists() {
     assert_eq!(m.count_after, 0);
 }
 
+/// A summary hidden by TTL no longer backs the raw capture, even when its
+/// latest row still exists because the TTL sweep has not removed it yet.
+#[tokio::test]
+async fn an_expired_summary_protects_its_raw_observations() {
+    let (_tmp, store) = open_seeded(None);
+    let conn = Connection::open(store.db_path()).unwrap();
+    let now = jiff::Timestamp::now().as_microsecond();
+    conn.execute(
+        "UPDATE pages SET expires_at = CASE id WHEN ?1 THEN ?2 ELSE ?3 END",
+        params![&id(100)[..], NOW, now + 86_400_000_000],
+    )
+    .unwrap();
+
+    let m = measure(&store).await;
+    assert_eq!((m.count_before, m.deleted), (3, 3));
+    assert_eq!(m.s1_rows, 3, "the expired summary's capture stays");
+    assert_eq!(m.s1_watermark, 3);
+    assert_eq!(m.s2_rows, 0, "the unexpired control is still pruned");
+    assert_eq!(m.s2_watermark, 0);
+    assert_eq!(m.touched, vec![s2()]);
+    assert_eq!(m.resynced, 1);
+    assert_eq!(m.count_after, 0);
+}
+
 /// `completed`, `failed` and `superseded` are terminal for the automatic
 /// worker: each control prunes both sessions exactly as before the fix.
 #[tokio::test]

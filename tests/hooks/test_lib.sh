@@ -23,7 +23,7 @@ export HOME
 CALLER_SPOOL="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/ai-memory}/hook-spool"
 unset AI_MEMORY_DATA_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 unset AI_MEMORY_RUN_ID AI_MEMORY_MANAGED_WORKSTREAM_ID AI_MEMORY_MANAGED_WORKSTREAM_NAME
-unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER
+unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_LINEAGE AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
 HTTP_PID=""
 trap '[ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }; rm -rf "$TMP"; HOME=$ORIG_HOME' EXIT
 
@@ -482,11 +482,11 @@ assert_eq "json_string escapes a control byte as a \u escape" "yes" "$CTRL_ESCAP
 
 # --- marker_qs --------------------------------------------------------
 QS=$(ai_memory_marker_qs "$TMP/a/b/c")
-assert_eq "marker_qs single key" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=deep&profile_contribute=1&profile_consume=1" "$QS"
+assert_eq "marker_qs single key" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=deep&profile_contribute=1&profile_consume=1&extra_scopes=" "$QS"
 
 printf 'workspace = "ws1"\nproject = "p1"\nproject_strategy = "repo-root"\n' >"$TMP/a/b/.ai-memory.toml"
 QS2=$(ai_memory_marker_qs "$TMP/a/b/c")
-assert_eq "closer marker wins" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=ws1&project=p1&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1" "$QS2"
+assert_eq "closer marker wins" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=ws1&project=p1&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" "$QS2"
 
 QS3=$(ai_memory_marker_qs "$TMP/nonexistent")
 assert_eq "no marker -> cwd only" "&cwd=$(ai_memory_url_encode "$TMP/nonexistent")" "$QS3"
@@ -635,7 +635,7 @@ assert_eq "retrieval-only marker is a settings boundary" \
     "$TMP/attach-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 # --- repository identity (#708) ----------------------------------------
@@ -654,24 +654,24 @@ if command -v git >/dev/null 2>&1; then
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'project = "mine"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: a declared project routes by name" \
-        "&cwd=$ID_CWD&project=mine&project_src=marker&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&project=mine&project_src=marker&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'project = "mine"\nidentity = "Acme/Platform"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: an explicit identity outranks the project" \
-        "&cwd=$ID_CWD&project=mine&project_src=marker&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&project=mine&project_src=marker&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     # #1033: either explicit style rides along with a remote identity only.
     printf 'identity_style = "path"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: the path style rides along with the remote" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=path&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=path&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'identity_style = "host_path"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: the host-path opt-out rides along with the remote" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=host_path&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=host_path&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'identity_style = "path"\nidentity = "Acme/Platform"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: a declared identity sends no style" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     rm -rf "$TMP/idrepo"
 fi
@@ -683,7 +683,7 @@ printf '[briefing]\ninject_on_session_start = true\n' >"$TMP/scope/inner/.ai-mem
 assert_eq "briefing-only marker is a settings boundary, not transparent" \
     "" "$(ai_memory_parse_toml_key "$(ai_memory_find_settings_marker "$TMP/scope/inner")" workspace)"
 assert_eq "marker_qs stops at the briefing-only boundary" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 # A marker that only sets `[profile]` keys is a settings boundary too, and
@@ -694,10 +694,10 @@ printf '[profile]\ncontribute = false\nconsume = "no"\n' >"$TMP/profile-only/inn
 assert_eq "profile-only marker is a settings boundary" \
     "$TMP/profile-only/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/profile-only/inner")"
 assert_eq "marker_qs forwards [profile] contribute and consume" \
-    "&cwd=$(ai_memory_url_encode "$TMP/profile-only/inner")&profile_contribute=0&profile_consume=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/profile-only/inner")&profile_contribute=0&profile_consume=0&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/profile-only/inner")"
 assert_eq "marker_qs sends explicit [profile] defaults when a marker omits the keys" \
-    "&cwd=$(ai_memory_url_encode "$TMP/profile-only")&workspace=outer&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/profile-only")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/profile-only")"
 # AI_MEMORY_AUTO_HANDOFF=off opts this execution out of the automatic handoff
 # (#1951); only an explicit falsy value is forwarded, next to the managed run.
@@ -707,6 +707,33 @@ assert_eq "auto handoff off is forwarded" "&auto_handoff=0" \
 assert_eq "auto handoff on sends nothing" "" "$(AI_MEMORY_AUTO_HANDOFF=on ai_memory_managed_qs)"
 assert_eq "auto handoff rides with the managed run" "&managed_run=r1&auto_handoff=0" \
     "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=0 ai_memory_managed_qs)"
+
+# AI_MEMORY_LINEAGE keeps an automatic handoff inside its conversation (#2702):
+# a valid key is forwarded (trimmed, percent-encoded) after every other
+# invocation flag; unset or blank is silent; an invalid key is dropped with one
+# stderr line that never echoes the value, and the hook carries on.
+assert_eq "lineage unset sends nothing" "" "$(ai_memory_managed_qs)"
+assert_eq "a blank lineage sends nothing" "" "$(AI_MEMORY_LINEAGE='  ' ai_memory_managed_qs 2>&1)"
+assert_eq "a valid lineage is forwarded" "&lineage=orca%3Abot-7.chat_42" \
+    "$(AI_MEMORY_LINEAGE=' orca:bot-7.chat_42 ' ai_memory_managed_qs)"
+assert_eq "lineage rides after the managed run and auto-handoff flag" \
+    "&managed_run=r1&auto_handoff=0&lineage=conv-1" \
+    "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=off AI_MEMORY_LINEAGE=conv-1 ai_memory_managed_qs)"
+_ai_long=$(printf '%0129d' 0)
+assert_eq "a 128-character lineage is accepted" "&lineage=$(printf '%0128d' 0)" \
+    "$(AI_MEMORY_LINEAGE="$(printf '%0128d' 0)" ai_memory_managed_qs)"
+for _ai_bad in 'has space' 'semi;colon' 'slash/x' "$_ai_long"; do
+    assert_eq "invalid lineage '$_ai_bad' sends nothing" "" \
+        "$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>/dev/null)"
+    _ai_err=$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>&1 >/dev/null)
+    case "$_ai_err" in
+        *"$_ai_bad"*) _ai_echoed=yes ;;
+        *) _ai_echoed=no ;;
+    esac
+    assert_eq "invalid lineage '$_ai_bad' is diagnosed once without its value" \
+        "1 AI_MEMORY_LINEAGE no" \
+        "$(printf '%s\n' "$_ai_err" | grep -c .) $(printf '%s' "$_ai_err" | grep -o AI_MEMORY_LINEAGE | head -n 1) $_ai_echoed"
+done
 
 # AI_MEMORY_SESSION_ORIGIN=automation marks an orchestrator-launched session so
 # the profile harvester can skip its prompts (#2180); only the recognised token
@@ -729,13 +756,13 @@ printf 'workspace = "outer"\n[handoff]\ndeliver_on_session_start = ""\n' >"$TMP/
 assert_eq "handoff-only marker is a settings boundary" \
     "$TMP/handoff-off/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/handoff-off/inner")"
 assert_eq "marker_qs forwards the [handoff] opt-out" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off/inner")&profile_contribute=1&profile_consume=1&handoff=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off/inner")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=0" \
     "$(ai_memory_marker_qs "$TMP/handoff-off/inner")"
 assert_eq "marker_qs omits handoff for a sibling project without the key" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off")&workspace=outer&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/handoff-off")"
 assert_eq "marker_qs forwards a declared handoff opt-in" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1&handoff=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=1" \
     "$(ai_memory_marker_qs "$TMP/handoff-on")"
 # [recovery] uses the same key without opting out of handoffs.
 mkdir -p "$TMP/recovery-off/inner" "$TMP/recovery-on"
@@ -745,15 +772,38 @@ printf '[recovery]\ndeliver_on_session_start = true\n' >"$TMP/recovery-on/.ai-me
 assert_eq "recovery-only marker is a settings boundary" \
     "$TMP/recovery-off/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/recovery-off/inner")"
 assert_eq "marker_qs forwards recovery without disabling handoff" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-off/inner")&profile_contribute=1&profile_consume=1&recovery=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-off/inner")&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=0" \
     "$(ai_memory_marker_qs "$TMP/recovery-off/inner")"
 assert_eq "marker_qs forwards a declared recovery opt-in" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&recovery=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=1" \
     "$(ai_memory_marker_qs "$TMP/recovery-on")"
 printf '[handoff]\ndeliver_on_session_start = false\n[recovery]\ndeliver_on_session_start = false\n' >"$TMP/recovery-on/.ai-memory.toml"
 assert_eq "marker_qs forwards independent handoff and recovery opt-outs" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&handoff=0&recovery=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=0&recovery=0" \
     "$(ai_memory_marker_qs "$TMP/recovery-on")"
+# `[recall] extra_scopes` (#2696): forwarded verbatim (URL-encoded) once a
+# marker resolves, empty when the key is absent so removing it clears the
+# stored list, and the key alone makes a marker a settings boundary. The
+# `[briefing] include_extra_scopes` opt-in rides with the brief query.
+mkdir -p "$TMP/extra-scopes/inner"
+printf 'workspace = "outer"\n' >"$TMP/extra-scopes/.ai-memory.toml"
+printf '[recall]\nextra_scopes = "default/org-context, acme/shared" # org\n[briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n' \
+    >"$TMP/extra-scopes/inner/.ai-memory.toml"
+assert_eq "extra_scopes marker is a settings boundary" \
+    "$TMP/extra-scopes/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/extra-scopes/inner")"
+assert_eq "marker_qs forwards [recall] extra_scopes" \
+    "&cwd=$(ai_memory_url_encode "$TMP/extra-scopes/inner")&profile_contribute=1&profile_consume=1&extra_scopes=default%2Forg-context%2C%20acme%2Fshared" \
+    "$(ai_memory_marker_qs "$TMP/extra-scopes/inner")"
+assert_eq "briefing query forwards [briefing] include_extra_scopes" \
+    "&briefing=true&briefing_extra_scopes=true" "$(ai_memory_briefing_qs "$TMP/extra-scopes/inner")"
+assert_eq "a resolved marker without extra_scopes clears it" \
+    "&cwd=$(ai_memory_url_encode "$TMP/extra-scopes")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
+    "$(ai_memory_marker_qs "$TMP/extra-scopes")"
+XS_PS=$(grep -Fq '&extra_scopes=$([uri]::EscapeDataString($extraScopes))' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq '&briefing_extra_scopes=$([uri]::EscapeDataString($includeExtra))' hooks/lib/ai-memory-hook.ps1 \
+    && grep -q '"extra_scopes", "include_extra_scopes"' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
+assert_eq "powershell forwards [recall] extra_scopes and the brief opt-in (static)" "ok" "$XS_PS"
 # `[briefing] inject_on_subagent_start` alone is a settings boundary too, and
 # only the subagent-start query forwards it; the session-start opt-in stays
 # its own.
@@ -804,7 +854,7 @@ if [ -n "$PSH" ]; then
     PS_REC_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_REC_CWD'")
     case "$PS_REC_QS" in
-        *"&profile_contribute=1&profile_consume=1&recovery=0"*) PS_RECOVERY="ok" ;;
+        *"&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=0"*) PS_RECOVERY="ok" ;;
         *) PS_RECOVERY="got: $PS_REC_QS" ;;
     esac
     case "$PS_REC_QS" in
@@ -817,14 +867,22 @@ if [ -n "$PSH" ]; then
     PS_HAND_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_HAND_CWD'")
     assert_eq "powershell forwards a declared handoff opt-in" \
-        "&cwd=$(ai_memory_url_encode "$PS_HAND_CWD")&profile_contribute=1&profile_consume=1&handoff=1" \
+        "&cwd=$(ai_memory_url_encode "$PS_HAND_CWD")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=1" \
         "$PS_HAND_QS"
     PS_EMPTY_CWD=$(host_path "$TMP/ps-handoff-empty")
     PS_EMPTY_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_EMPTY_CWD'")
     assert_eq "powershell treats an exact empty delivery value as absent" \
-        "&cwd=$(ai_memory_url_encode "$PS_EMPTY_CWD")&workspace=outer&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$PS_EMPTY_CWD")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$PS_EMPTY_QS"
+fi
+if [ -n "$PSH" ]; then
+    PS_XS_CWD=$(host_path "$TMP/extra-scopes/inner")
+    PS_XS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+        ". '$PS_LIB'; (Get-AiMemoryMarkerQuery -Cwd '$PS_XS_CWD') + '|' + (Get-AiMemoryBriefingQuery -Cwd '$PS_XS_CWD')")
+    assert_eq "powershell forwards [recall] extra_scopes and the brief opt-in" \
+        "&cwd=$(ai_memory_url_encode "$PS_XS_CWD")&profile_contribute=1&profile_consume=1&extra_scopes=default%2Forg-context%2C%20acme%2Fshared|&briefing=true&briefing_extra_scopes=true" \
+        "$PS_XS"
 fi
 if [ -n "$PSH" ]; then
     PS_SUB_CWD=$(host_path "$TMP/subagent-only/inner")
@@ -885,7 +943,7 @@ if command -v git >/dev/null 2>&1; then
     printf 'workspace = "oss"\nproject_strategy = "repo-root"\n' >"$REPO/.ai-memory.toml"
     QSR=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "repo-root: subdir resolves to repo basename" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSR"
 
     rm -f "$REPO/.ai-memory.toml"
@@ -900,7 +958,7 @@ if command -v git >/dev/null 2>&1; then
         >"$REPO/.ai-memory.toml"
     QSO=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "marker project strategy overrides env default" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=basename&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=basename&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSO"
     unset AI_MEMORY_PROJECT_STRATEGY
 
@@ -917,7 +975,7 @@ if command -v git >/dev/null 2>&1; then
     if git -C "$REPO" worktree add -q "$WT" >/dev/null 2>&1; then
         QSW=$(ai_memory_marker_qs "$WT")
         assert_eq "repo-root: out-of-tree worktree collapses to main repo" \
-            "&cwd=$(ai_memory_url_encode "$WT")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+            "&cwd=$(ai_memory_url_encode "$WT")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
             "$QSW"
     fi
 
@@ -926,7 +984,7 @@ if command -v git >/dev/null 2>&1; then
         >"$REPO/.ai-memory.toml"
     QSP=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "explicit project pin beats repo-root" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSP"
 
     PSH=""
@@ -1186,6 +1244,32 @@ else
     printf '  skip powershell spool behavioral probe (pwsh unavailable)\n'
 fi
 
+# --- Windows wrapper volume-token hand-off (boundary 10m) --------------
+# The wrapper copies the volume's root bearer to a host file so the native
+# host commands can authenticate. scripts/check-native-packaging.sh asserts
+# the POSIX wrapper's copy is mode 600 and never in argv; this asserts the
+# Windows wrapper's copy is owner-only, so a read grant inherited from above
+# the data dir (a sandbox group on %LOCALAPPDATA%) does not reach a bearer
+# that spooled hook entries then carry. Static first — no pwsh needed — then
+# a behavioral probe where pwsh exists.
+PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
+PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
+    && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
+    && printf ok || printf bad)
+assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
+
+if command -v pwsh >/dev/null 2>&1; then
+    PS_WRAPPER_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_wrapper_token_ps.ps1" "$(host_path "$PS_WRAPPER")" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_WRAPPER_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p' | head -1))) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL windows wrapper token behavioral probe\n%s\n' "$PS_WRAPPER_OUT"; }
+else
+    printf '  skip windows wrapper token behavioral probe (pwsh unavailable)\n'
+fi
+
 # --- external capture ownership (AI_MEMORY_CAPTURE_OWNER) -------------
 # A wrapper, extension or managed launcher that already produces this
 # session's capture events announces itself with AI_MEMORY_CAPTURE_OWNER.
@@ -1265,8 +1349,20 @@ assert_eq "owner: still no POST"               "0" "$(owner_posts)"
 assert_eq "owner: the handoff GET offers the baton (claim=0)" "1" \
     "$(awk '/^GET .*\/handoff\?.*claim=0/{n++} END{print n+0}' "$CURL_LOG")"
 
+# A provider-owned SessionStart has no context recipient. Even an offer-only
+# GET would register the temporary project on the server.
+HANDOFF=$(AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_get_start_handoff '{}' "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
+assert_eq "internal provider: no context is delivered" "" "$HANDOFF"
+assert_eq "internal provider: no additional GET" "1" "$(owner_requests)"
+
 # 2b. Claim control: with no owner the same handoff GET claims (no claim=0).
 unset AI_MEMORY_CAPTURE_OWNER
+owner_case internal_provider_only
+printf '%s' '{"e":"provider-only"}' \
+    | AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_post_hook "http://127.0.0.1:49374/hook?event=post-tool-use&agent=cursor" >/dev/null 2>&1
+assert_eq "internal provider without owner: post_hook sends nothing" "0" "$(owner_requests)"
+assert_eq "internal provider without owner: post_hook spools nothing" "0" "$(owner_spooled)"
+
 owner_case claim_control
 HANDOFF=$(set +e; ai_memory_get_handoff "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
 assert_eq "no owner: handoff GET still delivered" "HANDOFF BODY" "$HANDOFF"
@@ -1581,7 +1677,7 @@ assert_eq "a server-only marker is a settings boundary" \
     "$TMP/server-only/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/server-only/inner")"
 assert_eq "an unrouted repository is unchanged" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 AI_MEMORY_DATA_DIR="$TMP/routed-data"

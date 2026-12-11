@@ -240,6 +240,7 @@ pub(crate) async fn handler(
                     .to_agent
                     .map(|a| agent_label(a).to_owned())
                     .unwrap_or_else(|| i18n.text("web-any-project-agent")),
+                session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
                 state: m.state.as_str().into(),
                 state_label: if i18n.tag() == "en" {
                     match m.state {
@@ -473,6 +474,7 @@ pub(crate) async fn send(
         to_workspace_id: target.workspace_id,
         to_project_id: target.project_id,
         to_agent: Some(agent),
+        to_session: None,
         subject: Some(input.subject.trim().to_owned()),
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,

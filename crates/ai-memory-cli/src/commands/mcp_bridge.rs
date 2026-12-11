@@ -2043,8 +2043,23 @@ mod tests {
                     tools: vec![
                         Tool::new("memory_query", "Core query", Arc::new(Default::default())),
                         Tool::new(
+                            "memory_message_list",
+                            "Core inbox list",
+                            Arc::new(Default::default()),
+                        ),
+                        Tool::new(
+                            "memory_message_pop",
+                            "Core inbox pop",
+                            Arc::new(Default::default()),
+                        ),
+                        Tool::new(
                             "memory_delete_page",
                             "Hidden delete",
+                            Arc::new(Default::default()),
+                        ),
+                        Tool::new(
+                            "memory_handoff_begin",
+                            "Hidden handoff begin",
                             Arc::new(Default::default()),
                         ),
                     ],
@@ -2110,37 +2125,45 @@ mod tests {
 
         let listed = downstream_client.list_all_tools().await.unwrap();
         let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, vec!["memory_query"]);
-
-        // Hidden tool call is refused locally and never reaches the upstream server.
-        let mut delete_params = CallToolRequestParams::new("memory_delete_page");
-        delete_params.arguments = Some(JsonObject::new());
-        let err = downstream_client
-            .call_tool(delete_params)
-            .await
-            .expect_err("memory_delete_page must be refused by bridge core profile");
-        let ServiceError::McpError(mcp_err) = err else {
-            panic!("expected McpError, got {err:?}");
-        };
-        assert_eq!(mcp_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(
-            mcp_err
-                .message
-                .contains("tool 'memory_delete_page' is not enabled in MCP tool profile 'core'"),
-            "{}",
-            mcp_err.message
+        assert_eq!(
+            names,
+            vec!["memory_query", "memory_message_list", "memory_message_pop"]
         );
+
+        // Hidden tool calls are refused locally and never reach the upstream server.
+        for hidden_tool in ["memory_delete_page", "memory_handoff_begin"] {
+            let mut params = CallToolRequestParams::new(hidden_tool);
+            params.arguments = Some(JsonObject::new());
+            let err = downstream_client.call_tool(params).await.unwrap_err();
+            let ServiceError::McpError(mcp_err) = err else {
+                panic!("expected McpError for {hidden_tool}, got {err:?}");
+            };
+            assert_eq!(mcp_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                mcp_err.message.contains(&format!(
+                    "tool '{hidden_tool}' is not enabled in MCP tool profile 'core'"
+                )),
+                "{}",
+                mcp_err.message
+            );
+        }
         assert!(
             called_tools.lock().unwrap().is_empty(),
-            "refused tool must never reach upstream"
+            "refused tools must never reach upstream"
         );
 
-        // Legitimate control: core tool memory_query passes through to upstream.
-        let mut query_params = CallToolRequestParams::new("memory_query");
-        query_params.arguments = Some(JsonObject::new());
-        let ok = downstream_client.call_tool(query_params).await.unwrap();
-        assert_ne!(ok.is_error, Some(true));
-        assert_eq!(*called_tools.lock().unwrap(), vec!["memory_query"]);
+        // Legitimate controls: core tools (including memory_message_list and
+        // memory_message_pop) pass through to upstream.
+        for allowed_tool in ["memory_query", "memory_message_list", "memory_message_pop"] {
+            let mut params = CallToolRequestParams::new(allowed_tool);
+            params.arguments = Some(JsonObject::new());
+            let ok = downstream_client.call_tool(params).await.unwrap();
+            assert_ne!(ok.is_error, Some(true), "{allowed_tool}");
+        }
+        assert_eq!(
+            *called_tools.lock().unwrap(),
+            vec!["memory_query", "memory_message_list", "memory_message_pop"]
+        );
 
         downstream_client.cancel().await.unwrap();
         downstream_server.cancel().await.unwrap();

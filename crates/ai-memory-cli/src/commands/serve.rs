@@ -18,7 +18,7 @@ use ai_memory_hooks::{
 };
 use ai_memory_llm::{
     Embedder, EmbeddingCapacity, LlmProvider, LlmProviders, LlmWorkload, ProviderAuth,
-    ProviderChoice, ProviderHealth, build_embedder, local_capacity,
+    ProviderChoice, ProviderHealth, local_capacity,
 };
 use ai_memory_mcp::human_auth::{Cidr, HumanAuthRuntime, LoginLimiter};
 use ai_memory_mcp::{
@@ -2516,28 +2516,35 @@ async fn start_maintenance_scheduler(
         /// project created moments before its first real event is never
         /// racing the sweep.
         const HOLLOW_PROJECT_MIN_AGE_DAYS: u32 = 7;
-        const HOLLOW_SWEEP_INTERVAL: std::time::Duration =
-            std::time::Duration::from_secs(24 * 60 * 60);
+        const PLANNER_STATS_REFRESH_INTERVAL: std::time::Duration =
+            std::time::Duration::from_secs(60 * 60);
+        const HOLLOW_SWEEP_TICKS: u64 = 24;
         /// Short startup delay so the sweep never competes with migration
         /// and first-request work on boot.
         const HOLLOW_SWEEP_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+        let reader = reader.clone();
         let writer = writer.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(HOLLOW_SWEEP_STARTUP_DELAY).await;
+            let mut tick: u64 = 0;
             loop {
-                match writer
-                    .sweep_hollow_projects(HOLLOW_PROJECT_MIN_AGE_DAYS)
-                    .await
-                {
-                    Ok(deleted) if deleted.is_empty() => {}
-                    Ok(deleted) => info!(
-                        count = deleted.len(),
-                        projects = deleted.join(", "),
-                        "hollow-project sweep deleted empty project rows"
-                    ),
-                    Err(e) => tracing::warn!(error = %e, "hollow-project sweep failed"),
+                if tick.is_multiple_of(HOLLOW_SWEEP_TICKS) {
+                    match writer
+                        .sweep_hollow_projects(HOLLOW_PROJECT_MIN_AGE_DAYS)
+                        .await
+                    {
+                        Ok(deleted) if deleted.is_empty() => {}
+                        Ok(deleted) => info!(
+                            count = deleted.len(),
+                            projects = deleted.join(", "),
+                            "hollow-project sweep deleted empty project rows"
+                        ),
+                        Err(e) => tracing::warn!(error = %e, "hollow-project sweep failed"),
+                    }
                 }
-                tokio::time::sleep(HOLLOW_SWEEP_INTERVAL).await;
+                refresh_live_planner_stats(&writer, &reader).await;
+                tick = tick.wrapping_add(1);
+                tokio::time::sleep(PLANNER_STATS_REFRESH_INTERVAL).await;
             }
         }));
     }
@@ -3106,21 +3113,28 @@ async fn run_scheduled_sweep_tick(
         }
     }
 
-    if !close_abandoned_sessions {
-        return Ok(outcome);
-    }
-
-    let cutoff_us = jiff::Timestamp::now().as_microsecond()
-        - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
-    match writer.close_abandoned_sessions(cutoff_us).await {
-        Ok(closed) => outcome.abandoned_sessions_closed = closed,
-        Err(e) => {
-            outcome.errors += 1;
-            tracing::warn!(error = %e, "scheduled abandoned-session close failed");
+    if close_abandoned_sessions {
+        let cutoff_us = jiff::Timestamp::now().as_microsecond()
+            - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
+        match writer.close_abandoned_sessions(cutoff_us).await {
+            Ok(closed) => outcome.abandoned_sessions_closed = closed,
+            Err(e) => {
+                outcome.errors += 1;
+                tracing::warn!(error = %e, "scheduled abandoned-session close failed");
+            }
         }
     }
 
+    refresh_live_planner_stats(writer, reader).await;
+
     Ok(outcome)
+}
+
+async fn refresh_live_planner_stats(writer: &WriterHandle, reader: &ReaderPool) {
+    match writer.optimize_planner_stats().await {
+        Ok(()) => reader.refresh_planner_stats(),
+        Err(e) => tracing::warn!(error = %e, "scheduled planner-statistics refresh failed"),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3395,6 +3409,18 @@ async fn configure_embedder(
     let model = cfg.model.clone();
     let dim = cfg.dim;
     let defaulted = cfg.defaulted;
+    // The unset-provider default degrades to no embedder on any failure,
+    // which would swallow reserve keys the operator listed (they can never
+    // apply to the keyless local default). Refuse before the best-effort
+    // paths below, including the background model fetch, can hide it.
+    if defaulted && !config.embedding_fallback_api_key_envs.is_empty() {
+        anyhow::bail!(
+            "embedding_fallback_api_key_envs is set, but embedding_provider is unset, so \
+             the keyless local default would run and ignore those keys; set \
+             embedding_provider to the provider the keys belong to, or remove \
+             embedding_fallback_api_key_envs"
+        );
+    }
     // Local embeddings: fetch the model once, checksum-pinned, before
     // the loader runs (docs/local-embeddings.md). Offline installs drop
     // the files into models/ by hand and never hit the network.
@@ -3448,7 +3474,7 @@ async fn configure_embedder(
                 )?;
         }
     }
-    let embedder = match build_embedder(cfg) {
+    let embedder = match config.build_embedder_with_fallback_keys(cfg) {
         Ok(e) => e,
         Err(e) if defaulted => {
             tracing::warn!(
@@ -3619,15 +3645,66 @@ fn configure_consolidator(
     if let Some(consolidator) = &consolidator {
         server = server.with_consolidator(wiki.clone(), consolidator.clone());
     }
+    let rerank_endpoint = match reranker_backend {
+        Some(RerankerBackend::RerankApi | RerankerBackend::DecisionsChoice) => {
+            config.rerank_endpoint()?
+        }
+        _ => {
+            if config.rerank_endpoint.is_set() {
+                tracing::warn!(
+                    "[rerank_endpoint] is set but reranker is neither `rerank-api` nor \
+                     `decisions-choice`; it is ignored"
+                );
+            }
+            None
+        }
+    };
     if let Some(backend) = reranker_backend {
-        let reranker: Arc<dyn ai_memory_llm::Reranker> = match backend {
-            RerankerBackend::Llm => {
+        let reranker: Arc<dyn ai_memory_llm::Reranker> = match (backend, rerank_endpoint) {
+            (RerankerBackend::Llm, _) => {
                 let llm = providers.get(LlmWorkload::Rerank).context(
                     "AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider",
                 )?;
                 Arc::new(ai_memory_llm::LlmReranker::new(llm.clone()))
             }
-            RerankerBackend::DecisionsChoice => {
+            (RerankerBackend::DecisionsChoice, Some(endpoint)) => {
+                let adapter = ai_memory_llm::DecisionsReranker::gateway(
+                    endpoint.auth,
+                    endpoint.model,
+                    &endpoint.url,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https \
+                     url (or http to a loopback IP) and, for a non-loopback url, \
+                     rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, Some(endpoint)) => {
+                let adapter = ai_memory_llm::RerankApiReranker::new(
+                    endpoint.auth,
+                    &endpoint.url,
+                    endpoint.model,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http \
+                     to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::RerankApi, None) => anyhow::bail!(
+                "AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model \
+                 (and api_key_env for a non-loopback url); no endpoint or key is inferred"
+            ),
+            (RerankerBackend::DecisionsChoice, None) => {
                 let key = config
                     .provider_api_key(ProviderChoice::OpenAi)
                     .filter(|key| !key.expose_secret().trim().is_empty());
@@ -3657,7 +3734,7 @@ fn configure_consolidator(
                 }
                 Arc::new(adapter)
             }
-            RerankerBackend::Local => {
+            (RerankerBackend::Local, _) => {
                 let models_dir = config.data_dir.join("models");
                 let reranker = ai_memory_llm::LocalReranker::load(&models_dir)
                     .context("loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)")?
@@ -5268,6 +5345,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5592,6 +5670,7 @@ mod tests {
                 actor_user: None,
                 occurred_at: Some(last_activity),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6109,6 +6188,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6215,6 +6295,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6298,6 +6379,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6457,6 +6539,7 @@ mod tests {
                         cwd: None,
                         actor_user: None,
                         origin: None,
+                        lineage: None,
                     })
                     .await
                     .unwrap();
@@ -6611,6 +6694,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6722,6 +6806,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6824,6 +6909,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7003,6 +7089,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7646,6 +7733,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7967,6 +8055,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_sweep_tick_refreshes_live_reader_planner_statistics() {
+        let (_tmp, store, wiki, ws, proj, _second) = two_project_wiki().await;
+        let sid = ai_memory_core::SessionId::new();
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::ClaudeCode,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "seed".into(),
+                    body: "seed needle".into(),
+                    importance: 5,
+                    occurred_at: None,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let plan_sql = "EXPLAIN QUERY PLAN \
+                        SELECT COUNT(*) FROM observations_fts \
+                        CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                        WHERE observations_fts MATCH 'needle'";
+
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute_batch("ANALYZE observations;").unwrap();
+        }
+
+        // Prime `store.reader`'s pooled connection while `sqlite_stat1` records 1 row.
+        let stale_plan: Vec<String> = store
+            .reader
+            .with_conn(move |conn| {
+                let mut stmt = conn.prepare(plan_sql)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert!(
+            stale_plan.iter().any(|d| d.contains("SCAN observations")),
+            "expected stale stats to scan observations, got {stale_plan:?}"
+        );
+
+        {
+            let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE copies(n) AS (
+                     VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 512
+                 )
+                 INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+                 SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+                 FROM observations CROSS JOIN copies;",
+            )
+            .unwrap();
+        }
+
+        let outcome = run_scheduled_sweep_tick(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            &ai_memory_store::DecayParams::default(),
+            0.0,
+            ObservationRetention::default(),
+            ai_memory_consolidate::LedgerRetention::default(),
+            0,
+            false,
+            ai_memory_consolidate::ColdClusterDedup::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.errors, 0);
+
+        let (estimate, fresh_plan): (i64, Vec<String>) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                let mut stmt = conn.prepare(plan_sql)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((est, rows))
+            })
+            .await
+            .unwrap();
+        assert!(estimate > 1, "expected refreshed estimate, got {estimate}");
+        assert!(
+            fresh_plan
+                .iter()
+                .any(|d| d.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "expected rowid lookup after scheduled sweep tick, got {fresh_plan:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn forget_sweep_leaves_session_closure_to_the_configured_idle_tick() {
         for (idle_end_after_hours, expected_open) in [(0, false), (72, true)] {
             let (_tmp, store, wiki, ws, proj, _second) = two_project_wiki().await;
@@ -7984,6 +8193,7 @@ mod tests {
                     actor_user: None,
                     occurred_at: Some(last_activity),
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -9635,6 +9845,28 @@ mod tests {
             err.to_string()
                 .contains("AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reserve_embedding_keys_with_the_unset_provider_default_stop_startup() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let cfg = Config {
+            data_dir: tmp.path().to_path_buf(),
+            embedding_fallback_api_key_envs: vec!["GEMINI_KEY_B".into()],
+            ..Config::default()
+        };
+        assert!(cfg.embedder_config().unwrap().unwrap().defaulted);
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+
+        let err = match configure_embedder(&cfg, &store, wiki, &ProviderHealth::default()).await {
+            Ok(_) => panic!("reserve keys must not be silently dropped by the local default"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("embedding_fallback_api_key_envs"),
+            "{err:#}"
         );
     }
 

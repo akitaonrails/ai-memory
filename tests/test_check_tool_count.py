@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/check-tool-count.sh."""
+
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+SCRIPT = REPO_ROOT / "scripts" / "check-tool-count.sh"
+BASH = shutil.which("bash")
+
+
+def registration(method: str, name: str | None = None) -> str:
+    """One `#[tool(` registration, shaped like the MCP server's own."""
+    renamed = f'        name = "{name}",\n' if name else ""
+    return (
+        "    #[tool(\n"
+        f"{renamed}"
+        '        description = "x",\n'
+        "    )]\n"
+        f"    async fn {method}(&self) -> String {{\n"
+        '        String::new()\n'
+        "    }\n"
+    )
+
+
+def write_tree(
+    root: pathlib.Path,
+    registered: list[tuple[str, str | None]],
+    documented: list[str],
+    *,
+    heading: int | None = None,
+    prose: int | None = None,
+    agents: int | None = None,
+) -> None:
+    """A minimal repository whose four count surfaces can be varied apart."""
+    count = len(registered)
+    heading = count if heading is None else heading
+    prose = count if prose is None else prose
+    agents = count if agents is None else agents
+
+    source = root / "crates" / "ai-memory-mcp" / "src"
+    source.mkdir(parents=True, exist_ok=True)
+    (source / "server.rs").write_text(
+        "".join(registration(method, name) for method, name in registered),
+        encoding="utf-8",
+    )
+
+    docs = root / "docs"
+    docs.mkdir(exist_ok=True)
+    rows = "".join(f"| `{name}` | what it does |\n" for name in documented)
+    (docs / "ARCHITECTURE.md").write_text(
+        f"## MCP tool surface ({heading} tools)\n\n"
+        f"The count is now {prose}.\n\n"
+        "| Tool | Purpose |\n| --- | --- |\n"
+        f"{rows}",
+        encoding="utf-8",
+    )
+    (root / "AGENTS.md").write_text(
+        f"The tool count is currently {agents}.\n", encoding="utf-8"
+    )
+
+
+@unittest.skipUnless(BASH, "bash is unavailable")
+class CheckToolCountTests(unittest.TestCase):
+    def run_gate(self, root: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [BASH, str(SCRIPT), "--root", str(root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_names_and_counts_that_match_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                [("memory_query", None), ("memory_recent", None)],
+                ["memory_query", "memory_recent"],
+            )
+            result = self.run_gate(root)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_renamed_tool_is_rejected_when_the_count_still_matches(self):
+        """The count is unchanged, so only the names give the drift away."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                [("memory_query", None), ("memory_renamed", None)],
+                ["memory_query", "memory_recent"],
+            )
+            result = self.run_gate(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("memory_renamed", result.stderr)
+            self.assertIn("memory_recent", result.stderr)
+
+    def test_a_tool_renamed_through_the_attribute_is_read(self):
+        """rmcp takes the name from `#[tool(name = ...)]`, not the method."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                [("memory_query", "memory_search")],
+                ["memory_search"],
+            )
+            self.assertEqual(self.run_gate(root).returncode, 0)
+
+            # The same registration with the method name documented is drift.
+            write_tree(
+                root,
+                [("memory_query", "memory_search")],
+                ["memory_query"],
+            )
+            self.assertNotEqual(self.run_gate(root).returncode, 0)
+
+    def test_a_table_row_that_disappeared_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                [("memory_query", None), ("memory_recent", None)],
+                ["memory_query"],
+            )
+            self.assertNotEqual(self.run_gate(root).returncode, 0)
+
+    def test_a_prose_count_that_drifted_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                [("memory_query", None), ("memory_recent", None)],
+                ["memory_query", "memory_recent"],
+                prose=1,
+            )
+            self.assertNotEqual(self.run_gate(root).returncode, 0)
+
+    def test_a_tree_without_registrations_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, [], [])
+            self.assertNotEqual(self.run_gate(root).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

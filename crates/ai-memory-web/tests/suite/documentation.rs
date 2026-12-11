@@ -248,7 +248,7 @@ async fn documentation_translated_links_resolve_like_the_english_guides() {
 #[tokio::test]
 async fn installation_guide_links_reach_their_rendered_headings() {
     let (_tmp, web, _) = setup();
-    for language in ["en", "pt-BR"] {
+    for language in ["en", "pt-BR", "es-AR"] {
         let (status, html) = get_in(&web, "/docs/install", language).await;
         assert_eq!(status, StatusCode::OK, "{language}");
         assert!(html.contains(r#"id="nix-nixos""#), "{language}");

@@ -65,6 +65,7 @@ async fn open_session(
             cwd: Some("/repo".into()),
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -2365,6 +2366,168 @@ async fn parallel_live_sessions_keep_their_own_checkpoint_batons() {
         .unwrap()
         .unwrap();
     assert_eq!(state(alpha_baton).await, HandoffState::Expired);
+}
+
+/// Concurrent conversations in one folder (#2702). An automatic baton takes
+/// its source session's lineage, and neither same-directory supersession nor
+/// a claim's sweep reaches across lineages: conversation Y ending, or a Y
+/// baton being claimed, leaves conversation X's baton open. Within one
+/// lineage both still retire the older baton (control). A session keeps the
+/// first lineage it was given.
+#[tokio::test]
+async fn automatic_batons_supersede_only_within_their_conversation_lineage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let session = |lineage: Option<&str>| {
+        let store = &store;
+        let lineage = lineage.map(|l| ai_memory_core::SessionLineage::parse(l).unwrap());
+        async move {
+            let id = SessionId::new();
+            store
+                .writer
+                .begin_session(NewSession {
+                    occurred_at: None,
+                    id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::ClaudeCode,
+                    cwd: Some("/repo".into()),
+                    actor_user: None,
+                    origin: None,
+                    lineage,
+                })
+                .await
+                .unwrap();
+            id
+        }
+    };
+    let ended_baton = |id: SessionId, summary: &'static str| {
+        let store = &store;
+        async move {
+            store.writer.end_session(id, None).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            store
+                .writer
+                .insert_handoff(NewHandoff {
+                    workspace_id: ws,
+                    project_id: proj,
+                    from_session_id: Some(id),
+                    from_agent: AgentKind::ClaudeCode,
+                    to_agent: None,
+                    cwd: Some("/repo".into()),
+                    summary: summary.into(),
+                    open_questions: Vec::new(),
+                    next_steps: Vec::new(),
+                    files_touched: Vec::new(),
+                    owner_user: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let handoff = |id| {
+        let reader = store.reader.clone();
+        async move { reader.handoff_by_id(id).await.unwrap().unwrap() }
+    };
+    let lineage_of = |id: ai_memory_core::HandoffId| {
+        let path = store.db_path().to_path_buf();
+        move || -> Option<String> {
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .query_row(
+                    "SELECT lineage FROM handoffs WHERE id = ?1",
+                    [id.as_bytes().to_vec()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        }
+    };
+
+    let x1 = session(Some("conv-x")).await;
+    // A later, different lineage never replaces the first one.
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: x1,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: Some("/repo".into()),
+            actor_user: None,
+            origin: None,
+            lineage: ai_memory_core::SessionLineage::parse("conv-z"),
+        })
+        .await
+        .unwrap();
+    let x_baton = ended_baton(x1, "x one").await;
+    assert_eq!(lineage_of(x_baton)().as_deref(), Some("conv-x"));
+
+    // Conversation Y ends in the same directory: X's baton survives.
+    let y1 = session(Some("conv-y")).await;
+    let y_baton = ended_baton(y1, "y one").await;
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    // A session with no lineage ends there too: X's and Y's both survive.
+    let n1 = session(None).await;
+    let n_baton = ended_baton(n1, "plain").await;
+    assert_eq!(lineage_of(n_baton)(), None);
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(y_baton).await.lifecycle.state, HandoffState::Open);
+
+    // Claiming Y's baton sweeps nothing of X's.
+    let receiver_y = session(Some("conv-y")).await;
+    assert!(
+        store
+            .writer
+            .accept_handoff(HandoffAcceptance {
+                handoff_id: y_baton,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: AgentKind::ClaudeCode,
+                accepting_session: Some(receiver_y),
+                accepting_user: None,
+                owner_filter: OwnerFilter::Any,
+                receiving_cwd: Some("/repo".into()),
+            })
+            .await
+            .unwrap()
+    );
+    assert_eq!(handoff(x_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(n_baton).await.lifecycle.state, HandoffState::Open);
+
+    // Control: a newer X baton in the same directory retires the older one.
+    let x2 = session(Some("conv-x")).await;
+    let x2_baton = ended_baton(x2, "x two").await;
+    assert_eq!(
+        handoff(x_baton).await.lifecycle.state,
+        HandoffState::Expired
+    );
+    assert_eq!(handoff(x2_baton).await.lifecycle.state, HandoffState::Open);
+    assert_eq!(handoff(n_baton).await.lifecycle.state, HandoffState::Open);
+
+    // The startup selection itself is lineage-scoped (NULL matches NULL).
+    let pick = |lineage: Option<&str>| {
+        let reader = store.reader.clone();
+        let lineage = lineage.and_then(ai_memory_core::SessionLineage::parse);
+        async move {
+            reader
+                .startup_handoff(
+                    ws,
+                    proj,
+                    Some("/repo".into()),
+                    OwnerFilter::Any,
+                    jiff::Timestamp::now(),
+                    lineage,
+                )
+                .await
+                .unwrap()
+                .map(|h| h.scope.id)
+        }
+    };
+    assert_eq!(pick(Some("conv-x")).await, Some(x2_baton));
+    assert_eq!(pick(None).await, Some(n_baton));
+    assert_eq!(pick(Some("conv-q")).await, None);
 }
 
 /// Automatic delivery re-checks the source inside the claim, and the claim's
@@ -5152,6 +5315,7 @@ async fn another_operators_observations_lift_their_session_page_in_a_shared_proj
             cwd: Some("/repo".into()),
             actor_user: Some(operator("operator-b")),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -5205,6 +5369,7 @@ async fn owned_session(
             cwd: Some("/repo".into()),
             actor_user: owner,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -5389,6 +5554,7 @@ async fn owned_session_purge_refuses_foreign_shared_and_wrong_scope_sessions() {
                 cwd: None,
                 actor_user: owner.map(str::to_string),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5540,6 +5706,7 @@ async fn owned_session_purge_refuses_cross_project_cascades_with_admin_control()
             cwd: None,
             actor_user: Some("user:cascade-alice".into()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -6288,6 +6455,7 @@ async fn interrupted_recovery_refuses_foreign_scope_owner_and_receiver_with_cont
                 cwd: Some("/repo".into()),
                 actor_user: Some(operator(owner)),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6734,6 +6902,7 @@ async fn a_refused_link_names_the_holder_only_for_the_runs_own_operator_and_harn
                 cwd: Some("/repo".into()),
                 actor_user: actor_user.map(operator),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6812,6 +6981,7 @@ async fn agent_mismatch_names_the_bound_agent_only_to_an_admitted_owner() {
         cwd: Some("/repo".into()),
         actor_user: owner.map(str::to_owned),
         origin: None,
+        lineage: None,
     };
     let event = |id: SessionId| {
         Sanitized::new(
@@ -6963,9 +7133,14 @@ async fn an_explicit_handoff_from_a_live_session_is_delivered_and_claimed_once()
     };
     let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(10);
     let startup = || {
-        store
-            .reader
-            .startup_handoff(ws, proj, Some("/repo".into()), OwnerFilter::Any, cutoff)
+        store.reader.startup_handoff(
+            ws,
+            proj,
+            Some("/repo".into()),
+            OwnerFilter::Any,
+            cutoff,
+            None,
+        )
     };
 
     // Control: the busy session's automatic baton is not offered.

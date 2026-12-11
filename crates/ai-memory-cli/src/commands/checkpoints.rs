@@ -39,22 +39,24 @@ pub async fn run(config: &Config, args: CheckpointsArgs) -> Result<()> {
     .await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&checkpoints)?);
+        let json = serde_json::to_string_pretty(&checkpoints)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
 
     if checkpoints.is_empty() {
-        println!("{}", i18n.text("cli-checkpoints-no-wiki-checkpoints-found"));
+        let text = i18n.text("cli-checkpoints-no-wiki-checkpoints-found");
+        crate::terminal::write_stdout(format_args!("{text}\n"))?;
         return Ok(());
     }
 
     for cp in checkpoints {
-        println!(
-            "{}  {}  {}",
+        crate::terminal::write_stdout(format_args!(
+            "{}  {}  {}\n",
             terminal_text(&cp.short_oid),
             cp.time,
             terminal_text(&cp.summary)
-        );
+        ))?;
     }
     Ok(())
 }

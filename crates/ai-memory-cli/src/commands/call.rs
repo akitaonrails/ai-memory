@@ -20,6 +20,7 @@ use crate::cli::CallArgs;
 use crate::commands::install_mcp::mcp_server_url_from_base;
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, display_url};
+use crate::terminal::outln;
 
 /// Run the `call` subcommand and return its exit code: 0, or 1 when the tool
 /// reported an error. A JSON-RPC error or an unreachable server is an `Err`.
@@ -57,7 +58,7 @@ async fn call(
 ) -> Result<i32> {
     let Some(tool) = args.tool else {
         let tools = client.peer().list_all_tools().await?;
-        println!("{}", serde_json::to_string_pretty(&tools)?);
+        outln!("{}", serde_json::to_string_pretty(&tools)?)?;
         return Ok(0);
     };
     let mut request = CallToolRequestParams::new(tool);
@@ -85,6 +86,6 @@ async fn call(
         eprintln!("{text}");
         return Ok(1);
     }
-    println!("{text}");
+    outln!("{text}")?;
     Ok(0)
 }

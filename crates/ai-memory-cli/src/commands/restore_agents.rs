@@ -16,16 +16,15 @@ use tar::Archive;
 use tracing::info;
 
 use crate::cli::{AgentBackupScope, McpClient, RestoreAgentsArgs};
-use crate::commands::backup_agents::matches_agent_filter;
+use crate::commands::backup_agents::{
+    MAX_ARCHIVE_ENTRIES, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, checked_archive_payload_size,
+    matches_agent_filter,
+};
 use crate::commands::path_util::{
     agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
 };
 use crate::config::Config;
 
-const MAX_ARCHIVE_ENTRIES: usize = 20_000;
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
@@ -99,6 +98,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
     let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
+    let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
     let overrides = TargetOverrides {
         claude: claude_override.as_deref(),
         codex: codex_override.as_deref(),
@@ -107,6 +107,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         gemini: gemini_override.as_deref(),
         grok: grok_override.as_deref(),
         kiro: kiro_override.as_deref(),
+        qwen: qwen_override.as_deref(),
     };
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
@@ -313,10 +314,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
         if size > limit {
             bail!("archive entry {:?} exceeds the {} byte limit", path, limit);
         }
-        total_bytes = total_bytes
-            .checked_add(size)
-            .filter(|total| *total <= MAX_ARCHIVE_BYTES)
-            .ok_or_else(|| anyhow!("archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"))?;
+        total_bytes = checked_archive_payload_size(total_bytes, size)?;
 
         if path == "manifest.json" {
             if manifest_bytes.is_some() {
@@ -399,6 +397,8 @@ struct TargetOverrides<'a> {
     grok: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
+    /// `QWEN_HOME`.
+    qwen: Option<&'a Path>,
 }
 
 fn resolve_target(
@@ -484,6 +484,12 @@ fn resolve_target(
     if entry.agent == AgentKind::KiroCli
         && let Some(custom_dir) = overrides.kiro
         && let Some(relative) = entry.target_relative.strip_prefix(".kiro/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::QwenCode
+        && let Some(custom_dir) = overrides.qwen
+        && let Some(relative) = entry.target_relative.strip_prefix(".qwen/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -966,6 +972,7 @@ mod tests {
                 gemini: None,
                 grok: None,
                 kiro: None,
+                qwen: None,
             };
             resolve_target(&entry(scope, target_relative), home, cwd, overrides).unwrap()
         };

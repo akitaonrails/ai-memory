@@ -295,6 +295,7 @@ pub async fn evaluate_corpus(
                 actor_user: None,
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await?;
         for obs in &case.observations {
@@ -476,6 +477,7 @@ pub async fn evaluate_corpus(
             actor_user: None,
             occurred_at: None,
             origin: None,
+            lineage: None,
         })
         .await?;
     let op_obs = insert_obs(

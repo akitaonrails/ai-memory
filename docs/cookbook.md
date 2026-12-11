@@ -84,16 +84,25 @@ into a hook or a test.
 Your agent can pass `source_files` to `memory_write_page`: the repository
 files the page describes, each with the commit it was checked against
 (`[{"path": "bin/deploy.sh", "commit": "3f2a9c1"}]`, up to 16). Before opening
-a PR or after a refactor, run `ai-memory check-diff` (for example `ai-memory
-check-diff origin/main...HEAD`) to intersect changed git files against
-`GET /api/v1/source-files` (`_rules/`, `decisions/`, and `gotchas/` matches sort
-first), or run `ai-memory lint` to surface `code_stale` findings when any
-`source_files` entry is missing or modified since its recorded commit. Against
-a remote server with no checkout access, you can also check an entry manually:
+a PR or after a refactor, run these commands from your local Git checkout.
+The server must expose the [source-file API](programmatic-memory.md#read-source-file-links)
+through `serve --enable-api` or `serve --enable-web`. The server can run
+remotely because the CLI checks the Git history locally.
 
 ```bash
-ai-memory check-diff origin/main...HEAD
+ai-memory check-diff --base origin/main...HEAD
 ai-memory lint
+```
+
+`check-diff` lists pages linked to files changed on your branch since it
+diverged from `origin/main`. Matches in `_rules/`, `decisions/`, and
+`gotchas/` sort first. `lint` reports `code_stale` when a linked file is
+missing or has changed since its recorded commit.
+
+For a manual check from the checkout, substitute the page's recorded commit
+and source-file path.
+
+```bash
 git --literal-pathspecs diff --quiet 3f2a9c1 -- bin/deploy.sh
 ```
 
@@ -563,6 +572,10 @@ ai-memory run --yolo claude
   flags on purpose: they would collide with the harness's own flags (Claude
   Code has a `--worktree`). The credential mounts need ai-jail 2.5.0; toggles
   your installed ai-jail lacks are hidden, and naming one is an error.
+  `--jail=protect-git-metadata` (ai-jail 3.8.0) stops the agent writing
+  `.git/hooks`, `.git/config` and `.gitmodules` while it can still commit.
+  It only goes on: `no-protect-git-metadata` is refused, so ai-memory never
+  turns off a protection your own ai-jail config enables.
 - **Connecting back to ai-memory.** The jailed process automatically receives
   the resolved server URL and URL base path, including a remote server from
   `config.toml`. A root bearer read from `config.toml` or
@@ -661,9 +674,13 @@ which has three consequences on a solo server:
 - **Do not export the `aim_` key globally in your shell.** Native `aim_` keys
   always authenticate as `AuthLevel::User` (even for a `root` user) and
   receive `403 Forbidden` on root-only `/admin/*` endpoints. Exporting
-  `AI_MEMORY_AUTH_TOKEN` overrides `bearer_token_file` for every CLI command
-  and breaks root-only subcommands (`api-key`, `profile`, `user`,
-  `move-session`). Inject the key only for `--jail` or `--yolo` `run`
+  `AI_MEMORY_AUTH_TOKEN` makes every CLI command authenticate with it instead
+  of `bearer_token_file`, which breaks root-only subcommands (`api-key`,
+  `profile`, `user`, `move-session`). Credentials that outlive the command
+  (`run` auto-wiring and the `upgrade` hook refresh) still come from
+  `bearer_token_file`, unless `AI_MEMORY_SERVER_URL` is exported too: then
+  the env URL and env token are kept together. Inject the key only for
+  `--jail` or `--yolo` `run`
   launches (unless `--no-jail` is set) with a small bash function:
 
   ```bash
@@ -695,10 +712,12 @@ which has three consequences on a solo server:
   `aim_` key and `--no-autowire`, while admin commands and plain runs keep
   using `bearer_token_file`. Passing `--no-autowire` stops the re-exec inside
   `ai-jail`'s private home (where `<data_dir>/autowire-state` is hidden) from
-  re-running MCP auto-wiring on every jailed launch and overwriting static HTTP
-  MCP entries with the inline `aim_` key; wire each harness once outside
-  `--jail` (or with `ai-memory install-mcp --client <harness> --apply`) so
-  unjailed runs keep root access and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
+  re-running MCP auto-wiring on every jailed launch. Auto-wiring persists the
+  `bearer_token_file` token rather than the injected key, but with
+  `AI_MEMORY_SERVER_URL` also exported it keeps the env pair and would write
+  the inline `aim_` key over static HTTP MCP entries. Wire each harness once
+  outside `--jail` (or with `ai-memory install-mcp --client <harness> --apply`)
+  so unjailed runs keep root access and jailed runs use `AI_MEMORY_AUTH_TOKEN`.
 
 See [`design-yolo-safety-ai-jail.md`](design-yolo-safety-ai-jail.md) for the
 full contract.
@@ -722,6 +741,30 @@ Pick one scope per machine: Claude Code merges project and user hooks. The
 installer warns when the file is not git-ignored, and `ai-memory uninstall
 --only hooks --apply` from inside the checkout removes the entries again.
 Claude Code only; other harnesses keep their user-level hook files.
+
+## Recipe: skip hook capture on automated runs
+
+When a script or orchestrator runs `claude`, `codex`, or another wired harness
+in batch jobs or temporary worktrees, set `AI_MEMORY_CAPTURE_OWNER` in the
+launcher's child environment to any non-whitespace label:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Summarize the failing test"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Verify the schema diff"
+```
+
+All four hook front doors (native `ai-memory hook`, POSIX shell scripts,
+PowerShell scripts, and generated OpenCode, OpenCode 2, OMP, Pi, and OpenClaw
+plugins) check this variable at runtime. Because no custom shell prefix is added
+to `~/.claude/settings.json` or `~/.codex/hooks.json`, the setting survives
+`ai-memory install-hooks --apply`, `ai-memory setup`, and upgrades.
+
+Automated child processes record no sessions, observations, spool files, or
+consolidation jobs. MCP recall stays active, and startup handoff requests pass
+`claim=0` so open handoffs left for your next interactive session are never
+consumed. Export the variable only for the automated child process so normal
+interactive terminals keep capturing. Full contract:
+[`external-lifecycle.md`](external-lifecycle.md#skip-hook-capture-on-automated-runs).
 
 ## Recipe: send different repositories to different servers
 
