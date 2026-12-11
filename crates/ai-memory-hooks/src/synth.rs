@@ -498,21 +498,26 @@ fn build_digest(
     let mut prompt_titles = prompts.first;
     prompt_titles.extend(prompts.last);
 
-    // Bodies only for a title that could be the subagent preamble: the title
-    // rule is the one reader of a prompt body, and the walk stops once the
-    // title is settled.
-    let mut title_scan = PromptTitleScan::default();
+    // Prefer a name the harness reported for this session (#1948/#2805) owned
+    // by this scope over prompt heuristics, without reading any prompt bodies.
+    // Otherwise scan prompt bodies only for a title that could be the subagent
+    // preamble, stopping once the title is settled.
     let mut prompt_bodies_read = 0;
-    snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
-        prompt_bodies_read += usize::from(body.is_some());
-        title_scan.push(title, body.unwrap_or(""))
-    })?;
-    let title = match title_scan.finish() {
-        PromptTitle::Found(title) => title,
-        PromptTitle::RejectedPreamble => format!("Session {session_id}"),
-        PromptTitle::Unusable => snapshot
-            .scan(ObservationOrder::Asc, &[], None, fallback_title)?
-            .unwrap_or_else(|| title_without_candidate(session_id, total)),
+    let title = if let Some(explicit_title) = snapshot.display_name()? {
+        explicit_title
+    } else {
+        let mut title_scan = PromptTitleScan::default();
+        snapshot.scan_prompts(SUBAGENT_PROMPT_PREAMBLE, |title, body| {
+            prompt_bodies_read += usize::from(body.is_some());
+            title_scan.push(title, body.unwrap_or(""))
+        })?;
+        match title_scan.finish() {
+            PromptTitle::Found(title) => title,
+            PromptTitle::RejectedPreamble => format!("Session {session_id}"),
+            PromptTitle::Unusable => snapshot
+                .scan(ObservationOrder::Asc, &[], None, fallback_title)?
+                .unwrap_or_else(|| title_without_candidate(session_id, total)),
+        }
     };
 
     let tools = snapshot.tool_titles()?;
@@ -2198,7 +2203,8 @@ mod tests {
 #[cfg(test)]
 mod load_with_count_scopes {
     use ai_memory_core::{
-        AgentKind, NewObservation, NewSession, ObservationKind, Sanitized, Sanitizer,
+        AgentKind, NewObservation, NewSession, ObservationKind, OwnerFilter, Sanitized, Sanitizer,
+        SessionDisplayName,
     };
     use ai_memory_store::Store;
 
@@ -2358,5 +2364,144 @@ mod load_with_count_scopes {
             .unwrap();
         assert_eq!(count, 3, "the count covers every project's rows");
         assert_eq!(digest.total, 1, "the digest holds only this project's row");
+    }
+
+    /// A name the harness reported for the session (#1948) titles its page
+    /// over the prompt-derived guess (#2805); a session without one keeps the
+    /// prompt rule.
+    #[tokio::test]
+    async fn a_reported_session_name_titles_the_page_over_the_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default".to_string())
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "names", None)
+            .await
+            .unwrap();
+        let admit = |sid: SessionId, name: Option<&str>| {
+            let session = NewSession {
+                id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::OpenCode,
+                cwd: None,
+                actor_user: None,
+                occurred_at: None,
+                origin: None,
+                lineage: None,
+            };
+            let prompt = NewObservation {
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj,
+                kind: ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "Notice from the parent agent about task".into(),
+                body: String::new(),
+                importance: 5,
+                occurred_at: None,
+                file_path: None,
+                trust_class: None,
+            };
+            let display_name = name.map(|name| SessionDisplayName {
+                name: name.into(),
+                updated_ns: 1,
+            });
+            store.writer.admit_hook_session_event_with_name(
+                session,
+                Sanitized::new(prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                display_name,
+            )
+        };
+        let named = SessionId::new();
+        let unnamed = SessionId::new();
+        admit(named, Some("Inspect the runtime API")).await.unwrap();
+        admit(unnamed, None).await.unwrap();
+
+        let reader = store.reader.clone();
+        let digest = SessionDigest::load(&reader, ws, proj, named).await.unwrap();
+        assert_eq!(digest.title, "Inspect the runtime API");
+        let page = synthesize_session_page(ws, proj, named, AgentKind::OpenCode, &digest);
+        assert_eq!(page.title, "Inspect the runtime API");
+        assert_eq!(page.frontmatter_json["title"], "Inspect the runtime API");
+
+        let digest = SessionDigest::load(&reader, ws, proj, unnamed)
+            .await
+            .unwrap();
+        assert_eq!(digest.title, "Notice from the parent agent about task");
+
+        // Multiline session labels collapse to a single line so embedded
+        // newlines cannot break out of `# {title}` into the Markdown body, and
+        // named sessions skip prompt-body scans even on subagent-preamble turns.
+        let multiline = SessionId::new();
+        let preamble_prompt = NewObservation {
+            session_id: multiline,
+            workspace_id: ws,
+            project_id: proj,
+            kind: ObservationKind::UserPrompt,
+            extension: None,
+            source_event: None,
+            title: "You are a subagent spawned by another session.".into(),
+            body: "You are a subagent spawned by another session.\nDetails".into(),
+            importance: 5,
+            occurred_at: None,
+            file_path: None,
+            trust_class: None,
+        };
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                NewSession {
+                    id: multiline,
+                    workspace_id: ws,
+                    project_id: proj,
+                    agent_kind: AgentKind::OpenCode,
+                    cwd: None,
+                    actor_user: None,
+                    occurred_at: None,
+                    origin: None,
+                    lineage: None,
+                },
+                Sanitized::new(preamble_prompt, &Sanitizer::builtin()),
+                OwnerFilter::Any,
+                None,
+                None,
+                Some(SessionDisplayName {
+                    name: "Inspect\nthe\truntime API\n## Injected".into(),
+                    updated_ns: 1,
+                }),
+            )
+            .await
+            .unwrap();
+        let (digest, stats) = reader
+            .read_session_observations(ws, proj, multiline, move |snap| {
+                build_digest(snap, multiline)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            stats.prompt_bodies_read, 0,
+            "named sessions short-circuit before scanning prompt bodies"
+        );
+        assert_eq!(digest.title, "Inspect the runtime API ## Injected");
+        let page = synthesize_session_page(ws, proj, multiline, AgentKind::OpenCode, &digest);
+        assert!(
+            page.body
+                .starts_with("# Inspect the runtime API ## Injected\n\n")
+        );
+        assert!(
+            !page.body.contains("\n## Injected"),
+            "newline in display_name must never inject a Markdown heading section: {}",
+            page.body
+        );
     }
 }

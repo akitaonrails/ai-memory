@@ -6063,6 +6063,109 @@ impl ReaderPool {
         .await
     }
 
+    /// Explicit harness session label (`sessions.display_name`, #1948/#2805)
+    /// owned by `(workspace_id, project_id)`, collapsed to a single line.
+    ///
+    /// Bound to `(workspace_id, project_id)` per security boundary Row 4d2: a
+    /// session owned by another project returns `None`.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn session_display_name_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            query_session_display_name(
+                conn,
+                session_id.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            )
+        })
+        .await
+    }
+
+    /// Read the recorded [`ai_memory_core::PageEvidence`] and `page_sources`
+    /// rows for `page_id` inside `(workspace_id, project_id)` so a metadata-only
+    /// retitle of an already-consolidated session page preserves its citations.
+    ///
+    /// Joins `pages` on `(id, workspace_id, project_id)` so a foreign project's
+    /// `page_id` is refused and returns an empty vector.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn page_evidence_by_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_id: PageId,
+    ) -> StoreResult<Vec<ai_memory_core::PageEvidence>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT pe.source_kind, pe.source_id \
+                 FROM page_evidence pe \
+                 JOIN pages p ON p.id = pe.page_id \
+                 WHERE pe.page_id = ?1 AND p.workspace_id = ?2 AND p.project_id = ?3 \
+                 ORDER BY pe.created_at ASC, pe.source_kind ASC, pe.source_id ASC",
+            )?;
+            let raw_rows: Vec<(String, String)> = stmt
+                .query_map(
+                    params![
+                        page_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            if raw_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut src_stmt = conn.prepare_cached(
+                "SELECT observation_id FROM page_sources \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND page_id = ?3 \
+                 ORDER BY created_at ASC, observation_id ASC",
+            )?;
+            let raw_obs: Vec<Vec<u8>> = src_stmt
+                .query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        page_id.as_bytes(),
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut source_obs = Vec::with_capacity(raw_obs.len());
+            for blob in raw_obs {
+                source_obs.push(ObservationId::from_slice(&blob)?);
+            }
+            let mut out = Vec::with_capacity(raw_rows.len());
+            for (kind_str, source_id) in raw_rows {
+                let Ok(kind) = kind_str.parse::<ai_memory_core::PageEvidenceKind>() else {
+                    continue;
+                };
+                let observations = if kind == ai_memory_core::PageEvidenceKind::Session
+                    && !source_obs.is_empty()
+                {
+                    ai_memory_core::SourceObservations::Listed(source_obs.clone())
+                } else {
+                    ai_memory_core::SourceObservations::Unrecorded
+                };
+                out.push(ai_memory_core::PageEvidence {
+                    kind,
+                    source_id,
+                    observations,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Page through one session's raw observations as seen from one scope.
     ///
     /// Only the rows that landed in `(workspace_id, project_id)` are returned:
@@ -17487,6 +17590,22 @@ impl SessionObservationSnapshot<'_> {
         )?)
     }
 
+    /// The harness-reported session name (#1948/#2805), collapsed to a single
+    /// line for `# {title}` Markdown headings, only when the session row belongs
+    /// to this snapshot's scope: a visiting scope never reads another project's
+    /// label, matching security boundary Row 4d2.
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn display_name(&self) -> StoreResult<Option<String>> {
+        query_session_display_name(
+            self.conn,
+            &self.session_id,
+            &self.workspace_id,
+            &self.project_id,
+        )
+    }
+
     /// Row count and the session's first and last `created_at` in one
     /// aggregate pass, without reading a row.
     ///
@@ -20821,4 +20940,243 @@ mod tests {
             "a page with no session evidence must be absent, not defaulted"
         );
     }
+
+    #[tokio::test]
+    async fn session_display_name_normalizes_whitespace_and_stays_bound_to_owning_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::OpenCode,
+            cwd: Some("/repo/alpha".into()),
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        let obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj_a,
+                kind: ai_memory_core::ObservationKind::UserPrompt,
+                title: "prompt".into(),
+                body: "body".into(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                session,
+                obs,
+                OwnerFilter::Any,
+                Some("k1".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "  Inspect\nthe\truntime\r\n  API  ".into(),
+                    updated_ns: 100,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let in_a = store
+            .reader
+            .read_session_observations(ws, proj_a, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_a.as_deref(), Some("Inspect the runtime API"));
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_a, sid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Inspect the runtime API")
+        );
+        assert_eq!(
+            super::normalize_session_display_name_title(" \n\t\r "),
+            None
+        );
+
+        // Adversarial scope isolation (Row 4d2): even when the same `SessionId`
+        // holds a visiting observation in project B, project B's snapshot and
+        // scoped lookup must never read project A's `display_name`.
+        store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_b,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "visiting".into(),
+                    body: "visiting".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        let in_b = store
+            .reader
+            .read_session_observations_in_scope(ws, proj_b, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_b, None);
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_b, sid)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn page_evidence_by_id_refuses_foreign_scope_page_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        store.writer.begin_session(session).await.unwrap();
+        let obs_id = store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_a,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "prompt".into(),
+                    body: "body".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        let mut page = evidence_test_page(ws, proj_a, "sessions/alpha.md");
+        page.evidence = vec![PageEvidence {
+            kind: PageEvidenceKind::Session,
+            source_id: sid.to_string(),
+            observations: ai_memory_core::SourceObservations::Listed(vec![obs_id]),
+        }];
+        let page_id = store.writer.upsert_page(page).await.unwrap();
+
+        // Control: owning `(ws, proj_a)` reads the evidence and listed observations.
+        let owned = store
+            .reader
+            .page_evidence_by_id(ws, proj_a, page_id)
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].kind, PageEvidenceKind::Session);
+        assert_eq!(owned[0].source_id, sid.to_string());
+        assert_eq!(
+            owned[0].observations,
+            ai_memory_core::SourceObservations::Listed(vec![obs_id])
+        );
+
+        // Violation: sibling project or foreign workspace supplying `page_id` gets no rows.
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(ws, proj_b, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign project must not read another project's page_evidence"
+        );
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(other_ws, proj_a, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign workspace must not read another workspace's page_evidence"
+        );
+    }
+}
+
+fn normalize_session_display_name_title(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn query_session_display_name(
+    conn: &Connection,
+    session_id: &[u8],
+    workspace_id: &[u8],
+    project_id: &[u8],
+) -> StoreResult<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT display_name FROM sessions \
+             WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+            params![session_id, workspace_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .and_then(normalize_session_display_name_title))
 }

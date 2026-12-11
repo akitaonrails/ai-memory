@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Generated `sessions/<id>.md` wiki pages now prefer the session's scoped
+  harness thread name (`_ai_memory_session_name` and the Codex session index,
+  #1948) for their title and leading `# ` heading across rule-based synthesis
+  and LLM session consolidation. A delayed rename with a newer `updated_at`
+  refreshes an already-generated `sessions/<id>.md` title while preserving LLM
+  prose and citations on consolidated pages, duplicate names disambiguate with
+  `(session <short_id>)`, agent-curated (`consolidated_by: "agent"`) pages stay
+  untouched, and unnamed sessions keep the prompt-derived fallback rules.
+  (#2805, #2815)
+
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same
@@ -62,7 +72,6 @@ version in [`docs/changelog/`](docs/changelog/):
   and `_rules/` pages to the brief, using at most a quarter of `max_chars`.
   Existing projects store no list, so nothing changes until a marker sets one.
   (#2696)
-
 - A first-party Hermes memory-provider plugin (`companions/ai-memory-hermes`).
   It stores a Hermes session's memory in a remote ai-memory server over HTTP,
   so a containerized Hermes needs no co-located binary: recall and the session
