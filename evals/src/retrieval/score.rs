@@ -37,6 +37,10 @@ pub struct QuestionScore {
     /// Estimated context tokens the result would cost the agent (chars/4
     /// over returned hit titles + snippets).
     pub context_tokens: usize,
+    /// Chars/4 over the first five displayed hits. Absent for grep, which
+    /// has no displayed titles or snippets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_five_context_tokens: Option<usize>,
     /// Wall clock of this question's ingest, milliseconds (0 for `grep`).
     #[serde(default)]
     pub ingest_ms: u128,
@@ -112,6 +116,7 @@ pub fn score_question(
         retrieved_sessions: ranked_sessions.len(),
         latency_ms,
         context_tokens,
+        top_five_context_tokens: None,
         ingest_ms: 0,
         raw_hits: 0,
         vector_stream_active: None,
@@ -136,6 +141,9 @@ pub struct SliceMetrics {
     /// Context-token estimate central tendency over the slice.
     pub context_tokens_mean: f64,
     pub context_tokens_median: f64,
+    /// Mean estimated context tokens for the first five displayed hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_five_context_tokens_mean: Option<f64>,
     /// End-to-end QA metrics over the slice (R2b). `None` unless QA mode ran
     /// and at least one question in the slice was graded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +246,9 @@ pub fn aggregate(scores: &[QuestionScore], ks: &[usize]) -> BTreeMap<String, Sli
             let latencies: Vec<u128> = group.iter().map(|s| s.latency_ms).collect();
             let tokens: Vec<usize> = group.iter().map(|s| s.context_tokens).collect();
             let tokens_sum: usize = tokens.iter().sum();
+            let top_five_tokens_sum = group.iter().try_fold(0usize, |sum, score| {
+                score.top_five_context_tokens.map(|tokens| sum + tokens)
+            });
             (
                 name,
                 SliceMetrics {
@@ -249,6 +260,7 @@ pub fn aggregate(scores: &[QuestionScore], ks: &[usize]) -> BTreeMap<String, Sli
                     latency_p95_ms: percentile_u128(&latencies, 0.95),
                     context_tokens_mean: tokens_sum as f64 / n,
                     context_tokens_median: median_f64(&tokens),
+                    top_five_context_tokens_mean: top_five_tokens_sum.map(|sum| sum as f64 / n),
                     qa: QaSliceMetrics::from_group(&group),
                 },
             )
@@ -410,7 +422,7 @@ mod tests {
     #[test]
     fn aggregation_macro_averages_per_category_and_overall() {
         let e = uuid::Uuid::now_v7();
-        let hit = score_question(
+        let mut hit = score_question(
             "q1",
             "multi-session",
             &HashSet::from([e]),
@@ -419,7 +431,7 @@ mod tests {
             10,
             100,
         );
-        let partial = score_question(
+        let mut partial = score_question(
             "q2",
             "multi-session",
             &HashSet::from([e, uuid::Uuid::now_v7(), uuid::Uuid::now_v7()]),
@@ -428,6 +440,8 @@ mod tests {
             30,
             200,
         );
+        hit.top_five_context_tokens = Some(75);
+        partial.top_five_context_tokens = Some(0);
         let agg = aggregate(&[hit, partial], &[1]);
         assert_eq!(agg["multi-session"].hit_at[&1], 1.0);
         assert_eq!(agg["multi-session"].recall_at[&1], 2.0 / 3.0);
@@ -437,6 +451,7 @@ mod tests {
         // Latency + context-tokens triple is aggregated alongside accuracy.
         assert_eq!(agg["overall"].context_tokens_mean, 150.0);
         assert_eq!(agg["overall"].context_tokens_median, 150.0);
+        assert_eq!(agg["overall"].top_five_context_tokens_mean, Some(37.5));
         // Nearest-rank p50 over [10, 30] → rank ceil(0.5*2)=1 → 10.
         assert_eq!(agg["overall"].latency_p50_ms, 10);
         assert_eq!(agg["overall"].latency_p95_ms, 30);

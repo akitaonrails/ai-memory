@@ -889,6 +889,7 @@ async fn run_config(run: &RunContext<'_>, knobs: &Knobs) -> Result<report::Repor
                 outcome.latency.as_millis(),
                 outcome.context_tokens,
             );
+            score.top_five_context_tokens = Some(outcome.top_five_context_tokens());
             score.ingest_ms = ingest_stats.elapsed.as_millis();
             score.raw_hits = outcome.raw_hits;
             score.vector_stream_active = outcome.vector_stream_active;
