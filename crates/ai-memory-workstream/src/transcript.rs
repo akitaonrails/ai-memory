@@ -14020,13 +14020,17 @@ mod tests {
                  INSERT INTO turns (seq, note) VALUES (1, 'uncheckpointed turn');",
             )
             .unwrap();
-        fs::File::open(&first_db)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&first_db)
             .unwrap()
             .set_modified(base)
             .unwrap();
 
         let second_db = write_antigravity_conversation(&root, newer_db_no_wal, &file_uri(&cwd));
-        fs::File::open(&second_db)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&second_db)
             .unwrap()
             .set_modified(base + Duration::from_secs(10))
             .unwrap();
