@@ -18,8 +18,8 @@ use ai_memory_workstream::{
     JailChecklistItem, JailHostFacts, JailRefusal, JailRisk, JailSupport, JailToggleChoice,
     JailToggleKind, LaunchMode, LaunchPlan, LaunchRoots, ManagedHarness, NativeSessionCandidate,
     ServerReach, ai_jail_contract, ai_jail_harness_name, ai_jail_support,
-    allows_native_session_adoption, apply_jail_process_isolation, apply_yolo,
-    build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
+    allows_native_session_adoption, antigravity_requests_continue, apply_jail_process_isolation,
+    apply_yolo, build_ai_jail_invocation, build_launch_plan, build_launch_plan_with_env_lookup,
     checklist_reason, claude_continued_session, claude_continued_sessions,
     claude_live_background_attach_id, claude_session_ran_in_background, clean_path, contract_flags,
     contract_invocation, contract_status_invocation, crush_global_config_path,
@@ -31,8 +31,9 @@ use ai_memory_workstream::{
     kiro_v3_migrated_v2_uuid, kiro_v3_resume_uses_default_store, kiro_yolo_engine_is_unverified,
     list_native_sessions, marked_choices, native_session_exists, native_session_in_checkout,
     native_store_root, omp_profile_flag, omp_profile_flag_env, parse_jail_toggles, parse_status,
-    server_reach, status_refusal, store_override_vars, transcript_baseline,
-    transcript_interval_digests, usable_ai_jail_here, wait_for_transcript_flush,
+    rewrite_antigravity_continue, server_reach, status_refusal, store_override_vars,
+    transcript_baseline, transcript_interval_digests, usable_ai_jail_here,
+    wait_for_transcript_flush,
 };
 use anyhow::{Context as _, Result, anyhow};
 use clap::ValueEnum as _;
@@ -1230,6 +1231,7 @@ async fn run_once_with_wiring(
         &repository.cwd,
         &child_env,
     ));
+    resolve_antigravity_continue(harness, &home, &repository.cwd, &mut plan).await;
     let interactive_session = is_interactive_session_invocation(harness, &native_args);
     let resumes_linked_session = !force_fresh
         && orphaned_session.is_none()
@@ -2187,6 +2189,7 @@ async fn degraded_launch(
         launch.cwd,
         launch.child_env,
     )?;
+    resolve_antigravity_continue(launch.harness, launch.home, launch.cwd, &mut plan).await;
     // The `--yolo` warning and ai-jail offer still apply; a degraded launch
     // just has no prepared lease for the re-exec to release.
     if let Some(exit_code) = confirm_yolo_and_maybe_reexec(
@@ -5240,6 +5243,32 @@ fn previous_session_for_history(
             })
             .flatten()
     })
+}
+
+/// Resolve `agy --continue` / `-c` against the checkout's conversation store
+/// when a local top-level conversation exists.
+///
+/// `ai-memory run` canonicalizes the spawned child's working directory, while
+/// `agy --continue` compares workspace `file://` URIs without resolving
+/// symlinks. Rewriting to `--conversation <newest_id>` lets `--continue` find
+/// conversations opened through a symlinked checkout path and pre-links the
+/// chosen session before spawn; when no local conversation matches (or the
+/// store is unreadable), `--continue` passes through unchanged.
+async fn resolve_antigravity_continue(
+    harness: ManagedHarness,
+    home: &Path,
+    cwd: &Path,
+    plan: &mut LaunchPlan,
+) {
+    if !antigravity_requests_continue(harness, &plan.args) {
+        return;
+    }
+    if let Ok(sessions) =
+        list_native_sessions(harness, home, cwd, plan.session_dir.as_deref(), 1).await
+        && let Some(newest) = sessions.first()
+    {
+        let _ = rewrite_antigravity_continue(plan, &newest.native_session_id);
+    }
 }
 
 fn missing_context_warning(harness: ManagedHarness, resumes_linked_session: bool) -> &'static str {
@@ -15607,6 +15636,169 @@ mod tests {
             "unset",
             "untrusted harness child must never inherit AI_MEMORY_JAIL_LEASE_OWNER"
         );
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_continue_resolves_symlinked_checkout_session_and_skips_subagents() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        use crate::commands::run_autowire::WireOverrides;
+
+        fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                buf.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_bytes(buf: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+            push_varint(buf, (field << 3) | 2);
+            push_varint(buf, bytes.len() as u64);
+            buf.extend_from_slice(bytes);
+        }
+        fn write_agy_db(dir: &Path, id: &str, uri: &str, parent_id: Option<&str>) {
+            let mut nested = Vec::new();
+            push_bytes(&mut nested, 1, uri.as_bytes());
+            let mut outer = Vec::new();
+            push_bytes(&mut outer, 1, &nested);
+            if let Some(parent) = parent_id {
+                push_bytes(&mut outer, 5, parent.as_bytes());
+                push_varint(&mut outer, 17 << 3);
+                push_varint(&mut outer, 1);
+            }
+            let conn = rusqlite::Connection::open(dir.join(format!("{id}.db"))).unwrap();
+            conn.execute(
+                "CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                [outer],
+            )
+            .unwrap();
+        }
+
+        let linked_requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let linked_capture = linked_requests.clone();
+        let app = Router::new()
+            .route(
+                "/workstream/runs",
+                post(|| async {
+                    axum::Json(PrepareManagedRunResponse {
+                        resolved_project: None,
+                        workstream_id: WorkstreamId::new(),
+                        workstream_name: "probe-continue".into(),
+                        run_id: ManagedRunId::new(),
+                        resolved_agent: Some(AgentKind::AntigravityCli),
+                        native_session_id: None,
+                        source_cursor: None,
+                        previous_native_session: None,
+                        sync_after: 0,
+                        sync_through: 0,
+                        may_adopt_existing_session: true,
+                        manifest_warning: None,
+                    })
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/link",
+                post(move |axum::Json(req): axum::Json<LinkManagedRunRequest>| {
+                    let linked_capture = linked_capture.clone();
+                    async move {
+                        linked_capture.lock().unwrap().push(req.native_session_id);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/workstream/runs/{run_id}/finish",
+                post(|| async {
+                    axum::Json(FinishManagedRunResponse {
+                        imported_events: 0,
+                        latest_sequence: 0,
+                    })
+                }),
+            )
+            .route(
+                "/api/v1/sessions/finalize",
+                post(|| async { axum::Json(serde_json::json!({"finalized": []})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let physical_projects = root.path().join("mnt/data/Projects");
+        let physical_repo = physical_projects.join("ai-memory");
+        std::fs::create_dir_all(&physical_repo).unwrap();
+        let symlink_projects = home.path().join("Projects");
+        symlink(&physical_projects, &symlink_projects).unwrap();
+        let symlink_repo = symlink_projects.join("ai-memory");
+
+        let conversations = home.path().join(".gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let top_level_id = "007ff45c-fd6e-43de-8ce0-72978ee1aaa9";
+        let subagent_id = "4a08bf7a-9b47-45af-9de0-f195658c5a00";
+        let symlink_uri = format!("file://{}", symlink_repo.display());
+        write_agy_db(&conversations, top_level_id, &symlink_uri, None);
+        write_agy_db(
+            &conversations,
+            subagent_id,
+            &symlink_uri,
+            Some(top_level_id),
+        );
+
+        let argv_out = root.path().join("agy-argv.txt");
+        let fake_agy = root.path().join("fake-agy.sh");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                argv_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = launch_config(home.path(), data.path(), address);
+        let mut args = run_args(
+            RunHarnessChoice::Antigravity,
+            fake_agy,
+            Vec::new(),
+            &["--continue", "--dangerously-skip-permissions"],
+        );
+        args.no_jail = true;
+        args.no_autowire = true;
+
+        let exit = run_from_with_wiring(&config, args, &physical_repo, &WireOverrides::default())
+            .await
+            .expect("launch completes");
+        assert_eq!(exit, 0);
+        let argv: Vec<String> = std::fs::read_to_string(&argv_out)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            argv,
+            [
+                "--conversation",
+                top_level_id,
+                "--dangerously-skip-permissions"
+            ]
+        );
+        assert_eq!(*linked_requests.lock().unwrap(), [top_level_id]);
         server.abort();
     }
 }

@@ -13,6 +13,17 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
+  the newest top-level local Antigravity conversation in the current checkout
+  so conversations opened through a symlinked path still resume after directory
+  canonicalization, pre-linking and finalizing the resumed session on exit;
+  excluded Antigravity subagent databases (`parent_conversation_id` and
+  `nesting_depth` in `trajectory_metadata_blob`) from session discovery and
+  adoption, ordered candidates using regular `.db-wal` sidecar write times, and
+  passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
+  `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
+  without injecting `--conversation`.
+
 - Refused renaming the `default` workspace through `/admin/rename-workspace`.
   Hook capture for a checkout without a workspace marker, the global
   preferences scope and the profiles find that workspace by name, so the

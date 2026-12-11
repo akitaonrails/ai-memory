@@ -1315,23 +1315,36 @@ O Antigravity mantém um banco de dados SQLite por conversa em
 `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`, portanto o ID é o
 nome do arquivo e nenhuma varredura é necessária para localizá-lo. O espaço de trabalho onde uma conversa foi
 aberta vem de `trajectory_metadata_blob`, uma mensagem protobuf cujo primeiro
-campo contém uma mensagem aninhada cujo primeiro campo é a URI `file://` do espaço de trabalho;
-apenas esses dois campos são lidos. Um banco de dados que não os contenha (de uma versão
-mais antiga ou mais nova do `agy`) é ignorado em vez de falhar a listagem. Observe que o espaço de trabalho
-registrado é o diretório de onde o `agy` foi iniciado, não uma raiz de checkout, de modo que uma
+campo contém uma mensagem aninhada cujo primeiro campo é a URI `file://` do espaço de trabalho.
+Conversas de subagentes ficam no mesmo diretório e registram o ID da conversa pai
+no campo superior 5 e uma profundidade positiva de aninhamento no campo varint superior 17,
+portanto o ai-memory as exclui da descoberta, adoção e buscas de retomada. A ordenação
+e a descoberta pós-execução também verificam um arquivo regular irmão `<conversation-id>.db-wal`
+para que turnos ainda não consolidados no arquivo principal continuem ordenados do mais
+recente ao mais antigo. Um banco de dados sem metadados legíveis de espaço de trabalho (de uma versão
+mais antiga ou mais nova do `agy`) é ignorado sem falhar a listagem. Observe que o espaço de trabalho
+registrado é o diretório de onde o `agy` foi iniciado, de modo que uma
 conversa iniciada um nível acima não é oferecida dentro de um subdiretório.
 
 `agy` não aceita ID escolhido pelo chamador para uma nova conversa, portanto uma inicialização nova
-não injeta seletor e o ID é vinculado pelos hooks ou descoberto após a saída; uma
-retomada vinculada passa `--conversation <id>`. `--resume` / `-r` (aliases de
-`--conversation`) e `--continue` / `-c` são tratados como escolhas explícitas
-do usuário e nunca são substituídos. `--yolo` mapeia para
-`--dangerously-skip-permissions`. Cargas úteis de etapas são blobs protobuf não documentados
-e sem versão, de modo que o ai-memory não decodifica o texto da conversa: o ledger de eventos visíveis
-para este harness vem da captura por hook de ciclo de vida, e a exportação de transcrição
-falha com uma mensagem informando isso. O inicializador gerenciado aceita `antigravity`,
-`antigravity-cli` e `agy`. O contrato nativo foi verificado contra o
-Antigravity CLI v1.1.7. Antigravity não faz parte do conjunto de detecção automática
+não injeta seletor e o ID é vinculado pelos hooks ou descoberto após a saída. Uma
+execução normal de retorno (`ai-memory run agy`) já retoma a conversa vinculada ao
+workstream passando `--conversation <id>`, portanto `--continue` é desnecessário.
+`--conversation` e seus aliases `--resume` / `-r` continuam sendo escolhas explícitas do
+usuário. Quando você passa `--continue` ou `-c` sem `--conversation` / `--resume` / `-r`,
+`--remote-agent` ou `--new-project`, o ai-memory resolve a conversa local de nível superior
+mais recente do checkout (incluindo caminhos de checkout acessados por symlink que `agy --continue`
+compara como URIs `file://` distintas) e reescreve a flag para `--conversation <id>`, pré-vinculando
+e finalizando a sessão ao sair; se nenhuma conversa local coincidir, `--continue` passa direto
+sem alteração. Subcomandos utilitários (`acp`, `agent`, `agents`, `changelog`, `conversations`,
+`help`, `install`, `login`, `logout`, `mcp`, `mic-serve`, `models`, `plugin`, `plugins`,
+`remote-control`, `update`, `usage`) passam direto sem flags de sessão. `--yolo` mapeia para
+`--dangerously-skip-permissions`. Cargas úteis de etapas no SQLite da conversa são blobs protobuf
+não documentados e sem versão e não são decodificadas; prompts do usuário vêm de `history.jsonl`
+com fallback limitado para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, enquanto
+etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida. O inicializador gerenciado
+aceita `antigravity`, `antigravity-cli` e `agy`. O contrato nativo foi verificado contra o
+Antigravity CLI v1.5.28. Antigravity não faz parte do conjunto de detecção automática
 sem argumentos; informe-o explicitamente.
 
 O GitHub Copilot CLI mantém cada sessão em

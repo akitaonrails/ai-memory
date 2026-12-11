@@ -1071,16 +1071,25 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "wrap",
         ]
         .as_slice(),
+        // Every root utility command in Antigravity CLI 1.5.28 (`agy --help`).
         ManagedHarness::Antigravity => [
+            "acp",
             "agent",
             "agents",
             "changelog",
+            "conversations",
             "help",
             "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
             "plugins",
+            "remote-control",
             "update",
+            "usage",
         ]
         .as_slice(),
         // Every root command in Copilot CLI 1.0.92 (`copilot --help`).
@@ -1254,12 +1263,148 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         ManagedHarness::CommandCode => flag_value(args, &["--session", "--resume", "-r"]),
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => flag_value(args, &["--resume-id"]),
         ManagedHarness::Grok => flag_value(args, &["--resume", "-r", "--session-id", "-s"]),
-        // A bare `--continue` names no conversation: the id is only known
-        // after the fact, from the conversation store.
+        // A bare `--continue` names no conversation in `build_launch_plan`:
+        // `run` resolves it against the checkout's conversation store when a
+        // local top-level conversation exists, or leaves `--continue` intact
+        // when none does.
         ManagedHarness::Antigravity => flag_value(args, &["--conversation", "--resume", "-r"]),
         ManagedHarness::Copilot => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Gemini => flag_value(args, &["--resume", "-r", "--session-id"]),
     }
+}
+
+/// Flags in Antigravity CLI 1.5.28 (`agy --help`) that consume the next
+/// argument when not written in `--flag=value` form. Skipping their values
+/// keeps a prompt such as `-i --continue` from being treated as the
+/// `--continue` selector.
+const ANTIGRAVITY_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--effort",
+    "-i",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "-p",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "-r",
+    "--resume",
+    "--settings",
+];
+
+fn antigravity_bool_flag(arg: &str, names: &[&str]) -> Option<bool> {
+    for name in names {
+        if arg == *name {
+            return Some(true);
+        }
+        if let Some(raw) = arg.strip_prefix(&format!("{name}=")) {
+            return match raw {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn antigravity_continue_flag_indices(args: &[OsString]) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut continue_enabled = false;
+    let mut remote_agent = false;
+    let mut new_project = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if ["--conversation", "--resume", "-r"]
+            .iter()
+            .any(|name| text == *name || text.starts_with(&format!("{name}=")))
+        {
+            return None;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--remote-agent"]) {
+            remote_agent = value;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--new-project"]) {
+            new_project = value;
+            index += 1;
+            continue;
+        }
+        if ANTIGRAVITY_VALUE_FLAGS.contains(&text) {
+            index += 2;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--continue", "-c"]) {
+            indices.push(index);
+            continue_enabled = value;
+        }
+        index += 1;
+    }
+    (!remote_agent && !new_project && continue_enabled && !indices.is_empty()).then_some(indices)
+}
+
+/// Whether an Antigravity session invocation passed `--continue` / `-c`
+/// without an explicit `--conversation` / `--resume` / `-r` ID, `--remote-agent`,
+/// or `--new-project`.
+///
+/// `ai-memory run` canonicalizes the checkout working directory, while `agy
+/// --continue` matches recorded workspace `file://` URIs literally without
+/// resolving symlinks. Resolving `--continue` against the checkout's local
+/// conversation store lets `agy` resume a conversation opened through a
+/// symlinked path spelling (for example `~/Projects/repo` vs
+/// `/mnt/data/Projects/repo`).
+#[must_use]
+pub fn antigravity_requests_continue(harness: ManagedHarness, args: &[OsString]) -> bool {
+    harness == ManagedHarness::Antigravity
+        && launch_mode(harness, args) == LaunchMode::Session
+        && antigravity_continue_flag_indices(args).is_some()
+}
+
+/// Replace Antigravity's bare `--continue` / `-c` flag in `plan` with
+/// `--conversation <session_id>` and record `expected_session_id`.
+///
+/// Returns `Ok(false)` without touching `plan` when `plan.args` does not
+/// carry an eligible `--continue` / `-c` request.
+pub fn rewrite_antigravity_continue(plan: &mut LaunchPlan, session_id: &str) -> Result<bool> {
+    ai_memory_core::NativeSessionIdentity::parse(
+        session_id,
+        &ai_memory_core::Sanitizer::builtin(),
+    )?;
+    if plan.mode != LaunchMode::Session {
+        return Ok(false);
+    }
+    let Some(indices) = antigravity_continue_flag_indices(&plan.args) else {
+        return Ok(false);
+    };
+    let last = *indices.last().unwrap_or(&0);
+    let mut rebuilt = Vec::with_capacity(plan.args.len() + 1);
+    for (index, arg) in plan.args.iter().enumerate() {
+        if index == last {
+            rebuilt.push(OsString::from("--conversation"));
+            rebuilt.push(OsString::from(session_id));
+        } else if !indices.contains(&index) {
+            rebuilt.push(arg.clone());
+        }
+    }
+    plan.args = rebuilt;
+    plan.expected_session_id = Some(session_id.to_owned());
+    Ok(true)
 }
 
 fn first_arg_is(args: &[OsString], expected: &str) -> bool {
@@ -4167,12 +4312,23 @@ mod tests {
     #[test]
     fn antigravity_utility_subcommands_are_passed_through() {
         for utility in [
+            "acp",
+            "agent",
+            "agents",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
+            "plugins",
+            "remote-control",
             "update",
-            "agents",
-            "install",
-            "changelog",
+            "usage",
         ] {
             let plan = build_launch_plan(
                 ManagedHarness::Antigravity,
@@ -4184,6 +4340,66 @@ mod tests {
             assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
             assert_eq!(strings(&plan.args), [utility]);
         }
+    }
+
+    #[test]
+    fn antigravity_continue_rewrites_only_eligible_local_continue_flags() {
+        let id = "007ff45c-fd6e-43de-8ce0-72978ee1aaa9";
+        for (input, expected) in [
+            (vec!["--continue"], vec!["--conversation", id]),
+            (
+                vec!["-c", "--effort", "high"],
+                vec!["--conversation", id, "--effort", "high"],
+            ),
+            (
+                vec!["--continue=false", "-c=true", "--", "-c"],
+                vec!["--conversation", id, "--", "-c"],
+            ),
+        ] {
+            let native: Vec<OsString> = input.iter().map(OsString::from).collect();
+            assert!(
+                antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{input:?}"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native, Some("linked"))
+                    .unwrap();
+            assert!(rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(strings(&plan.args), expected, "{input:?}");
+            assert_eq!(plan.expected_session_id.as_deref(), Some(id));
+        }
+
+        for ineligible in [
+            vec!["--continue=false"],
+            vec!["-c", "--continue=false"],
+            vec!["-i", "--continue"],
+            vec!["--prompt", "-c"],
+            vec!["--", "--continue"],
+            vec!["--continue", "--remote-agent"],
+            vec!["--continue", "--new-project"],
+            vec!["--continue", "--conversation", "chosen"],
+            vec!["--continue", "-r=chosen"],
+            vec!["conversations", "list", "--continue"],
+        ] {
+            let native: Vec<OsString> = ineligible.iter().map(OsString::from).collect();
+            assert!(
+                !antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{ineligible:?} must not trigger local continue rewrite"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native.clone(), None).unwrap();
+            assert!(!rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(plan.args, native);
+        }
+
+        let mut plan = build_launch_plan(
+            ManagedHarness::Antigravity,
+            None,
+            vec![OsString::from("--continue")],
+            None,
+        )
+        .unwrap();
+        assert!(rewrite_antigravity_continue(&mut plan, "sk-abcdefghijklmnopqrstuvwx").is_err());
     }
 
     /// `--print` and its `--prompt` alias answer and exit; `-i`

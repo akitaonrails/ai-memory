@@ -779,12 +779,14 @@ pub async fn discover_native_session(
     }
     let mut candidates = collect_session_files(harness, home, session_dir)?;
     candidates.sort_by(|left, right| {
-        modified(right)
-            .cmp(&modified(left))
+        session_modified(harness, right)
+            .cmp(&session_modified(harness, left))
             .then_with(|| left.cmp(right))
     });
     for path in candidates.into_iter().take(512) {
-        if modified(&path).is_some_and(|time| time + Duration::from_secs(2) < started_at) {
+        if session_modified(harness, &path)
+            .is_some_and(|time| time + Duration::from_secs(2) < started_at)
+        {
             break;
         }
         if let Some((id, record_cwd)) = session_header_for_cwd(harness, &path, cwd)?
@@ -1045,14 +1047,14 @@ pub async fn list_native_sessions(
 
     let mut files = collect_session_files(harness, home, session_dir)?;
     files.sort_by(|left, right| {
-        modified(right)
-            .cmp(&modified(left))
+        session_modified(harness, right)
+            .cmp(&session_modified(harness, left))
             .then_with(|| left.cmp(right))
     });
     let mut seen = HashSet::new();
     let mut sessions = Vec::new();
     for path in files.into_iter().take(2_000) {
-        let Some(updated_at) = modified(&path) else {
+        let Some(updated_at) = session_modified(harness, &path) else {
             continue;
         };
         let Ok(Some((native_session_id, recorded_cwd))) =
@@ -1131,7 +1133,7 @@ pub fn find_native_session(
             }
         }
         _ => locate_session_file(harness, home, cwd, session_dir, native_session_id)?
-            .and_then(|path| modified(&path)),
+            .and_then(|path| session_modified(harness, &path)),
     };
     Ok(updated_at.map(|updated_at| NativeSessionCandidate {
         native_session_id: native_session_id.to_owned(),
@@ -1180,8 +1182,8 @@ pub fn native_memory_dir(
     }
     let mut files = collect_session_files(harness, home, session_dir).ok()?;
     files.sort_by(|left, right| {
-        modified(right)
-            .cmp(&modified(left))
+        session_modified(harness, right)
+            .cmp(&session_modified(harness, left))
             .then_with(|| left.cmp(right))
     });
     for path in files {
@@ -6683,13 +6685,18 @@ fn read_bounded_line(
 /// `<conversation-id>.db`, so the id comes from the file name. The workspace it
 /// was opened on lives in `trajectory_metadata_blob`, a protobuf message whose
 /// first field holds a nested message whose first field is the workspace
-/// `file://` URI. Only those two fields are read: every other field is a step
-/// payload with an undocumented, unversioned schema.
+/// `file://` URI. Subagent conversations live in the same directory and record
+/// their parent conversation id in top-level field 5 and positive nesting depth
+/// in top-level varint field 17; excluding them keeps discovery, adoption, and
+/// `--continue` resolution on top-level user conversations.
 ///
-/// A database that does not carry both is unusable for checkout matching, not
-/// an error — the conversations directory may hold databases from an `agy`
-/// version whose metadata is shaped differently.
+/// A database that does not carry the workspace fields is unusable for checkout
+/// matching, not an error — the conversations directory may hold databases from
+/// an `agy` version whose metadata is shaped differently.
 fn antigravity_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> {
+    if !sqlite_path_and_sidecars_regular(path) {
+        return Ok(None);
+    }
     let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
         return Ok(None);
     };
@@ -6710,6 +6717,11 @@ fn antigravity_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> 
     let Ok(blob) = blob else {
         return Ok(None);
     };
+    if protobuf_field(&blob, 5).is_some_and(|parent| !parent.is_empty())
+        || protobuf_varint_field(&blob, 17).is_some_and(|depth| depth > 0)
+    {
+        return Ok(None);
+    }
     let Some(workspace) = protobuf_field(&blob, 1)
         .and_then(|nested| protobuf_field(nested, 1))
         .and_then(|bytes| std::str::from_utf8(bytes).ok())
@@ -6718,6 +6730,35 @@ fn antigravity_session_header(path: &Path) -> Result<Option<(String, PathBuf)>> 
         return Ok(None);
     };
     Ok(Some((id.to_string(), workspace)))
+}
+
+/// Value of the first varint field numbered `field`, or `None` when the message
+/// does not contain one. Non-matching fields are skipped by wire type; an
+/// unknown wire type ends the walk rather than guessing a length.
+fn protobuf_varint_field(message: &[u8], field: u64) -> Option<u64> {
+    let mut cursor = 0usize;
+    while cursor < message.len() {
+        let (key, used) = protobuf_varint(&message[cursor..])?;
+        cursor += used;
+        match key & 0b111 {
+            0 => {
+                let (value, used) = protobuf_varint(&message[cursor..])?;
+                cursor += used;
+                if key >> 3 == field {
+                    return Some(value);
+                }
+            }
+            1 => cursor = cursor.checked_add(8)?,
+            2 => {
+                let (length, used) = protobuf_varint(&message[cursor..])?;
+                cursor += used;
+                cursor = cursor.checked_add(usize::try_from(length).ok()?)?;
+            }
+            5 => cursor = cursor.checked_add(4)?,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Bytes of the first length-delimited field numbered `field`, or `None` when
@@ -7787,6 +7828,51 @@ fn is_credential_char(c: char) -> bool {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
+}
+
+fn regular_modified(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)?
+        .modified()
+        .ok()
+}
+
+fn sqlite_path_and_sidecars_regular(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        if fs::symlink_metadata(Path::new(&sidecar)).is_ok_and(|meta| !meta.is_file()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Effective last-modified timestamp for a candidate session file.
+///
+/// Antigravity stores each conversation in a WAL-mode SQLite database where
+/// live or uncheckpointed turns write to `<id>.db-wal` before `<id>.db`. Both
+/// the database and any SQLite sidecars are checked with `symlink_metadata` so
+/// neither a symlinked database nor a non-regular sidecar can supply a
+/// timestamp or be opened by SQLite.
+fn session_modified(harness: ManagedHarness, path: &Path) -> Option<SystemTime> {
+    if harness != ManagedHarness::Antigravity {
+        return modified(path);
+    }
+    if !sqlite_path_and_sidecars_regular(path) {
+        return None;
+    }
+    let db_modified = regular_modified(path)?;
+    let mut wal = path.as_os_str().to_os_string();
+    wal.push("-wal");
+    Some(
+        regular_modified(Path::new(&wal))
+            .map_or(db_modified, |wal_modified| db_modified.max(wal_modified)),
+    )
 }
 
 fn valid_native_session_id(value: &str) -> bool {
@@ -13315,6 +13401,295 @@ mod tests {
                 .unwrap();
 
         assert!(sessions.is_empty());
+    }
+
+    fn write_antigravity_conversation_blob(root: &Path, id: &str, blob: &[u8]) -> PathBuf {
+        let path = root.join(format!("{id}.db"));
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE trajectory_metadata_blob (id text DEFAULT \"main\", data blob, PRIMARY KEY (id))",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+                params![blob],
+            )
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn antigravity_excludes_subagent_conversations_from_discovery_listing_and_lookup() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&root).unwrap();
+        let cwd = temp.path().join("checkout");
+        let other = temp.path().join("other");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        let top_level = "a0d5ac62-2501-4780-b783-76d159c56cb3";
+        let subagent_by_parent = "4a08bf7a-9b47-45af-9de0-f195658c5a00";
+        let subagent_by_depth = "172bde9f-a3f1-46fe-b3fa-7d52a011f321";
+        let foreign = "9576275f-7c4e-4709-b372-22d1ad2a0af8";
+        let started_at = SystemTime::now() - Duration::from_secs(10);
+
+        write_antigravity_conversation(&root, top_level, &file_uri(&cwd));
+
+        let mut parent_blob = antigravity_metadata(&file_uri(&cwd));
+        push_protobuf_bytes(&mut parent_blob, 5, top_level.as_bytes());
+        write_antigravity_conversation_blob(&root, subagent_by_parent, &parent_blob);
+
+        let mut depth_blob = antigravity_metadata(&file_uri(&cwd));
+        push_protobuf_varint(&mut depth_blob, 17 << 3);
+        push_protobuf_varint(&mut depth_blob, 1);
+        write_antigravity_conversation_blob(&root, subagent_by_depth, &depth_blob);
+
+        write_antigravity_conversation(&root, foreign, &file_uri(&other));
+
+        let listed = list_native_sessions(ManagedHarness::Antigravity, temp.path(), &cwd, None, 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| s.native_session_id.as_str())
+                .collect::<Vec<_>>(),
+            [top_level]
+        );
+        assert_eq!(
+            discover_native_session(
+                ManagedHarness::Antigravity,
+                temp.path(),
+                &cwd,
+                None,
+                started_at,
+                true,
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(top_level)
+        );
+        assert!(
+            find_native_session(
+                ManagedHarness::Antigravity,
+                temp.path(),
+                &cwd,
+                None,
+                top_level
+            )
+            .unwrap()
+            .is_some()
+        );
+        for excluded in [subagent_by_parent, subagent_by_depth, foreign] {
+            assert!(
+                !native_session_exists(
+                    ManagedHarness::Antigravity,
+                    temp.path(),
+                    &cwd,
+                    None,
+                    excluded
+                )
+                .unwrap(),
+                "{excluded} must not be treated as a top-level checkout session"
+            );
+            assert!(
+                find_native_session(
+                    ManagedHarness::Antigravity,
+                    temp.path(),
+                    &cwd,
+                    None,
+                    excluded
+                )
+                .unwrap()
+                .is_none(),
+                "{excluded} must be absent from direct lookup"
+            );
+            assert!(
+                export_transcript(
+                    ManagedHarness::Antigravity,
+                    temp.path(),
+                    &cwd,
+                    None,
+                    excluded,
+                    None
+                )
+                .await
+                .is_err(),
+                "{excluded} must not export as a top-level conversation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_uses_uncheckpointed_wal_mtime_and_ignores_non_regular_sidecars() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&root).unwrap();
+        let cwd = temp.path().join("checkout");
+        fs::create_dir_all(&cwd).unwrap();
+
+        let older_db_newer_wal = "a0d5ac62-2501-4780-b783-76d159c56cb3";
+        let newer_db_no_wal = "3600ff4e-049f-4525-8a8d-3e1a197a105f";
+        let first_db = write_antigravity_conversation(&root, older_db_newer_wal, &file_uri(&cwd));
+        let base = SystemTime::now() - Duration::from_secs(60);
+        let live_writer = Connection::open(&first_db).unwrap();
+        live_writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE turns (seq INTEGER PRIMARY KEY, note TEXT);
+                 INSERT INTO turns (seq, note) VALUES (1, 'uncheckpointed turn');",
+            )
+            .unwrap();
+        fs::File::open(&first_db)
+            .unwrap()
+            .set_modified(base)
+            .unwrap();
+
+        let second_db = write_antigravity_conversation(&root, newer_db_no_wal, &file_uri(&cwd));
+        fs::File::open(&second_db)
+            .unwrap()
+            .set_modified(base + Duration::from_secs(10))
+            .unwrap();
+
+        let wal = root.join(format!("{older_db_newer_wal}.db-wal"));
+        assert!(wal.is_file(), "expected live WAL sidecar to exist");
+        let wal_time = base + Duration::from_secs(30);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&wal)
+            .unwrap()
+            .set_modified(wal_time)
+            .unwrap();
+
+        let listed = list_native_sessions(ManagedHarness::Antigravity, temp.path(), &cwd, None, 8)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|s| s.native_session_id.as_str())
+                .collect::<Vec<_>>(),
+            [older_db_newer_wal, newer_db_no_wal]
+        );
+        assert_eq!(
+            discover_native_session(
+                ManagedHarness::Antigravity,
+                temp.path(),
+                &cwd,
+                None,
+                base + Duration::from_secs(20),
+                false,
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(older_db_newer_wal)
+        );
+        drop(live_writer);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Non-regular SQLite sidecars (`.db-wal`, `.db-shm`, `.db-journal`)
+            // and symlinked `.db` files are refused before SQLite opens them.
+            let _ = fs::remove_file(&wal);
+            let decoy = temp.path().join("decoy-wal");
+            fs::write(&decoy, b"decoy").unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&decoy)
+                .unwrap()
+                .set_modified(base + Duration::from_secs(50))
+                .unwrap();
+            symlink(&decoy, &wal).unwrap();
+            let relisted =
+                list_native_sessions(ManagedHarness::Antigravity, temp.path(), &cwd, None, 8)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                relisted
+                    .iter()
+                    .map(|s| s.native_session_id.as_str())
+                    .collect::<Vec<_>>(),
+                [newer_db_no_wal]
+            );
+            assert!(
+                !native_session_exists(
+                    ManagedHarness::Antigravity,
+                    temp.path(),
+                    &cwd,
+                    None,
+                    older_db_newer_wal
+                )
+                .unwrap()
+            );
+
+            let symlink_id = "136f6f69-c50b-4b3c-b293-c59965651745";
+            symlink(&second_db, root.join(format!("{symlink_id}.db"))).unwrap();
+            assert!(
+                !native_session_exists(
+                    ManagedHarness::Antigravity,
+                    temp.path(),
+                    &cwd,
+                    None,
+                    symlink_id
+                )
+                .unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_matches_conversations_across_symlinked_workspace_paths() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join(".gemini/antigravity-cli/conversations");
+        let physical_parent = temp.path().join("mnt/data/Projects");
+        let physical_repo = physical_parent.join("ai-memory");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&physical_repo).unwrap();
+        let symlink_parent = temp.path().join("Projects");
+        symlink(&physical_parent, &symlink_parent).unwrap();
+        let symlink_repo = symlink_parent.join("ai-memory");
+
+        let id = "007ff45c-fd6e-43de-8ce0-72978ee1aaa9";
+        write_antigravity_conversation(&root, id, &file_uri(&symlink_repo));
+
+        let from_physical = list_native_sessions(
+            ManagedHarness::Antigravity,
+            temp.path(),
+            &physical_repo,
+            None,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            from_physical
+                .iter()
+                .map(|s| s.native_session_id.as_str())
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        assert!(
+            native_session_exists(
+                ManagedHarness::Antigravity,
+                temp.path(),
+                &physical_repo,
+                None,
+                id
+            )
+            .unwrap()
+        );
     }
 
     #[test]

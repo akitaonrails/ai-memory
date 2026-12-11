@@ -1323,23 +1323,39 @@ Antigravity keeps one SQLite database per conversation at
 `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`, so the id is the
 file name and no scan is needed to locate one. The workspace a conversation was
 opened on comes from `trajectory_metadata_blob`, a protobuf message whose first
-field holds a nested message whose first field is the workspace `file://` URI;
-only those two fields are read. A database that does not carry them (from an
-older or newer `agy`) is skipped instead of failing the listing. Note the recorded
-workspace is the directory `agy` was launched from, not a checkout root, so a
+field holds a nested message whose first field is the workspace `file://` URI.
+Subagent conversations live in the same directory and record their parent
+conversation id in top-level field 5 and a positive nesting depth in top-level
+varint field 17, so ai-memory excludes them from discovery, adoption, and
+resume lookups. Ordering and post-run discovery also inspect a regular
+`<conversation-id>.db-wal` sidecar so turns not yet checkpointed into the main
+database file still sort newest first. A database without readable workspace
+metadata (from an older or newer `agy`) is skipped without failing the listing.
+Note the recorded workspace is the directory `agy` was launched from, so a
 conversation started one level up is not offered inside a subdirectory.
 
 `agy` accepts no caller-chosen id for a new conversation, so a fresh launch
-injects no selector and the id is linked by the hooks or discovered after exit; a
-linked resume passes `--conversation <id>`. `--resume` / `-r` (aliases of
-`--conversation`) and `--continue` / `-c` are treated as explicit user choices
-and are never overridden. `--yolo` maps to
-`--dangerously-skip-permissions`. Step payloads are undocumented, unversioned
-protobuf blobs, so ai-memory does not decode conversation text: the visible-event
-ledger for this harness comes from lifecycle-hook capture, and transcript export
-fails with a message saying so. The managed launcher accepts `antigravity`,
-`antigravity-cli`, and `agy`. The native contract was verified against
-Antigravity CLI v1.1.7. Antigravity is not part of the no-argument
+injects no selector and the id is linked by the hooks or discovered after exit.
+A normal returning launch (`ai-memory run agy`) already resumes the
+workstream's linked conversation by passing `--conversation <id>`, so you do
+not need `--continue`. `--conversation` and its `--resume` / `-r` aliases
+remain explicit user choices. When you pass `--continue` or `-c` without
+`--conversation` / `--resume` / `-r`, `--remote-agent`, or `--new-project`,
+ai-memory resolves the newest top-level local conversation for the checkout
+(matching across symlinked checkout paths that `agy --continue` compares as
+distinct `file://` URIs) and rewrites the flag to `--conversation <id>` so the
+session is pre-linked and finalized on exit; if no local conversation matches,
+`--continue` passes through unchanged. Utility subcommands (`acp`, `agent`,
+`agents`, `changelog`, `conversations`, `help`, `install`, `login`, `logout`,
+`mcp`, `mic-serve`, `models`, `plugin`, `plugins`, `remote-control`, `update`,
+`usage`) pass through without session flags. `--yolo` maps to
+`--dangerously-skip-permissions`. Step payloads in the conversation SQLite
+store are undocumented, unversioned protobuf blobs and are not decoded; user
+prompts come from `history.jsonl` with a bounded fallback to
+`brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, while assistant
+and tool steps come from lifecycle-hook capture. The managed launcher accepts
+`antigravity`, `antigravity-cli`, and `agy`. The native contract was verified
+against Antigravity CLI v1.5.28. Antigravity is not part of the no-argument
 auto-detection set; name it explicitly.
 
 GitHub Copilot CLI keeps each session in
