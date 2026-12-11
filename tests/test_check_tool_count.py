@@ -9,7 +9,29 @@ import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "check-tool-count.sh"
-BASH = shutil.which("bash")
+
+
+def usable_bash() -> str | None:
+    """The `bash` on PATH, but only when it can actually run a command.
+
+    `shutil.which` finds an interpreter that cannot run: on Windows the WSL
+    launcher sits at `C:\\Windows\\system32\\bash.exe` even when no
+    distribution can start, so every gate below would fail with an exit status
+    and no stderr instead of skipping. One `true` is the cheapest proof.
+    """
+    found = shutil.which("bash")
+    if not found:
+        return None
+    try:
+        probe = subprocess.run(
+            [found, "-c", "true"], capture_output=True, timeout=30, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return found if probe.returncode == 0 else None
+
+
+BASH = usable_bash()
 
 
 def registration(method: str, name: str | None = None) -> str:
@@ -63,7 +85,7 @@ def write_tree(
     )
 
 
-@unittest.skipUnless(BASH, "bash is unavailable")
+@unittest.skipUnless(BASH, "no bash that can run a command")
 class CheckToolCountTests(unittest.TestCase):
     def run_gate(self, root: pathlib.Path) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
