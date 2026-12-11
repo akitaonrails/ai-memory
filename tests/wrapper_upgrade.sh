@@ -115,6 +115,96 @@ fi
 run_upgrade_case prefixed 1 --config '/tmp/ai memory.toml'
 assert_contains "${TMP_ROOT}/prefixed/docker.log" "compose up -d"
 
+# ---- hook refresh credentials (#2762) -------------------------------------
+
+# The refresh persists hook credentials, so a configured
+# `[auth].bearer_token_file` wins over an ambient AI_MEMORY_AUTH_TOKEN, as in
+# the native upgrade. An env-only install keeps its (possibly rotated) env
+# token, and an env server URL keeps the env token paired with it.
+run_refresh_token_case() {
+  local name="$1" config="$2" case_dir
+  shift 2
+  case_dir="${TMP_ROOT}/refresh-${name}"
+  mkdir -p "${case_dir}/home/.local/share/ai-memory/hooks/claude-code" \
+    "${case_dir}/cache" "${case_dir}/data"
+  printf '%b' "${config}" >"${case_dir}/data/config.toml"
+  cat >"${case_dir}/native-client" <<'NATIVE'
+#!/usr/bin/env bash
+if [ "${1:-}" = install-hooks ]; then
+  printf 'argv: %s\ntoken: <%s>\ntoken file: <%s>\n' "$*" "${AI_MEMORY_AUTH_TOKEN-unset}" \
+    "${AI_MEMORY_AUTH__BEARER_TOKEN_FILE-unset}" >>"${AI_MEMORY_NATIVE_TEST_LOG}"
+fi
+exit 0
+NATIVE
+  chmod 0755 "${case_dir}/native-client"
+  : >"${case_dir}/native.log"
+  (
+    cd "${case_dir}"
+    # Start from none of the auth variables the caller's shell may export.
+    env -u AI_MEMORY_SERVER_URL -u AI_MEMORY_AUTH_TOKEN -u AI_MEMORY_AUTH__BEARER_TOKEN_FILE \
+      "$@" \
+      HOME="${case_dir}/home" \
+      XDG_CACHE_HOME="${case_dir}/cache" \
+      AI_MEMORY_DATA_DIR="${case_dir}/data" \
+      AI_MEMORY_DOCKER="${FAKE_DOCKER}" \
+      AI_MEMORY_NATIVE_BIN="${case_dir}/native-client" \
+      AI_MEMORY_SKIP_SELF_UPGRADE=1 \
+      AI_MEMORY_WRAPPER_TEST_LOG="${case_dir}/docker.log" \
+      AI_MEMORY_NATIVE_TEST_LOG="${case_dir}/native.log" \
+      AI_MEMORY_TEST_COMPOSE_OWNS=1 \
+      "${ROOT}/bin/ai-memory" upgrade >"${case_dir}/output.log" 2>&1
+  )
+  assert_contains "${case_dir}/native.log" "argv: install-hooks --agent claude-code --apply"
+}
+
+TOKEN_FILE_CONFIG='[auth]\nbearer_token_file = "auth-tokens/default"\n'
+run_refresh_token_case file "${TOKEN_FILE_CONFIG}" AI_MEMORY_AUTH_TOKEN=aim_root_override
+assert_contains "${TMP_ROOT}/refresh-file/native.log" "token: <unset>"
+assert_not_contains "${TMP_ROOT}/refresh-file/native.log" "aim_root_override"
+
+run_refresh_token_case env-only 'server_url = "https://memory.example.invalid"\n' \
+  AI_MEMORY_AUTH_TOKEN=aim_rotated
+assert_contains "${TMP_ROOT}/refresh-env-only/native.log" "token: <aim_rotated>"
+
+run_refresh_token_case env-url "${TOKEN_FILE_CONFIG}" AI_MEMORY_AUTH_TOKEN=aim_other_server \
+  AI_MEMORY_SERVER_URL=https://other.example.invalid
+assert_contains "${TMP_ROOT}/refresh-env-url/native.log" "token: <aim_other_server>"
+
+run_refresh_token_case file-env-var '' AI_MEMORY_AUTH_TOKEN=aim_root_override \
+  AI_MEMORY_AUTH__BEARER_TOKEN_FILE=/srv/agent.token
+assert_contains "${TMP_ROOT}/refresh-file-env-var/native.log" "token: <unset>"
+
+# With the data in the named volume (no AI_MEMORY_DATA_DIR), the host config
+# in the platform data dir names the token file. Dropping the ambient env token
+# must not let the wrapper substitute the volume's root token for it.
+VOLUME_CASE="${TMP_ROOT}/refresh-volume"
+mkdir -p "${VOLUME_CASE}/home/.local/share/ai-memory/hooks/claude-code" \
+  "${VOLUME_CASE}/home/.local/share/ai-memory/native-runner" "${VOLUME_CASE}/cache"
+printf '%b' "${TOKEN_FILE_CONFIG}" >"${VOLUME_CASE}/home/.local/share/ai-memory/config.toml"
+printf 'aim_volume_root\n' >"${VOLUME_CASE}/home/.local/share/ai-memory/native-runner/server-token"
+cp "${TMP_ROOT}/refresh-file/native-client" "${VOLUME_CASE}/native-client"
+: >"${VOLUME_CASE}/native.log"
+(
+  cd "${VOLUME_CASE}"
+  env -u AI_MEMORY_SERVER_URL -u AI_MEMORY_AUTH__BEARER_TOKEN_FILE -u AI_MEMORY_DATA_DIR \
+    -u XDG_DATA_HOME \
+    AI_MEMORY_AUTH_TOKEN=aim_root_override \
+    HOME="${VOLUME_CASE}/home" \
+    XDG_CACHE_HOME="${VOLUME_CASE}/cache" \
+    AI_MEMORY_DOCKER="${FAKE_DOCKER}" \
+    AI_MEMORY_NATIVE_BIN="${VOLUME_CASE}/native-client" \
+    AI_MEMORY_SKIP_SELF_UPGRADE=1 \
+    AI_MEMORY_WRAPPER_TEST_LOG="${VOLUME_CASE}/docker.log" \
+    AI_MEMORY_NATIVE_TEST_LOG="${VOLUME_CASE}/native.log" \
+    AI_MEMORY_TEST_COMPOSE_OWNS=1 \
+    "${ROOT}/bin/ai-memory" upgrade >"${VOLUME_CASE}/output.log" 2>&1
+)
+assert_contains "${VOLUME_CASE}/native.log" "argv: install-hooks --agent claude-code --apply"
+assert_contains "${VOLUME_CASE}/native.log" "token: <unset>"
+assert_contains "${VOLUME_CASE}/native.log" "token file: <unset>"
+assert_not_contains "${VOLUME_CASE}/native.log" "server-token"
+printf 'wrapper upgrade hook refresh credential checks passed\n'
+
 # ---- multi-arch manifest version-check tests -----------------------------
 
 if command -v python3 >/dev/null 2>&1; then

@@ -35,7 +35,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "3.7.3"
+version = "3.7.4"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -185,6 +185,12 @@ regex = "1"
 # idna -> idna_adapter, so this adds no new code to the binary.
 icu_normalizer = "2"
 unicode_categories = "0.1"
+# Shell-word splitting of hook command lines.
+shlex = "1.3"
+# Markdown parsing; the web crate adds the `html` feature.
+pulldown-cmark = { version = "0.12", default-features = false }
+# Linux/macOS filesystem calls (cli only, behind a target cfg).
+rustix = { version = "1.1.6", features = ["fs"] }
 
 # Wiki git versioning.
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }

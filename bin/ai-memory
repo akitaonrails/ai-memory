@@ -386,6 +386,34 @@ compose_manages_container() {
   return 1
 }
 
+# Whether the host client's config names `[auth].bearer_token_file`, found the
+# way the client finds it: AI_MEMORY_AUTH__BEARER_TOKEN_FILE, else config.toml
+# in AI_MEMORY_DATA_DIR or the platform data dir.
+host_config_names_token_file() {
+  [ -z "${AI_MEMORY_AUTH__BEARER_TOKEN_FILE:-}" ] || return 0
+  local data_dir="${AI_MEMORY_DATA_DIR:-}"
+  if [ -z "${data_dir}" ]; then
+    if [ "$(uname -s 2>/dev/null || true)" = Darwin ]; then
+      data_dir="${HOME}/Library/Application Support/ai-memory"
+    else
+      data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/ai-memory"
+    fi
+  fi
+  grep -Eqs "^[[:space:]]*(auth\.)?bearer_token_file[[:space:]]*=[[:space:]]*[\"'][^\"']" \
+    "${data_dir}/config.toml"
+}
+
+# The hook refresh persists credentials (auth-token, auth-header) that outlive
+# this shell. As in the native `upgrade` (#2762), a configured token file wins
+# over an ambient AI_MEMORY_AUTH_TOKEN for them, unless AI_MEMORY_SERVER_URL
+# also comes from the environment: that URL and token are one pair. An
+# env-only install keeps its env token, so a rotated token still reaches hooks.
+refresh_drops_env_token() {
+  [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ] || return 1
+  [ -z "${AI_MEMORY_SERVER_URL:-}" ] || return 1
+  host_config_names_token_file
+}
+
 cmd_upgrade() {
   if [ -z "${AI_MEMORY_SKIP_SELF_UPGRADE:-}" ]; then
     self_upgrade_script
@@ -414,19 +442,31 @@ cmd_upgrade() {
     done
   fi
 
+  local drop_env_token=""
+  if refresh_drops_env_token; then
+    drop_env_token=1
+  fi
+
   echo
   if [ "${#found_agents[@]}" -gt 0 ]; then
     echo "→ refreshing staged hook scripts for: ${found_agents[*]}"
+    if [ -n "${drop_env_token}" ]; then
+      echo "  (keeping [auth].bearer_token_file for hook credentials; AI_MEMORY_AUTH_TOKEN is not used)"
+    fi
     for agent in "${found_agents[@]}"; do
       # `install-hooks --apply` re-stages scripts AND idempotently
       # rewrites the agent's settings.json entry. Safe to re-run:
       # the seven hook keys we own get replaced; everything else
       # (other hooks the user wired up) survives untouched.
       echo "    ai-memory install-hooks --agent ${agent} --apply"
-      echo "      (uses AI_MEMORY_SERVER_URL/AI_MEMORY_AUTH_TOKEN or the existing ai-memory MCP entry when present)"
-      AI_MEMORY_NO_VERSION_CHECK=1 \
-      "$0" install-hooks --agent "${agent}" --apply \
-        || echo "      (skipped — re-run with the same --server-url / --auth-token used originally)"
+      echo "      (uses AI_MEMORY_SERVER_URL/AI_MEMORY_AUTH_TOKEN, [auth].bearer_token_file or the existing ai-memory MCP entry when present)"
+      (
+        if [ -n "${drop_env_token}" ]; then
+          unset AI_MEMORY_AUTH_TOKEN
+          export AI_MEMORY_WRAPPER_KEEP_TOKEN_FILE=1
+        fi
+        AI_MEMORY_NO_VERSION_CHECK=1 "$0" install-hooks --agent "${agent}" --apply
+      ) || echo "      (skipped — re-run with the same --server-url / --auth-token used originally)"
     done
   else
     echo "→ no staged hook scripts found at ${HOOKS_STAGE_DIR}"
@@ -672,6 +712,9 @@ VOLUME_TOKEN_FILE="${NATIVE_RUNNER_DIR}/server-token"
 volume_token_applies() {
   [ -z "${AI_MEMORY_AUTH_TOKEN:-}" ] || return 1
   [ -z "${AI_MEMORY_AUTH__BEARER_TOKEN_FILE:-}" ] || return 1
+  # `upgrade` dropped an ambient env token so the host config's own token
+  # file is used; the volume's root token must not take its place.
+  [ -z "${AI_MEMORY_WRAPPER_KEEP_TOKEN_FILE:-}" ] || return 1
   if [ -n "${AI_MEMORY_DATA_DIR:-}" ] && [ -d "${AI_MEMORY_DATA_DIR}" ]; then
     return 1
   fi

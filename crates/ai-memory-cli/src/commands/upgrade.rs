@@ -100,9 +100,15 @@ pub async fn run(config: &Config, config_path: Option<&Path>, args: UpgradeArgs)
 
 /// Refresh staged and generated integrations from the replacement process.
 /// This is reached only through the hidden `upgrade-refresh-hooks` command.
+///
+/// The refresh rewrites persisted hook credentials, so it reads them through
+/// [`Config::for_persistent_wiring`]: an ambient `AI_MEMORY_AUTH_TOKEN` cannot
+/// replace a configured `[auth].bearer_token_file`, while an env-only install
+/// still refreshes with its env token (#2762).
 pub(crate) fn refresh_after_replace(config: &Config) -> Result<()> {
-    refresh_staged_hooks(config)?;
-    refresh_generated_integrations(config);
+    let config = config.for_persistent_wiring();
+    refresh_staged_hooks(&config)?;
+    refresh_generated_integrations(&config);
     Ok(())
 }
 
@@ -1919,6 +1925,25 @@ mod tests {
                 data.as_os_str(),
                 "upgrade-refresh-hooks".as_ref(),
             ]
+        );
+    }
+
+    /// #2762: the replacement process inherits the caller's environment
+    /// untouched. Which token it persists is decided once, by
+    /// `Config::for_persistent_wiring` in `refresh_after_replace`; clearing
+    /// `AI_MEMORY_AUTH_TOKEN` here would also drop it for an install whose only
+    /// credential it is, so a rotated env token would never reach the hooks.
+    #[test]
+    fn replacement_refresh_command_forwards_the_callers_auth_token() {
+        let exe = Path::new("/opt/ai-memory/bin/ai-memory");
+        let data = Path::new("/srv/memory-data");
+        let command = replacement_refresh_command(exe, data, None);
+
+        let overridden: Vec<_> = command.get_envs().map(|(key, _)| key.to_owned()).collect();
+        assert!(
+            overridden.is_empty(),
+            "the refresh command must not add, change or clear environment variables: \
+             {overridden:?}"
         );
     }
 

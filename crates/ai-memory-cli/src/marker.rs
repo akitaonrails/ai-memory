@@ -1244,8 +1244,8 @@ impl MarkerMemo {
 /// section: any root-level scope key (`workspace`/`project`/
 /// `project_strategy`), or any of the other settings
 /// `hook_capture::marker_query_suffix_impl` forwards (`[recall]
-/// default_global`, `[briefing]` and `[profile]` keys, `[retrieval]
-/// default_result_limit`, top-level `drop_subagent_captures`), or
+/// default_global` and `extra_scopes`, `[briefing]` and `[profile]` keys,
+/// `[retrieval] default_result_limit`, top-level `drop_subagent_captures`), or
 /// `[messaging] inbox_notice_on_prompt`,
 /// which the hook reads locally instead of forwarding but must still read
 /// from the nearest settings-declaring marker (#1942).
@@ -1274,7 +1274,7 @@ pub(crate) const SETTINGS_MARKER_QUOTED_KEYS: [&str; 7] = [
 /// Scalar/flag keys in `.ai-memory.toml` that turn a marker into a settings
 /// resolution boundary. Mirrored in `TS_FIND_SETTINGS_MARKER`, `hooks/_lib.sh`,
 /// and `hooks/lib/ai-memory-hook.ps1`.
-pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 12] = [
+pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 14] = [
     "default_global",
     "inject_on_session_start",
     "inject_on_subagent_start",
@@ -1285,6 +1285,9 @@ pub(crate) const SETTINGS_MARKER_FLAG_KEYS: [&str; 12] = [
     "inbox_notice_on_prompt",
     "default_result_limit",
     "min_relevance",
+    // `[recall] extra_scopes` and `[briefing] include_extra_scopes` (#2696).
+    "extra_scopes",
+    "include_extra_scopes",
     // `[workstream]` attach opt-in (#2113): a marker that enables or tunes
     // hook-driven attach is a resolution boundary, not capture-only.
     "attach_direct_launches",

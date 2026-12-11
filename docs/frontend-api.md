@@ -346,7 +346,8 @@ Rules:
   server has an embedder), graph and observation streams fused by RRF, the
   bounded authority adjustment (including default `trust_weight` demotion on
   `tool_result` pages via `[retrieval] tool_result_weight = 0.85`), and the
-  optional reranker (`local` `hs-rerank-1`, `llm`, or `decisions-choice`). The
+  optional reranker (`local` `hs-rerank-1`, `llm`, `decisions-choice`, or
+  `rerank-api`). The
   same query returns the same order as `memory_query`; `rank` is the negated,
   authority-adjusted fused score. Several `scopes` merge by best rank per
   page.
@@ -487,6 +488,7 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -496,11 +498,19 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Each row also carries the session ids (#2733): `from_session_id` is the session
+that wrote the handoff and `accepted_by_session` the session that claimed it,
+each the canonical UUID and `null` when none was recorded (never filled in from
+the agent, operator, cwd or time). `accepted_by_agent` is the harness that
+claimed it; `accepted_by` stays the operator.
 
 Bundles what a frontend usually needs on its home view in one round-trip.
 

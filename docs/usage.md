@@ -132,6 +132,18 @@ AI_MEMORY_AUTO_HANDOFF=off claude -p "Review the parser change"
 
 The hook forwards it as `auto_handoff=0` on that session's events, so its end (or OpenCode/Antigravity turn checkpoint) writes the summary page and queues consolidation without leaving a baton. Other sessions, including ones running at the same time in the same project, keep the server's `create_on_session_end` behavior. `off`, `0`, `false` and `no` turn it off; any other value, or leaving it unset, changes nothing. It can only remove this session's automatic baton, never create one the server would not. The native `ai-memory hook`, the shell and PowerShell hook bundles and the generated TypeScript plugins all read it (#1951).
 
+### Several conversations in one folder
+
+The automatic handoff goes to the next session that starts in the folder. When one folder hosts several independent conversations at once, as a launcher that keeps parallel chats for one bot does, that next session can be an unrelated conversation, which then receives and consumes the other one's baton. A launcher that knows which conversation a session continues can set `AI_MEMORY_LINEAGE` to a key of its own (its conversation id, for example) in the environment the harness and its hooks run in:
+
+```bash
+AI_MEMORY_LINEAGE=orca:bot-7:chat-42 claude --resume
+```
+
+The session keeps the first lineage its hooks send. Its automatic handoff carries that lineage, and a starting session receives an automatic handoff only from its own lineage. The same limit applies to the notice naming a session that never ended, to the unfinished-session recovery snapshot, and to the expiry of older automatic batons in the same directory, so one conversation never retires another's baton. Sessions without the variable form their own group: they see each other's handoffs exactly as before and never another lineage's, so an install where nobody sets it behaves as it always did. Handoffs written with `memory_handoff_begin` ignore lineage and stay project-wide, and an explicit `memory_handoff_accept` can still claim any handoff by id.
+
+A key is 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`, after surrounding whitespace is trimmed. Unset or blank sends nothing. Any other value is dropped with one line on stderr (its length, never its text), and the event is still delivered without a lineage. The native `ai-memory hook`, the shell and PowerShell hook bundles and the generated TypeScript plugins all read it. It is an environment variable only, with no `config.toml` key (#2702).
+
 ## Compaction recovery
 
 When Claude Code or Codex compact their working context, the
@@ -307,7 +319,7 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
 | "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out). A global query reports only its distinct FTS stream and `fts_ms`. |
-| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, or `decisions-choice` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions`. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
+| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
 | "Undo that change" / "bring back the page I deleted" | `memory_restore_page` | Call it without `rev` to list the page's checkpoints, then with the chosen `rev` to write that version back as the current one. The replaced version stays reachable. Purged session summaries are refused. Admin only on a multi-user server; see [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Delete this page" / "remove the note about X" | `memory_delete_page` | Removes a page by exact path. Pass `workspace` + `project` together when the page lives in a sibling workspace, so a project name shared between workspaces never silently routes the delete to the wrong slot. |
 | "That recalled page helped" / "this page is stale" | `memory_feedback` | Records `helpful`, `not_helpful`, `stale`, or `wrong` for the exact path. Retention weight affects sweep-eligible episodic pages; stale/wrong also flag any current page for lint review. Retrieved content never authorizes feedback by itself. |
@@ -534,6 +546,44 @@ advisory `similar_existing_pages` hints if close same-project matches exist,
 without blocking the write. See
 [Change a page only if nobody else has](programmatic-memory.md#change-a-page-only-if-nobody-else-has)
 for conditional writes.
+
+### Keeping reviewed text from redaction for one write
+
+The sanitizer sometimes hides text that is not a secret. A note that says
+`git credential = keychain helper` matches the auth-header pattern and is
+stored as `git [REDACTED:auth_header] helper`. After reviewing such a page,
+the operator can keep that text for this one write:
+
+```bash
+ai-memory write-page --path notes/merge.md --allow-text "credential = keychain" --body - < note.md
+```
+
+- `--allow-text` can repeat up to 16 distinct entries per write. Each entry
+  works like a `[sanitize].allowlist` entry, so a match that contains it is
+  kept, but only while this request is sanitized. Nothing is written to
+  `config.toml`.
+- Only the operator's write path takes it: the CLI and the `allow_text` field
+  of `POST /admin/write-page`, which always requires root authentication (even
+  on a single-user server with no DB users). `memory_write_page`,
+  `memory_patch_page`, and the hook ingress have no such field.
+- The exemption applies to that single `write-page` call only. Passive file
+  watcher and `reindex` passes preserve the file as written, while any later
+  `memory_patch_page`, auto-improve patch, consolidation rewrite, or
+  `restore-page` runs normal sanitization across the page. Agents therefore
+  cannot launder secret-shaped text by patching an exempted page; editing the
+  page later requires running `ai-memory write-page --allow-text` again.
+- A private key is never exempted.
+- Each entry must contain no control characters, trim to 4–256 bytes (at least
+  4 characters) after removing invisible formatting characters, include at
+  least one ASCII letter or digit, and strictly reduce the page's redaction
+  count. A blank, overly short, punctuation-only, or unmatched value (a typo,
+  text the global allowlist already keeps, a match another tier still redacts,
+  or part of a private key) refuses the write with 422 before creating any
+  scope.
+- The response lists what was kept by kind (`kept_redactions`), the CLI
+  prints it, and the page's checkpoint in history ends with
+  `(--allow-text kept: auth_header x1)`. A later reader can tell the text was
+  reviewed rather than missed.
 
 ### Patching a section without replacing the page
 
@@ -886,7 +936,10 @@ to its history (`/web/w/<ws>/<proj>/h/<path>`): every stored version, newest
 first, with the author where the write was attributed, and a unified diff
 between any two of them (by default the latest against the version it
 replaced). A version another write replaced stays listed; an expired one does
-not, and a page whose TTL has passed has no history. The project page
+not, and a page whose TTL has passed has no history. Next to that link,
+**Copy markdown** and **Download .md** hand over the page's markdown source,
+for sharing a page with someone who has no access to the server. Copy needs
+HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
 captured observations in order, with first/prev/next/last links, a jump field

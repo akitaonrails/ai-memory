@@ -76,8 +76,8 @@ pub use auto_improve_approval::{
 };
 pub use error::{MemoryError, MemoryResult};
 pub use handoff::{
-    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffOrigin, HandoffScope,
-    HandoffState, NewHandoff,
+    Handoff, HandoffAcceptance, HandoffContent, HandoffLifecycle, HandoffMetadata, HandoffOrigin,
+    HandoffScope, HandoffState, NewHandoff,
 };
 pub use ids::{
     AgentKind, ApiCredentialId, AutoImproveProposalId, AutoImproveRunId, EntityId, HandoffId,
@@ -91,9 +91,9 @@ pub use message::{
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,
-    Observation, ObservationKind, SessionDisplayName, SessionOrigin, TOOL_BODY_HEADER_MAX_CHARS,
-    TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, TokenCall, TokenCallContext, TokenToolRef,
-    TokenToolRelation, valid_file_path_key,
+    Observation, ObservationKind, SessionDisplayName, SessionLineage, SessionOrigin,
+    TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TOOL_OUTCOME_LINE_PREFIX, TokenCall,
+    TokenCallContext, TokenToolRef, TokenToolRelation, valid_file_path_key,
 };
 pub use page::{
     FeedbackKind, LinkTarget, MAX_ENTITIES_PER_PAGE, MAX_ENTITY_LEN, MAX_PAGE_SOURCE_PATH_LEN,
@@ -105,8 +105,10 @@ pub use routing_snippet::{
     find_managed_block, find_marker_line, full_block,
 };
 pub use sanitize::{
-    OBSERVATION_BODY_MAX_BYTES, SanitizeConfig, Sanitized, Sanitizer, truncate_for_title,
-    truncate_utf8_bytes, truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around,
+    AllowTextError, ExemptionReport, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
+    MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, OBSERVATION_BODY_MAX_BYTES, SanitizeConfig,
+    Sanitized, Sanitizer, truncate_for_title, truncate_utf8_bytes, truncate_utf8_bytes_head_tail,
+    truncate_utf8_bytes_head_tail_around, validate_allow_text,
 };
 pub use slots::{
     SLOT_PREFIX, SlotPlacement, SlotVisibility, is_slot_named, is_slot_path, slot_owner,

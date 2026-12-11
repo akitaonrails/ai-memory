@@ -585,6 +585,7 @@ async fn project_search_shows_observation_excerpts_only_to_the_sessions_owner() 
             cwd: None,
             actor_user: Some(ai_memory_core::IdentityKey::User("alice".into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -1070,6 +1071,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

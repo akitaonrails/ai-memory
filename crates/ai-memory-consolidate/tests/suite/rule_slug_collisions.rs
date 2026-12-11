@@ -60,6 +60,7 @@ async fn fixture(tmp: &std::path::Path) -> (Store, Wiki, SessionId) {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

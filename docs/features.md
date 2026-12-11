@@ -272,7 +272,9 @@ runs SHA-256-pinned `hindsight-ai/hs-rerank-1` on CPU and produces calibrated
 LLM reranking is separately opt-in through `AI_MEMORY_RERANKER=llm` and requires
 an appropriate configured LLM provider.
 `AI_MEMORY_RERANKER=decisions-choice` uses OpenAI Decisions directly with `OPENAI_API_KEY` and an explicit `llm_model`, without a generative provider.
+A `[rerank_endpoint]` table sends it through a named gateway instead, with only the credential the table names.
 Choice probabilities are relative to the candidate pool; leave `min_relevance` unset.
+`AI_MEMORY_RERANKER=rerank-api` posts a Cohere-style `/rerank` request (Cohere, Jina, vLLM, OpenRouter) to the URL, model and credential `[rerank_endpoint]` names; its normalized `[0, 1]` scores work with `min_relevance`.
 
 Verify: use query explanations and diagnostics to inspect the active ranking
 streams. Keep provider/model/dimension aligned with stored embeddings; stale

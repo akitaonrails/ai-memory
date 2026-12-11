@@ -592,6 +592,8 @@ pub(crate) struct PageView {
     pub supersedes_href: String,
     /// Rendered markdown body (HTML, trusted).
     pub body_html: String,
+    /// Markdown source of the body, for the copy and download actions.
+    pub markdown: String,
     /// Link to this page's version history.
     pub history_href: String,
     /// h2/h3 headings of the body, empty with fewer than two.
@@ -691,12 +693,18 @@ pub(crate) struct HistoryView {
     pub shown_end: usize,
     /// Versions per listing page.
     pub limit: usize,
+    /// Offset kept when the user submits a comparison.
+    pub offset: usize,
     /// Link to newer versions, or empty.
     pub newer_href: String,
     /// Link to older versions, or empty.
     pub older_href: String,
     /// The listed versions, newest first.
     pub versions: Vec<HistoryVersionRow>,
+    /// Selected older version when it has no radio on this page.
+    pub off_page_from: Option<ai_memory_core::PageId>,
+    /// Selected newer version when it has no radio on this page.
+    pub off_page_to: Option<ai_memory_core::PageId>,
     /// Short id of the older side, or empty when the diff starts from nothing.
     pub from_short: String,
     /// Write instant of the older side, or empty.

@@ -25,9 +25,10 @@ outbox).
 - **Claim-once queue.** A message is `pending` until a session in the recipient
   project pops it (→ `claimed`, exactly once) or the sender cancels it
   (→ `cancelled`). A second pop of the same message returns nothing.
-  Claimed and cancelled messages remain for audit. Scheduled empty-project
-  cleanup preserves both the sender and recipient while any message remains;
-  an explicit project or workspace purge still removes its messages.
+  Claimed and cancelled messages remain for audit until an operator removes
+  them with `ai-memory message purge` (below). Scheduled empty-project cleanup
+  preserves both the sender and recipient while any message remains; an
+  explicit project or workspace purge still removes its messages.
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
@@ -48,13 +49,15 @@ or leave a message for the agent in another project, use
 
 ## Using it from an agent (MCP — the primary path)
 
-Four MCP tools (documented in the installed `ai-memory-messaging` skill):
+Four MCP tools (documented in the installed `ai-memory-messaging` skill, and
+available in both the default `full` MCP profile and the compact 12-tool `core`
+profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness. The same project is a valid recipient. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session. The same project is a valid recipient. |
 | `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. |
-| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). |
+| `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
 **In Kimi (project A), sending:**
@@ -77,6 +80,38 @@ own project as the recipient too. Static MCP clients can set `from_agent` when
 the caller's session does not record its harness; a recorded session takes
 precedence, but only one that belongs to the sending project (and, on a
 multi-user server, to the calling operator). Any other session id is ignored.
+
+### Addressing one session
+
+`to_agent` picks a harness, but two sessions of the same harness can work in
+one project, for example two Codex sessions on separate branches coordinated
+by a Claude Code session. Set `to_session` to one session id to make that
+session the only one that can claim the message:
+
+- The session must already be registered in the recipient project and be
+  visible to you: on a multi-user server, a session of yours or one with no
+  recorded operator. A session that does not exist, one in another project
+  and another operator's session get the same refusal (`to_session is not a
+  registered session you can see in the recipient project`), and nothing is
+  queued. The refusal does not tell you which of those it was, so `to_session`
+  cannot be used to find out what session ids exist.
+- With `to_agent` as well, the session must be of that harness.
+- Only that session can pop the message, by queue or by `message_id`. A
+  session-aware client pops as its own session without passing anything, and
+  naming a different `session_id` is refused. A static client passes its own
+  session id as `session_id`; the server accepts it only for a session the
+  caller can see in that project. A pop with no session claims only mail
+  addressed to no session.
+- `memory_message_list` returns `to_session` (null for mail any session may
+  claim), so a session can tell which pending mail is its own.
+- The session-start and mid-session inbox notices count only mail the
+  receiving session can claim: shared mail, mail for its harness, and mail
+  addressed to it.
+
+Messages sent before 3.8 have no session address and are claimed exactly as
+before. A message addressed to a session that is later deleted stays queued
+and unclaimable until its sender cancels it; it never falls back to shared
+mail.
 
 **In Claude (project B), receiving:**
 
@@ -148,9 +183,28 @@ ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-session <session-id> "Rebase your branch on main."
+ai-memory message pop --session <your-session-id>   # mail addressed to you
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
+
+ai-memory message purge --older-than-days 30            # preview, every project
+ai-memory message purge --older-than-days 30 --confirm  # delete
+ai-memory message purge --older-than-days 30 --workspace default --project project-b
 ```
+
+`message purge` deletes claimed and cancelled messages that finished at least
+`--older-than-days` days ago, on the whole server or, with `--workspace` (and
+`--project`), only mail sent from or to that scope. Pending messages and
+messages being edited are never removed. A claimed message finished when it was
+claimed, a cancelled one when it was cancelled; a message cancelled before
+3.8 recorded no cancellation time, so its creation time is used instead.
+Without `--confirm` the command deletes nothing and lists, per project, how many
+messages it would remove and how many stay. A project marked "last message"
+has no mail left after the purge, so its mail no longer keeps it out of the
+scheduled empty-project cleanup. The command uses the root-only
+`POST /admin/messages/purge` route.
 
 The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
@@ -382,7 +436,8 @@ edit.
 Queuing a message does not start or wake an agent, or authorize it to follow
 the request. The recipient checks its inbox independently and evaluates the
 request under the same untrusted-input rules as other cross-project mail. Session-start notices count
-only shared mail and mail addressed to the receiving harness.
+only shared mail and mail addressed to the receiving harness or session.
+Mail addressed to one session shows which session can collect it.
 
 A message belongs to its project's mailbox. Readers of that project can read
 it, and a sender or recipient project the viewer cannot read is shown without

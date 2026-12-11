@@ -155,6 +155,12 @@ pub struct NewAgentMessage {
     /// Optional harness recipient within the project; absent means any agent.
     #[serde(default)]
     pub to_agent: Option<AgentKind>,
+    /// Optional session recipient within the project: only that session may
+    /// claim the message. Absent means any session (subject to `to_agent`).
+    /// Callers validate that the session is registered in the recipient
+    /// project and visible to the sender before queueing it.
+    #[serde(default)]
+    pub to_session: Option<SessionId>,
     /// Optional one-line subject.
     pub subject: Option<String>,
     /// The message body (the request for the recipient agent).
@@ -174,7 +180,9 @@ pub struct MessageClaim {
     pub project_id: ProjectId,
     /// Agent CLI popping the message.
     pub claiming_agent: AgentKind,
-    /// Session popping the message, when known.
+    /// Session popping the message, when known. Only a message addressed to
+    /// no session, or to this one, can be claimed; `None` claims unaddressed
+    /// mail only.
     pub claiming_session: Option<SessionId>,
     /// Operator popping it, in [`crate::IdentityKey::storage_key`] form
     /// (attribution only).
@@ -207,6 +215,9 @@ pub struct AgentMessage {
     pub to_project_id: ProjectId,
     /// Harness recipient, or `None` for the shared project queue.
     pub to_agent: Option<AgentKind>,
+    /// Session recipient, or `None` when any session (of `to_agent`, if set)
+    /// may claim the message.
+    pub to_session: Option<SessionId>,
     /// Sender-side provenance (untrusted, but structured — judge before acting).
     #[serde(flatten)]
     pub origin: MessageOrigin,

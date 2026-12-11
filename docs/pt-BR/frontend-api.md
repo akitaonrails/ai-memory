@@ -338,7 +338,7 @@ Regras:
   servidor tem um embedder), streams de grafo e observação fundidos por RRF, o
   ajuste de autoridade delimitado (incluindo o rebaixamento padrão `trust_weight` em
   páginas `tool_result` via `[retrieval] tool_result_weight = 0.85`) e o
-  reclassificador opcional (`local` `hs-rerank-1`, `llm` ou `decisions-choice`). A mesma consulta
+  reclassificador opcional (`local` `hs-rerank-1`, `llm`, `decisions-choice` ou `rerank-api`). A mesma consulta
   retorna a mesma ordem que `memory_query`; `rank` é a pontuação fundida negada
   e ajustada por autoridade. Vários `scopes` são mesclados pela melhor classificação por
   página.
@@ -479,6 +479,7 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -488,11 +489,19 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Cada linha também traz os ids de sessão (#2733): `from_session_id` é a sessão
+que escreveu o handoff e `accepted_by_session` a sessão que o reivindicou, cada
+um o UUID canônico e `null` quando nenhum foi registrado (nunca preenchido a
+partir do agente, operador, cwd ou horário). `accepted_by_agent` é o harness que
+o reivindicou; `accepted_by` continua sendo o operador.
 
 Reúne o que um frontend geralmente precisa em sua visualização inicial em uma única viagem de ida e volta.
 

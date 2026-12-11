@@ -84,12 +84,35 @@ cli-message-sent-message-from-from-workspace-from-project-to = Mensagem { $value
 cli-message-no-pending-mailbox-messages-for-workspace-project = Nenhuma mensagem { $value0 } pendente para { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensagens { $value0 } pendentes para { $value1 }/{ $value2 } (mais antigas primeiro):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }só a sessão { $value0 } pode coletá-la
 cli-message-no-pending-messages-in-workspace-project-s-inbox = Nenhuma mensagem pendente na caixa de entrada de { $value0 }/{ $value1 }.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel exige exatamente um de --id <MESSAGE_ID> ou --all
 cli-message-cancelled-message-in-workspace-project = { $value0 } { $value1 ->
         [one] mensagem cancelada
        *[other] mensagens canceladas
     } em { $value2 }/{ $value3 }.
+cli-message-purge-none = Nenhuma mensagem foi coletada ou cancelada há pelo menos { $value0 } { $value0 ->
+        [one] dia
+       *[other] dias
+    }.
+cli-message-purge-would-remove = Removeria { $value0 } { $value0 ->
+        [one] mensagem finalizada
+       *[other] mensagens finalizadas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }) (simulação).
+cli-message-purge-removed = { $value0 } { $value0 ->
+        [one] mensagem finalizada removida
+       *[other] mensagens finalizadas removidas
+    } (coletadas ou canceladas há pelo menos { $value1 } { $value1 ->
+        [one] dia
+       *[other] dias
+    }).
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removidas, { $value3 } mantidas
+cli-message-purge-last-message = { " " }(última mensagem)
+cli-message-purge-last-message-note = Um projeto marcado com "última mensagem" fica sem mensagens após esta limpeza, então as mensagens deixam de impedir que a limpeza agendada de projetos vazios o remova.
+cli-message-purge-confirm-hint = Nada foi apagado. Execute de novo com --confirm para apagar estas mensagens.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: escopo { $value0 }/{ $value1 } ({ $value2 } de { $value3 })
 cli-mod-project-candidate-does-not-exist = o projeto candidato não existe: { $value0 }
 cli-mod-could-not-derive-project-name-from = não foi possível derivar o nome do projeto de { $value0 }
@@ -260,6 +283,8 @@ cli-workstream-search-provenance = Proveniência: { $value0 }
 cli-workstreams-warning-the-ai-memory-server-ignored-workstream-pagination-showing-its-first = aviso: o servidor ai-memory ignorou a paginação dos workstreams; exibindo os primeiros { $value0 }. Atualize o servidor para listar todos.
 cli-write-page-path-was-passed-empty-specify-the-wiki-page-path-to-write = --path foi informado vazio; especifique o caminho da página da wiki a gravar
 cli-write-page-wrote-page-id-under = ✓ { $value0 } gravada (page_id={ $value1 }) em { $value2 }/{ $value3 }
+cli-write-page-allow-text-kept = mantido sem ocultar por --allow-text: { $value0 } ×{ $value1 }
+cli-write-page-allow-text-not-applied = aviso: o servidor não aplicou --allow-text (é anterior à opção), então o texto desta página foi ocultado como de costume
 cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr = `--scope project` só tem suporte com `--agent claude-code`; ai-memory não grava arquivos locais de hooks do projeto para { $value0 }
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-the-token-co = [ai-memory] aviso: não foi possível persistir o token de autenticação dos hooks em { $value0 } ({ $value1 }). O token vem de [auth].bearer_token_file e nunca é embutido na configuração de um agente; estes hooks não serão autenticados até que o diretório de dados permita gravação e `install-hooks --apply` seja executado novamente.
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-embedding-it = [ai-memory] aviso: não foi possível persistir o token de autenticação dos hooks em { $value0 } ({ $value1 }); embutindo na configuração de hooks renderizada para manter a captura funcionando. O token fica legível nesse arquivo / nos argumentos do processo. Para evitar isso (recomendado), instale com um diretório de dados do host que permita gravação — por exemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` para o wrapper Docker — ou um binário nativo `ai-memory`.

@@ -34,17 +34,44 @@ Instalações mais antigas não compreendem este contexto.
 |---|---|
 | Observações de ciclo de vida nativas | Ignoradas antes de spool, fila ou POST |
 | Drains de hook da CLI nativa e backfill de SessionStart | Ignorados |
-| Entrega aceita de handoff, briefing e avisos de caixa de entrada | Preservada |
+| Entrega aceita de handoff, briefing e avisos de caixa de entrada | Preservada (`claim=0` oferece handoffs pendentes sem consumi-los) |
 | Identidade nativa usada por MCP com reconhecimento de sessão/handoff | Preservada |
 | Recuperação MCP e escritas deliberadas | Inalteradas |
 | Política de captura do repositório | O produtor verifica e aplica antes de enfileirar cada evento |
 
-Claude Code recebe contexto via SessionStart. Kimi Code o recebe via
-UserPromptSubmit porque descarta a saída do SessionStart. Os mesmos caminhos de entrega
-existentes permanecem em uso. A entrega de contexto pode cadastrar a sessão receptora
-e reivindicar um handoff; suprimir a captura não a torna somente leitura. Harnesses
-sem injeção automática ainda podem usar `memory_handoff_accept` via MCP.
-Não reivindique também esse handoff no orquestrador se o hook for o responsável pela entrega.
+O Claude Code solicita contexto inicial via `SessionStart`, e o Kimi Code o
+solicita via `UserPromptSubmit` porque descarta a saída do `SessionStart`. Sob
+`AI_MEMORY_CAPTURE_OWNER`, as consultas de handoff enviam `claim=0`: o servidor
+ainda pode resolver o projeto e anunciar um handoff aberto por ID, mantendo o
+bastão intacto para a próxima sessão interativa ou uma chamada explícita a
+`memory_handoff_accept`.
+
+### Pular a captura de hooks em execuções automatizadas
+
+Você pode definir `AI_MEMORY_CAPTURE_OWNER` sem conectar um produtor externo de
+`/hook/batch` quando um script ou orquestrador iniciar harnesses automatizados
+de curta duração (`claude`, `codex` ou qualquer outro cliente compatível) que
+não devam gravar histórico de sessão:
+
+```bash
+AI_MEMORY_CAPTURE_OWNER=automation claude -p "Check the build failure"
+AI_MEMORY_CAPTURE_OWNER=automation codex exec "Run the migration check"
+```
+
+Qualquer rótulo que não seja espaço em branco ativa a proteção nas quatro portas
+de entrada de hooks: o comando nativo `ai-memory hook`, o pacote POSIX shell, o
+pacote PowerShell e os plugins gerados para OpenCode, OpenCode 2, OMP, Pi e
+OpenClaw. Cada porta lê `AI_MEMORY_CAPTURE_OWNER` do ambiente do processo no
+momento em que o hook roda, de modo que executar novamente
+`ai-memory install-hooks --apply`, `ai-memory setup` ou `ai-memory upgrade`
+mantém o bloqueio de captura sem edições manuais em `~/.claude/settings.json` ou
+`~/.codex/hooks.json`.
+
+Com a variável definida no ambiente do inicializador automatizado, os hooks não
+gravam sessões, observações, arquivos de spool nem tarefas de consolidação. As
+ferramentas MCP de consulta continuam disponíveis para o agente automatizado, e
+as consultas de handoff no `SessionStart` usam `claim=0` para que handoffs
+interativos pendentes permaneçam abertos.
 
 Este é um contexto de processo herdado, não uma configuração de servidor, identidade de segurança
 ou lease. Mantenha-o fora do ambiente do servidor compartilhado e da configuração global

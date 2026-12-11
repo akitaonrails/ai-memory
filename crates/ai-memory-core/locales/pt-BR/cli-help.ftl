@@ -1,7 +1,7 @@
 ## Clap help. IDs follow command/argument paths, never translated command names.
 
 cli-help-root-about = { "Ponto de entrada do binário `ai-memory`." }
-cli-help-root-language-help = { "Idioma das mensagens para pessoas (en ou pt-BR)" }
+cli-help-root-language-help = { "Idioma das mensagens para pessoas (en, pt-BR ou es-AR)" }
 cli-help-root-data-dir-help = { "Substituir o diretório de dados" }
 cli-help-root-data-dir-long-help = { "Substituir o diretório de dados.\u000A\u000APor padrão, usa um caminho da plataforma em `dirs::data_local_dir()`. O carregador de configurações também respeita `AI_MEMORY_DATA_DIR`." }
 cli-help-root-config-help = { "Caminho de um arquivo de configuração explícito (padrão: `<data_dir>/config.toml`)" }
@@ -102,13 +102,14 @@ cli-help-root-handoffs-expire-all-help = { "Expirar todas as transferências abe
 cli-help-root-handoffs-expire-all-long-help = { "Expirar todas as transferências abertas no escopo em vez de listá-las.\u000A\u000ADiferentemente da limpeza automática, NÃO preserva transferências manuais nem de outro diretório — essas exceções formam justamente o acúmulo remanescente. Combine com `--older-than-days` para manter transferências recentes.\u000A\u000AÉ uma mudança de estado, não uma exclusão: o resumo e a proveniência são preservados e a transferência deixa de poder ser consumida. Exige `--confirm`." }
 cli-help-root-handoffs-older-than-days-help = { "Com `--expire-all`, expirar somente transferências com pelo menos este número de dias" }
 cli-help-root-handoffs-confirm-help = { "OBRIGATÓRIO com `--expire-all`" }
-cli-help-root-message-about = { "Enviar, listar, coletar ou cancelar mensagens de agentes entre projetos (caixa direcionada, com coleta única, entre dois projetos — veja `docs/agent-messaging.md`)" }
+cli-help-root-message-about = { "Enviar, listar, coletar, cancelar ou apagar mensagens de agentes entre projetos (caixa direcionada, com coleta única, entre dois projetos — veja `docs/agent-messaging.md`)" }
 cli-help-root-message-send-about = { "Enviar uma mensagem à caixa de entrada de outro projeto" }
 cli-help-root-message-send-to-workspace-help = { "Espaço de trabalho do destinatário" }
 cli-help-root-message-send-to-project-help = { "Projeto do destinatário" }
 cli-help-root-message-send-subject-help = { "Assunto opcional de uma linha" }
 cli-help-root-message-send-nature-help = { "Como o remetente conhece a afirmação" }
 cli-help-root-message-send-evidence-help = { "Evidências de apoio. Exigidas pelo servidor com `--nature measured`" }
+cli-help-root-message-send-to-session-help = { "Só esta sessão do projeto destinatário pode coletar a mensagem" }
 cli-help-root-message-send-body-help = { "Conteúdo da mensagem. Se omitido, lê o conteúdo completo de stdin" }
 cli-help-root-message-send-from-workspace-help = { "Espaço de trabalho do remetente (padrão: escopo resolvido)" }
 cli-help-root-message-send-from-project-help = { "Projeto do remetente (padrão: escopo resolvido)" }
@@ -124,6 +125,7 @@ cli-help-root-message-pop-agent-help = { "Receber mensagens endereçadas a este 
 cli-help-root-message-pop-workspace-help = { "Espaço de trabalho de onde coletar (padrão: escopo resolvido)" }
 cli-help-root-message-pop-project-help = { "Projeto de onde coletar (padrão: escopo resolvido)" }
 cli-help-root-message-pop-id-help = { "Coletar esta mensagem específica em vez da pendente mais antiga" }
+cli-help-root-message-pop-session-help = { "Receber mensagens endereçadas a esta sessão (o id da sua própria sessão)" }
 cli-help-root-message-pop-json-help = { "Emitir JSON em vez da apresentação para leitura humana" }
 cli-help-root-message-cancel-about = { "Retirar mensagens ainda pendentes enviadas por este projeto" }
 cli-help-root-message-cancel-workspace-help = { "Espaço de trabalho de onde cancelar (padrão: escopo resolvido)" }
@@ -131,6 +133,12 @@ cli-help-root-message-cancel-project-help = { "Projeto de onde cancelar (padrão
 cli-help-root-message-cancel-id-help = { "Cancelar esta mensagem específica" }
 cli-help-root-message-cancel-all-help = { "Cancelar todas as mensagens pendentes enviadas por este projeto. Exige exatamente uma opção entre `--id` e `--all`" }
 cli-help-root-message-cancel-json-help = { "Emitir JSON em vez da confirmação para leitura humana" }
+cli-help-root-message-purge-about = { "Apagar mensagens coletadas e canceladas mais antigas que um número de dias (uma prévia, a menos que `--confirm`)" }
+cli-help-root-message-purge-older-than-days-help = { "Apagar mensagens coletadas ou canceladas há pelo menos este número de dias" }
+cli-help-root-message-purge-workspace-help = { "Apagar só mensagens enviadas de ou para este espaço de trabalho (padrão: todos os espaços de trabalho)" }
+cli-help-root-message-purge-project-help = { "Com `--workspace`, apagar só mensagens enviadas de ou para este projeto" }
+cli-help-root-message-purge-confirm-help = { "Apagar as mensagens. Sem esta opção o comando só informa o que apagaria" }
+cli-help-root-message-purge-json-help = { "Emitir JSON em vez do relatório para leitura humana" }
 cli-help-root-workstreams-about = { "Listar workstreams gerenciados recentes selecionáveis no checkout atual" }
 cli-help-root-workstreams-workspace-help = { "Espaço de trabalho dos fluxos gerenciados. Por padrão, usa `workspace` do marcador `.ai-memory.toml` mais próximo ou `default`" }
 cli-help-root-workstreams-project-help = { "Substituir o projeto. Por padrão, usa o projeto do repositório atual" }
@@ -186,6 +194,7 @@ cli-help-root-write-page-tier-help = { "Camada (`working`, `episodic`, `semantic
 cli-help-root-write-page-pinned-help = { "Fixar a página para que a futura limpeza por decaimento a ignore" }
 cli-help-root-write-page-applies-to-help = { "Somente entradas de perfil (caminhos `profile/...`): tag de stack repetível (`rust`, `typescript`, ...) que limita a entrada aos projetos dessa stack" }
 cli-help-root-write-page-enforced-by-help = { "Somente entradas de perfil: o que já impõe a entrada (ex.: `pre-push hook`), mantendo-a fora do resumo de início de sessão" }
+cli-help-root-write-page-allow-text-help = { "Repetível: texto revisado que esta gravação mantém sem ocultar. Funciona como uma entrada de `[sanitize].allowlist`; um valor que não evita nenhuma ocultação faz a gravação falhar" }
 cli-help-root-write-page-workspace-help = { "Nome do espaço de trabalho (criado automaticamente se ausente)" }
 cli-help-root-write-page-project-help = { "Nome do projeto no espaço de trabalho. Se omitido, detectado do projeto atual pelo mesmo resolvedor de read-page/search" }
 cli-help-root-delete-page-about = { "Excluir uma página da wiki. O servidor resolve o escopo por `resolve_ws_proj`, impedindo que a exclusão de um projeto existente em vários espaços de trabalho atinja silenciosamente o destino errado (o MCP `memory_delete_page` tinha essa lacuna até esta compilação)" }
@@ -218,7 +227,7 @@ cli-help-root-serve-base-path-help = { "Caminho base de toda a interface HTTP (p
 cli-help-root-serve-web-slug-help = { "Caminho da interface web DENTRO de `--base-path`. Padrão `/web` (a API `/api/v1` de leitura permanece em `<base>/api/v1`). Use `/` para servir a interface na própria raiz base (ex.: `/wiki` em vez de `/wiki/web`). O servidor injeta `<base href>` normalizado no HTML para que a interface integrada e uma SPA em `--web-ui-dir` resolvam recursos sob o prefixo sem recompilação" }
 cli-help-root-serve-http-stateful-help = { "Executar o transporte HTTP com estado de sessão: o servidor emite `Mcp-Session-Id` em `initialize` e o exige nas solicitações posteriores, com respostas SSE. Desabilitado por padrão — HTTP é sem estado e retorna JSON simples, permitindo clientes sem estado (OpenCode `type: \"remote\"`, `curl`) sem ponte stdio `mcp-remote` (issue #3). Habilite somente para clientes que precisam de continuidade de sessão ou fluxos SSE iniciados pelo servidor. Sem efeito em `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origem autorizada a chamar /api/v1 entre origens (CORS). Repita para várias origens ou defina AI_MEMORY_CORS_ALLOW_ORIGINS como lista separada por vírgulas. Exige origem completa (ex.: https://app.example.com); `*` é recusado (CORS proíbe credenciais com curinga). Vazio = somente mesma origem" }
-cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 8 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
+cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 12 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
 cli-help-root-reset-about = { "Apagar o conteúdo de wiki/, db/ e raw/ do diretório de dados" }
 cli-help-root-reset-confirm-help = { "Obrigatório para realmente apagar os dados. Sem esta opção, apenas simula" }
 cli-help-root-compact-about = { "Recuperar páginas livres do banco de dados. Não exclui nada" }
@@ -299,13 +308,13 @@ cli-help-root-install-mcp-apply-help = { "Modificar o arquivo de configuração 
 cli-help-root-install-mcp-config-file-help = { "Substituir o caminho do arquivo de configuração. Detectado por cliente quando ausente (ex.: `~/.claude.json` para Claude Code)" }
 cli-help-root-install-mcp-session-aware-help = { "No Claude Code, registrar uma ponte stdio ai-memory que encaminha o ID da sessão de ciclo de vida atual ao servidor HTTP. Habilita `[auto_scope] mode = \"per_session\"` para sessões concorrentes do Claude Code" }
 cli-help-root-install-mcp-flavor-help = { "Fixar o dialeto de esquema das ferramentas na URL MCP instalada para clientes cujo provedor retorna HTTP 400 aos esquemas padrão. Necessário quando o cliente usa vários modelos e seu nome não identifica qual — Command Code ou OpenCode via Vertex precisam de `gemini`. Kimi Code e Kiro já recebem seus dialetos; esta opção os substitui" }
-cli-help-root-install-mcp-tool-profile-help = { "Fixar a superfície de ferramentas MCP na entrada instalada (`core` expõe o perfil diário de 8 ferramentas e recusa as demais em `tools/call`; `full` mantém as 27 ferramentas)" }
+cli-help-root-install-mcp-tool-profile-help = { "Fixar a superfície de ferramentas MCP na entrada instalada (`core` expõe o perfil diário de 12 ferramentas e recusa as demais em `tools/call`; `full` mantém as 27 ferramentas)" }
 cli-help-root-mcp-bridge-about = { "Ponte MCP interna de stdio para HTTP: com sessão para Claude Code ou sem sessão (`--no-session-id`) para demais clientes MCP stdio" }
 cli-help-root-mcp-bridge-server-url-help = { "URL base remota do ai-memory ou endpoint `/mcp` completo" }
 cli-help-root-mcp-bridge-no-session-id-help = { "Executar como ponte stdio para HTTP sem encaminhar identidade de sessão, para clientes diferentes de Claude Code e Muse Code. Sem esta opção, encaminha o ID de sessão do `--agent` iniciador e recusa iniciar se ele estiver ausente" }
 cli-help-root-mcp-bridge-agent-help = { "Cliente que inicia esta ponte com sessão, determinando a variável lida: `claude-code` (padrão) lê `CLAUDE_CODE_SESSION_ID`; `muse` lê `MUSE_SESSION_ID`. A outra variável nunca é consultada para não encaminhar um ID herdado do terminal de outro cliente" }
 cli-help-root-mcp-bridge-channel-help = { "Ativa um canal de envio para a sessão que inicia a ponte. `inbox` declara o canal experimental `claude/channel` do Claude e envia apenas a contagem de mensagens pendentes quando ela muda. Desligado por padrão: canais do Claude são uma prévia de pesquisa e esta ponte não está na lista de permissões do Claude, então só carrega com `--dangerously-load-development-channels server:<nome>`; a flag é explícita" }
-cli-help-root-mcp-bridge-profile-help = { "Restringir a superfície de ferramentas MCP da ponte (`core` anexa `profile=core` ao servidor e aplica a lista de 8 ferramentas localmente; `full` mantém as 27 ferramentas)" }
+cli-help-root-mcp-bridge-profile-help = { "Restringir a superfície de ferramentas MCP da ponte (`core` anexa `profile=core` ao servidor e aplica a lista de 12 ferramentas localmente; `full` mantém as 27 ferramentas)" }
 cli-help-root-commit-about = { "Preparar e registrar em commit a árvore da wiki no git" }
 cli-help-root-commit-message-help = { "Mensagem do commit" }
 cli-help-root-checkpoints-about = { "Listar checkpoints git recentes da wiki para recuperação" }
@@ -618,3 +627,12 @@ cli-help-root-server-remove-about = { "Remover um perfil de servidor e seu token
 cli-help-root-server-remove-name-help = { "Nome do perfil a remover" }
 cli-help-root-completions-about = { "Exibir em stdout um script de autocompletar para shell. Gerado da árvore de comandos deste binário para não divergir da CLI real. Caminhos de instalação em `docs/shell-completions.md`" }
 cli-help-root-completions-shell-help = { "Shell para o qual gerar o script de autocompletar" }
+
+cli-help-root-disconnect-profile-about = { "Desconecta a integração independente em um perfil Claude exclusivo e realocado" }
+cli-help-root-disconnect-profile-agent-help = { "Agente cujo perfil realocado foi selecionado" }
+cli-help-root-disconnect-profile-config-dir-help = { "CLAUDE_CONFIG_DIR absoluto e exclusivo; sem fallback para home ou ambiente" }
+cli-help-root-disconnect-profile-mcp-url-help = { "Endpoint MCP instalado neste perfil" }
+cli-help-root-disconnect-profile-json-help = { "Emite o relatório versionado para automação" }
+cli-help-root-disconnect-profile-apply-help = { "Aplica a prévia confirmada; caso contrário inspeciona sem gravar" }
+cli-help-root-disconnect-profile-yes-help = { "Confirma a remoção da integração persistida para sessões futuras" }
+cli-help-root-disconnect-profile-expected-plan-digest-help = { "Digest retornado pela prévia; perfis alterados são recusados" }

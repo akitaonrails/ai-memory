@@ -78,7 +78,8 @@ O texto a seguir descreve a cadeia global de fallback original.
 - Tentar novamente falhas determinísticas, como autenticação, requisições inválidas,
   esquema incompatível ou respostas malformadas.
 - Alterar embeddings, latência de hook, comportamento de wiki/armazenamento ou esquemas MCP na
-  primeira implementação.
+  primeira implementação. Depois, os embeddings ganharam chaves de API reserva para o
+  mesmo provedor; veja [Fallback de chave de API dos embeddings](#fallback-de-chave-de-api-dos-embeddings).
 
 ## Formato de configuração
 
@@ -312,6 +313,50 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` e `OPENAI_API_KEY` precisam estar ambos no ambiente do
 servidor.
+
+## Fallback de chave de API dos embeddings
+
+Issue: #2746
+
+O embedder não tem cadeia de provedores: um vetor só é comparável com vetores
+do mesmo provedor, modelo e dimensão, então trocar de modelo durante uma
+falha dividiria o índice. O que ele pode fazer é trocar de chave.
+`embedding_fallback_api_key_envs` lista variáveis de ambiente com chaves de API
+reserva para o provedor de embeddings configurado:
+
+```toml
+embedding_provider = "gemini"
+embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+`build_embedder_with_key_fallbacks` monta um embedder por chave com as mesmas
+configurações, mudando só a chave, e os envolve em `EmbeddingKeyFallback`. A
+chave do próprio provedor (aqui `GEMINI_API_KEY`) vem primeiro, depois a lista
+na ordem. Toda chave mantém a identidade gravada `(provider, model, dim)`, então
+nenhuma página é reprocessada.
+
+Uma chave só é posta de lado quando a falha é daquela chave:
+
+| Falha | Próxima chave? |
+| --- | --- |
+| crédito ou cota esgotados, qualquer status (`LlmError::is_quota_exhausted`, mesmos marcadores acima) | Sim, por `llm_quota_cooldown_secs`, ou pelo prazo de reset do provedor quando ele for maior, limitado a uma hora, a menos que a própria pausa seja mais longa |
+| limite de taxa `429` | Sim, pelo prazo sugerido ou 30 segundos, no máximo uma hora |
+| `400`, `401` ou `403` simples, `5xx`, erros de transporte | Não, o erro volta na hora |
+
+Um `401` simples mantém a regra acima: é uma chave a corrigir, não a contornar.
+Falhas sobrepostas na mesma chave mantêm o prazo mais tardio da pausa. Quando a
+pausa termina, a próxima chamada real testa a chave de novo, então uma primária
+recarregada volta a responder sem reiniciar. Quando todas as chaves estão em
+pausa, a chamada testa a primária e devolve o erro dela. Reiniciar limpa as
+pausas.
+
+Cada nome é lido uma vez do retrato do ambiente que `Config::load` tira. Uma
+variável ausente ou vazia interrompe o `ai-memory serve` ao montar o embedder,
+nomeando a variável. Uma lista não vazia é recusada para `local` e `copilot`,
+que não usam chave de API, e também quando `embedding_provider` não está
+definido, porque o padrão local sem chave rodaria e ignoraria as chaves. A lista fica no `config.toml`, como as outras listas de
+fallback. O log do servidor identifica uma chave só pela posição, nunca pelo
+valor.
 
 ## Relatório de integridade
 

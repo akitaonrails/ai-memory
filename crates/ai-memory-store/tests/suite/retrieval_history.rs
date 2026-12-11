@@ -243,6 +243,7 @@ async fn purge_session_deletes_the_history() {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -538,6 +539,7 @@ async fn seed_history(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
