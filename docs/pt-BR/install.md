@@ -20,7 +20,7 @@ Fedora RPM, app de barra de menus do macOS). Esta página cobre todo o resto:
 - [Aplicativo da barra de menus do macOS](#aplicativo-da-barra-de-menus-do-macos)
   (`.app` independente + LaunchAgent)
 - [Configurando outras CLIs de agentes](#configurando-outras-clis-de-agentes)
-  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
+  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed e receitas apenas com MCP para Warp, Kilo Code, Goose e OpenHuman)
 - [Instalando hooks sem o Docker](#instalação-de-hooks-sem-o-docker)
   (instalador baseado em curl)
 - [Executando o ai-memory sem o Docker](#execução-do-ai-memory-sem-o-docker)
@@ -1785,7 +1785,7 @@ Bob não possui um evento real de fim de sessão. Use `ai-memory finalize-sessio
 ibm-bob` após o turno final quando precisar do resumo e do handoff imediatamente.
 A retomada gerenciada com `ai-memory run ibm-bob` não é compatível porque Bob não
 documenta um armazenamento de transcrição nativo estável. Consulte [os detalhes
-de MCP e hooks do IBM Bob](mcp-install.md#ibm-bob).
+de MCP e hooks do IBM Bob](../mcp-install.md#ibm-bob).
 
 ### Qwen Code
 
@@ -1833,7 +1833,7 @@ real, portanto `finalize-session` não é necessário.
 A retomada gerenciada com `ai-memory run qwen` não é compatível porque Qwen
 não documenta um armazenamento de transcrição nativo estável. Inicie uma nova sessão do Qwen
 após a instalação para que ele recarregue `settings.json`. Consulte [os detalhes
-de MCP e hooks do Qwen Code](mcp-install.md#qwen-code).
+de MCP e hooks do Qwen Code](../mcp-install.md#qwen-code).
 
 ### Qoder
 
@@ -1864,7 +1864,7 @@ os ativos compartilhados `~/.agents/skills` / `AGENTS.md` quando Qoder detém es
 compartilhados. Reinicie Qoder após alterar os hooks. A execução gerenciada com `ai-memory run qoder` e
 o backfill de transcrição nativa não são oferecidos porque Qoder não documenta um
 contrato estável de armazenamento de transcrições. Consulte [as notas detalhadas
-de MCP e hooks](mcp-install.md#qoder).
+de MCP e hooks](../mcp-install.md#qoder).
 
 ### MiniMax Code
 
@@ -1916,7 +1916,8 @@ Claude Code, então as exclusões valem também para essas chamadas.
 
 O hook `SessionStart` imprime o handoff da sessão anterior, que o mcode
 acrescenta à sessão. Sem nada a entregar, `SessionStart` e `UserPromptSubmit`
-não imprimem nada.
+não imprimem nada. Quando um evento omite `cwd`, o hook usa apenas o
+`MINIMAX_PROJECT_DIR` exportado pelo mcode.
 
 **O mcode só dispara `SessionEnd` quando uma sessão é arquivada, ou depois de
 30 minutos ociosa num processo que continua rodando.** Uma execução de
@@ -1926,12 +1927,14 @@ resumo e passa o bastão para a próxima sessão.
 
 O mcode lê `CLAUDE.md` e depois `AGENTS.md`, e carrega Agent Skills do
 `~/.agents/skills` e do `.agents/skills` compartilhados. O `ai-memory setup`
-configura o mcode quando o diretório de dados existe, e o `ai-memory uninstall`
-remove a entrada MCP e as entradas de hook; apague
-`<data dir>/plugins/ai-memory` para remover também o plugin vazio. Não há
-adaptador `ai-memory run mcode` nem backfill de transcrição. Abra uma nova
-sessão do mcode depois de instalar para que ele carregue o plugin. Consulte [os
-detalhes de MCP e hooks do MiniMax Code](mcp-install.md#minimax-code).
+configura o mcode quando o diretório de dados existe, `backup-agents` preserva
+`mcp.json`, `plugins/` e os ativos compartilhados, e o `ai-memory uninstall`
+remove a entrada MCP e o diretório `<data dir>/plugins/ai-memory` quando ele
+pertence exclusivamente ao ai-memory (ou apenas as entradas do ai-memory quando
+há hooks de terceiros no arquivo). Não há adaptador `ai-memory run mcode` nem
+backfill de transcrição. Abra uma nova sessão do mcode depois de instalar para
+que ele carregue o plugin. Consulte [os detalhes de MCP e hooks do MiniMax
+Code](../mcp-install.md#minimax-code).
 
 ### Kiro CLI
 
@@ -2139,7 +2142,7 @@ ai-memory install-hooks --agent copilot-cli --apply \
     --auth-token "$TOKEN"
 ```
 
-Consulte [o guia de MCP](mcp-install.md#github-copilot-cli) para a entrada exata e
+Consulte [o guia de MCP](../mcp-install.md#github-copilot-cli) para a entrada exata e
 as alternativas `.mcp.json` / `.github/mcp.json` no nível do projeto.
 
 Os eventos são configurados com nomes em PascalCase (`SessionStart`,
@@ -2486,7 +2489,7 @@ sob o `HERMES_HOME` de um perfil é visto apenas quando o comando é executado c
 `HERMES_HOME`. Ajuste o bloco colado manualmente em qualquer um dos casos.
 
 Para MCP, `ai-memory install-mcp --client hermes` imprime uma entrada `mcp_servers:`
-para o mesmo arquivo (consulte [mcp-install.md](mcp-install.md#hermes-agent)). O Hermes
+para o mesmo arquivo (consulte [mcp-install.md](../mcp-install.md#hermes-agent)). O Hermes
 não lê instruções de servidores MCP, portanto instale também as skills:
 `ai-memory install-skills --scope global --agent hermes` as grava no diretório
 `skills/` da home do Hermes (`$HERMES_HOME`, ou `%LOCALAPPDATA%\hermes` no
@@ -2927,7 +2930,7 @@ do docker não remapeia UIDs.
 
 ### Outros clientes MCP
 
-Consulte [**`docs/mcp-install.md`**](mcp-install.md) para o caminho do arquivo de
+Consulte [**`docs/mcp-install.md`**](../mcp-install.md) para o caminho do arquivo de
 configuração MCP por cliente e o snippet, ou execute diretamente via:
 
 ```bash
@@ -3020,7 +3023,7 @@ docker run --rm akitaonrails/ai-memory:latest \
     --server-url "http://homelab:49374/mcp"
 ```
 
-Cursor, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code e OpenClaw oferecem suporte a ambos
+Cursor, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code e OpenClaw oferecem suporte a ambos
 `install-mcp` e `install-hooks`. O `install-mcp --client grok` do Grok grava
 `$GROK_HOME/config.toml` (padrão `~/.grok/config.toml`); seus hooks ficam sob
 `$GROK_HOME/hooks` (padrão `~/.grok/hooks`). O `install-hooks --agent grok`
@@ -4628,7 +4631,7 @@ gravam em `~/.local/share/ai-memory/hooks/`.
   (`bin/deploy`, TLS com cloudflared, gerenciamento de arquivos env)
 - [`docs/usage.md`](usage.md) - handoffs, consultas proativas, UI web, snippet
   de roteamento enxuto + Agent Skills gerenciadas, migração de outras ferramentas de memória e inspeção direta da wiki
-- [`docs/mcp-install.md`](mcp-install.md) - referência de configuração de MCP por cliente para
+- [`docs/mcp-install.md`](../mcp-install.md) - referência de configuração de MCP por cliente para
   cada cliente na [Matriz de compatibilidade do README](../../README.md#support-matrix)
 - [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) - o que realmente está
   em execução dentro do ai-memory

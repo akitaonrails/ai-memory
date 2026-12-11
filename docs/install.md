@@ -1958,7 +1958,8 @@ those calls too.
 
 The `SessionStart` hook prints the prior session's handoff, which mcode adds to
 the session. With nothing to deliver, `SessionStart` and `UserPromptSubmit`
-print nothing.
+print nothing. When a payload omits `cwd`, the hook falls back only to mcode's
+`MINIMAX_PROJECT_DIR`.
 
 **mcode fires `SessionEnd` only when a session is archived, or after it has
 idled for 30 minutes in a process that is still running.** A `mcode exec` run
@@ -1968,11 +1969,13 @@ hands the baton to the next session.
 
 mcode reads `CLAUDE.md` and then `AGENTS.md`, and loads Agent Skills from the
 shared `~/.agents/skills` and `.agents/skills`. `ai-memory setup` wires mcode
-when its data directory exists, and `ai-memory uninstall` removes the MCP entry
-and the hook entries; delete `<data dir>/plugins/ai-memory` to drop the empty
-plugin too. There is no `ai-memory run mcode` adapter and no transcript
-backfill. Start a new mcode session after installing so it loads the plugin.
-See [the MiniMax Code MCP and hook details](mcp-install.md#minimax-code).
+when its data directory exists, `backup-agents` preserves `mcp.json`,
+`plugins/` and shared assets, and `ai-memory uninstall` removes the MCP entry
+and deletes `<data dir>/plugins/ai-memory` when owned exclusively by ai-memory
+(or strips only ai-memory's hook entries when shared with third-party hooks).
+There is no `ai-memory run mcode` adapter and no transcript backfill. Start a
+new mcode session after installing so it loads the plugin. See [the MiniMax Code
+MCP and hook details](mcp-install.md#minimax-code).
 
 ### Kiro CLI
 

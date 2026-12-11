@@ -1145,9 +1145,13 @@ never fire it, so close a finished session yourself:
 ai-memory finalize-session --agent mcode
 ```
 
-`ai-memory setup` detects mcode when its data directory exists, and
-`ai-memory uninstall` removes the MCP entry and the hook entries. There is no
-`ai-memory run mcode` adapter and no native transcript backfill.
+`ai-memory setup` detects mcode when its data directory exists, `backup-agents`
+and `restore-agents` preserve `<data dir>/mcp.json`, `<data dir>/plugins/` and
+shared assets (honoring `MINIMAX_DATA_DIR`), and `ai-memory uninstall` removes
+the MCP entry and deletes `<data dir>/plugins/ai-memory` when owned exclusively
+by ai-memory (preserving shared third-party hooks or custom manifest keys).
+When a payload omits `cwd`, the native hook uses only `MINIMAX_PROJECT_DIR`.
+There is no `ai-memory run mcode` adapter and no native transcript backfill.
 
 Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/package/@minimax-ai/code)): its README and the hook, plugin and MCP loaders in its bundle, each checked against a live `mcode exec` and `mcode acp` run.
 

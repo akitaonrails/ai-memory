@@ -571,6 +571,7 @@ fn emit_mcode(args: &SetupAgentArgs) -> Result<()> {
         args.auth_token.as_deref(),
         None,
         None,
+        false,
     );
     let serialized =
         serde_json::to_string_pretty(&serde_json::json!({ "hooks": payload["hooks"] }))

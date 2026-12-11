@@ -86,6 +86,17 @@ pub(crate) fn run_with_opencode_dialect(
         (client, None) => super::opencode_dialect::resolve_client(client, &child_env)?,
         (client, Some(_)) => client,
     };
+    if args.config_file.is_none()
+        && !config.runtime_env.process_env().is_empty()
+        && !matches!(
+            args.client,
+            McpClient::Pi | McpClient::Dsh | McpClient::Hermes
+        )
+    {
+        args.config_file = Some(mcp_config_path_with(args.client, &|name| {
+            config.runtime_env.var_os(name)
+        })?);
+    }
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if args.name == "ai-memory"
@@ -4453,6 +4464,7 @@ mod tests {
             (McpClient::Grok, "GROK_HOME", "config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", "mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", "settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", "mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", "mcp.json"),
             (
                 McpClient::PrimeAgent,
@@ -4570,6 +4582,7 @@ mod tests {
             (McpClient::Grok, "GROK_HOME", ".grok/config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", ".kimi-code/mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", ".kiro/settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", ".minimax/mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", ".omp/agent/mcp.json"),
             (McpClient::Omp, "OMP_PROFILE", ".omp/agent/mcp.json"),
             (McpClient::Omp, "PI_CONFIG_DIR", ".omp/agent/mcp.json"),

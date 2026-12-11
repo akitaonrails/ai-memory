@@ -215,6 +215,9 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         (AgentChoice::Codex, None) => {
             fs::read_to_string(codex_hooks_path(&config.runtime_env).ok()?).ok()?
         }
+        (AgentChoice::Mcode, None) => {
+            fs::read_to_string(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
+        }
         // DSH's hook config is the `hooks.json` its `--apply` generates beside
         // the staged scripts, which DSH's patch points at.
         (AgentChoice::Dsh, None) => fs::read_to_string(
@@ -774,8 +777,10 @@ const MCODE_PLUGIN_NAME: &str = "ai-memory";
 /// `$MINIMAX_DATA_DIR`, otherwise `~/.minimax`. mcode discovers and enables
 /// every plugin directory under `plugins/` on its own, and loads its hooks in
 /// the TUI, `mcode exec` and `mcode acp` alike.
-pub(crate) fn mcode_hooks_path() -> anyhow::Result<std::path::PathBuf> {
-    mcode_hooks_path_in(std::env::var_os(install_mcp::MINIMAX_DATA_DIR_ENV))
+pub(crate) fn mcode_hooks_path(
+    env: &crate::config::RuntimeEnv,
+) -> anyhow::Result<std::path::PathBuf> {
+    mcode_hooks_path_in(env.var_os(install_mcp::MINIMAX_DATA_DIR_ENV))
 }
 
 /// [`mcode_hooks_path`] with the `MINIMAX_DATA_DIR` value passed in.
@@ -1018,7 +1023,7 @@ fn run_with_hook_connection(
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if preserved_hook_url.is_none() && (needs_inferred_url || needs_inferred_token) {
-        infer_installed_mcp_config(i18n, args.agent, mcp_config_path)?
+        infer_installed_mcp_config(i18n, &config.runtime_env, args.agent, mcp_config_path)?
     } else {
         None
     };
@@ -1196,6 +1201,10 @@ fn run_with_hook_connection(
     // Muse's settings file follows XDG_CONFIG_HOME, resolved the same way.
     if args.apply && args.agent == AgentChoice::Muse && args.config_file.is_none() {
         args.config_file = Some(muse_settings_path(&config.runtime_env)?);
+    }
+    // MiniMax Code's plugin hooks file follows MINIMAX_DATA_DIR, resolved the same way.
+    if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
+        args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
     }
     // Preserve an existing `--capture-assistant` opt-in on a bare re-apply. There
     // is no negative flag, so a re-run without `--capture-assistant` (notably the
@@ -1523,7 +1532,7 @@ fn run_with_hook_connection(
             AgentChoice::Mcode => {
                 let path = match &args.config_file {
                     Some(path) => path.clone(),
-                    None => mcode_hooks_path()?,
+                    None => mcode_hooks_path(&config.runtime_env)?,
                 };
                 apply_to_mcode_plugin(&path, &server_url, auth, &config.data_dir, &args)
             }
@@ -1774,7 +1783,13 @@ fn run_with_hook_connection(
         ),
         AgentChoice::QwenCode => render_qwen_code(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::Qoder => render_qoder(&server_url, auth, &config.data_dir, strategy),
-        AgentChoice::Mcode => render_mcode(&server_url, auth, &config.data_dir, strategy),
+        AgentChoice::Mcode => render_mcode(
+            &server_url,
+            auth,
+            &config.data_dir,
+            strategy,
+            args.absolute_paths,
+        ),
     }
 }
 
@@ -1997,7 +2012,8 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Cline => return None,
             AgentChoice::QwenCode => qwen_code_settings_path().ok()?,
             AgentChoice::Qoder => qoder_settings_path().ok()?,
-            AgentChoice::Mcode => mcode_hooks_path().ok()?,
+            // `run` resolves it into `args.config_file` before any caller.
+            AgentChoice::Mcode => return None,
         }
     };
     std::fs::read_to_string(path).ok()
@@ -2236,6 +2252,7 @@ fn infer_first_toml_mcp_config(
 
 fn infer_installed_mcp_config(
     i18n: &ai_memory_core::i18n::Localizer,
+    env: &crate::config::RuntimeEnv,
     agent: AgentChoice,
     config_path: Option<&Path>,
 ) -> Result<Option<InferredMcpConfig>> {
@@ -2244,6 +2261,9 @@ fn infer_installed_mcp_config(
     };
     let path = match config_path {
         Some(path) => path.to_path_buf(),
+        None if !env.process_env().is_empty() => {
+            install_mcp::mcp_config_path_with(client, &|name| env.var_os(name))?
+        }
         None => install_mcp::mcp_config_path(client)?,
     };
     if agent == AgentChoice::Grok {
@@ -2551,6 +2571,7 @@ fn infer_json_mcp_config(
     let hook_server_url = entry
         .get(url_key)
         .and_then(|v| v.as_str())
+        .or_else(|| install_mcp::bridge_entry_url(entry))
         .and_then(hook_server_url_from_mcp_url);
     let auth_token = entry
         .get("headers")
@@ -9655,6 +9676,7 @@ fn apply_to_mcode_plugin(
         auth_token,
         Some(data_dir),
         strategy,
+        args.absolute_paths,
     );
     let our_hooks = payload
         .get("hooks")
@@ -9731,12 +9753,14 @@ fn render_mcode(
     auth_token: Option<&str>,
     data_dir: &Path,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> Result<()> {
     let payload = super::render_shared::build_mcode_hooks_payload(
         server_url,
         auth_token,
         Some(data_dir),
         project_strategy,
+        absolute_paths,
     );
     let manifest: serde_json::Map<String, serde_json::Value> = mcode_plugin_manifest()
         .into_iter()
@@ -12514,6 +12538,7 @@ mod tests {
         .unwrap();
         let inferred = infer_installed_mcp_config(
             &ai_memory_core::i18n::Localizer::default(),
+            &crate::config::RuntimeEnv::default(),
             AgentChoice::Droid,
             Some(&mcp),
         )
@@ -12528,6 +12553,47 @@ mod tests {
             mcp_client_for_agent(AgentChoice::Droid),
             Some(McpClient::Droid)
         );
+    }
+
+    #[test]
+    fn json_mcp_inference_recovers_server_url_from_stdio_mcp_bridge_entry() {
+        let dir = TempDir::new().unwrap();
+        let mcp = dir.path().join("mcp.json");
+        fs::write(
+            &mcp,
+            serde_json::json!({"mcpServers": {"ai-memory": {
+                "type": "stdio",
+                "command": "ai-memory",
+                "args": [
+                    "mcp-bridge",
+                    "--no-session-id",
+                    "--server-url",
+                    "https://memory.example/mcp"
+                ]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        for agent in [
+            AgentChoice::Mcode,
+            AgentChoice::QwenCode,
+            AgentChoice::ClaudeCode,
+        ] {
+            let inferred = infer_installed_mcp_config(
+                &ai_memory_core::i18n::Localizer::default(),
+                &crate::config::RuntimeEnv::default(),
+                agent,
+                Some(&mcp),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                inferred.hook_server_url.as_deref(),
+                Some("https://memory.example"),
+                "{agent:?}"
+            );
+            assert_eq!(inferred.auth_token, None, "{agent:?}");
+        }
     }
 
     fn default_hook_args() -> InstallHooksArgs {

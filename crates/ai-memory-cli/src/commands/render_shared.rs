@@ -1636,6 +1636,7 @@ pub(crate) fn build_mcode_hooks_payload(
     auth_token: Option<&str>,
     data_dir: Option<&Path>,
     project_strategy: Option<&str>,
+    absolute_paths: bool,
 ) -> Value {
     let mut payload = build_hook_payload_for_platform(
         &MCODE_EVENTS,
@@ -1648,7 +1649,8 @@ pub(crate) fn build_mcode_hooks_payload(
             "mcode",
             data_dir,
             project_strategy,
-        ),
+        )
+        .with_absolute_paths(absolute_paths),
     );
     if let Some(events) = payload.get_mut("hooks").and_then(Value::as_object_mut) {
         for groups in events.values_mut().filter_map(Value::as_array_mut) {
@@ -7367,7 +7369,7 @@ $payload = [Console]::In.ReadToEnd()
 
     /// The 13 shell agents, each through the builder `install-hooks` calls.
     #[cfg(unix)]
-    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 13] {
+    fn portable_shell_builders() -> [(&'static str, PortableBuilder); 14] {
         [
             row("claude-code", |data: &Path| {
                 payload_commands(&build_claude_code_payload_with_data_dir(
@@ -7490,6 +7492,15 @@ $payload = [Console]::In.ReadToEnd()
                     None,
                     Some(data),
                     None,
+                ))
+            }),
+            row("mcode", |data: &Path| {
+                payload_commands(&build_mcode_hooks_payload(
+                    PORTABLE_TEST_URL,
+                    None,
+                    Some(data),
+                    None,
+                    false,
                 ))
             }),
         ]

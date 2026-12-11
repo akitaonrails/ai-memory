@@ -1032,6 +1032,14 @@ fn resolve_hook_cwd_with(
         extract_cwd(raw)
             .or_else(|| env_lookup(QODER_PROJECT_DIR_ENV))
             .filter(|s| !s.trim().is_empty())
+    } else if agent_kind == AgentKind::MinimaxCode {
+        // MiniMax Code exports `MINIMAX_PROJECT_DIR` into plugin hook
+        // subprocesses (`@minimax-ai/code` 0.8.3); its process cwd is never
+        // used as a fallback.
+        let mut env_lookup = env_lookup;
+        extract_cwd(raw)
+            .or_else(|| env_lookup(MINIMAX_PROJECT_DIR_ENV))
+            .filter(|s| !s.trim().is_empty())
     } else {
         extract_cwd(raw).filter(|s| !s.trim().is_empty())
     }
@@ -1045,6 +1053,9 @@ const QWEN_PROJECT_DIR_ENV: &str = "QWEN_PROJECT_DIR";
 
 /// The project directory Qoder exports to hook subprocesses.
 const QODER_PROJECT_DIR_ENV: &str = "QODER_PROJECT_DIR";
+
+/// The project directory MiniMax Code exports to plugin hook subprocesses.
+const MINIMAX_PROJECT_DIR_ENV: &str = "MINIMAX_PROJECT_DIR";
 
 fn cwd_query_suffix(
     agent: &str,
@@ -5753,6 +5764,34 @@ mod tests {
         assert_eq!(
             resolve_hook_cwd_with("qoder", &with_cwd, project_dir, process).as_deref(),
             Some("payload-project")
+        );
+    }
+
+    #[test]
+    fn mcode_missing_cwd_uses_minimax_project_dir_only() {
+        let bare = serde_json::json!({"hook_event_name": "SessionStart", "source": "startup"});
+        let project_dir =
+            |name: &str| (name == "MINIMAX_PROJECT_DIR").then(|| "env-project".to_owned());
+        let process = || Some(PathBuf::from("process-project"));
+
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, project_dir, process).as_deref(),
+            Some("env-project")
+        );
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &bare, |_| None, process),
+            None
+        );
+        let with_cwd =
+            serde_json::json!({"hook_event_name": "SessionStart", "cwd": "payload-project"});
+        assert_eq!(
+            resolve_hook_cwd_with("mcode", &with_cwd, project_dir, process).as_deref(),
+            Some("payload-project")
+        );
+        // Another agent never reads MiniMax Code's variable.
+        assert_eq!(
+            resolve_hook_cwd_with("claude-code", &bare, project_dir, process),
+            None
         );
     }
 
