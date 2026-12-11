@@ -86,6 +86,17 @@ pub(crate) fn run_with_opencode_dialect(
         (client, None) => super::opencode_dialect::resolve_client(client, &child_env)?,
         (client, Some(_)) => client,
     };
+    if args.config_file.is_none()
+        && !config.runtime_env.process_env().is_empty()
+        && !matches!(
+            args.client,
+            McpClient::Pi | McpClient::Dsh | McpClient::Hermes
+        )
+    {
+        args.config_file = Some(mcp_config_path_with(args.client, &|name| {
+            config.runtime_env.var_os(name)
+        })?);
+    }
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if args.name == "ai-memory"
@@ -230,6 +241,7 @@ fn preview_snippet(mut args: InstallMcpArgs) -> Result<String> {
         McpClient::QwenCode => render_qwen_code(&args)?,
         McpClient::Qoder => render_json_mcp_fragment(&args)?,
         McpClient::WorkBuddy => render_json_mcp_fragment(&args)?,
+        McpClient::Mcode => render_json_mcp_fragment(&args)?,
         McpClient::Openclaw => render_openclaw(&args)?,
         McpClient::Pi => render_pi(&args)?,
         McpClient::Omp => render_omp(&args)?,
@@ -666,7 +678,8 @@ fn stdio_bridge_entry(args: &InstallMcpArgs) -> Option<serde_json::Value> {
         | McpClient::VsCodeCopilot
         | McpClient::Swival
         | McpClient::Zero
-        | McpClient::WorkBuddy => typed("stdio"),
+        | McpClient::WorkBuddy
+        | McpClient::Mcode => typed("stdio"),
         McpClient::Freebuff => {
             let env = args
                 .auth_token
@@ -838,7 +851,8 @@ pub(crate) fn mcp_config_path(client: crate::cli::McpClient) -> Result<PathBuf> 
 
 /// [`mcp_config_path`] with the relocation variables (`CLAUDE_CONFIG_DIR`,
 /// `CODEX_HOME`, `COPILOT_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`, `KIRO_HOME`,
-/// `PRIME_AGENT_CODING_AGENT_DIR`, `CLINE_MCP_SETTINGS_PATH`, and OMP's
+/// `PRIME_AGENT_CODING_AGENT_DIR`, `CLINE_MCP_SETTINGS_PATH`,
+/// `MINIMAX_DATA_DIR`, and OMP's
 /// `OMP_PROFILE`, `PI_PROFILE`, `PI_CODING_AGENT_DIR` and `PI_CONFIG_DIR`) read
 /// through `env`,
 /// so `ai-memory run --env` can point auto-wire at the same config home
@@ -860,6 +874,15 @@ pub(crate) fn mcp_config_path_with(
         // WorkBuddy keeps MCP servers in a dedicated mcp.json beside its
         // settings.json, under the root `mcpServers` map.
         McpClient::WorkBuddy => home()?.join(".workbuddy").join("mcp.json"),
+        // MiniMax Code's user `mcp.json` sits at the root of its data
+        // directory, shared by the TUI, `mcode exec` and `mcode acp`.
+        McpClient::Mcode => {
+            match crate::commands::path_util::agent_config_home(env(MINIMAX_DATA_DIR_ENV)) {
+                Some(dir) => dir,
+                None => home()?.join(".minimax"),
+            }
+            .join("mcp.json")
+        }
         McpClient::Codex => codex_config_path_in(env("CODEX_HOME"))?,
         // Project scope is `.grok/config.toml` under cwd/repo; pass
         // --config-file for that case rather than inventing a second default.
@@ -1201,6 +1224,32 @@ pub(crate) fn qwen_home_in(env_override: Option<std::ffi::OsString>) -> Result<P
         .join(".qwen"))
 }
 
+/// The variable MiniMax Code reads its data directory from.
+pub(crate) const MINIMAX_DATA_DIR_ENV: &str = "MINIMAX_DATA_DIR";
+
+/// MiniMax Code's data directory: `$MINIMAX_DATA_DIR` when set and not blank,
+/// otherwise `~/.minimax` (the "data directory" section of the
+/// `@minimax-ai/code` 0.8.3 README). It holds the user `mcp.json` and the
+/// `plugins/` directory mcode loads local plugins, and so hooks, from.
+pub(crate) fn minimax_data_dir_in(env_override: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(dir) = crate::commands::path_util::agent_config_home(env_override) {
+        return Ok(dir);
+    }
+    Ok(home_dir()
+        .context("could not locate $HOME for ~/.minimax")?
+        .join(".minimax"))
+}
+
+/// [`minimax_data_dir_in`] for a caller that already resolved the home
+/// folder.
+pub(crate) fn minimax_data_dir_at(
+    home: &Path,
+    env_override: Option<std::ffi::OsString>,
+) -> PathBuf {
+    crate::commands::path_util::agent_config_home(env_override)
+        .unwrap_or_else(|| home.join(".minimax"))
+}
+
 /// [`qwen_home_in`] for a caller that already resolved the home folder.
 pub(crate) fn qwen_home_at(home: &Path, env_override: Option<std::ffi::OsString>) -> PathBuf {
     crate::commands::path_util::agent_config_home(env_override)
@@ -1457,6 +1506,7 @@ fn json_mcp_location(client: McpClient) -> Option<JsonMcpLocation> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::Devin
@@ -1984,7 +2034,7 @@ fn build_mcp_entry(args: &InstallMcpArgs) -> Result<serde_json::Value> {
     let server_url = flavored.as_str();
     let mut entry = serde_json::Map::new();
     match args.client {
-        McpClient::ClaudeCode | McpClient::WorkBuddy => {
+        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode => {
             if args.client == McpClient::ClaudeCode && args.session_aware {
                 entry.insert("type".into(), json!("stdio"));
                 entry.insert("command".into(), json!(bridge_command()));
@@ -4414,6 +4464,7 @@ mod tests {
             (McpClient::Grok, "GROK_HOME", "config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", "mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", "settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", "mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", "mcp.json"),
             (
                 McpClient::PrimeAgent,
@@ -4531,6 +4582,7 @@ mod tests {
             (McpClient::Grok, "GROK_HOME", ".grok/config.toml"),
             (McpClient::KimiCode, "KIMI_CODE_HOME", ".kimi-code/mcp.json"),
             (McpClient::KiroCli, "KIRO_HOME", ".kiro/settings/mcp.json"),
+            (McpClient::Mcode, "MINIMAX_DATA_DIR", ".minimax/mcp.json"),
             (McpClient::Omp, "PI_CODING_AGENT_DIR", ".omp/agent/mcp.json"),
             (McpClient::Omp, "OMP_PROFILE", ".omp/agent/mcp.json"),
             (McpClient::Omp, "PI_CONFIG_DIR", ".omp/agent/mcp.json"),
@@ -4991,6 +5043,7 @@ mod tests {
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),
@@ -5036,6 +5089,7 @@ mod tests {
             McpClient::QwenCode,
             McpClient::Qoder,
             McpClient::WorkBuddy,
+            McpClient::Mcode,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5087,6 +5141,7 @@ mod tests {
             McpClient::QwenCode,
             McpClient::Qoder,
             McpClient::WorkBuddy,
+            McpClient::Mcode,
             McpClient::Openclaw,
             McpClient::Omp,
             McpClient::AntigravityCli,
@@ -5168,6 +5223,55 @@ mod tests {
         );
     }
 
+    /// MiniMax Code reads MCP servers from the `mcpServers` map of the
+    /// `mcp.json` at the root of its data directory, `$MINIMAX_DATA_DIR`
+    /// (default `~/.minimax`), and accepts Claude Code's HTTP shape
+    /// (`type: "http"`, `url`, `headers`) as well as a typed stdio entry
+    /// (mcode 0.8.3 `mcp.json` schema).
+    #[test]
+    fn mcode_writes_a_claude_shaped_http_entry_in_its_data_dir() {
+        let mut args = args_with_token(McpClient::Mcode);
+        args.server_url = Some("http://memory:49374/mcp".into());
+        let entry = build_json_mcp_entry(&args).unwrap();
+        assert_eq!(entry["type"], "http");
+        assert_eq!(entry["url"], "http://memory:49374/mcp");
+        assert_eq!(
+            entry["headers"]["Authorization"],
+            "Bearer test-token-deadbeef"
+        );
+        assert!(matches!(
+            json_mcp_location(McpClient::Mcode),
+            Some(JsonMcpLocation::RootMcpServers)
+        ));
+        let home = |name: &str| (name == "HOME").then(|| std::ffi::OsString::from("/home/alice"));
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &home).unwrap(),
+            Path::new("/home/alice/.minimax/mcp.json")
+        );
+        let moved = |name: &str| match name {
+            "HOME" => Some(std::ffi::OsString::from("/home/alice")),
+            "MINIMAX_DATA_DIR" => Some(std::ffi::OsString::from("/data/mcode")),
+            _ => None,
+        };
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &moved).unwrap(),
+            Path::new("/data/mcode/mcp.json")
+        );
+        let blank = |name: &str| match name {
+            "HOME" => Some(std::ffi::OsString::from("/home/alice")),
+            "MINIMAX_DATA_DIR" => Some(std::ffi::OsString::from("  ")),
+            _ => None,
+        };
+        assert_eq!(
+            mcp_config_path_with(McpClient::Mcode, &blank).unwrap(),
+            Path::new("/home/alice/.minimax/mcp.json")
+        );
+        assert_eq!(
+            minimax_data_dir_at(Path::new("/home/alice"), None),
+            Path::new("/home/alice/.minimax")
+        );
+    }
+
     fn render_for_test(client: McpClient) -> String {
         let args = args_for(client);
         match args.client {
@@ -5184,6 +5288,7 @@ mod tests {
             McpClient::QwenCode => render_qwen_code(&args).unwrap(),
             McpClient::Qoder => render_json_mcp_fragment(&args).unwrap(),
             McpClient::WorkBuddy => render_json_mcp_fragment(&args).unwrap(),
+            McpClient::Mcode => render_json_mcp_fragment(&args).unwrap(),
             McpClient::Openclaw => render_openclaw(&args).unwrap(),
             McpClient::Pi => render_pi(&args).unwrap(),
             McpClient::Omp => render_omp(&args).unwrap(),

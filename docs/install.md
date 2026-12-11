@@ -20,7 +20,7 @@ RPM, macOS menu bar app). This page covers everything else:
 - [macOS menu bar app](#macos-menu-bar-app)
   (self-contained `.app` + LaunchAgent)
 - [Configuring other agent CLIs](#configuring-other-agent-clis)
-  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, WorkBuddy, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed, and MCP-only recipes for Warp, Kilo Code, Goose and OpenHuman)
+  (Codex, Command Code, IBM Bob, Devin CLI, OpenCode, OpenCode 2, OMP, Pi, Cursor, Claude Desktop, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, GitHub Copilot CLI, Factory Droid, Meta Muse Code, CodeBuddy Code, WorkBuddy, Hermes Agent, Zero, ZCode, Kimi Code, Kiro CLI, Cline CLI, Pool, OpenClaw, FreeBuff, VS Code Copilot, Zed, and MCP-only recipes for Warp, Kilo Code, Goose and OpenHuman)
 - [Installing hooks without docker](#installing-hooks-without-docker)
   (curl-based installer)
 - [Running ai-memory without docker](#running-ai-memory-without-docker)
@@ -1906,6 +1906,77 @@ native transcript backfill are not claimed because Qoder does not document a
 stable transcript-store contract. See [the detailed MCP and hook
 notes](mcp-install.md#qoder).
 
+### MiniMax Code
+
+MiniMax Code (`mcode`, alias `minimax-code`) keeps its user `mcp.json` and its
+local plugins in its data directory, `$MINIMAX_DATA_DIR` or `~/.minimax`.
+Install MCP, hooks and skills together:
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" \
+    --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" \
+    --auth-token "$TOKEN"
+ai-memory install-skills --scope global --agent agents
+```
+
+The MCP entry is Claude Code's shape (`type: "http"`, `url`, optional
+`headers`) under the root `mcpServers` map of `<data dir>/mcp.json`. The TUI,
+`mcode exec` and `mcode acp` all read that file. A token-file install writes a
+stdio `ai-memory mcp-bridge --no-session-id` entry instead, so the bearer never
+enters `mcp.json`. mcode forwards no lifecycle session id to MCP, so pass
+explicit `workspace` and `project` on project-scoped calls.
+
+The hooks are a local plugin. `--apply` writes
+`<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (the manifest) and
+merges ai-memory's entries into `hooks/hooks.json` next to it, keeping any
+other hook in that file. mcode discovers and enables a local plugin on its own,
+with no `mcode plugin enable` step, and loads its hooks in the TUI,
+`mcode exec` and `mcode acp`. `mcode plugin list` shows it as
+`ai-memory@local`. Each entry runs the native
+`ai-memory hook --event … --agent mcode` command with an empty matcher and a
+10-second `timeout`; mcode drops a handler whose timeout is not a whole number
+from 1 to 10. Nine events are wired: `SessionStart`, `UserPromptSubmit`,
+`PreToolUse`, `PostToolUse`, `PreCompact`, `Stop`, `SessionEnd`,
+`SubagentStart` and `SubagentStop`. A hook runs with a cleared environment, so
+the bearer reaches it from the token file under the data dir, never from the
+shell.
+
+mcode sends Claude Code-shaped payloads. It renames `bash`, `read`, `write`,
+`edit` and `task` to `Bash`, `Read`, `Write`, `Edit` and `Agent` when the input
+fits Claude Code's schema and keeps its own lowercase name otherwise (`read`
+and `write` take `path`). Capture exclusions read both spellings, plus `grep`
+and `glob`. Under an active `[capture] ignore_paths`, `task_output` and
+`run_code` are metadata-only, since either can return a file the policy hides.
+The TUI and `mcode exec` default to Programmatic Tool Calling, where the model
+writes a `run_code` program that calls the other tools. mcode then fires
+`PreToolUse` for `run_code` and `PreToolUse`/`PostToolUse` for every call the
+program makes, under Claude Code's names, so the exclusions apply to each of
+those calls too.
+
+The `SessionStart` hook prints the prior session's handoff, which mcode adds to
+the session. With nothing to deliver, `SessionStart` and `UserPromptSubmit`
+print nothing. When a payload omits `cwd`, the hook falls back only to mcode's
+`MINIMAX_PROJECT_DIR`.
+
+**mcode fires `SessionEnd` only when a session is archived, or after it has
+idled for 30 minutes in a process that is still running.** A `mcode exec` run
+and an ACP `session/close` end without it. Close a finished session with
+`ai-memory finalize-session --agent mcode`, which writes the summary page and
+hands the baton to the next session.
+
+mcode reads `CLAUDE.md` and then `AGENTS.md`, and loads Agent Skills from the
+shared `~/.agents/skills` and `.agents/skills`. `ai-memory setup` wires mcode
+when its data directory exists, `backup-agents` preserves `mcp.json`,
+`plugins/` and shared assets, and `ai-memory uninstall` removes the MCP entry
+and deletes `<data dir>/plugins/ai-memory` when owned exclusively by ai-memory
+(or strips only ai-memory's hook entries when shared with third-party hooks).
+There is no `ai-memory run mcode` adapter and no transcript backfill. Start a
+new mcode session after installing so it loads the plugin. See [the MiniMax Code
+MCP and hook details](mcp-install.md#minimax-code).
+
 ### Kiro CLI
 
 Kiro CLI has one MCP surface and two incompatible lifecycle-hook formats.
@@ -2994,7 +3065,7 @@ docker run --rm akitaonrails/ai-memory:latest \
     --server-url "http://homelab:49374/mcp"
 ```
 
-Cursor, Gemini CLI, Qwen Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code, and OpenClaw support both
+Cursor, Gemini CLI, Qwen Code, MiniMax Code, Antigravity CLI, Grok Build CLI, Kiro CLI, Command Code, and OpenClaw support both
 `install-mcp` and `install-hooks`. Grok's `install-mcp --client grok` writes
 `$GROK_HOME/config.toml` (default `~/.grok/config.toml`); its hooks live under
 `$GROK_HOME/hooks` (default `~/.grok/hooks`). `install-hooks --agent grok`

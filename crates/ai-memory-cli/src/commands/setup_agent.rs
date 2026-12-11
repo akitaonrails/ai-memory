@@ -157,6 +157,12 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         emit_qwen_code(&args)?;
         return Ok(());
     }
+    // MiniMax Code too: its local plugin's hooks.json runs the native `hook`
+    // command.
+    if matches!(args.agent, AgentChoice::Mcode) {
+        emit_mcode(&args)?;
+        return Ok(());
+    }
     let Some(agent_sub) = args.agent.script_hook_subdir() else {
         bail!("{}", i18n.text("cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks"))
     };
@@ -324,7 +330,8 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         | AgentChoice::IbmBob
         | AgentChoice::Cline
         | AgentChoice::QwenCode
-        | AgentChoice::Qoder => {
+        | AgentChoice::Qoder
+        | AgentChoice::Mcode => {
             bail!(
                 "{}", i18n.text("cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h"))
         }
@@ -549,6 +556,34 @@ fn emit_qwen_code(args: &SetupAgentArgs) -> Result<()> {
     println!("# `ai-memory install-hooks --agent qwen-code --apply` from that host.");
     if args.auth_token.is_some() {
         println!("#       Treat settings.json as sensitive (chmod 600).");
+    }
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
+/// Print the `hooks/hooks.json` of the MiniMax Code plugin. No scripts are
+/// staged: each entry runs the ai-memory binary's native `hook` command with
+/// mcode's event JSON on stdin.
+fn emit_mcode(args: &SetupAgentArgs) -> Result<()> {
+    let payload = crate::commands::render_shared::build_mcode_hooks_payload(
+        &args.server_url,
+        args.auth_token.as_deref(),
+        None,
+        None,
+        false,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&serde_json::json!({ "hooks": payload["hooks"] }))
+            .context("serializing mcode hook config")?;
+    println!("# MiniMax Code — the plugin's hooks/hooks.json, under");
+    println!("# ~/.minimax/plugins/ai-memory/ next to a .claude-plugin/plugin.json");
+    println!("# naming the plugin. The `command` must be an ai-memory binary");
+    println!("# reachable on the host that runs mcode; prefer");
+    println!("# `ai-memory install-hooks --agent mcode --apply` from that host, which");
+    println!("# writes both files.");
+    if args.auth_token.is_some() {
+        println!("#       Treat hooks.json as sensitive (chmod 600).");
     }
     println!();
     println!("{serialized}");

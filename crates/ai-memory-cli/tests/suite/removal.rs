@@ -60,7 +60,8 @@ fn command_with_home(home: &Path) -> Command {
         .env_remove("PI_CODING_AGENT_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
-        .env_remove("PI_CONFIG_DIR");
+        .env_remove("PI_CONFIG_DIR")
+        .env_remove("MINIMAX_DATA_DIR");
     command
 }
 
@@ -2970,4 +2971,100 @@ fn muse_install_and_uninstall_round_trip_preserves_user_entries() {
         removed["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         "/usr/local/bin/guard.sh"
     );
+}
+
+#[test]
+fn mcode_uninstall_removes_owned_plugin_directory_and_preserves_shared_plugin() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let relocated = home.path().join("custom-minimax");
+
+    // 1. Exclusively ai-memory-owned plugin under relocated MINIMAX_DATA_DIR:
+    //    `uninstall` removes MCP, deletes both plugin files, and prunes
+    //    `hooks/`, `.claude-plugin/`, and `plugins/ai-memory/`.
+    for args in [
+        &["install-mcp", "--client", "mcode", "--apply"][..],
+        &["install-hooks", "--agent", "mcode", "--apply"][..],
+    ] {
+        let out = command_with_home(home.path())
+            .env("MINIMAX_DATA_DIR", &relocated)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mcp_path = relocated.join("mcp.json");
+    let plugin_root = relocated.join("plugins/ai-memory");
+    let hooks_path = plugin_root.join("hooks/hooks.json");
+    let manifest_path = plugin_root.join(".claude-plugin/plugin.json");
+    assert!(mcp_path.exists());
+    assert!(hooks_path.exists());
+    assert!(manifest_path.exists());
+
+    let uninstall = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!hooks_path.exists());
+    assert!(!manifest_path.exists());
+    assert!(
+        !plugin_root.exists(),
+        "owned plugins/ai-memory directory must be pruned"
+    );
+    let mcp_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    assert!(mcp_after["mcpServers"].get("ai-memory").is_none());
+
+    // 2. Third-party hook in `hooks.json` (or custom manifest key): `uninstall`
+    //    strips only ai-memory's entries and keeps `hooks.json` + `plugin.json`.
+    write_file(
+        &hooks_path,
+        r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"/usr/local/bin/guard.sh","timeout":5}]}]}}"#,
+    );
+    let install = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["install-hooks", "--agent", "mcode", "--apply"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+    write_file(
+        &manifest_path,
+        r#"{"name":"ai-memory","version":"0.1.0","description":"shared","author":"team"}"#,
+    );
+
+    let uninstall_shared = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall_shared.status.success(),
+        "shared uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall_shared.stderr)
+    );
+    assert!(hooks_path.exists(), "shared hooks.json must be preserved");
+    assert!(
+        manifest_path.exists(),
+        "shared plugin.json must be preserved"
+    );
+    let hooks_text = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(!hooks_text.contains("--agent mcode"), "{hooks_text}");
+    let hooks_json: serde_json::Value = serde_json::from_str(&hooks_text).unwrap();
+    assert_eq!(
+        hooks_json["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "/usr/local/bin/guard.sh"
+    );
+    let manifest_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest_json["author"], "team");
 }

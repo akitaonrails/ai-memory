@@ -13,6 +13,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
+  `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
+  `<data dir>/mcp.json` (`$MINIMAX_DATA_DIR`, else `~/.minimax`), or the
+  session-less stdio bridge for a token-file install. `install-hooks --agent
+  mcode` installs a local plugin, `<data dir>/plugins/ai-memory/`, whose nine
+  native `ai-memory hook` handlers mcode enables on its own and runs in the
+  TUI, `mcode exec` and `mcode acp`. Capture exclusions cover both mcode's
+  Claude Code tool names and its own lowercase ones, missing `cwd` falls back
+  only to `MINIMAX_PROJECT_DIR`, `SessionStart` delivers the prior handoff,
+  `setup` and `backup-agents`/`restore-agents` cover the relocated data
+  directory and plugins, and `uninstall` removes the MCP entry and prunes the
+  owned plugin directory. mcode fires `SessionEnd` only on archive or after 30
+  idle minutes, so `finalize-session --agent mcode` closes a finished session.
+  Sessions record the new `mcode` agent kind (V123). (#2816)
+
 - Generated `sessions/<id>.md` wiki pages now prefer the session's scoped
   harness thread name (`_ai_memory_session_name` and the Codex session index,
   #1948) for their title and leading `# ` heading across rule-based synthesis
@@ -22,7 +37,6 @@ version in [`docs/changelog/`](docs/changelog/):
   `(session <short_id>)`, agent-curated (`consolidated_by: "agent"`) pages stay
   untouched, and unnamed sessions keep the prompt-derived fallback rules.
   (#2805, #2815)
-
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same

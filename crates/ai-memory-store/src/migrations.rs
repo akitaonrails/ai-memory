@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 122);
+        assert_eq!(version, 123);
         run(&mut conn).unwrap();
     }
 
@@ -2565,6 +2565,171 @@ mod tests {
 
         for name in [
             "idx_sessions_open_owner",
+            "sessions_ws_proj_pairing_ai",
+            "sessions_clear_display_name_on_scope_change",
+            "auto_improve_scheduler_claims_session_pairing_ai",
+            "session_consolidation_jobs_session_pairing_ai",
+        ] {
+            let kind = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "trigger"
+            };
+            assert_eq!(schema_object_count(&conn, kind, name), 1, "missing {name}");
+        }
+    }
+
+    /// V123 expands the persisted session kind again, for MiniMax Code, without
+    /// losing the session graph, the V108 `origin` and V121 `lineage` columns,
+    /// or the rows that reference it.
+    #[test]
+    fn v122_to_v123_preserves_sessions_and_accepts_mcode() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 122).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let workspace_id = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+        let project_id =
+            crate::ops::get_or_create_project(&mut conn, &workspace_id, "project", None).unwrap();
+        let existing = SessionId::new();
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_at, \
+              ended_observation_count, actor_user, display_name, display_name_updated_ns, \
+              origin, lineage) \
+             VALUES (?1, ?2, ?3, 'qoder', '/repo', 1, 2, 7, 'user:alice', 'named', 99, \
+                     'automation', 'conv-1')",
+            params![
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+        // V122 cannot store a MiniMax Code session yet.
+        assert!(
+            conn.execute(
+                "INSERT INTO sessions \
+                 (id, workspace_id, project_id, agent_kind, started_at) \
+                 VALUES (?1, ?2, ?3, 'mcode', 1)",
+                params![
+                    SessionId::new().as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+            )
+            .is_err(),
+            "the V122 CHECK must reject mcode"
+        );
+        conn.execute(
+            "INSERT INTO ingest_keys (project_id, key, seen_at, session_id, agent_kind) \
+             VALUES (?1, 'k1', 1, ?2, 'qoder')",
+            params![project_id.as_bytes(), existing.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, title, body, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'prompt', 'kept', 'kept body', 1)",
+            params![
+                uuid::Uuid::new_v4().as_bytes(),
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let preserved: (
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT agent_kind, cwd, ended_observation_count, actor_user, \
+                 display_name, display_name_updated_ns \
+                 FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "qoder".into(),
+                "/repo".into(),
+                7,
+                Some("user:alice".into()),
+                Some("named".into()),
+                Some(99)
+            )
+        );
+        let launch: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT origin, lineage FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            launch,
+            (Some("automation".into()), Some("conv-1".into())),
+            "the V108 origin and V121 lineage survive the rebuild"
+        );
+        let observations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![existing.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observations, 1, "the session's observations survive");
+        for table in ["ingest_keys", "observations"] {
+            let dangling: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(dangling, 0, "{table} must still reference sessions");
+        }
+
+        crate::ops::begin_session(
+            &mut conn,
+            &NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::MinimaxCode,
+                cwd: Some("/repo".into()),
+                actor_user: Some("user:alice".into()),
+                origin: None,
+                lineage: None,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "idx_sessions_open_owner",
+            "idx_sessions_open_started",
+            "idx_sessions_summary_backfill_ended",
             "sessions_ws_proj_pairing_ai",
             "sessions_clear_display_name_on_scope_change",
             "auto_improve_scheduler_claims_session_pairing_ai",

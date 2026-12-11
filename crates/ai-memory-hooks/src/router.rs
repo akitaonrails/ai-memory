@@ -2646,6 +2646,9 @@ async fn should_drop_subagent(
 ///   and adds the subagent's `agent_id` (`resolveHookSessionId` returns
 ///   `meta.parentSessionId`, `buildAgentTrigger` sets `agent_id`;
 ///   `@tencent-ai/codebuddy-code` 2.183.0, `dist/codebuddy.js`).
+/// - MiniMax Code (`mcode`) runs `.claude-plugin` hooks in Claude Code's format
+///   and reports `SubagentStart`, `SubagentStop`, and subagent events under the
+///   parent session's `session_id` (`@minimax-ai/code` 0.8.3).
 /// - Cline marks every event of a subagent with its `parent_agent_id`
 ///   ([`body_is_subagent`]), so there is no unmarked tail for the set to
 ///   catch, and it builds a delegated agent with its parent runtime's
@@ -2660,6 +2663,7 @@ fn subagent_event_seeds_session(agent: AgentKind) -> bool {
             | AgentKind::QwenCode
             | AgentKind::KimiCode
             | AgentKind::CodeBuddy
+            | AgentKind::MinimaxCode
             | AgentKind::Cline
     )
 }
@@ -17483,6 +17487,41 @@ pub(crate) mod tests {
                 "tool_response": "subagent output",
             }),
             &["pre-tool-use", "post-tool-use"],
+        )
+        .await;
+    }
+
+    /// MiniMax Code fires Claude-format `.claude-plugin` subagent events under
+    /// the parent's `session_id`. They drop; the main session keeps its tail.
+    #[tokio::test]
+    async fn mcode_subagent_events_drop_without_dropping_the_main_tail() {
+        let session = SessionId::new();
+        assert_subagent_drop_keeps_the_parent(
+            "mcode",
+            session,
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "prompt": "Check the plugin hooks",
+                "tool_name": "bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_use_id": "call_main",
+                "tool_response": {"stdout": "ok\n", "stderr": "", "interrupted": false},
+            }),
+            serde_json::json!({
+                "session_id": session.to_string(),
+                "agent_id": "mcode-subagent-1",
+                "agent_type": "Explore",
+                "tool_name": "read",
+                "tool_input": {"path": "Cargo.toml"},
+                "tool_use_id": "call_sub",
+                "tool_response": {"stdout": "[package]\n", "stderr": "", "interrupted": false},
+            }),
+            &[
+                "subagent-start",
+                "pre-tool-use",
+                "post-tool-use",
+                "subagent-stop",
+            ],
         )
         .await;
     }

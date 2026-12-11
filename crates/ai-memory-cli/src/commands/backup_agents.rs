@@ -606,6 +606,86 @@ pub fn discover_assets(
         }
     }
 
+    // 4d. MiniMax Code (`mcode`)
+    if filter_agent(AgentKind::MinimaxCode) {
+        let mcode_dir = crate::commands::install_mcp::minimax_data_dir_at(
+            home,
+            env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+        );
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                mcode_dir.join("mcp.json"),
+                ".minimax/mcp.json",
+                "mcode/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::Plugin,
+                AgentAssetScope::Global,
+                &mcode_dir.join("plugins"),
+                ".minimax/plugins",
+                "mcode/plugins",
+            )?;
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Global,
+                    &home.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "mcode/skills/agents",
+                )?;
+            }
+        }
+        if want_project {
+            if !filter_agent(AgentKind::Codex) && !filter_agent(AgentKind::AntigravityCli) {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Project,
+                    &cwd.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "project/mcode/skills",
+                )?;
+            }
+            if !filter_agent(AgentKind::ClaudeCode) {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("CLAUDE.md"),
+                    "CLAUDE.md",
+                    "project/mcode/CLAUDE.md",
+                );
+            }
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/mcode/AGENTS.md",
+                );
+            }
+        }
+    }
+
     // 4. Cursor
     if filter_agent(AgentKind::Cursor) {
         if want_global {

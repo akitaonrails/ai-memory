@@ -56,6 +56,7 @@
 #   HERMES_DATA_DIR_SUFFIX  Hermes default home name suffix (same)
 #   PRIME_AGENT_CODING_AGENT_DIR  Prime Agent agent dir (same)
 #   CLINE_MCP_SETTINGS_PATH Cline MCP settings file (same)
+#   MINIMAX_DATA_DIR        MiniMax Code data dir (same)
 #   OMP_PROFILE             OMP profile name (same)
 #   PI_PROFILE              legacy OMP profile name (same)
 #   PI_CODING_AGENT_DIR     Pi agent dir and OMP default agent dir (same)
@@ -901,6 +902,7 @@ for var in \
   HERMES_DATA_DIR_SUFFIX \
   PRIME_AGENT_CODING_AGENT_DIR \
   CLINE_MCP_SETTINGS_PATH \
+  MINIMAX_DATA_DIR \
   OMP_PROFILE \
   PI_PROFILE \
   PI_CODING_AGENT_DIR \

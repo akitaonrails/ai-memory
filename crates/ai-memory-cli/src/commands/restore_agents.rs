@@ -99,6 +99,11 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
     let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
+    let mcode_override = agent_config_home(
+        config
+            .runtime_env
+            .var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+    );
     let overrides = TargetOverrides {
         claude: claude_override.as_deref(),
         codex: codex_override.as_deref(),
@@ -108,6 +113,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         grok: grok_override.as_deref(),
         kiro: kiro_override.as_deref(),
         qwen: qwen_override.as_deref(),
+        mcode: mcode_override.as_deref(),
     };
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
@@ -399,6 +405,8 @@ struct TargetOverrides<'a> {
     kiro: Option<&'a Path>,
     /// `QWEN_HOME`.
     qwen: Option<&'a Path>,
+    /// `MINIMAX_DATA_DIR`.
+    mcode: Option<&'a Path>,
 }
 
 fn resolve_target(
@@ -490,6 +498,12 @@ fn resolve_target(
     if entry.agent == AgentKind::QwenCode
         && let Some(custom_dir) = overrides.qwen
         && let Some(relative) = entry.target_relative.strip_prefix(".qwen/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::MinimaxCode
+        && let Some(custom_dir) = overrides.mcode
+        && let Some(relative) = entry.target_relative.strip_prefix(".minimax/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -818,6 +832,7 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".kimi-code/skills/",
                 ".qwen/",
                 ".qoder/",
+                ".minimax/",
                 ".copilot/skills/",
             ];
             let allowed = matches!(
@@ -973,6 +988,7 @@ mod tests {
                 grok: None,
                 kiro: None,
                 qwen: None,
+                mcode: None,
             };
             resolve_target(&entry(scope, target_relative), home, cwd, overrides).unwrap()
         };

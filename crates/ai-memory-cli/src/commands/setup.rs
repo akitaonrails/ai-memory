@@ -260,6 +260,9 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
         if let Some(dir) = qoder_detected(&home) {
             found.push((AgentChoice::Qoder, Found::ConfigDir(dir)));
         }
+        if let Some(dir) = mcode_detected(&home, &env) {
+            found.push((AgentChoice::Mcode, Found::ConfigDir(dir)));
+        }
         found
             .into_iter()
             .map(|(agent, found)| (agent, Some(found)))
@@ -462,6 +465,18 @@ fn qwen_code_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Op
 /// Qoder's shared CLI/IDE configuration directory, `~/.qoder`, when present.
 fn qoder_detected(home: &Path) -> Option<PathBuf> {
     Some(home.join(".qoder")).filter(|dir| dir.is_dir())
+}
+
+/// MiniMax Code's data directory (`$MINIMAX_DATA_DIR`, otherwise
+/// `~/.minimax`), when it exists. mcode has no native-session adapter, so
+/// setup finds it by the directory `install-hooks` and `install-mcp` write
+/// into rather than by [`detect_agents`].
+fn mcode_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(install_mcp::minimax_data_dir_at(
+        home,
+        env(install_mcp::MINIMAX_DATA_DIR_ENV),
+    ))
+    .filter(|dir| dir.is_dir())
 }
 
 /// The binary path the service unit runs. A package manager's versioned
@@ -1337,6 +1352,32 @@ mod tests {
         assert_eq!(
             AgentPlan::new(AgentChoice::WorkBuddy, None).mcp,
             Some(McpClient::WorkBuddy)
+        );
+    }
+
+    #[test]
+    fn mcode_is_detected_in_its_data_dir_and_wires_hooks_mcp_and_shared_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let unset = |_: &str| None;
+        assert_eq!(mcode_detected(home.path(), &unset), None);
+        std::fs::create_dir_all(home.path().join(".minimax")).unwrap();
+        assert_eq!(
+            mcode_detected(home.path(), &unset),
+            Some(home.path().join(".minimax"))
+        );
+        // A relocated data dir is where install-hooks and install-mcp write,
+        // so setup looks there and ignores a stale ~/.minimax beside it.
+        let relocated = home.path().join("elsewhere");
+        let relocated_env = relocated.clone().into_os_string();
+        let env = move |name: &str| (name == "MINIMAX_DATA_DIR").then(|| relocated_env.clone());
+        assert_eq!(mcode_detected(home.path(), &env), None);
+        std::fs::create_dir_all(&relocated).unwrap();
+        assert_eq!(mcode_detected(home.path(), &env), Some(relocated));
+        // mcode reads ~/.agents/skills by default.
+        assert_eq!(skills_for(AgentChoice::Mcode), InstallSkillsAgent::Agents);
+        assert_eq!(
+            AgentPlan::new(AgentChoice::Mcode, None).mcp,
+            Some(McpClient::Mcode)
         );
     }
 
