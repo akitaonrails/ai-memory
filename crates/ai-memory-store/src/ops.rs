@@ -10216,8 +10216,15 @@ fn reresolve_links_naming_renamed_workspace_in_tx(
 /// that name the workspace in the same transaction. The on-disk dir is keyed by
 /// UUID, so nothing moves. Mirrors [`rename_project`].
 ///
+/// The `default` workspace is refused, as `validate_project_rename` refuses a
+/// profile project: hook capture for a checkout without a workspace marker, the
+/// global preferences scope and the profiles all find it by that name, so a
+/// renamed `default` would leave them behind while the next capture recreated
+/// it empty (#2811). Another workspace may still take the name when it is free.
+///
 /// # Errors
-/// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name;
+/// [`StoreError::InvalidWorkspaceName`] on an empty / `/`-containing name, or
+/// when the workspace is `default`;
 /// [`StoreError::WorkspaceNameTaken`] on a `UNIQUE(name)` collision;
 /// [`StoreError::NotFound`] when the workspace vanished (race with delete).
 pub fn rename_workspace(
@@ -10249,6 +10256,12 @@ pub fn rename_workspace(
                 "workspace id {workspace_id} no longer exists (race with delete)"
             ))
         })?;
+    if current == ai_memory_core::DEFAULT_WORKSPACE_NAME {
+        return Err(StoreError::InvalidWorkspaceName(format!(
+            "the {current} workspace cannot be renamed: hook capture, global preferences \
+             and profiles find it by that name"
+        )));
+    }
     let rows = tx.execute(
         "UPDATE workspaces SET name = ?1 WHERE id = ?2",
         params![trimmed, workspace_id.as_bytes()],
@@ -12167,7 +12180,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rename_workspace_updates_name_and_rejects_collision() {
-        let (_tmp, mut conn, ws, _proj) = fresh_db();
+        let (_tmp, mut conn, _default_ws, _proj) = fresh_db();
+        let ws = get_or_create_workspace(&mut conn, "team").unwrap();
         get_or_create_workspace(&mut conn, "taken").unwrap();
 
         rename_workspace(&mut conn, &ws, "renamed").unwrap();
@@ -12188,6 +12202,28 @@ pub(crate) mod tests {
             rename_workspace(&mut conn, &ws, "   ").unwrap_err(),
             StoreError::InvalidWorkspaceName(_)
         ));
+    }
+
+    /// Hook capture, the global preferences scope and the profiles find the
+    /// default workspace by name, so renaming it would strand them (#2811).
+    #[test]
+    fn rename_workspace_refuses_the_default_workspace() {
+        let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
+        let team = get_or_create_workspace(&mut conn, "team").unwrap();
+
+        let refused = rename_workspace(&mut conn, &default_ws, "home");
+        assert!(matches!(refused, Err(StoreError::InvalidWorkspaceName(_))));
+        let name: String = conn
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = ?1",
+                rusqlite::params![default_ws.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(name, "default", "a refused rename leaves the name alone");
+
+        // Control: any other workspace still renames.
+        rename_workspace(&mut conn, &team, "crew").unwrap();
     }
 
     #[test]
@@ -12256,7 +12292,9 @@ pub(crate) mod tests {
     }
 
     /// Before #1042 a `[[_global:path]]` row stored no workspace, and the
-    /// reserved project resolves in the workspace named `default`.
+    /// reserved project resolves in the workspace named `default`, which can no
+    /// longer be renamed (#2811). An install that renamed it before can still
+    /// rename it back.
     #[test]
     fn rename_workspace_reresolves_legacy_global_links() {
         let (_tmp, mut conn, default_ws, _scratch) = fresh_db();
@@ -12296,12 +12334,19 @@ pub(crate) mod tests {
         };
         assert_eq!(edge(&conn), Some(target_id));
 
-        rename_workspace(&mut conn, &default_ws, "home").unwrap();
-        assert_eq!(
-            edge(&conn),
-            None,
-            "a legacy _global link must go unresolved once default is renamed"
-        );
+        // What a rename of `default` by an earlier release left behind: the
+        // workspace under another name and the legacy edge unresolved.
+        conn.execute(
+            "UPDATE workspaces SET name = 'home' WHERE id = ?1",
+            params![default_ws.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE links SET to_page_id = NULL WHERE from_page_id = ?1",
+            params![source_id.as_bytes()],
+        )
+        .unwrap();
+        assert_eq!(edge(&conn), None);
 
         rename_workspace(&mut conn, &default_ws, "default").unwrap();
         assert_eq!(

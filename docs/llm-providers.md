@@ -59,7 +59,7 @@ Recommended defaults:
 | `gemini` | `gemini-3.5-flash` | Google-hosted option with a generous free tier. |
 | `vertex` | `gemini-3.5-flash` | The same Gemini models through Vertex AI, billed to a Google Cloud project (Cloud credits apply). Uses `gcloud` Application Default Credentials; no API key. |
 | `opencode` | `mimo-v2.6-flash` | OpenCode Go or Zen via `OPENCODE_API_KEY`. Go is the default endpoint; `AI_MEMORY_LLM_BASE_URL` selects Zen. Set `AI_MEMORY_LLM_MODEL` to an id the chosen endpoint serves. |
-| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Ollama, vLLM, LM Studio, and other compatible endpoints. |
+| `openai-compat` | no default | OpenRouter, Atlas Cloud, OrcaRouter, Cheaper Inference, API Route, FutureInfra, Standard Compute, LLMTR, Morse, Infer, Nodecode, Ollama, vLLM, LM Studio, and other compatible endpoints. |
 | `openai-compat` + `AI_MEMORY_LLM_BASE_URL=https://openrouter.ai/api/v1` | no default (recommended: `anthropic/claude-haiku-4.5`) | Hosted access to a large model catalogue through one key. See [OpenRouter](#openrouter) below and the empirical comparison in [`llm-provider-comparison.md`](llm-provider-comparison.md). |
 
 `openai-oauth` stores a refresh token in `<data_dir>/auth.json` and talks to
@@ -674,7 +674,9 @@ embedder alone and is checked before `OPENAI_API_KEY` and `LLM_API_KEY`, so
 embeddings can run on a different provider than the LLM. Because the two
 endpoints are independent, `AI_MEMORY_LLM_BASE_URL` redirects only the LLM;
 set `AI_MEMORY_EMBEDDING_BASE_URL` as well or embedding traffic still goes to
-the embedding provider's default endpoint. Both the FTS-only and
+the embedding provider's default endpoint. AssetFeed's embeddings endpoint
+also works with `openai-compat`; see
+[`docs/install.md`](install.md#llm-provider-tiers) for the config. Both the FTS-only and
 hybrid paths apply the same bounded page-authority adjustment after candidate
 generation; embeddings improve relevance recall but do not decide which source
 is canonical.
@@ -756,7 +758,7 @@ higher-recall English; all 384-dim), with the model fetched once into
 [`docs/local-embeddings.md`](local-embeddings.md).
 
 See [`docs/install.md#llm-provider-tiers`](install.md#llm-provider-tiers)
-for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse
+for env vars and Ollama/OpenRouter/Atlas Cloud/OrcaRouter/Cheaper Inference/API Route/FutureInfra/Standard Compute/LLMTR/Morse/Infer/Nodecode
 examples, and
 [`docs/llm-provider-comparison.md`](llm-provider-comparison.md)
 for the empirical model comparison.

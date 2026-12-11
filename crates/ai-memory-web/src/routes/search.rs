@@ -28,6 +28,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 
+use crate::knowledge::MAX_RECALL_CONTEXT_FIELD_BYTES;
 use crate::markdown;
 use crate::state::WebState;
 use crate::templates::{
@@ -510,16 +511,25 @@ fn timing_rows(t: &StreamTimings) -> Vec<TimingRow> {
 }
 
 fn context_href(base: &str, params: &SearchParams, global: bool, limit: usize) -> String {
+    let query = params.q.trim();
+    let kind = non_empty(params.kind.as_deref());
+    let tier = non_empty(params.tier.as_deref());
+    if [Some(query), kind, tier]
+        .into_iter()
+        .flatten()
+        .any(|value| value.len() > MAX_RECALL_CONTEXT_FIELD_BYTES)
+    {
+        // An explanation must reuse the original search inputs. Open the
+        // page directly when those inputs do not fit in its recall context.
+        return base.to_owned();
+    }
     let mut href = format!(
         "{base}?recall_q={}&recall_limit={limit}&recall_global={}",
-        encode_segment(params.q.trim()),
+        encode_segment(query),
         if global { "1" } else { "0" }
     );
-    for (key, value) in [
-        ("recall_kind", params.kind.as_deref()),
-        ("recall_tier", params.tier.as_deref()),
-    ] {
-        if let Some(value) = non_empty(value) {
+    for (key, value) in [("recall_kind", kind), ("recall_tier", tier)] {
+        if let Some(value) = value {
             href.push_str(&format!("&{key}={}", encode_segment(value)));
         }
     }

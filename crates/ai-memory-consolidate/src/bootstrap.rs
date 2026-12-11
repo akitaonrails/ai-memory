@@ -104,6 +104,12 @@ pub enum BootstrapError {
     /// libgit2 error from git_log() reading the commit history.
     #[error(transparent)]
     Git(#[from] git2::Error),
+    /// `--since` is not one of the forms bootstrap can read.
+    #[error(
+        "unsupported --since value {0:?}; use \"N days ago\", \"N weeks ago\", \
+         \"N months ago\", \"N years ago\" or YYYY-MM-DD"
+    )]
+    InvalidSince(String),
 }
 
 /// What kind of source we collected text from.
@@ -298,8 +304,8 @@ pub struct BootstrapConfig {
     pub include_docs: bool,
     /// Include Rust `//!` module-level doc-comments.
     pub include_code: bool,
-    /// git-log `--since` filter; supports "N days ago" / "N years
-    /// ago" / YYYY-MM-DD.
+    /// git-log `--since` filter; supports "N days ago" / "N weeks ago" /
+    /// "N months ago" / "N years ago" / YYYY-MM-DD.
     pub since: Option<String>,
     /// Collect + estimate + prompt, but DON'T call the LLM and
     /// DON'T write to the wiki. Useful for pre-flight verification.
@@ -449,7 +455,8 @@ impl Bootstrap {
                 PagePath::new("bootstrap.md").expect("hard-coded manifest path is valid");
             if self
                 .wiki
-                .read_page(cfg.workspace_id, cfg.project_id, &manifest_path)
+                .read_page_async(cfg.workspace_id, cfg.project_id, &manifest_path)
+                .await
                 .is_ok()
             {
                 return Err(BootstrapError::AlreadyBootstrapped);
@@ -710,10 +717,14 @@ impl Bootstrap {
         }
 
         let _ids = self.wiki.apply_batch(requests).await?;
-        if let Err(e) = self.wiki.commit_all(&format!(
-            "bootstrap: {llm_chunks} LLM chunk(s), ingested {collected} sources, wrote {} pages",
-            written_paths.len() + 1,
-        )) {
+        if let Err(e) = self
+            .wiki
+            .commit_all_async(format!(
+                "bootstrap: {llm_chunks} LLM chunk(s), ingested {collected} sources, wrote {} pages",
+                written_paths.len() + 1,
+            ))
+            .await
+        {
             warn!(error = %e, "bootstrap auto-commit failed");
         }
 
@@ -782,6 +793,10 @@ pub fn collect_sources(
     include_docs: bool,
     include_code: bool,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    if let Some(s) = since {
+        let _ =
+            parse_since_to_epoch(s).ok_or_else(|| BootstrapError::InvalidSince(s.to_string()))?;
+    }
     let mut sources = Vec::<BootstrapSource>::new();
     if include_git {
         sources.extend(collect_git_commits(repo_path, since)?);
@@ -1055,25 +1070,29 @@ fn collect_git_commits(
     repo_path: &Path,
     since: Option<&str>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
+    // Refuse a value we cannot read: skipping the filter would send the
+    // whole history to the LLM, the opposite of what `--since` asked for.
+    let since_epoch = since
+        .map(|raw| {
+            parse_since_to_epoch(raw).ok_or_else(|| BootstrapError::InvalidSince(raw.to_owned()))
+        })
+        .transpose()?;
     let repo = match git2::Repository::open(repo_path) {
         Ok(repo) => repo,
-        Err(err) => return collect_git_commits_fallback(repo_path, since, err),
+        Err(err) => return collect_git_commits_fallback(repo_path, since_epoch, err),
     };
-    collect_git_commits_git2(&repo, since)
+    collect_git_commits_git2(&repo, since_epoch)
 }
 
 fn collect_git_commits_git2(
     repo: &git2::Repository,
-    since: Option<&str>,
+    since_epoch: Option<i64>,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     let mut revwalk = repo.revwalk()?;
     revwalk.set_sorting(git2::Sort::TIME)?;
     revwalk.push_head()?;
-    // `since` filtering — best-effort. libgit2's revwalk doesn't have
-    // direct time-since, so we parse commit timestamps + compare to
-    // a target. For simplicity we skip the since-filter when set but
-    // unparsable, rather than failing loudly.
-    let since_epoch = since.and_then(parse_since_to_epoch);
+    // libgit2's revwalk has no time filter, so commit timestamps are
+    // compared with the parsed `--since` cutoff.
 
     let mut out = Vec::new();
     for oid in revwalk {
@@ -1113,7 +1132,7 @@ fn collect_git_commits_git2(
 #[cfg(windows)]
 fn collect_git_commits_fallback(
     repo_path: &Path,
-    since: Option<&str>,
+    since_epoch: Option<i64>,
     original: git2::Error,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     warn!(
@@ -1134,7 +1153,6 @@ fn collect_git_commits_fallback(
         return Err(BootstrapError::Git(original));
     }
 
-    let since_epoch = since.and_then(parse_since_to_epoch);
     let mut out = Vec::new();
     let stdout = String::from_utf8_lossy(&output.stdout);
     for record in stdout.split('\x1e') {
@@ -1191,7 +1209,7 @@ fn git_command() -> std::process::Command {
 #[cfg(not(windows))]
 fn collect_git_commits_fallback(
     _repo_path: &Path,
-    _since: Option<&str>,
+    _since_epoch: Option<i64>,
     original: git2::Error,
 ) -> Result<Vec<BootstrapSource>, BootstrapError> {
     Err(BootstrapError::Git(original))
@@ -1236,20 +1254,17 @@ fn parse_since_to_epoch(since: &str) -> Option<i64> {
 
 /// Conventional-commit prefixes worth keeping even when the body
 /// is short — they're explicitly typed as significant by the author.
+/// The spec reads the type case-insensitively and marks a breaking
+/// change with `!` before the colon, so `Fix:` and `feat!:` count too.
 fn is_conventional_substantive(summary: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "feat:",
-        "feat(",
-        "fix:",
-        "fix(",
-        "refactor:",
-        "refactor(",
-        "perf:",
-        "perf(",
-        "design:",
-        "design(",
-    ];
-    PREFIXES.iter().any(|p| summary.starts_with(p))
+    const TYPES: &[&str] = &["feat", "fix", "refactor", "perf", "design"];
+    TYPES.iter().any(|ty| {
+        let Some(head) = summary.get(..ty.len()) else {
+            return false;
+        };
+        let rest = &summary[ty.len()..];
+        head.eq_ignore_ascii_case(ty) && (rest.starts_with([':', '(']) || rest.starts_with("!:"))
+    })
 }
 
 fn collect_readme(repo_path: &Path) -> Result<Vec<BootstrapSource>, BootstrapError> {
@@ -2087,6 +2102,63 @@ mod tests {
         assert!(summaries.iter().any(|s| s.contains("initial scaffolding")));
         assert!(summaries.iter().any(|s| s.contains("compile-not-retrieve")));
         assert!(!summaries.iter().any(|s| s.contains("typo")));
+    }
+
+    /// A `--since` outside the supported forms used to turn the filter off,
+    /// so the whole history went to the LLM instead of the recent part.
+    #[test]
+    fn unsupported_since_is_refused_not_ignored() {
+        let tmp = TempDir::new().unwrap();
+        make_repo(tmp.path()).expect("git setup");
+        for since in ["yesterday", "6 hours ago", "2.weeks"] {
+            let err = collect_git_commits(tmp.path(), Some(since))
+                .expect_err("an unsupported --since must not collect the whole history");
+            assert!(err.to_string().contains(since), "{since}: {err}");
+        }
+        let recent = collect_git_commits(tmp.path(), Some("30 days ago")).unwrap();
+        assert_eq!(recent.len(), 2);
+    }
+
+    #[test]
+    fn unsupported_since_is_refused_when_git_collection_is_disabled() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("README.md"), "# Project\nHello world.\n").unwrap();
+        for since in ["yesterday", "6 hours ago", "2.weeks"] {
+            let err = collect_sources(tmp.path(), Some(since), false, true, false, false)
+                .expect_err("collect_sources must refuse an unsupported --since without git");
+            assert!(
+                matches!(&err, BootstrapError::InvalidSince(raw) if raw == since),
+                "{since}: {err:?}"
+            );
+        }
+        let sources =
+            collect_sources(tmp.path(), Some("30 days ago"), false, true, false, false).unwrap();
+        assert_eq!(sources.len(), 1);
+    }
+
+    /// Conventional Commits marks a breaking change with `!` before the
+    /// colon and reads the type case-insensitively, so a short `feat!:` or
+    /// `Fix:` commit is as significant as a short `feat:` one.
+    #[test]
+    fn breaking_and_capitalised_conventional_commits_are_kept() {
+        for summary in [
+            "feat!: drop the v1 wire format",
+            "refactor!: split the writer",
+            "Fix: retry on 429",
+            "PERF: skip the extra scan",
+            "fix(api)!: reject empty ids",
+        ] {
+            assert!(is_conventional_substantive(summary), "{summary}");
+        }
+        for summary in [
+            "typo",
+            "Fix typo",
+            "fixup! wip",
+            "fix! everything",
+            "feature: x",
+        ] {
+            assert!(!is_conventional_substantive(summary), "{summary}");
+        }
     }
 
     #[test]

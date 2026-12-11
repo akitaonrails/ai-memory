@@ -2133,9 +2133,10 @@ pub struct BootstrapArgs {
     /// of `**/*.rs` files).
     #[arg(long)]
     pub exclude_code: bool,
-    /// git-log time filter (passed through to `git log --since`).
-    /// Useful when a repo is years old and you only want recent
-    /// history (e.g. `--since "180 days ago"`). Default: no limit.
+    /// git-log time filter: "N days ago", "N weeks ago", "N months ago",
+    /// "N years ago" or YYYY-MM-DD; any other value is refused. Useful
+    /// when a repo is years old and you only want recent history (e.g.
+    /// `--since "180 days ago"`). Default: no limit.
     #[arg(long)]
     pub since: Option<String>,
     /// LLM-call dry run: collects sources, builds the prompt, and

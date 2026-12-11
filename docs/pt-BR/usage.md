@@ -1189,8 +1189,14 @@ observando a carga útil de sua `statusLine` (`ai-memory install-hooks --agent
 antigravity-cli --apply`), armazenando em cache localmente `total_input_tokens` e
 `total_output_tokens` medidos e anexando-os em `stop` e `session-end`,
 encadeando sem alterações qualquer comando de `statusLine` preexistente do usuário
-(e restaurando-o na desinstalação). Cargas úteis ausentes, zeradas ou apenas com
-porcentagem permanecem desconhecidas.
+(e restaurando-o na desinstalação). Quando o hook não possui um snapshot medido da
+linha de status, como em sessões de Editor/ACP (`agy acp`), `stop` lê os totais
+medidos da própria transcrição da conversa. Ele contabiliza cada resposta concluída
+do planejador ou checkpoint medido de compactação uma única vez, mantendo entradas
+novas, leituras de cache, escritas de cache e saídas separadas. Qualquer uma das
+cópias da transcrição pode fornecer os totais caso caiba dentro dos limites de
+leitura do hook. Contadores ausentes e porcentagens da janela de contexto não
+fornecem um total de sessão.
 
 Os cartões de métricas são controles de navegação. Cartões de espaço de trabalho ordenam a lista
 de projetos pela contagem selecionada, e Open sessions também seleciona projetos que possuem

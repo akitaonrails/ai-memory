@@ -13,7 +13,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `handoffs --expire-all --confirm` | ✅ sim | não (apenas mudança de estado) | não (mas nada é destruído) | Marca cada handoff **aberto** no escopo como `expired` para que pare de ser oferecido a um agente. Linhas, resumos e proveniência são mantidos e permanecem visíveis no log de auditoria. Ao contrário da varredura automática, ele **não** poupa handoffs manuais ou de outro diretório. Um backlog restante é composto exatamente por esses, portanto, respeitar as isenções não limparia nada. `--older-than-days N` mantém bastões recentes. Escopo do proprietário: nunca toca no bastão de outro usuário. |
 | `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. |
 | `repair-split --project-id --from-project-id` | ✅ sim | não | parcialmente (renomear de volta; a identidade permanece movida) | Move a identidade de repositório de um projeto vazio para o projeto que contém as sessões do checkout e arquiva o vazio (#1993). Recusa quando o vazio tem sessões, páginas ou uma execução ativa. |
-| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. |
+| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. Recusa o espaço de trabalho `default`. |
 | `/admin/delete-workspace` | ✅ sim | o espaço de trabalho e cada projeto filho, **além de** qualquer observação carimbada em um espaço de trabalho diferente por uma das sessões deste espaço de trabalho (em cascata, independentemente do `workspace_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um espaço de trabalho diferente que as sessões deste espaço de trabalho tenham criado ou aceitado | não | Executa a admissão `purge_workspace` primeiro, exclui linhas do SQLite em uma única cascata, remove o diretório do espaço de trabalho com chave UUID e segmentos brutos do workstream gerenciado, relata falhas parciais do sistema de arquivos e despacha notificação de espelho após o trabalho durável. Exclusão lógica por padrão; `"compact": true` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). `"dry_run": true` pré-visualiza as mesmas contagens, incluindo as entre espaços de trabalho, sem excluir nada (veja abaixo). |
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
@@ -458,15 +458,23 @@ atualiza manifestos de escopo `_meta.md` com `Wiki::backfill_scope_manifests()` 
 retorna `manifests_refreshed` mais um ponto de verificação pós-renomeação quando a árvore da wiki
 for alterada.
 
+O espaço de trabalho `default` não pode ser renomeado: a requisição responde
+`422`. A captura de hook de um checkout sem espaço de trabalho no marcador, o
+escopo de preferências globais e os perfis encontram esse espaço de trabalho
+pelo nome, então um `default` renomeado os deixaria no espaço de trabalho
+renomeado enquanto a próxima captura recriaria um `default` vazio (#2811).
+Renomear outro espaço de trabalho para `default` continua funcionando quando
+nenhum espaço de trabalho tem esse nome.
+
 A mesma transação resolve novamente cada link que nomeia o espaço de trabalho
 pelo nome antigo ou pelo novo, para que o grafo de links ativo coincida com uma
 reindexação limpa da wiki inalterada (#2731). Um link
 `[[<old>/<project>:path]]` fica sem resolução, já que nenhum espaço de trabalho
 tem mais esse nome, e um link `[[<new>/<project>:path]]` escrito antes da
 renomeação alcança sua página. Um link `[[_global:path]]` nomeia o espaço de
-trabalho `default`, então segue a mesma regra quando uma renomeação envolve o
-nome `default`. Links simples e os demais links só com projeto resolvem pelo
-espaço de trabalho da própria página que os contém e não mudam.
+trabalho `default`, então segue a mesma regra quando um espaço de trabalho é
+renomeado para `default`. Links simples e os demais links só com projeto
+resolvem pelo espaço de trabalho da própria página que os contém e não mudam.
 
 Se a atualização do manifesto falhar após a renomeação no SQLite ter sido confirmada, a renomeação
 ainda retorna `200 OK` com `manifests_refreshed: 0` e uma string `manifest_warning`
@@ -477,6 +485,7 @@ de verificação emitido se precisarem reparar desvios no `_meta.md`.
 Modos de falha:
 
 - **Origem `from` não encontrada** → 404.
+- **Origem `from` é `default`** → 422.
 - **Nome `to` já existe ou é inválido** → 422.
 - **Atualização de manifesto falhou após a confirmação** → 200 com `manifest_warning` e
   renomeação confirmada no banco de dados.
@@ -655,7 +664,7 @@ uma recarimbagem de baixo nível:
    de página, observações de origem registradas nas páginas (`page_sources`), histórico
    de recuperação (`retrieval_history`), registros de descarte de expurgo e as evidências de perfil). Sessões, execuções e
    eventos nativos de workstream permanecem vinculados
-   por meio de `workstream_id`, e `page_embeddings` por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta. As linhas de `links` também permanecem vinculadas por `page_id`, mas uma aresta entre projetos apenas por nome de projeto (`[[project:path]]`, sem workspace) resolve contra o workspace da própria página de origem; a mesma transação resolve novamente essas arestas nos workspaces de origem e de destino contra o projeto movido — religando ao projeto de destino ou marcando como não resolvida onde ausente — para que o grafo ativo coincida com uma reindexação limpa do Markdown inalterado (#2264). Arestas explícitas qualificadas com workspace e arestas simples no mesmo projeto não são afetadas.
+   por meio de `workstream_id`, e `page_embeddings` por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta. As linhas de `links` também permanecem vinculadas por `page_id`, mas uma aresta entre projetos apenas por nome de projeto (`[[project:path]]`, sem workspace) resolve contra o workspace da própria página de origem; a mesma transação resolve novamente essas arestas nos workspaces de origem e de destino contra o projeto movido — religando ao projeto de destino ou marcando como não resolvida onde ausente — para que o grafo ativo coincida com uma reindexação limpa do Markdown inalterado (#2264). Uma aresta qualificada com workspace que nomeia o projeto movido, pelo nome antigo ou pelo novo nome do workspace, é resolvida novamente da mesma forma, onde quer que esteja a sua página de origem (#2692). Arestas simples no mesmo projeto e arestas qualificadas com workspace que nomeiam outro projeto não são afetadas.
 
 Após uma movimentação real bem-sucedida na CLI, ou uma movimentação com cópia e expurgo concluída, o cliente
 reindexa a chave de seu link local de checkout em `show`. Links de destino existentes prevalecem durante uma

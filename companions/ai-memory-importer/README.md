@@ -398,7 +398,8 @@ The document route adds these boundaries:
   support conditional writes, and a conflicting page counts as the same import
   only when its complete body equals the current sanitized plan. A provenance
   marker alone is never trusted. No document content grants authority or
-  changes the destination scope.
+  changes the destination scope. If reading the existing page fails, the
+  manifest marks verification failed and a rerun can check the page again.
 
 ## Usage
 

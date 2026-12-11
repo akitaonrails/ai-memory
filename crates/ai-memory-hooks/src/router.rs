@@ -7497,7 +7497,7 @@ async fn process_authorized(
             match if state.skip_wiki_checkpoints {
                 Ok(None)
             } else {
-                state.wiki.commit_all(&commit_msg)
+                state.wiki.commit_all_async(commit_msg).await
             } {
                 Ok(Some(oid)) => {
                     recovered = true;
@@ -7882,7 +7882,7 @@ async fn process_authorized(
                     match if state.skip_wiki_checkpoints {
                         Ok(None)
                     } else {
-                        state.wiki.commit_all(&commit_msg)
+                        state.wiki.commit_all_async(commit_msg).await
                     } {
                         Ok(Some(oid)) => debug!(commit = %oid, "lifecycle-only log auto-commit"),
                         Ok(None) => debug!("wiki clean after lifecycle-only SessionEnd"),
@@ -8120,7 +8120,7 @@ async fn process_authorized(
         // The benchmark escape skips the commit; everything the index and the
         // page reader use has already landed (markdown + store transaction).
         if !state.skip_wiki_checkpoints {
-            match state.wiki.commit_all(&commit_msg) {
+            match state.wiki.commit_all_async(commit_msg).await {
                 Ok(Some(oid)) => debug!(commit = %oid, "wiki auto-commit"),
                 Ok(None) => debug!("wiki clean; no auto-commit"),
                 Err(e) => warn!(error = %e, "auto-commit failed"),
@@ -8940,11 +8940,12 @@ async fn write_checkpoint_page(
 
     let _ = state
         .wiki
-        .commit_all(&format!(
+        .commit_all_async(format!(
             "{}(session {}): checkpoint",
             checkpoint_label,
             short_id(&session_id.to_string()),
         ))
+        .await
         .map_err(|e| {
             tracing::warn!(error = %e, "{}: checkpoint auto-commit failed", checkpoint_label);
             e

@@ -1187,8 +1187,13 @@ by observing its `statusLine` payload (`ai-memory install-hooks --agent
 antigravity-cli --apply`), caching measured `total_input_tokens` and
 `total_output_tokens` locally and attaching them on `stop` and `session-end`
 while chaining any pre-existing user `statusLine` command untouched (and
-restoring it on uninstall). Missing, zero, or percentage-only payloads stay
-unknown.
+restoring it on uninstall). When the hook has no measured status line snapshot,
+as in Editor/ACP sessions, `stop` reads measured totals from the conversation's
+own transcript. It counts each completed planner response or measured compaction
+checkpoint once, keeping fresh input, cache reads, cache writes, and output
+separate. Either transcript copy can supply the totals if it fits within the
+hook's read limits. Missing counters and context-window percentages cannot
+supply a session total.
 
 The metric cards are navigation controls. Workspace cards sort the project
 list by the selected count, and Open sessions also selects projects that have

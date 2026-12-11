@@ -73,8 +73,9 @@ próprias ao lado da sessão e entrega na resposta seguinte da conversa principa
 O Pi também relata totais cumulativos de sessão por meio de sua extensão gerada
 atualizada, mas não registros de respostas individuais. O OpenCode 2 relata o uso medido de
 respostas indexado pelo ID nativo da mensagem em seu plugin gerado atualizado, e o Antigravity CLI
-relata totais cumulativos da sessão por meio do seu observador `statusLine`, preservando qualquer
-comando `statusLine` pré-existente do usuário. Veja
+relata totais cumulativos da sessão por meio do seu observador `statusLine`
+(preservando qualquer comando `statusLine` pré-existente do usuário) ou da
+transcrição da conversa quando `statusLine` não é executada (como em `agy acp`). Veja
 [detalhes de captura e contabilização](usage.md#investigar-o-uso-de-tokens-no-painel)
 para configuração, histórico incluído e comportamento de bifurcação (fork).
 

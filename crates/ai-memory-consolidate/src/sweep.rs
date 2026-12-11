@@ -861,7 +861,10 @@ pub(crate) async fn run_sweep_at(
                             Ok(path) => path,
                             Err(_) => continue,
                         };
-                        let markdown = match wiki.read_page(workspace_id, project_id, &path) {
+                        let markdown = match wiki
+                            .read_page_async(workspace_id, project_id, &path)
+                            .await
+                        {
                             Ok(md) => md,
                             Err(error) => {
                                 tracing::warn!(
@@ -1435,7 +1438,10 @@ async fn plan_cold_cluster_dedup(
 
         // Read the survivor's frontmatter and concatenate every member's body so
         // the extractive miner keeps the UNION of the cluster's keep-tokens.
-        let survivor_md = match wiki.read_page(workspace_id, project_id, &survivor.path) {
+        let survivor_md = match wiki
+            .read_page_async(workspace_id, project_id, &survivor.path)
+            .await
+        {
             Ok(md) => md,
             Err(error) => {
                 tracing::warn!(path = %survivor.path.as_str(), %error, "forget sweep: could not read survivor for dedup; skipping cluster");
@@ -1451,7 +1457,10 @@ async fn plan_cold_cluster_dedup(
             if pos == survivor_pos {
                 continue;
             }
-            let md = match wiki.read_page(workspace_id, project_id, &member.path) {
+            let md = match wiki
+                .read_page_async(workspace_id, project_id, &member.path)
+                .await
+            {
                 Ok(md) => md,
                 Err(error) => {
                     tracing::warn!(path = %member.path.as_str(), %error, "forget sweep: could not read cluster member for dedup; skipping cluster");

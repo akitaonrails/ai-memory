@@ -1898,7 +1898,8 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("list destination pages failed: HTTP {}", resp.status());
         }
-        let pages: PageListBody = resp.json().await?;
+        let pages: PageListBody =
+            mcp::read_capped_json(resp, "page listing", mcp::MAX_LISTING_RESPONSE_BYTES).await?;
         Ok(pages
             .into_pages()
             .into_iter()
@@ -1933,7 +1934,7 @@ impl ImportClient {
         if !resp.status().is_success() {
             bail!("write-page failed: HTTP {}", resp.status());
         }
-        Ok(resp.json().await?)
+        mcp::read_capped_json(resp, "write-page", mcp::MAX_RESPONSE_BYTES).await
     }
 
     async fn post_hook_batch(&self, events: &[PlannedHookEvent]) -> Result<HookBatchDelivery> {
@@ -1955,8 +1956,7 @@ impl ImportClient {
             )
             .await?;
         let status = resp.status();
-        let ack = resp
-            .json()
+        let ack = mcp::read_capped_json(resp, "hook batch", mcp::MAX_RESPONSE_BYTES)
             .await
             .with_context(|| format!("hook batch returned HTTP {status} with an invalid ack"))?;
         Ok(HookBatchDelivery { status, ack })
@@ -1986,6 +1986,69 @@ mod tests {
         assert_eq!(enc("My App"), "My%20App");
         assert_eq!(enc("a+b"), "a%2Bb");
         assert_eq!(enc_path("omc/my notes.md"), "omc/my%20notes.md");
+    }
+
+    #[tokio::test]
+    async fn rest_import_client_refuses_oversized_response_bodies() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for len in [
+                mcp::MAX_LISTING_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+                mcp::MAX_RESPONSE_BYTES + 1,
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut scratch = [0_u8; 4096];
+                let _ = stream.read(&mut scratch).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let (client, _) = ImportClient::build_with_token(&format!("http://{addr}"), None).unwrap();
+
+        let err = client.existing_paths("w", "p").await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("page listing response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .write_page(&WritePageRequest {
+                workspace: "w".into(),
+                project: "p".into(),
+                path: "notes/a.md".into(),
+                body: "ok".into(),
+                title: None,
+                kind: None,
+                tier: "semantic".into(),
+                tags: Vec::new(),
+                pinned: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("write-page response exceeds"),
+            "{err:#}"
+        );
+
+        let err = client
+            .post_hook_batch(&[])
+            .await
+            .err()
+            .expect("oversized hook batch ack must fail");
+        assert!(
+            format!("{err:#}").contains("hook batch response exceeds"),
+            "{err:#}"
+        );
+
+        server.await.unwrap();
     }
     use crate::test_http::{read_http_request, respond_json};
     use std::net::TcpListener;

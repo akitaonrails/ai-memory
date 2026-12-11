@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use ai_memory_consolidate::{
     AutoImproveReviewConfig, Consolidator, EmbedBackfillOptions, ObservationRetention,
-    ScheduledAutoImproveSettings, SessionPageConsolidation, run_auto_improve_scheduler_tick,
+    ScheduledAutoImproveSettings, SessionPageConsolidation, run_auto_improve_scheduler_tick_until,
     run_embedding_backfill, run_lint,
 };
 use ai_memory_core::{ActiveProject, IdentityKey, ProjectId, Sanitizer, WorkspaceId};
@@ -804,10 +804,38 @@ fn maintenance_start_delay(
     }
 }
 
+#[cfg(test)]
 async fn run_persisted_maintenance_job<F, Fut, R, RFut, N>(
     writer: WriterHandle,
     job: ai_memory_store::MaintenanceJob,
     interval: Duration,
+    load_last_success: R,
+    now_microseconds: N,
+    tick: F,
+) where
+    F: FnMut() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut() -> RFut + Send + 'static,
+    RFut: Future<Output = Result<Option<i64>>> + Send,
+    N: Fn() -> i64 + Send + 'static,
+{
+    run_persisted_maintenance_job_with_cancel(
+        writer,
+        job,
+        interval,
+        CancellationToken::new(),
+        load_last_success,
+        now_microseconds,
+        tick,
+    )
+    .await;
+}
+
+async fn run_persisted_maintenance_job_with_cancel<F, Fut, R, RFut, N>(
+    writer: WriterHandle,
+    job: ai_memory_store::MaintenanceJob,
+    interval: Duration,
+    cancel: CancellationToken,
     mut load_last_success: R,
     now_microseconds: N,
     mut tick: F,
@@ -823,24 +851,43 @@ async fn run_persisted_maintenance_job<F, Fut, R, RFut, N>(
     let mut delay = Duration::ZERO;
 
     loop {
-        tokio::time::sleep(delay).await;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
         if !cadence_known {
-            match load_last_success().await {
+            let loaded = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = load_last_success() => res,
+            };
+            match loaded {
                 Ok(last_success_at) => {
                     delay = maintenance_start_delay(last_success_at, now_microseconds(), interval);
                     cadence_known = true;
                 }
                 Err(error) => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     tracing::warn!(%error, job = job.as_str(), "maintenance cadence state read failed; retrying before running work");
                     delay = retry_delay;
                 }
             }
             continue;
         }
-        match tick().await {
+        let tick_res = tick().await;
+        if cancel.is_cancelled() {
+            return;
+        }
+        match tick_res {
             Ok(()) => match writer.record_maintenance_job_success(job).await {
                 Ok(()) => delay = interval,
                 Err(error) => {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
                     tracing::warn!(%error, job = job.as_str(), "maintenance success state write failed; retrying job");
                     delay = retry_delay;
                 }
@@ -1539,7 +1586,13 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         ),
         Err(e) => tracing::warn!(error = %e, "OKF stale_after repair failed (non-fatal)"),
     }
-    let baseline_checkpoint = wiki.ensure_upgrade_baseline_checkpoint();
+    let baseline_checkpoint = {
+        let wiki = wiki.clone();
+        tokio::task::spawn_blocking(move || wiki.ensure_upgrade_baseline_checkpoint())
+            .await
+            .map_err(|e| WikiError::Io(std::io::Error::other(e.to_string())))
+            .and_then(|res| res)
+    };
     match classify_baseline_checkpoint(&baseline_checkpoint) {
         BaselineCheckpointLog::Created => {
             if let Ok(Some(oid)) = &baseline_checkpoint {
@@ -1565,8 +1618,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
     }
 
-    // Keep the guard alive for the lifetime of `serve`.
-    let _watcher = start_watcher(&args, &wiki)?;
+    // Keep the guard alive until shutdown stops it before closing the store.
+    let watcher = start_watcher(&args, &wiki)?;
+    let cancel = CancellationToken::new();
 
     // Shared between the MCP server and the hook router: the hook
     // router publishes the cwd-resolved project on each event; the MCP
@@ -1639,7 +1693,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     // it can tell an idle box from a busy one and cancel a run on the operator's
     // return.
     let activity_clock = server.activity_clock();
-    let _maintenance_tasks = start_maintenance_scheduler(
+    let maintenance_tasks = start_maintenance_scheduler(
         config.maintenance.clone(),
         config.auto_improve.clone(),
         store.reader.clone(),
@@ -1657,11 +1711,13 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         consolidator.is_some(),
         config.consolidation.output_language.clone(),
         serve_lock.is_some(),
+        cancel.child_token(),
     )
     .await;
 
     match args.transport {
         TransportKind::Stdio => {
+            let mut watcher = watcher;
             info!("MCP server ready on stdio (Ctrl-C to stop)");
             // `serve` resolves only once a client has completed the MCP
             // `initialize` handshake, so the signal races the handshake as
@@ -1676,6 +1732,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 service = server.serve(stdio()) => Some(service?),
                 signal = shutdown.recv() => {
                     info!(signal, "shutdown signal received before a client connected; stopping");
+                    cancel.cancel();
+                    if let Some(w) = watcher.as_mut() {
+                        w.signal_stop();
+                    }
                     None
                 }
             };
@@ -1696,6 +1756,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                         signal,
                         "shutdown signal received; stopping the stdio transport"
                     );
+                    cancel.cancel();
+                    if let Some(w) = watcher.as_mut() {
+                        w.signal_stop();
+                    }
                     stop.cancel();
                     // A signal is a normal stop, so nothing below turns it
                     // into a failing exit — but neither does it wait forever.
@@ -1711,12 +1775,20 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     }
                 }
             }
-            close_store(&store).await;
+            stop_background_tasks_and_close_store(
+                &cancel,
+                watcher,
+                maintenance_tasks,
+                None,
+                None,
+                &store,
+            )
+            .await;
         }
         TransportKind::Http => {
             seed_active_project_fallback(&store.reader, &active_project).await;
             let bind = args.bind.unwrap_or_else(|| config.bind.clone());
-            let cancel = CancellationToken::new();
+            let watcher_cell = Arc::new(tokio::sync::Mutex::new(watcher));
             let profile_notify = Arc::new(tokio::sync::Notify::new());
             let profile_task = tokio::spawn(run_profile_worker(
                 ProfileWorker {
@@ -2280,6 +2352,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             }
             let listener = keepalive_listener(listener, config.tcp_keepalive_secs);
             let shutdown_cancel = cancel.clone();
+            let watcher_for_signal = watcher_cell.clone();
             let serve_result = {
                 let serve = axum::serve(
                     listener,
@@ -2289,6 +2362,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     let signal = shutdown.recv().await;
                     info!(signal, "shutdown signal received; draining");
                     shutdown_cancel.cancel();
+                    if let Some(w) = watcher_for_signal.lock().await.as_mut() {
+                        w.signal_stop();
+                    }
                 })
                 .into_future();
                 let mut serve = std::pin::pin!(serve);
@@ -2310,43 +2386,123 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     }
                 }
             };
-            cancel.cancel();
-            // The profile pass checks no cancellation mid-pass; a pass that
-            // is mid-write finishes its current page within the grace period
-            // or is abandoned, and the next start resumes from its marks.
-            match tokio::time::timeout(SHUTDOWN_GRACE, profile_task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "profile worker join failed"),
-                Err(_) => tracing::warn!(
-                    grace_secs = SHUTDOWN_GRACE.as_secs(),
-                    "profile worker did not stop within the shutdown grace period; exiting anyway"
-                ),
-            }
-            if let Some(task) = session_consolidation_task {
-                // Bounded like the drain above. The worker can be parked in
-                // `claim_session_consolidation` or `release_session_consolidation`,
-                // neither of which races the cancellation, behind the
-                // single-writer actor's queue — an unbounded join here would
-                // sit outside the shutdown bound entirely (#699).
-                match tokio::time::timeout(SHUTDOWN_GRACE, task).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "session consolidation worker join failed");
-                    }
-                    Err(_) => tracing::warn!(
-                        grace_secs = SHUTDOWN_GRACE.as_secs(),
-                        "session consolidation worker did not stop within the shutdown \
-                         grace period; exiting anyway"
-                    ),
-                }
-            }
-            close_store(&store).await;
+            let watcher = watcher_cell.lock().await.take();
+            stop_background_tasks_and_close_store(
+                &cancel,
+                watcher,
+                maintenance_tasks,
+                Some(profile_task),
+                session_consolidation_task,
+                &store,
+            )
+            .await;
             if let Some(serve_result) = serve_result {
                 serve_result?;
             }
         }
     }
     Ok(())
+}
+
+/// Cooperative join budget for cancelled background maintenance tasks before
+/// remaining handles are aborted ahead of [`close_store_within`].
+const MAINTENANCE_STOP_GRACE: Duration = Duration::from_secs(1);
+
+async fn stop_background_tasks_and_close_store(
+    cancel: &CancellationToken,
+    watcher: Option<WatcherHandle>,
+    maintenance_tasks: Vec<tokio::task::JoinHandle<()>>,
+    profile_task: Option<tokio::task::JoinHandle<()>>,
+    session_consolidation_task: Option<tokio::task::JoinHandle<()>>,
+    store: &Store,
+) -> bool {
+    stop_background_tasks_within(
+        cancel,
+        watcher,
+        maintenance_tasks,
+        profile_task,
+        session_consolidation_task,
+        SHUTDOWN_GRACE,
+    )
+    .await;
+    close_store(store).await
+}
+
+async fn stop_background_tasks_within(
+    cancel: &CancellationToken,
+    mut watcher: Option<WatcherHandle>,
+    mut maintenance_tasks: Vec<tokio::task::JoinHandle<()>>,
+    profile_task: Option<tokio::task::JoinHandle<()>>,
+    session_consolidation_task: Option<tokio::task::JoinHandle<()>>,
+    grace: Duration,
+) {
+    cancel.cancel();
+    if let Some(w) = watcher.as_mut() {
+        w.signal_stop();
+    }
+
+    let maintenance_grace = grace.min(MAINTENANCE_STOP_GRACE);
+    let drain_maintenance = async {
+        for task in &mut maintenance_tasks {
+            let _ = task.await;
+        }
+    };
+    if tokio::time::timeout(maintenance_grace, drain_maintenance)
+        .await
+        .is_err()
+    {
+        for task in &maintenance_tasks {
+            task.abort();
+        }
+        for task in maintenance_tasks {
+            let _ = task.await;
+        }
+    }
+
+    if let Some(mut w) = watcher {
+        w.stop().await;
+    }
+
+    // The profile pass checks no cancellation mid-pass; a pass that is
+    // mid-write finishes its current page within the grace period or is
+    // aborted, and the next start resumes from its marks.
+    if let Some(mut profile_task) = profile_task {
+        match tokio::time::timeout(grace, &mut profile_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "profile worker join failed"),
+            Err(_) => {
+                tracing::warn!(
+                    grace_secs = grace.as_secs(),
+                    "profile worker did not stop within the shutdown grace period; exiting anyway"
+                );
+                profile_task.abort();
+                let _ = profile_task.await;
+            }
+        }
+    }
+
+    if let Some(mut task) = session_consolidation_task {
+        // Bounded like the drain above. The worker can be parked in
+        // `claim_session_consolidation` or `release_session_consolidation`,
+        // neither of which races the cancellation, behind the single-writer
+        // actor's queue — an unbounded join here would sit outside the
+        // shutdown bound entirely (#699).
+        match tokio::time::timeout(grace, &mut task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "session consolidation worker join failed");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    grace_secs = grace.as_secs(),
+                    "session consolidation worker did not stop within the shutdown \
+                     grace period; exiting anyway"
+                );
+                task.abort();
+                let _ = task.await;
+            }
+        }
+    }
 }
 
 /// Checkpoint the WAL and close the store's connections on the way out.
@@ -2357,8 +2513,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
 /// one after a `VACUUM`. Bounded by [`SHUTDOWN_GRACE`] because the close queues
 /// behind whatever the writer is running, and a stuck query must not turn a
 /// stop back into a SIGKILL.
-async fn close_store(store: &Store) {
-    close_store_within(store, SHUTDOWN_GRACE).await;
+async fn close_store(store: &Store) -> bool {
+    close_store_within(store, SHUTDOWN_GRACE).await
 }
 
 /// [`close_store`] with the deadline as a parameter, so a test can pin the
@@ -2394,6 +2550,7 @@ async fn start_maintenance_scheduler(
     has_session_consolidator: bool,
     output_language: Option<String>,
     has_serve_lock: bool,
+    cancel: CancellationToken,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let maintenance_enabled = settings.enabled;
     if !maintenance_enabled {
@@ -2430,12 +2587,15 @@ async fn start_maintenance_scheduler(
         let writer = writer.clone();
         let wiki = wiki.clone();
         let dedup_embedding = dedup_embedding.clone();
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(forget_sweep_interval_secs);
-            run_persisted_maintenance_job(
+            let tick_cancel = job_cancel.clone();
+            run_persisted_maintenance_job_with_cancel(
                 writer.clone(),
                 ai_memory_store::MaintenanceJob::ForgetSweep,
                 interval,
+                job_cancel,
                 {
                     let reader = reader.clone();
                     move || {
@@ -2456,9 +2616,10 @@ async fn start_maintenance_scheduler(
                     let wiki = wiki.clone();
                     let decay = decay;
                     let dedup_embedding = dedup_embedding.clone();
+                    let tick_cancel = tick_cancel.clone();
                     async move {
                         let started = std::time::Instant::now();
-                        let outcome = run_scheduled_sweep_tick(
+                        let outcome = run_scheduled_sweep_tick_with_cancel(
                             &reader,
                             &writer,
                             &wiki,
@@ -2470,8 +2631,12 @@ async fn start_maintenance_scheduler(
                             decay.compact_cold_episodic,
                             decay.cold_cluster_dedup(dedup_embedding),
                             !idle_end_enabled,
+                            &tick_cancel,
                         )
                         .await?;
+                        if outcome.cancelled {
+                            return Ok(());
+                        }
                         if outcome.errors > 0 {
                             anyhow::bail!(
                                 "scheduled forget sweep had {} scope errors",
@@ -2524,10 +2689,18 @@ async fn start_maintenance_scheduler(
         const HOLLOW_SWEEP_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
         let reader = reader.clone();
         let writer = writer.clone();
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
-            tokio::time::sleep(HOLLOW_SWEEP_STARTUP_DELAY).await;
+            tokio::select! {
+                biased;
+                () = job_cancel.cancelled() => return,
+                () = tokio::time::sleep(HOLLOW_SWEEP_STARTUP_DELAY) => {}
+            }
             let mut tick: u64 = 0;
             loop {
+                if job_cancel.is_cancelled() {
+                    return;
+                }
                 if tick.is_multiple_of(HOLLOW_SWEEP_TICKS) {
                     match writer
                         .sweep_hollow_projects(HOLLOW_PROJECT_MIN_AGE_DAYS)
@@ -2539,12 +2712,20 @@ async fn start_maintenance_scheduler(
                             projects = deleted.join(", "),
                             "hollow-project sweep deleted empty project rows"
                         ),
+                        Err(_) if job_cancel.is_cancelled() => return,
                         Err(e) => tracing::warn!(error = %e, "hollow-project sweep failed"),
                     }
                 }
+                if job_cancel.is_cancelled() {
+                    return;
+                }
                 refresh_live_planner_stats(&writer, &reader).await;
                 tick = tick.wrapping_add(1);
-                tokio::time::sleep(PLANNER_STATS_REFRESH_INTERVAL).await;
+                tokio::select! {
+                    biased;
+                    () = job_cancel.cancelled() => return,
+                    () = tokio::time::sleep(PLANNER_STATS_REFRESH_INTERVAL) => {}
+                }
             }
         }));
     }
@@ -2560,12 +2741,15 @@ async fn start_maintenance_scheduler(
         let wiki = wiki.clone();
         let llm = lint_llm.clone();
         let lint_turn = lint_turn.clone();
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(interval_secs);
-            run_persisted_maintenance_job(
+            let tick_cancel = job_cancel.clone();
+            run_persisted_maintenance_job_with_cancel(
                 writer,
                 job,
                 interval,
+                job_cancel,
                 {
                     let reader = reader.clone();
                     move || {
@@ -2580,9 +2764,10 @@ async fn start_maintenance_scheduler(
                     let llm = llm.clone();
                     let lint_turn = lint_turn.clone();
                     let decay_params = decay.decay_params();
+                    let tick_cancel = tick_cancel.clone();
                     async move {
                         let started = std::time::Instant::now();
-                        let outcome = run_scheduled_lint_tick(
+                        let outcome = run_scheduled_lint_tick_with_cancel(
                             &reader,
                             &wiki,
                             llm.as_ref(),
@@ -2591,8 +2776,12 @@ async fn start_maintenance_scheduler(
                             contradiction_band_max,
                             pass,
                             &lint_turn,
+                            &tick_cancel,
                         )
                         .await?;
+                        if outcome.cancelled {
+                            return Ok(());
+                        }
                         if outcome.errors > 0 {
                             match pass {
                                 ScheduledLintPass::Rules { .. } => anyhow::bail!(
@@ -2634,32 +2823,57 @@ async fn start_maintenance_scheduler(
         let reader = reader.clone();
         let writer = writer.clone();
         let wiki = wiki.clone();
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
+            if job_cancel.is_cancelled() {
+                return;
+            }
             let started = std::time::Instant::now();
-            match run_scheduled_embedding_backfill_tick(&reader, &writer, &wiki, &embedder).await {
-                Ok(outcome) if outcome.embedded > 0 || outcome.failed > 0 || outcome.errors > 0 => {
+            info!("starting startup embedding backfill");
+            match run_scheduled_embedding_backfill_tick_with_cancel(
+                &reader,
+                &writer,
+                &wiki,
+                &embedder,
+                &job_cancel,
+            )
+            .await
+            {
+                Ok(outcome) => {
                     info!(
                         scopes = outcome.scopes,
                         embedded = outcome.embedded,
                         skipped = outcome.skipped,
                         failed = outcome.failed,
                         errors = outcome.errors,
+                        cancelled = outcome.cancelled,
                         elapsed_ms = started.elapsed().as_millis(),
                         "startup embedding backfill completed"
                     );
                 }
-                Ok(_) => {}
+                Err(_) if job_cancel.is_cancelled() => return,
                 Err(e) => tracing::warn!(error = %e, "startup embedding backfill failed"),
             }
 
             if periodic_backfill {
                 let interval = std::time::Duration::from_secs(embedding_backfill_interval_secs);
                 loop {
-                    tokio::time::sleep(interval).await;
+                    tokio::select! {
+                        biased;
+                        () = job_cancel.cancelled() => return,
+                        () = tokio::time::sleep(interval) => {}
+                    }
                     let started = std::time::Instant::now();
-                    match run_scheduled_embedding_backfill_tick(&reader, &writer, &wiki, &embedder)
-                        .await
+                    match run_scheduled_embedding_backfill_tick_with_cancel(
+                        &reader,
+                        &writer,
+                        &wiki,
+                        &embedder,
+                        &job_cancel,
+                    )
+                    .await
                     {
+                        Ok(outcome) if outcome.cancelled => return,
                         Ok(outcome) => info!(
                             scopes = outcome.scopes,
                             embedded = outcome.embedded,
@@ -2669,6 +2883,7 @@ async fn start_maintenance_scheduler(
                             elapsed_ms = started.elapsed().as_millis(),
                             "scheduled embedding backfill completed"
                         ),
+                        Err(_) if job_cancel.is_cancelled() => return,
                         Err(e) => tracing::warn!(error = %e, "scheduled embedding backfill failed"),
                     }
                 }
@@ -2746,6 +2961,7 @@ async fn start_maintenance_scheduler(
                 "auto-improve scheduler startup scope initialization failed"
             ),
         }
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
             let interval = std::time::Duration::from_secs(scheduler.interval_secs);
             // Sleep after each complete tick instead of driving work from a
@@ -2753,17 +2969,28 @@ async fn start_maintenance_scheduler(
             // `interval`, the next tick is delayed rather than overlapping the
             // still-running one.
             loop {
-                tokio::time::sleep(interval).await;
+                tokio::select! {
+                    biased;
+                    () = job_cancel.cancelled() => return,
+                    () = tokio::time::sleep(interval) => {}
+                }
                 let started = std::time::Instant::now();
-                match run_auto_improve_scheduler_tick(
-                    &reader,
-                    &writer,
-                    &wiki,
-                    &providers,
-                    &scheduler_settings,
-                )
-                .await
-                {
+                let tick_res = tokio::select! {
+                    biased;
+                    () = job_cancel.cancelled() => return,
+                    res = run_auto_improve_scheduler_tick_until(
+                        &reader,
+                        &writer,
+                        &wiki,
+                        &providers,
+                        &scheduler_settings,
+                        || job_cancel.is_cancelled(),
+                    ) => res,
+                };
+                if job_cancel.is_cancelled() {
+                    return;
+                }
+                match tick_res {
                     Ok(outcome) => info!(
                         scopes = outcome.scopes,
                         scopes_with_candidates = outcome.scopes_with_candidates,
@@ -2799,6 +3026,7 @@ async fn start_maintenance_scheduler(
                 let activity_clock = activity_clock.clone();
                 let interval = std::time::Duration::from_secs(dream.effective_interval_secs());
                 let dream_output_language = output_language.clone();
+                let job_cancel = cancel.child_token();
                 tasks.push(tokio::spawn(async move {
                     run_dream_scheduler_loop(
                         reader,
@@ -2810,6 +3038,7 @@ async fn start_maintenance_scheduler(
                         activity_clock,
                         interval,
                         dream_output_language,
+                        job_cancel,
                     )
                     .await;
                 }));
@@ -2834,15 +3063,24 @@ async fn start_maintenance_scheduler(
         let writer = writer.clone();
         let reader = reader.clone();
         let wiki = wiki.clone();
+        let job_cancel = cancel.child_token();
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(
                 ai_memory_hooks::IDLE_END_INTERVAL_SECS,
             ));
             // The first tick fires immediately; let the server come up and
             // the writer settle before the first scan.
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                () = job_cancel.cancelled() => return,
+                _ = interval.tick() => {}
+            }
             loop {
-                interval.tick().await;
+                tokio::select! {
+                    biased;
+                    () = job_cancel.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
                 let now_us = jiff::Timestamp::now().as_microsecond();
                 // The config load bounds the value to a microsecond-safe
                 // range; the checked arithmetic is the runtime belt (an
@@ -2866,6 +3104,7 @@ async fn start_maintenance_scheduler(
                     .await
                 {
                     Ok(active_runs) => active_runs,
+                    Err(_) if job_cancel.is_cancelled() => return,
                     Err(error) => {
                         tracing::warn!(error = %error, "idle session auto-end run check failed");
                         continue;
@@ -2880,15 +3119,16 @@ async fn start_maintenance_scheduler(
                     .await
                 {
                     Ok(idle) => idle,
+                    Err(_) if job_cancel.is_cancelled() => return,
                     Err(error) => {
                         tracing::warn!(error = %error, "idle session auto-end selection failed");
                         continue;
                     }
                 };
-                if idle.is_empty() {
+                if idle.is_empty() || job_cancel.is_cancelled() {
                     continue;
                 }
-                match ai_memory_hooks::run_idle_end_tick(&ai_memory_hooks::IdleEndTickInput {
+                let idle_end_input = ai_memory_hooks::IdleEndTickInput {
                     writer: &writer,
                     reader: &reader,
                     wiki: &wiki,
@@ -2896,12 +3136,17 @@ async fn start_maintenance_scheduler(
                     now_us: jiff::Timestamp::now().as_microsecond(),
                     consolidate_on_session_end,
                     has_consolidator: has_session_consolidator,
-                })
-                .await
-                {
+                };
+                let tick_res = tokio::select! {
+                    biased;
+                    () = job_cancel.cancelled() => return,
+                    res = ai_memory_hooks::run_idle_end_tick(&idle_end_input) => res,
+                };
+                match tick_res {
                     // Success is the tick's own log (idle_end.rs); the
                     // scheduler only surfaces failures.
                     Ok(_outcome) => {}
+                    Err(_) if job_cancel.is_cancelled() => return,
                     Err(error) => tracing::warn!(error = %error, "idle session auto-end tick failed"),
                 }
             }
@@ -2933,29 +3178,43 @@ async fn run_dream_scheduler_loop(
     activity_clock: ai_memory_consolidate::ActivityClock,
     interval: std::time::Duration,
     output_language: Option<String>,
+    shutdown_cancel: CancellationToken,
 ) {
     /// How often the cancel watcher samples the activity clock during a run.
     const DREAM_ACTIVITY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
     let cfg = dream.dream_config(Some(embedding), output_language);
     let decay_params = decay.decay_params();
     loop {
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            biased;
+            () = shutdown_cancel.cancelled() => return,
+            () = tokio::time::sleep(interval) => {}
+        }
         let now_us = jiff::Timestamp::now().as_microsecond();
         if !ai_memory_consolidate::dream_idle_ready(&cfg, activity_clock.last_activity_us(), now_us)
         {
             continue;
         }
 
-        // Cancel-on-activity: snapshot the last activity, then spawn a watcher
-        // that flips the cancel as soon as the clock moves past that snapshot.
+        // Cancel-on-activity (and on server shutdown): snapshot the last
+        // activity, then spawn a watcher that flips the cancel as soon as the
+        // clock moves past that snapshot or `shutdown_cancel` triggers.
         let cancel = ai_memory_consolidate::DreamCancel::new();
         let run_start_activity = activity_clock.last_activity_us();
         let watcher = {
             let cancel = cancel.clone();
             let activity_clock = activity_clock.clone();
+            let shutdown_cancel = shutdown_cancel.clone();
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(DREAM_ACTIVITY_POLL).await;
+                    tokio::select! {
+                        biased;
+                        () = shutdown_cancel.cancelled() => {
+                            cancel.cancel();
+                            return;
+                        }
+                        () = tokio::time::sleep(DREAM_ACTIVITY_POLL) => {}
+                    }
                     if activity_clock.last_activity_us() > run_start_activity {
                         cancel.cancel();
                         return;
@@ -2967,6 +3226,10 @@ async fn run_dream_scheduler_loop(
         let started = std::time::Instant::now();
         let scopes = match reader.list_all_scopes().await {
             Ok(scopes) => scopes,
+            Err(_) if shutdown_cancel.is_cancelled() => {
+                watcher.abort();
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "dream scheduler: could not list scopes; skipping tick");
                 watcher.abort();
@@ -2977,7 +3240,7 @@ async fn run_dream_scheduler_loop(
         let mut superseded = 0usize;
         let mut cancelled = false;
         for scope in scopes {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || shutdown_cancel.is_cancelled() {
                 cancelled = true;
                 break;
             }
@@ -3000,6 +3263,10 @@ async fn run_dream_scheduler_loop(
                     superseded += report.pages_superseded;
                     cancelled |= report.cancelled;
                 }
+                Err(_) if shutdown_cancel.is_cancelled() => {
+                    cancelled = true;
+                    break;
+                }
                 Err(error) => tracing::warn!(
                     workspace = %scope.workspace_name,
                     project = %scope.project_name,
@@ -3009,6 +3276,9 @@ async fn run_dream_scheduler_loop(
             }
         }
         watcher.abort();
+        if shutdown_cancel.is_cancelled() {
+            return;
+        }
         info!(
             merged,
             superseded,
@@ -3045,8 +3315,10 @@ struct ScheduledSweepTickOutcome {
     /// Sessions closed by the abandoned-session safety net (no usage, no
     /// consolidation — see `ai_memory_store::ops::close_abandoned_sessions`).
     abandoned_sessions_closed: u64,
+    cancelled: bool,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_scheduled_sweep_tick(
     reader: &ReaderPool,
@@ -3061,6 +3333,44 @@ async fn run_scheduled_sweep_tick(
     dedup: ai_memory_consolidate::ColdClusterDedup,
     close_abandoned_sessions: bool,
 ) -> Result<ScheduledSweepTickOutcome> {
+    run_scheduled_sweep_tick_with_cancel(
+        reader,
+        writer,
+        wiki,
+        decay,
+        breadth_weight,
+        retention,
+        ledgers,
+        token_call_tool_retention_days,
+        compact_cold_episodic,
+        dedup,
+        close_abandoned_sessions,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_sweep_tick_with_cancel(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    decay: &ai_memory_store::DecayParams,
+    breadth_weight: f64,
+    retention: ObservationRetention,
+    ledgers: ai_memory_consolidate::LedgerRetention,
+    token_call_tool_retention_days: i64,
+    compact_cold_episodic: bool,
+    dedup: ai_memory_consolidate::ColdClusterDedup,
+    close_abandoned_sessions: bool,
+    cancel: &CancellationToken,
+) -> Result<ScheduledSweepTickOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(ScheduledSweepTickOutcome {
+            cancelled: true,
+            ..ScheduledSweepTickOutcome::default()
+        });
+    }
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledSweepTickOutcome {
         scopes: scopes.len(),
@@ -3068,23 +3378,33 @@ async fn run_scheduled_sweep_tick(
     };
 
     for scope in scopes {
-        match ai_memory_consolidate::run_sweep_with_token_tool_retention(
-            reader,
-            writer,
-            Some(wiki),
-            scope.workspace_id,
-            scope.project_id,
-            decay,
-            breadth_weight,
-            retention,
-            compact_cold_episodic,
-            dedup.clone(),
-            ledgers,
-            token_call_tool_retention_days,
-            false,
-        )
-        .await
-        {
+        if cancel.is_cancelled() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        let sweep_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            res = ai_memory_consolidate::run_sweep_with_token_tool_retention(
+                reader,
+                writer,
+                Some(wiki),
+                scope.workspace_id,
+                scope.project_id,
+                decay,
+                breadth_weight,
+                retention,
+                compact_cold_episodic,
+                dedup.clone(),
+                ledgers,
+                token_call_tool_retention_days,
+                false,
+            ) => res,
+        };
+        match sweep_res {
             Ok(report) => {
                 outcome.candidates_evaluated += report.candidates_evaluated;
                 outcome.evicted += report.evicted.iter().filter(|page| page.deleted).count();
@@ -3101,6 +3421,10 @@ async fn run_scheduled_sweep_tick(
                 outcome.ledger_bytes_pruned += report.ledger_bytes_pruned;
                 outcome.ledgers_undeleted += report.ledgers_undeleted;
             }
+            Err(_) if cancel.is_cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
             Err(e) => {
                 outcome.errors += 1;
                 tracing::warn!(
@@ -3113,16 +3437,30 @@ async fn run_scheduled_sweep_tick(
         }
     }
 
+    if cancel.is_cancelled() {
+        outcome.cancelled = true;
+        return Ok(outcome);
+    }
+
     if close_abandoned_sessions {
         let cutoff_us = jiff::Timestamp::now().as_microsecond()
             - i64::try_from(ABANDONED_SESSION_CUTOFF.as_micros()).unwrap_or(i64::MAX);
         match writer.close_abandoned_sessions(cutoff_us).await {
             Ok(closed) => outcome.abandoned_sessions_closed = closed,
+            Err(_) if cancel.is_cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
             Err(e) => {
                 outcome.errors += 1;
                 tracing::warn!(error = %e, "scheduled abandoned-session close failed");
             }
         }
+    }
+
+    if cancel.is_cancelled() {
+        outcome.cancelled = true;
+        return Ok(outcome);
     }
 
     refresh_live_planner_stats(writer, reader).await;
@@ -3142,6 +3480,7 @@ struct ScheduledLintTickOutcome {
     scopes: usize,
     findings: usize,
     errors: usize,
+    cancelled: bool,
 }
 
 /// The interval of the scheduled LLM lint pass (#2021), or 0 when it does not
@@ -3209,6 +3548,7 @@ impl ScheduledLintPass {
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_scheduled_lint_tick(
     reader: &ReaderPool,
@@ -3220,9 +3560,44 @@ async fn run_scheduled_lint_tick(
     pass: ScheduledLintPass,
     turn: &tokio::sync::Mutex<()>,
 ) -> Result<ScheduledLintTickOutcome> {
+    run_scheduled_lint_tick_with_cancel(
+        reader,
+        wiki,
+        llm,
+        decay,
+        contradiction_band_min,
+        contradiction_band_max,
+        pass,
+        turn,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scheduled_lint_tick_with_cancel(
+    reader: &ReaderPool,
+    wiki: &Wiki,
+    llm: Option<&Arc<dyn LlmProvider>>,
+    decay: ai_memory_store::DecayParams,
+    contradiction_band_min: f32,
+    contradiction_band_max: f32,
+    pass: ScheduledLintPass,
+    turn: &tokio::sync::Mutex<()>,
+    cancel: &CancellationToken,
+) -> Result<ScheduledLintTickOutcome> {
     // Both scheduled lint jobs rewrite each project's `_lint/report.md`, and
     // the rule pass copies the LLM pass's findings from it: they take turns.
-    let _turn = turn.lock().await;
+    let _turn = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            return Ok(ScheduledLintTickOutcome {
+                cancelled: true,
+                ..ScheduledLintTickOutcome::default()
+            });
+        }
+        guard = turn.lock() => guard,
+    };
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledLintTickOutcome {
         scopes: scopes.len(),
@@ -3230,33 +3605,47 @@ async fn run_scheduled_lint_tick(
     };
 
     for scope in scopes {
-        match run_lint(
-            reader,
-            wiki,
-            llm,
-            scope.workspace_id,
-            scope.project_id,
-            ai_memory_consolidate::LintOptions {
-                dry_run: false,
-                use_llm: pass == ScheduledLintPass::Llm,
-                decay,
-                // The A5 embedding-band detector stays on the user-invoked
-                // `memory_lint` / admin lint, not the background passes.
-                embedding: None,
-                contradiction_band_min,
-                contradiction_band_max,
-                keep_llm_findings: match pass {
-                    ScheduledLintPass::Rules { keep_llm_findings } => keep_llm_findings,
-                    // A scope whose LLM call fails keeps its last findings.
-                    ScheduledLintPass::Llm => true,
+        if cancel.is_cancelled() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        let lint_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            res = run_lint(
+                reader,
+                wiki,
+                llm,
+                scope.workspace_id,
+                scope.project_id,
+                ai_memory_consolidate::LintOptions {
+                    dry_run: false,
+                    use_llm: pass == ScheduledLintPass::Llm,
+                    decay,
+                    // The A5 embedding-band detector stays on the user-invoked
+                    // `memory_lint` / admin lint, not the background passes.
+                    embedding: None,
+                    contradiction_band_min,
+                    contradiction_band_max,
+                    keep_llm_findings: match pass {
+                        ScheduledLintPass::Rules { keep_llm_findings } => keep_llm_findings,
+                        // A scope whose LLM call fails keeps its last findings.
+                        ScheduledLintPass::Llm => true,
+                    },
+                    repo_root: None,
+                    client_code_stale: Vec::new(),
                 },
-                repo_root: None,
-                client_code_stale: Vec::new(),
-            },
-        )
-        .await
-        {
+            ) => res,
+        };
+        match lint_res {
             Ok(report) => outcome.findings += report.findings.len(),
+            Err(_) if cancel.is_cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
             Err(e) => {
                 outcome.errors += 1;
                 tracing::warn!(
@@ -3282,14 +3671,39 @@ struct ScheduledEmbeddingBackfillTickOutcome {
     skipped: usize,
     failed: usize,
     errors: usize,
+    cancelled: bool,
 }
 
+#[cfg(test)]
 async fn run_scheduled_embedding_backfill_tick(
     reader: &ReaderPool,
     writer: &WriterHandle,
     wiki: &Wiki,
     embedder: &Arc<dyn Embedder>,
 ) -> Result<ScheduledEmbeddingBackfillTickOutcome> {
+    run_scheduled_embedding_backfill_tick_with_cancel(
+        reader,
+        writer,
+        wiki,
+        embedder,
+        &CancellationToken::new(),
+    )
+    .await
+}
+
+async fn run_scheduled_embedding_backfill_tick_with_cancel(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    embedder: &Arc<dyn Embedder>,
+    cancel: &CancellationToken,
+) -> Result<ScheduledEmbeddingBackfillTickOutcome> {
+    if cancel.is_cancelled() {
+        return Ok(ScheduledEmbeddingBackfillTickOutcome {
+            cancelled: true,
+            ..ScheduledEmbeddingBackfillTickOutcome::default()
+        });
+    }
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledEmbeddingBackfillTickOutcome {
         scopes: scopes.len(),
@@ -3297,21 +3711,35 @@ async fn run_scheduled_embedding_backfill_tick(
     };
 
     for scope in scopes {
-        match run_embedding_backfill(
-            reader,
-            writer,
-            wiki,
-            embedder,
-            scope.workspace_id,
-            scope.project_id,
-            EmbedBackfillOptions::default(),
-        )
-        .await
-        {
+        if cancel.is_cancelled() {
+            outcome.cancelled = true;
+            return Ok(outcome);
+        }
+        let backfill_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
+            }
+            res = run_embedding_backfill(
+                reader,
+                writer,
+                wiki,
+                embedder,
+                scope.workspace_id,
+                scope.project_id,
+                EmbedBackfillOptions::default(),
+            ) => res,
+        };
+        match backfill_res {
             Ok(counts) => {
                 outcome.embedded += counts.embedded;
                 outcome.skipped += counts.skipped;
                 outcome.failed += counts.failed;
+            }
+            Err(_) if cancel.is_cancelled() => {
+                outcome.cancelled = true;
+                return Ok(outcome);
             }
             Err(e) => {
                 outcome.errors += 1;
@@ -5204,6 +5632,7 @@ mod tests {
             false,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         assert!(tasks.is_empty());
@@ -5261,6 +5690,7 @@ mod tests {
                 false,
                 None,
                 true,
+                CancellationToken::new(),
             )
             .await;
             assert_eq!(
@@ -5419,6 +5849,7 @@ mod tests {
             false,
             None,
             false,
+            CancellationToken::new(),
         )
         .await;
         for task in unguarded_tasks {
@@ -5457,6 +5888,7 @@ mod tests {
             false,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         for task in locked_tasks {
@@ -5539,6 +5971,7 @@ mod tests {
                 false,
                 None,
                 true,
+                CancellationToken::new(),
             )
             .await;
             // One enabled lint/sweep job plus the independent hollow-project job.
@@ -5582,6 +6015,7 @@ mod tests {
             false,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         assert_eq!(tasks.len(), 2);
@@ -5611,6 +6045,7 @@ mod tests {
             false,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         assert_eq!(tasks.len(), 3);
@@ -5643,6 +6078,7 @@ mod tests {
             true,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         assert!(tasks.is_empty());
@@ -5723,6 +6159,7 @@ mod tests {
             true,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
 
@@ -7218,7 +7655,7 @@ mod tests {
             let db_path = db_path.clone();
             async move {
                 let db = rusqlite::Connection::open(db_path).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
                     loop {
                         let pending: bool = db
                             .query_row(
@@ -7333,7 +7770,7 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
             while store
                 .reader
                 .session_consolidation_queue()
@@ -7436,7 +7873,7 @@ mod tests {
             )
             .unwrap()
         };
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(WORKER_SETTLE_TIMEOUT, async {
             loop {
                 let now = jiff::Timestamp::now().as_microsecond();
                 if test_consolidation_cooldown(&store).remaining(now).is_some()
@@ -8225,6 +8662,7 @@ mod tests {
                 false,
                 None,
                 true,
+                CancellationToken::new(),
             )
             .await;
             let swept = tokio::time::timeout(Duration::from_secs(10), async {
@@ -8499,6 +8937,7 @@ mod tests {
                 false,
                 None,
                 true,
+                CancellationToken::new(),
             )
         };
 
@@ -8580,6 +9019,7 @@ mod tests {
             false,
             None,
             true,
+            CancellationToken::new(),
         )
         .await;
         let task_count = tasks.len();
@@ -10323,6 +10763,151 @@ mod tests {
         assert!(
             !sock_ref.keepalive().unwrap(),
             "SO_KEEPALIVE must stay off when tcp_keepalive_secs = 0"
+        );
+    }
+
+    struct SlowShutdownEmbedder {
+        entered: Arc<tokio::sync::Notify>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for SlowShutdownEmbedder {
+        fn provider(&self) -> &'static str {
+            "synthetic"
+        }
+
+        fn model(&self) -> &str {
+            "slow-shutdown"
+        }
+
+        fn dim(&self) -> u32 {
+            16
+        }
+
+        async fn embed(&self, _text: &str) -> ai_memory_llm::LlmResult<Vec<f32>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_waiters();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(vec![0.1; 16])
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_shutdown_stops_watcher_and_maintenance_before_closing_store() {
+        let (_tmp, store, wiki, ws, first, second) = two_project_wiki().await;
+        for (project, name) in [(first, "first"), (second, "second")] {
+            write_test_page(
+                &wiki,
+                ws,
+                project,
+                &format!("notes/{name}.md"),
+                name,
+                Tier::Semantic,
+            )
+            .await;
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let embedder: Arc<dyn Embedder> = Arc::new(SlowShutdownEmbedder {
+            entered: entered.clone(),
+            calls: calls.clone(),
+        });
+        let wiki = wiki.with_embedder(embedder.clone());
+        let cancel = CancellationToken::new();
+
+        let watcher = WatcherHandle::start(wiki.clone()).unwrap();
+        let maintenance_tasks = start_maintenance_scheduler(
+            MaintenanceSettings {
+                enabled: true,
+                forget_sweep_interval_secs: 1,
+                lint_interval_secs: 1,
+                lint_llm_interval_secs: 0,
+                embedding_backfill_interval_secs: 1,
+                reconcile_tombstones_deleted_pages: false,
+            },
+            AutoImproveSettings::default(),
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone(),
+            Some(embedder),
+            LlmProviders::default(),
+            crate::config::DecaySettings::default(),
+            crate::config::SessionsSettings {
+                idle_end_after_hours: 1,
+            },
+            crate::config::DreamSettings::default(),
+            ai_memory_consolidate::ActivityClock::default(),
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            false,
+            false,
+            None,
+            true,
+            cancel.child_token(),
+        )
+        .await;
+        assert!(
+            maintenance_tasks.len() >= 4,
+            "expected active maintenance jobs"
+        );
+
+        let profile_notify = Arc::new(tokio::sync::Notify::new());
+        let profile_task = tokio::spawn(run_profile_worker(
+            ProfileWorker {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+                llm: None,
+                settings: ai_memory_core::profile::ProfileSettings::default(),
+                trusted_proxy_identity: false,
+            },
+            profile_notify,
+            cancel.child_token(),
+        ));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki,
+            Arc::new(SuccessfulConsolidationLlm),
+            ws,
+            first,
+        ));
+        let session_consolidation_task = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            Arc::new(tokio::sync::Notify::new()),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("startup embedding backfill should enter in-flight work before shutdown");
+
+        let closed = stop_background_tasks_and_close_store(
+            &cancel,
+            Some(watcher),
+            maintenance_tasks,
+            Some(profile_task),
+            Some(session_consolidation_task),
+            &store,
+        )
+        .await;
+        assert!(
+            closed,
+            "close_store must complete cleanly after stopping watcher and maintenance tasks"
+        );
+
+        let settled_calls = calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            settled_calls,
+            "no background maintenance work may continue running after shutdown completes"
         );
     }
 }

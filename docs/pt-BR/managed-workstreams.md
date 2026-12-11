@@ -123,12 +123,15 @@ presente — `ai-memory run` sempre prevalece):
   continua normalmente sem anexação; se ninguém assumiu o workstream durante a
   pausa, a sessão retoma seu próprio workstream de forma transparente.
 - **Importação incremental em `Stop` e liberação opcional em `SessionEnd`:** ao
-  fim de cada turno (`Stop`), o hook exporta apenas o trecho inédito da
-  transcrição local do Claude (`source_cursor`, filtrado por `[capture]
-  ignore_paths` e sanitizado antes da gravação) para o ledger do workstream, sem
-  depender de `SessionEnd` quando abas do app desktop são arquivadas. Quando
-  `SessionEnd` dispara, importa o delta final, registra o checkpoint Git, libera a
-  concessão imediatamente e suprime um bastão legado duplicado de handoff.
+  fim de cada turno (`Stop`), o hook exporta até uma página limitada (4.096
+  eventos, 32 MiB de eventos serializados, 32.768 registros de origem ou 64 MiB
+  de bytes de origem) do trecho inédito da transcrição local do Claude
+  (`source_cursor`, filtrado por `[capture] ignore_paths` e sanitizado antes da
+  gravação) para o ledger do workstream e avança o `source_cursor`, sem depender
+  de `SessionEnd` quando abas do app desktop são arquivadas e alcançando deltas
+  longos de forma monotônica nos hooks seguintes. Quando `SessionEnd` dispara,
+  importa até quatro páginas do delta restante, registra o checkpoint Git, libera
+  a concessão imediatamente e suprime um bastão legado duplicado de handoff.
 - **Continuidade bidirecional entre harnesses:** um `ai-memory run codex`
   posterior no mesmo checkout recebe os turnos portáteis da sessão desktop do
   Claude, e vice-versa. A anexação exige `ProjectAccess::Write` no projeto
@@ -761,8 +764,13 @@ fork. O workstream conserva o histórico que já importou da sessão original.
    no ledger. Ele também reconhece o cabeçalho de pacote pré-marcador para
    compatibilidade com sessões nativas existentes.
 5. As importações usam IDs de evento determinísticos, cursores de origem incrementais, segmentos
-   JSONL higienizados imutáveis e lotes limitados. Uma nova tentativa não pode duplicar
-   o histórico. O código de saída do processo nativo é preservado.
+   JSONL higienizados imutáveis e lotes limitados. Transcrições longas fluem em páginas
+   limitadas (até 16 páginas de 4.096 eventos, 32 MiB de eventos serializados, 32.768
+   registros de origem ou 64 MiB de bytes de origem por saída gerenciada), avançando o
+   `source_cursor` de forma monotônica a cada página e preservando as exclusões de chamadas
+   de ferramentas de `[capture] ignore_paths` entre fronteiras de página, de modo que o uso
+   de memória permaneça em uma página e execuções futuras retomem de onde a anterior parou.
+   Uma nova tentativa não pode duplicar o histórico. O código de saída do processo nativo é preservado.
 6. Command Code, Kiro CLI e Antigravity CLI não têm hook nativo de término de sessão,
    portanto, para eles, a própria execução finaliza a sessão (novamente após um
    resume), como `ai-memory finalize-session --reopen` faria: resumo, handoff
@@ -1003,7 +1011,7 @@ alteração não adiciona uma vedação atômica em disco/SQL nem altera a polí
 | Kimi Code | criação nativa padrão | `--session <id>` | `$KIMI_CODE_HOME/sessions/*/*/agents/main/wire.jsonl` |
 | Command Code | criação nativa padrão | `--session <uuid>` | `~/.commandcode/projects/*/<uuid>.jsonl` |
 | Kiro CLI v2 | criação nativa padrão | `--resume-id <uuid>` | `$KIRO_HOME/sessions/cli/<uuid>.jsonl` (+ metadados adjacentes em `<uuid>.json`) |
-| Kiro CLI v3 | criação nativa padrão com `--v3` | `--v3 --resume-id <sess_uuid>` | `$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/messages.jsonl` (+ metadados adjacentes em `session.json`) |
+| Kiro CLI v3 | criação nativa padrão com `--v3` | `--v3 --resume-id <v3_id>` | `$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/messages.jsonl` (+ metadados adjacentes em `session.json`; `<v3_id>` é `sess_<uuid>` ou `cli_<uuid>_<suffix>` migrado da v2) |
 | OMP | criação nativa padrão | `--resume=<id>` | `<agent dir>/sessions/**/*.jsonl`, ou o diretório de sessões XDG descrito abaixo |
 | Grok Build CLI | `--session-id` gerado | `--resume <id>` | `$GROK_HOME/sessions/*/*/chat_history.jsonl` |
 | Antigravity CLI | criação padrão nativa | `--conversation <id>` | metadados em `~/.gemini/antigravity-cli/conversations/<id>.db`; prompts do usuário de `history.jsonl`, com fallback para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl` limitado dessa conversa para o modo de impressão (etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida) |
@@ -1261,8 +1269,9 @@ O adaptador com detecção de versão do Kiro foi testado ao vivo com o Kiro CLI
 2.16.2 autenticado em ambos os motores. V2 usa IDs de sessão em UUID e o armazenamento
 simples `$KIRO_HOME/sessions/cli/<uuid>.json` mais `<uuid>.jsonl` com eventos v1 de
 `Prompt`, `AssistantMessage` e `ToolResults`. V3 usa IDs incompatíveis
-`sess_<uuid>` e armazenamento aninhado em
-`$KIRO_HOME/sessions/<checkout-bucket>/<sess_uuid>/session.json` mais
+`sess_<uuid>` (ou `cli_<uuid>_<suffix>` para sessões v2 migradas pelo motor v3)
+e armazenamento aninhado em
+`$KIRO_HOME/sessions/<checkout-bucket>/<v3_id>/session.json` mais
 `messages.jsonl`; metadados aceitos são limitados a `schemaVersion = 1.0.0`,
 `dataModelVersion = 1`, uma correspondência exata de diretório/ID e uma entrada de `workspacePaths`
 resolvendo para o checkout atual. A lista de permissões de eventos visíveis da v3 é
@@ -1275,8 +1284,10 @@ Os motores nunca podem retomar cruzado: metadados exatos de armazenamento são v
 armazenada no cursor incremental opaco. `--v3` explícito, `--mode` exclusivo da v3,
 ou `--agent-engine v3` seleciona v3; `--agent-engine v2` explícito seleciona v2; um
 valor de motor desconhecido permanece como passthrough em vez de ser adivinhado. Uma vez vinculado a uma
-sessão v3, um `ai-memory run kiro` simples posterior recupera esse motor
-transparentemente. O Kiro CLI 2.16.2 gravava sessões v3 abaixo do padrão
+sessão v3 (ou quando `chat.agentEngine = "v3"` do Kiro cria uma sessão v3 ou
+migra um `<uuid>` v2 vinculado para uma cópia `cli_<uuid>_<suffix>` verificada
+no checkout), um `ai-memory run kiro` simples posterior recupera esse motor v3
+e o ID migrado transparentemente. O Kiro CLI 2.16.2 gravava sessões v3 abaixo do padrão
 `~/.kiro/sessions` mesmo quando `KIRO_HOME` redirecionava outro estado, portanto o ai-memory
 verifica a raiz v3 configurada primeiro e essa raiz padrão como fallback de
 compatibilidade. Se uma sessão vinculada existir apenas no fallback, o ai-memory remove
@@ -1312,23 +1323,36 @@ O Antigravity mantém um banco de dados SQLite por conversa em
 `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`, portanto o ID é o
 nome do arquivo e nenhuma varredura é necessária para localizá-lo. O espaço de trabalho onde uma conversa foi
 aberta vem de `trajectory_metadata_blob`, uma mensagem protobuf cujo primeiro
-campo contém uma mensagem aninhada cujo primeiro campo é a URI `file://` do espaço de trabalho;
-apenas esses dois campos são lidos. Um banco de dados que não os contenha (de uma versão
-mais antiga ou mais nova do `agy`) é ignorado em vez de falhar a listagem. Observe que o espaço de trabalho
-registrado é o diretório de onde o `agy` foi iniciado, não uma raiz de checkout, de modo que uma
+campo contém uma mensagem aninhada cujo primeiro campo é a URI `file://` do espaço de trabalho.
+Conversas de subagentes ficam no mesmo diretório e registram o ID da conversa pai
+no campo superior 5 e uma profundidade positiva de aninhamento no campo varint superior 17,
+portanto o ai-memory as exclui da descoberta, adoção e buscas de retomada. A ordenação
+e a descoberta pós-execução também verificam um arquivo regular irmão `<conversation-id>.db-wal`
+para que turnos ainda não consolidados no arquivo principal continuem ordenados do mais
+recente ao mais antigo. Um banco de dados sem metadados legíveis de espaço de trabalho (de uma versão
+mais antiga ou mais nova do `agy`) é ignorado sem falhar a listagem. Observe que o espaço de trabalho
+registrado é o diretório de onde o `agy` foi iniciado, de modo que uma
 conversa iniciada um nível acima não é oferecida dentro de um subdiretório.
 
 `agy` não aceita ID escolhido pelo chamador para uma nova conversa, portanto uma inicialização nova
-não injeta seletor e o ID é vinculado pelos hooks ou descoberto após a saída; uma
-retomada vinculada passa `--conversation <id>`. `--resume` / `-r` (aliases de
-`--conversation`) e `--continue` / `-c` são tratados como escolhas explícitas
-do usuário e nunca são substituídos. `--yolo` mapeia para
-`--dangerously-skip-permissions`. Cargas úteis de etapas são blobs protobuf não documentados
-e sem versão, de modo que o ai-memory não decodifica o texto da conversa: o ledger de eventos visíveis
-para este harness vem da captura por hook de ciclo de vida, e a exportação de transcrição
-falha com uma mensagem informando isso. O inicializador gerenciado aceita `antigravity`,
-`antigravity-cli` e `agy`. O contrato nativo foi verificado contra o
-Antigravity CLI v1.1.7. Antigravity não faz parte do conjunto de detecção automática
+não injeta seletor e o ID é vinculado pelos hooks ou descoberto após a saída. Uma
+execução normal de retorno (`ai-memory run agy`) já retoma a conversa vinculada ao
+workstream passando `--conversation <id>`, portanto `--continue` é desnecessário.
+`--conversation` e seus aliases `--resume` / `-r` continuam sendo escolhas explícitas do
+usuário. Quando você passa `--continue` ou `-c` sem `--conversation` / `--resume` / `-r`,
+`--remote-agent` ou `--new-project`, o ai-memory resolve a conversa local de nível superior
+mais recente do checkout (incluindo caminhos de checkout acessados por symlink que `agy --continue`
+compara como URIs `file://` distintas) e reescreve a flag para `--conversation <id>`, pré-vinculando
+e finalizando a sessão ao sair; se nenhuma conversa local coincidir, `--continue` passa direto
+sem alteração. Subcomandos utilitários (`acp`, `agent`, `agents`, `changelog`, `conversations`,
+`help`, `install`, `login`, `logout`, `mcp`, `mic-serve`, `models`, `plugin`, `plugins`,
+`remote-control`, `update`, `usage`) passam direto sem flags de sessão. `--yolo` mapeia para
+`--dangerously-skip-permissions`. Cargas úteis de etapas no SQLite da conversa são blobs protobuf
+não documentados e sem versão e não são decodificadas; prompts do usuário vêm de `history.jsonl`
+com fallback limitado para `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`, enquanto
+etapas do assistente e ferramentas vêm da captura por hook de ciclo de vida. O inicializador gerenciado
+aceita `antigravity`, `antigravity-cli` e `agy`. O contrato nativo foi verificado contra o
+Antigravity CLI v1.5.28. Antigravity não faz parte do conjunto de detecção automática
 sem argumentos; informe-o explicitamente.
 
 O GitHub Copilot CLI mantém cada sessão em
@@ -1431,9 +1455,14 @@ o conflito permanece e escritores concorrentes continuam sendo rejeitados.
 
 ### Recuperação de concessão (lease)
 
-Um inicializador que encerra sem liberar sua concessão (morto, seu terminal
-fechado, ou uma sandbox como o ai-jail desfeita) deixa o workstream retido
-até que essa concessão expire. Uma reinicialização interativa (stdin e stderr são
+Um inicializador que encerra abruptamente sem liberar sua concessão (`SIGKILL`
+ou queda do host) deixa o workstream retido até que essa concessão expire.
+Interrupções normais de terminal e sinais de término (`SIGINT`, `SIGTERM`,
+`SIGHUP`) liberam a concessão imediatamente tanto em `--no-jail` quanto em
+`--jail`: sob `--jail`, o processo externo no host supervisiona o `ai-jail` com
+um identificador exclusivo de concessão por execução e expira qualquer concessão
+ainda ativa daquela execução se a sandbox encerrar o processo interno antes da
+finalização. Uma reinicialização interativa (stdin e stderr são
 terminais) não falha mais por causa disso: o conflito relata a expiração da concessão, de modo que
 o ai-memory informa quem a detém e espera que ela expire (no máximo uma concessão,
 ~90 segundos; `Ctrl+C` aborta), e então inicia normalmente. Se o detentor renovar a

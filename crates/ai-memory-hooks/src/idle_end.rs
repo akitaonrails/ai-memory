@@ -251,10 +251,14 @@ pub async fn run_idle_end_tick(input: &IdleEndTickInput<'_>) -> anyhow::Result<I
     // Auto-commit the wiki tree so the session page changes land in git in
     // one snapshot, the same way the SessionEnd path does.
     if outcome.pages_written > 0 {
-        match input.wiki.commit_all(&format!(
-            "idle session end: {} session(s)",
-            outcome.pages_written
-        )) {
+        match input
+            .wiki
+            .commit_all_async(format!(
+                "idle session end: {} session(s)",
+                outcome.pages_written
+            ))
+            .await
+        {
             Ok(Some(oid)) => debug!(commit = %oid, "idle session end auto-commit"),
             Ok(None) => debug!("wiki clean after idle session end"),
             Err(e) => warn!(error = %e, "idle session end auto-commit failed"),

@@ -50,3 +50,5 @@ mod trust_class;
 mod wal_bounds;
 mod workstream_provenance;
 mod writer_immediate;
+
+pub(crate) use retrieval_observation_stream::{observe, scope, session};

@@ -6175,7 +6175,7 @@ impl ReaderPool {
     /// caller can tell a short session from a partially visible one. `total`
     /// counts the in-scope rows matching the page's kind and query filters, so
     /// paginating needs no second round-trip; a zero `limit` returns no rows
-    /// but still reports both counts.
+    /// but still reports both counts. The counts and records use one snapshot.
     ///
     /// The query goes through the same FTS5 normalization as
     /// [`Self::search_observations_for_project`] and is dropped when nothing
@@ -6209,6 +6209,7 @@ impl ReaderPool {
         };
         let (limit, offset) = (page.limit, page.offset);
         self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // `?` is positional-by-order: session, scope, then the optional
             // MATCH term and kind list, then LIMIT/OFFSET on the page query.
             let mut sql_params: Vec<Value> = Vec::with_capacity(kinds.len() + 6);
@@ -6253,12 +6254,12 @@ impl ReaderPool {
                 predicate.push(')');
             }
 
-            let total: i64 = conn.query_row(
+            let total: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) {source}{predicate}"),
                 params_from_iter(sql_params.iter()),
                 |row| row.get(0),
             )?;
-            let elided: i64 = conn.query_row(
+            let elided: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM observations \
                  WHERE session_id = ?1 AND NOT (workspace_id = ?2 AND project_id = ?3)",
                 params![
@@ -6282,7 +6283,7 @@ impl ReaderPool {
                      ORDER BY observations.created_at {direction}, observations.id {direction} \
                      LIMIT ? OFFSET ?"
                 );
-                let mut stmt = conn.prepare(&sql)?;
+                let mut stmt = tx.prepare(&sql)?;
                 let rows = stmt.query_map(
                     params_from_iter(sql_params.iter()),
                     row_to_observation_record,
@@ -17687,7 +17688,10 @@ impl SessionObservationSnapshot<'_> {
         // leading-shape test, not SQL-expressible, and a session's titles are
         // bounded and small, so windowing happens in Rust over the kept set.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title FROM observations \
+            "SELECT title, \
+                    CASE WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                         THEN substr(body, 1, 1024) END \
+             FROM observations \
              WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?3 AND project_id = ?4 \
              ORDER BY created_at ASC, rowid ASC",
@@ -17699,12 +17703,17 @@ impl SessionObservationSnapshot<'_> {
                 self.workspace_id,
                 self.project_id,
             ],
-            |row| row.get::<_, String>(0),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
         let mut titles = Vec::new();
-        for title in rows {
-            let title = title?;
-            if !ai_memory_core::looks_like_machine_turn(&title) {
+        for entry in rows {
+            let (title, body_prefix) = entry?;
+            let is_machine = ai_memory_core::looks_like_machine_turn(&title)
+                || body_prefix
+                    .as_deref()
+                    .filter(|b| !b.is_empty())
+                    .is_some_and(ai_memory_core::looks_like_machine_turn);
+            if !is_machine {
                 titles.push(title);
             }
         }
@@ -17742,7 +17751,12 @@ impl SessionObservationSnapshot<'_> {
         mut visit: impl FnMut(&str, Option<&str>) -> bool,
     ) -> StoreResult<()> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT title, CASE WHEN instr(title, ?3) > 0 THEN body END \
+            "SELECT title, \
+                    CASE \
+                        WHEN instr(title, ?3) > 0 THEN body \
+                        WHEN substr(ltrim(title, ' ' || char(9) || char(10) || char(13)), 1, 15) = 'Delegated task ' \
+                             THEN substr(body, 1, 1024) \
+                    END \
              FROM observations WHERE session_id = ?1 AND kind = ?2 \
                AND workspace_id = ?4 AND project_id = ?5 \
              ORDER BY created_at ASC, rowid ASC",
@@ -19170,6 +19184,78 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
+        use crate::integration::{observe, scope, session};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let session = session(&store, ws, project).await;
+        let (_, other) = scope(&store, "local", "other").await;
+        observe(&store, ws, other, session, "other project").await;
+        let page = super::ObservationPage {
+            limit: 10,
+            offset: 0,
+            order: super::ObservationOrder::Asc,
+            kinds: None,
+            query: None,
+        };
+
+        // Both counts are already done when the detail query first reads the
+        // body column. Commit a normal write at that point on the writer actor.
+        let mut writer = Some(Arc::clone(&store));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "observations",
+                    column_name: "body",
+                } = context.action
+                    && let Some(store) = writer.take()
+                {
+                    runtime.block_on(observe(
+                        &store,
+                        ws,
+                        project,
+                        session,
+                        "concurrent observation",
+                    ));
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let before = store
+            .reader
+            .session_observations_scoped(ws, project, session, page.clone())
+            .await
+            .unwrap();
+        let after = store
+            .reader
+            .session_observations_scoped(ws, project, session, page)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                before.total,
+                before.records.len(),
+                before.elided_other_scope
+            ),
+            (0, 0, 1)
+        );
+        assert_eq!(
+            (after.total, after.records.len(), after.elided_other_scope),
+            (1, 1, 1)
+        );
+        assert_eq!(after.records[0].body, "concurrent observation");
+    }
 
     #[tokio::test]
     async fn reader_connections_configure_cache_mmap_and_temp_store() {

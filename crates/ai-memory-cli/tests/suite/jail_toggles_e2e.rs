@@ -1558,3 +1558,405 @@ async fn drifted_ai_jail_access_stops_before_the_launch_with_the_reason() {
     assert!(fixture.jail_argv().is_none(), "nothing was launched");
     handle.abort();
 }
+
+/// Regression test for #2795: interrupting `ai-memory run --jail` with `SIGINT`
+/// or `SIGTERM` (when `ai-jail` / `bwrap --die-with-parent` immediately
+/// `SIGKILL`s its inner jailed child before `/finish` or `/cancel` can run), as
+/// well as sending `SIGTERM` to `ai-memory run --no-jail`, must release that
+/// workstream's lease immediately so the next launch on the same workstream
+/// succeeds with `200 OK` (no `409 Conflict`), while a concurrent second jailed
+/// workstream stays `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_jail_and_nojail_runs_release_their_lease_immediately_preserving_sibling_jail()
+{
+    use ai_memory_core::{
+        AgentKind, AuthLevel, PrepareManagedRunRequest, PrepareManagedRunResponse, Sanitizer,
+    };
+    use ai_memory_hooks::workstream::{WorkstreamState, workstream_router};
+    use ai_memory_store::Store;
+    use ai_memory_wiki::Wiki;
+    use axum::routing::get;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System};
+
+    if skip_inside_ai_jail() {
+        return;
+    }
+
+    let fixture = Fixture::new(HELP_2_4_1, true, None);
+    for tool in ["sleep", "mv", "rm"] {
+        std::os::unix::fs::symlink(host_tool(tool), fixture.bin.join(tool)).unwrap();
+    }
+    let root = fixture.repo.parent().unwrap().to_path_buf();
+    let server_data = root.join("server-data");
+    fs::create_dir_all(&server_data).unwrap();
+    let store = Store::open(&server_data).unwrap();
+    let wiki = Wiki::new(&server_data, store.writer.clone()).unwrap();
+    let ws_state = WorkstreamState {
+        writer: store.writer.clone(),
+        reader: store.reader.clone(),
+        sanitizer: Sanitizer::builtin(),
+        wiki,
+        data_dir: server_data.clone(),
+        home_dir: None,
+        trusted_proxy_identity: false,
+    };
+    let app = Router::new()
+        .route("/healthz", get(|| async { StatusCode::OK }))
+        .merge(workstream_router(ws_state))
+        .layer(axum::Extension(AuthLevel::Root));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_url = format!("http://{address}");
+    let server_handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Fake `ai-jail` shim mimicking `bwrap --die-with-parent`: spawns an inner
+    // child, records the `AI_MEMORY_JAIL_LEASE_OWNER` passed by the outer
+    // supervisor, and on `SIGINT`/`SIGTERM`/`SIGHUP` immediately `SIGKILL`s its
+    // inner child and exits 130/143/129 without calling `/finish` or `/cancel`.
+    let help_file = root.join("ai-jail-help.txt");
+    let lease_dir = root.join("leases");
+    fs::create_dir_all(&lease_dir).unwrap();
+    write_script(
+        &fixture.bin.join("ai-jail"),
+        &format!(
+            "if [ \"$1\" = --help ]; then cat '{help}'; exit 0; fi\n\
+             if [ \"$1\" = --dry-run ]; then exit 0; fi\n\
+             tag=\"default\"\n\
+             prev=\"\"\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$prev\" = --workstream ]; then tag=\"$arg\"; fi\n\
+               prev=\"$arg\"\n\
+             done\n\
+             sleep 60 &\n\
+             inner=$!\n\
+             printf '%s' \"$AI_MEMORY_JAIL_LEASE_OWNER\" > '{leases}'/\"$tag.tmp\"\n\
+             mv '{leases}'/\"$tag.tmp\" '{leases}'/\"$tag.lease\"\n\
+             trap 'kill -9 \"$inner\" 2>/dev/null || true; wait \"$inner\" 2>/dev/null || true; exit 130' INT\n\
+             trap 'kill -9 \"$inner\" 2>/dev/null || true; wait \"$inner\" 2>/dev/null || true; exit 143' TERM\n\
+             trap 'kill -9 \"$inner\" 2>/dev/null || true; wait \"$inner\" 2>/dev/null || true; exit 129' HUP\n\
+             wait \"$inner\"\n",
+            help = help_file.display(),
+            leases = lease_dir.display(),
+        ),
+    );
+
+    let send_signal = |pid: u32, sig: Signal| {
+        let pid = Pid::from_u32(pid);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        assert!(
+            system
+                .process(pid)
+                .and_then(|proc_| proc_.kill_with(sig))
+                .unwrap_or(false),
+            "delivered {sig:?} to {pid}"
+        );
+    };
+
+    let wait_for_file = |path: PathBuf| async move {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(contents) = fs::read_to_string(&path)
+                && !contents.is_empty()
+            {
+                return contents;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+
+    let repo_identity = ai_memory_workstream::inspect_repository(&fixture.repo).unwrap();
+    let project_name = fixture
+        .repo
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let http = reqwest::Client::new();
+    let open_inner_lease = |workstream: &str, lease_owner: &str| {
+        let http = http.clone();
+        let url = format!("{server_url}/workstream/runs");
+        let project = project_name.clone();
+        let cwd = repo_identity.cwd.to_string_lossy().into_owned();
+        let repo_fp = repo_identity.repo_fingerprint.clone();
+        let tree_fp = repo_identity.worktree_fingerprint.clone();
+        let workstream = workstream.to_owned();
+        let lease_owner = lease_owner.to_owned();
+        async move {
+            http.post(url)
+                .json(&PrepareManagedRunRequest {
+                    workspace: "default".into(),
+                    project,
+                    project_id: None,
+                    cwd,
+                    repo_fingerprint: repo_fp,
+                    worktree_fingerprint: tree_fp,
+                    legacy_repo_fingerprint: None,
+                    legacy_worktree_fingerprint: None,
+                    agent: AgentKind::ClaudeCode,
+                    automatic_harness: false,
+                    available_agents: Vec::new(),
+                    workstream: Some(workstream),
+                    new_workstream: None,
+                    force_unlock: false,
+                    fresh: false,
+                    lease_owner,
+                    repository_identity: None,
+                })
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    // Seed both workstreams so `--workstream <name>` selects them cleanly.
+    for ws_name in ["ws-target", "ws-sibling", "ws-nojail"] {
+        let init = run(
+            &fixture,
+            &server_url,
+            &[
+                "run",
+                "--no-jail",
+                "--no-autowire",
+                "--new",
+                ws_name,
+                "claude",
+            ],
+        )
+        .await;
+        assert!(init.status.success(), "seed {ws_name}: {}", stderr(&init));
+    }
+
+    // 1. Start concurrent second jailed workstream `ws-sibling` and keep it running.
+    let mut sibling_child = command(
+        &fixture,
+        &server_url,
+        &[
+            "run",
+            "--jail",
+            "--no-autowire",
+            "--workstream",
+            "ws-sibling",
+            "claude",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let sibling_lease = wait_for_file(lease_dir.join("ws-sibling.lease")).await;
+    assert!(sibling_lease.contains(":jail-"), "{sibling_lease}");
+    let sibling_resp = open_inner_lease("ws-sibling", &sibling_lease).await;
+    assert_eq!(sibling_resp.status(), reqwest::StatusCode::OK);
+    let sibling_prepared: PrepareManagedRunResponse = sibling_resp.json().await.unwrap();
+
+    // 2. Test BOTH `SIGINT` and `SIGTERM` against `ai-memory run --jail`.
+    for (sig, expected_exit) in [(Signal::Interrupt, 130), (Signal::Term, 143)] {
+        let lease_file = lease_dir.join("ws-target.lease");
+        let _ = fs::remove_file(&lease_file);
+
+        let mut target_child = command(
+            &fixture,
+            &server_url,
+            &[
+                "run",
+                "--jail",
+                "--no-autowire",
+                "--workstream",
+                "ws-target",
+                "claude",
+            ],
+        )
+        .spawn()
+        .unwrap();
+        let target_lease = wait_for_file(lease_file).await;
+        assert!(target_lease.contains(":jail-"), "{target_lease}");
+        assert_ne!(target_lease, sibling_lease);
+
+        let open_resp = open_inner_lease("ws-target", &target_lease).await;
+        assert_eq!(open_resp.status(), reqwest::StatusCode::OK);
+        let prepared: PrepareManagedRunResponse = open_resp.json().await.unwrap();
+
+        // Confirm the lease is genuinely held right now (409 on competing prepare).
+        let conflict = open_inner_lease("ws-target", "competing-launcher:1").await;
+        assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
+
+        send_signal(target_child.id().expect("target pid"), sig);
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), target_child.wait())
+            .await
+            .expect("jailed launcher exited promptly after signal")
+            .unwrap();
+        assert_eq!(status.code(), Some(expected_exit), "{sig:?}");
+
+        // Lease on `ws-target` must already be `expired`, while `ws-sibling` stays `active`!
+        let target_state = store
+            .reader
+            .managed_run_status(prepared.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        assert_eq!(target_state, "expired", "{sig:?} must expire jailed lease");
+
+        let sibling_state = store
+            .reader
+            .managed_run_status(sibling_prepared.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state;
+        assert_eq!(
+            sibling_state, "active",
+            "concurrent sibling jailed workstream must stay active across {sig:?}"
+        );
+
+        // Immediate relaunch on `ws-target` succeeds (`200 OK`, no `409` or 30s wait!).
+        let relaunch = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            command(
+                &fixture,
+                &server_url,
+                &[
+                    "run",
+                    "--no-jail",
+                    "--no-autowire",
+                    "--workstream",
+                    "ws-target",
+                    "claude",
+                ],
+            )
+            .output(),
+        )
+        .await
+        .expect("immediate relaunch did not block on held lease")
+        .unwrap();
+        assert!(
+            relaunch.status.success(),
+            "immediate relaunch after {sig:?} failed:\n{}",
+            stderr(&relaunch)
+        );
+    }
+
+    // 3. Test `SIGTERM` against `ai-memory run --no-jail`.
+    let nojail_ready = root.join("nojail-claude-ready.txt");
+    let transcripts = fixture
+        .home
+        .join(".claude/projects")
+        .join(fixture.repo.to_string_lossy().replace('/', "-"));
+    write_script(
+        &fixture.bin.join("claude"),
+        &format!(
+            "mode=\"fast\"\n\
+             sid=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = --slow-test ]; then mode=\"slow\"; fi\n\
+               if [ \"$1\" = --session-id ] || [ \"$1\" = --resume ]; then sid=\"$2\"; fi\n\
+               shift\n\
+             done\n\
+             if [ -n \"$sid\" ]; then\n\
+               printf '{{\"sessionId\":\"%s\",\"cwd\":\"%s\"}}\\n' \"$sid\" '{repo}' > '{dir}'/\"$sid\".jsonl\n\
+             fi\n\
+             if [ \"$mode\" = slow ]; then\n\
+               sleep 60 &\n\
+               inner=$!\n\
+               printf 'ready' > '{ready}'\n\
+               trap 'kill -9 \"$inner\" 2>/dev/null || true; exit 143' TERM\n\
+               wait \"$inner\"\n\
+             fi\n",
+            repo = fixture.repo.display(),
+            dir = transcripts.display(),
+            ready = nojail_ready.display(),
+        ),
+    );
+    let mut nojail_child = command(
+        &fixture,
+        &server_url,
+        &[
+            "run",
+            "--no-jail",
+            "--no-autowire",
+            "--workstream",
+            "ws-nojail",
+            "claude",
+            "--slow-test",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let _ = wait_for_file(nojail_ready).await;
+    assert_eq!(
+        open_inner_lease("ws-nojail", "competing-launcher:2")
+            .await
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
+
+    send_signal(nojail_child.id().expect("nojail pid"), Signal::Term);
+    let nojail_status =
+        tokio::time::timeout(std::time::Duration::from_secs(10), nojail_child.wait())
+            .await
+            .expect("--no-jail launcher exited promptly on SIGTERM")
+            .unwrap();
+    assert_eq!(nojail_status.code(), Some(143));
+
+    // Immediate relaunch on `ws-nojail` succeeds (`200 OK`, no `409`), and `ws-sibling` stays `active`!
+    let nojail_relaunch = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        command(
+            &fixture,
+            &server_url,
+            &[
+                "run",
+                "--no-jail",
+                "--no-autowire",
+                "--workstream",
+                "ws-nojail",
+                "claude",
+            ],
+        )
+        .output(),
+    )
+    .await
+    .expect("immediate --no-jail relaunch did not block on held lease")
+    .unwrap();
+    assert!(
+        nojail_relaunch.status.success(),
+        "immediate --no-jail relaunch after SIGTERM failed:\n{}",
+        stderr(&nojail_relaunch)
+    );
+    assert_eq!(
+        store
+            .reader
+            .managed_run_status(sibling_prepared.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+
+    // Cleanly stop the concurrent sibling jailed run and verify its lease expires too.
+    send_signal(sibling_child.id().expect("sibling pid"), Signal::Term);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), sibling_child.wait())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .reader
+            .managed_run_status(sibling_prepared.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "expired"
+    );
+
+    server_handle.abort();
+}

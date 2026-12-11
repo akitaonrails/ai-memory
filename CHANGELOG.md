@@ -234,6 +234,36 @@ version in [`docs/changelog/`](docs/changelog/):
   fail on the same API key, so a shorter retry hint does not send traffic
   back to the key early. (#2776)
 
+- Paged managed-run and hook-attached transcript imports across JSONL and
+  SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
+  `Copilot`, `Pi`, `OMP`, `Command Code`, `Qwen`, `OpenCode`, `OpenCode 2`, and
+  `Crush`) so intervals exceeding 4,096 events, 32 MiB of serialized events,
+  32,768 source records, or 64 MiB of source bytes stream in bounded pages,
+  advance `source_cursor` monotonically on both current and `3.4.7` servers,
+  preserve `[capture] ignore_paths` tool-call exclusions, Codex memory-agent
+  filtering, and Qwen `@` prompt command labels across page splits, and fail
+  closed when a single record breaches a page cap. (#2814)
+
+- Matched unspaced CJK queries of three or more characters against a bounded,
+  deduplicated set of overlapping bigram `OR` terms alongside the contiguous
+  bigram phrase in `pages_cjk_fts` and `observations_cjk_fts`, so
+  natural-language Chinese, Japanese, and Korean questions score lexical BM25
+  hits across `memory_query`, `global=true`, `as_of`, `similar_existing_pages`,
+  observation search, session-page votes, and `/web` search while exact phrases
+  continue to outrank partial matches and quoted phrases stay exact on the
+  primary stream. (#2817)
+
+- Resolved `ai-memory run agy --continue` (`-c`) to `--conversation <id>` for
+  the newest top-level local Antigravity conversation in the current checkout
+  so conversations opened through a symlinked path still resume after directory
+  canonicalization, pre-linking and finalizing the resumed session on exit;
+  excluded Antigravity subagent databases (`parent_conversation_id` and
+  `nesting_depth` in `trajectory_metadata_blob`) from session discovery and
+  adoption, ordered candidates using regular `.db-wal` sidecar write times, and
+  passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
+  `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
+  without injecting `--conversation`.
+
 - A `reindex` that failed partway through (for example on a page with malformed
   frontmatter) no longer leaves workspace and project rows in the live store
   that then block the retry after the input is fixed. The rebuild is now staged
@@ -248,32 +278,151 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+
+- Refused renaming the `default` workspace through `/admin/rename-workspace`.
+  Hook capture for a checkout without a workspace marker, the global
+  preferences scope and the profiles find that workspace by name, so the
+  rename left them in the renamed workspace while the next capture created a
+  new, empty `default`, and renaming it back then failed because the name was
+  taken. Renaming another workspace to `default` still works when no
+  workspace holds that name. (#2811)
+
+- Fixed the secret scrubber in `ai-memory-core` storing a credential verbatim
+  when its value is in single quotes, as Python prints a dict
+  (`{'password': '…'}`) and `console.log` prints an object
+  (`{ password: '…' }`). The `auth_header` rule, which knows `password`,
+  `apiKey`, `accessToken`, `Authorization` and its other auth-word names,
+  took only double quotes around a key or value, while the bare `token` rule,
+  the env rules and the `ai-memory-client` scrub already took single ones. A
+  single quote now works like a double one, so these, Python keyword
+  arguments, Django's `'PASSWORD': '…'` and single-quoted YAML and shell
+  assignments are redacted as `auth_header`. (#2807)
+
+- Released the managed-workstream lease immediately when `ai-memory run --jail`
+  or `--no-jail` is interrupted by `Ctrl-C` (`SIGINT`), `SIGTERM`, or `SIGHUP`,
+  supervising `ai-jail` with a per-launch lease identifier so sandbox teardown
+  no longer leaves the workstream blocked on `409 Conflict` while keeping
+  concurrent jailed workstreams untouched. (#2795)
+
+- Restored the Windows CLI build with warnings denied by compiling the
+  managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
+
+- Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
+  engine across `ai-memory run`, managed-run hook admission, transcript export,
+  and hookless session finalization, upgrading a linked `<uuid>` run to its
+  same-UUID migrated `cli_<uuid>_<suffix>` session without replaying already
+  delivered workstream events or dropping hook captures. (#2806)
+
+- Excluded T3 Code `Delegated task <id>` completion notices from synthesized
+  session titles and `## Prompts` listings even when a long task ID pushes the
+  completion marker past the 80-character observation title limit. (#2701, #2805)
+
+- Stopped the OMP extension from freezing OMP's screen for up to half a
+  second on hooks: it ran `git config` for the repository remote on every
+  event and now reads it once per directory. It also registers only
+  `session_compact` for compaction: `session_before_compact` kept OMP from
+  preparing compaction in the background, and `session.compacting` could
+  fire on discarded speculative snapshots. (#2785)
+
+- Bounded the HTTP and MCP response bodies that `ai-memory-importer` and
+  `ai-memory-wikisync` will buffer, so a hostile or broken server can no longer
+  exhaust either companion's memory by replying with an arbitrarily large body.
+  The relay already caps its ack body the same way. (#2790)
+
+- Recorded a failed document import in its manifest when a rerun could not
+  read the existing page to verify that it matched the import. (#2796)
+
+- Kept wikisync from replacing a custom OKF type with the default for its
+  page family when importing a repository edit. (#2799)
+
+- Closed the outgoing OMP session on a successful `/new` so its wiki summary
+  is written while OMP stays open. (#2792)
+
+- Recorded measured Antigravity session tokens from the conversation transcript
+  when the editor runs `agy acp` without a status line snapshot. (#2794)
+
+- Offloaded wiki git checkpoints (`Wiki::commit_all_async`) and bulk background
+  Markdown reads and reindex parsing onto Tokio's blocking pool so multi-scope
+  commits and sweeps cannot starve HTTP routes on CPU-capped hosts (such as
+  systemd `CPUQuota=200%`), persisted watcher reconciliation file fingerprints
+  incrementally per scope with startup/cold-pass progress logging, and stopped
+  the wiki watcher and scheduled maintenance tasks on `SIGTERM` before draining
+  connections and closing the SQLite store. (#2803)
+
+- Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
+
+- Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
+  (#2721)
+
+- Documented Infer as an endpoint for the existing `openai-compat` provider. (#2774)
+
+- Refused an `ai-memory bootstrap --since` value it cannot read, such as
+  `yesterday` or `6 hours ago`. It used to drop the filter silently and send
+  the whole git history to the LLM. (#2783)
+
+- Kept short breaking-change commits (`feat!:`) and capitalised types
+  (`Fix:`) in `ai-memory bootstrap`, like other conventional commits. It
+  dropped them as trivial. (#2784)
+
+- Kept existing POSIX shell `pre-push` hooks working after the installer added
+  ai-memory's managed test block. (#2777)
+
+- Fixed the systemd user service failing to start with `218/CAPABILITIES` on
+  systemd 259, which made `ai-memory setup` fail its self-check. The user unit
+  no longer sets `ProtectKernelModules=` or `ProtectKernelLogs=`. Re-run
+  `ai-memory setup` to rewrite an installed unit. (#2781)
+
+- Fixed inconsistent counts in `memory_read_session_observations` and the
+  session observations API when a hook added a row during a paged read. (#2793)
+
+- Refused a percent-encoded dot segment (`%2e`) in the `next` redirect target
+  the built-in web UI stores after login. The guard already rejected the
+  literal `.`/`..` spellings, but a URL parser resolves `%2e` the same way, so
+  `/web/%2e%2e/admin` could slip past it. (#2791)
+
+- Refused to pair retrieval comparison rows from different recorded dataset
+  variants, including optional FTS rows. The two LongMemEval-S variants
+  reuse question IDs even when their session histories differ. (#2797)
+
+- Kept the current page of wiki history visible when selecting a version's
+  “vs previous” link. (#2800)
+
+- Kept page links usable for long web searches by omitting recall context
+  that exceeds the page route's limit. (#2798)
 - Expired the older automatic handoff when the next session ended in the
   same Windows directory spelled with different casing or path separators.
   `memory_handoff_list` showed both, and the older one could still be
   claimed. (#2768)
+
 - Stopped `memory_patch_page` sections, and approved auto-improve patches,
   at unnamed Markdown headings such as a bare `##` (auto-improve also at
   indented or tab-separated headings). Replacing the preceding section could
   delete the text under that heading. An unnamed heading is still not an
   edit target. (#2749)
+
 - Rejected `--manifest-out` in `agentmemory-vault` when it resolved to a
   Markdown page selected for import. Even a dry run could replace that
   source page with a JSON manifest. (#2751)
+
 - Preserved Markdown frontmatter in OMC and agentmemory vault imports when
   the opening and closing delimiters use different LF or CRLF line endings. (#2758)
+
 - Preserved wiki page metadata and body text when the opening and closing
   Markdown frontmatter fences use different line endings. A page indexed
   before the fix is re-read the next time it is saved. (#2759)
+
 - Fixed the LongMemEval hook replay to keep the first occurrence of each
   session ID per question, matching page ingest and grep. Repeated turns
   could otherwise appear under two dates on one session page. (#2770)
+
 - Loaded only pages inside the requested namespace when opening a wiki
   directory in the web browser. Large projects no longer load unrelated
   page summaries for each directory view. (#2757)
+
 - Limited the `memory_lint` similarity scan to reading embeddings for its
   60 coldest eligible pages. A malformed vector outside that set could
   suppress valid findings, and large projects loaded every vector. (#2769)
+
 - Made the read-only reports exit quietly when a pipe reader such as `head`
   closes stdout early, in both text and `--json` output: `checkpoints`,
   `handoffs` listings, `workstreams`, `workstream-search`,
@@ -284,14 +433,17 @@ version in [`docs/changelog/`](docs/changelog/):
   after the expiry also exits quietly now. They previously panicked with exit
   code 101, or for the tables and `show --json` failed with a broken-pipe
   error. (#2753)
+
 - Rejected agent backups that exceed the restore size or entry limits before
   publishing the archive, preserving any previous backup at the destination. (#2756)
+
 - Kept `ai-memory run` auto-wiring on `[auth].bearer_token_file` when the
   launch exports a different `AI_MEMORY_AUTH_TOKEN`. Global MCP entries stay
   on `mcp-bridge`, and the hook credentials (`auth-token`, `auth-header`)
   keep the token file's token. An install with no token file still wires its
   env token, and an env token exported with `AI_MEMORY_SERVER_URL` is kept
   with that server. (#2763)
+
 - Kept `[auth].bearer_token_file` for the hook credentials that `ai-memory
   upgrade` and the Docker wrapper's `upgrade` refresh, when the shell exports
   a different `AI_MEMORY_AUTH_TOKEN`. An install whose only credential is the

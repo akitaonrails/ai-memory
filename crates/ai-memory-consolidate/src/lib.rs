@@ -53,6 +53,7 @@ pub use auto_improve::{
 pub use auto_improve_schedule::{
     ScheduledAutoImproveSettings, ScheduledAutoImproveTickOutcome,
     initialize_auto_improve_scheduler_scopes, run_auto_improve_scheduler_tick,
+    run_auto_improve_scheduler_tick_until,
 };
 pub use auto_improve_telemetry::{
     AutoImproveTelemetryFinding, AutoImproveTelemetryParams, AutoImproveTelemetryReport,
