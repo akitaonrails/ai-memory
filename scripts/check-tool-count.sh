@@ -43,6 +43,7 @@ DOC="docs/ARCHITECTURE.md"
 DOC_PT="docs/pt-BR/ARCHITECTURE.md"
 AGENTS="AGENTS.md"
 INSTALL="docs/install.md"
+INSTALL_PT="docs/pt-BR/install.md"
 MCP_INSTALL="docs/mcp-install.md"
 
 count=$(grep -Ec '^[[:space:]]*#\[tool\(' "$SERVER" || true)
@@ -79,6 +80,7 @@ check_claim "$DOC_PT" "pt-BR section heading" 'ferramentas MCP \([0-9]+ ferramen
 check_claim "$DOC_PT" "pt-BR budget prose" 'agora [^ ]* [0-9]+'
 check_claim "$AGENTS" "AGENTS.md prose" 'The tool count is currently [0-9]+'
 check_claim "$INSTALL" "install.md prose" 'all [0-9]+ tools'
+check_claim "$INSTALL_PT" "pt-BR install.md prose" 'todas as [0-9]+ ferramentas'
 check_claim "$MCP_INSTALL" "mcp-install.md prose" 'all [0-9]+ tools'
 
 check_table() {

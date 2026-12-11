@@ -60,6 +60,7 @@ def write_tree(
     pt_prose: int | None = None,
     pt_documented: list[str] | None = None,
     guides: int | None = None,
+    pt_guides: int | None = None,
 ) -> None:
     """A minimal repository whose count surfaces can be varied apart.
 
@@ -74,6 +75,7 @@ def write_tree(
     pt_prose = count if pt_prose is None else pt_prose
     pt_documented = documented if pt_documented is None else pt_documented
     guides = count if guides is None else guides
+    pt_guides = guides if pt_guides is None else pt_guides
 
     source = root / "crates" / "ai-memory-mcp" / "src"
     source.mkdir(parents=True, exist_ok=True)
@@ -104,6 +106,9 @@ def write_tree(
     )
     (docs / "install.md").write_text(
         f"Default `/mcp` exposes all {guides} tools.\n", encoding="utf-8"
+    )
+    (mirror / "install.md").write_text(
+        f"O `/mcp` padrao expoe todas as {pt_guides} ferramentas.\n", encoding="utf-8"
     )
     (docs / "mcp-install.md").write_text(
         f"`ai-memory serve` exposes all {guides} tools by default.\n", encoding="utf-8"
@@ -224,6 +229,16 @@ class CheckToolCountTests(unittest.TestCase):
                 guides=1,
             )
             self.assertNotEqual(self.run_gate(root).returncode, 0)
+
+            write_tree(
+                root,
+                [("memory_query", None), ("memory_recent", None)],
+                ["memory_query", "memory_recent"],
+                pt_guides=1,
+            )
+            result = self.run_gate(root)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pt-BR install.md", result.stderr)
 
     def test_a_tree_without_registrations_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
