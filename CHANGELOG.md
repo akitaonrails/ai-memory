@@ -13,11 +13,15 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- A rule-based session page now takes its title from the session name a
-  harness reported (the `_ai_memory_session_name` label the dashboard already
-  shows), so a session started by machine prompts is found in search by the
-  name its client shows. A session without a name keeps the prompt-derived
-  title (#2805).
+- Generated `sessions/<id>.md` wiki pages now prefer the session's scoped
+  harness thread name (`_ai_memory_session_name` and the Codex session index,
+  #1948) for their title and leading `# ` heading across rule-based synthesis
+  and LLM session consolidation. A delayed rename with a newer `updated_at`
+  refreshes an already-generated `sessions/<id>.md` title while preserving LLM
+  prose and citations on consolidated pages, duplicate names disambiguate with
+  `(session <short_id>)`, agent-curated (`consolidated_by: "agent"`) pages stay
+  untouched, and unnamed sessions keep the prompt-derived fallback rules.
+  (#2805, #2815)
 
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project

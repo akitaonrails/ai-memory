@@ -33819,4 +33819,165 @@ mod tests {
             assert_eq!(json(&deleted)["deleted"], true);
         }
     }
+
+    #[tokio::test]
+    async fn memory_query_finds_session_pages_titled_from_explicit_harness_session_names() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let server = server.with_wiki(wiki.clone());
+
+        let parent_sid = SessionId::from_native("10101010-1010-4010-8010-101010101010");
+        let child_a_sid = SessionId::from_native("20202020-2020-4020-8020-202020202020");
+        let child_b_sid = SessionId::from_native("30303030-3030-4030-8030-303030303030");
+
+        for (sid, agent, explicit_name, machine_prompt) in [
+            (
+                parent_sid,
+                AgentKind::AntigravityCli,
+                "Coordinate runtime audit",
+                "Delegated task node:delegated-task:command%3Aaaaaaaaa-bbbb-cccc-dddd-eeeeeeeeee",
+            ),
+            (
+                child_a_sid,
+                AgentKind::OpenCode,
+                "Inspect the runtime API",
+                "You are a subagent spawned by another session.",
+            ),
+            (
+                child_b_sid,
+                AgentKind::OpenCode,
+                "Check build and packaging",
+                "You are a subagent spawned by another session.",
+            ),
+        ] {
+            let obs = ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    title: ai_memory_core::truncate_for_title(machine_prompt),
+                    body: machine_prompt.into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 8,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            );
+            store
+                .writer
+                .admit_hook_session_event_with_name(
+                    ai_memory_core::NewSession {
+                        occurred_at: None,
+                        id: sid,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: agent,
+                        cwd: Some("/repo/app".into()),
+                        actor_user: None,
+                        origin: None,
+                        lineage: None,
+                    },
+                    obs,
+                    ai_memory_core::OwnerFilter::Any,
+                    None,
+                    None,
+                    Some(ai_memory_core::SessionDisplayName {
+                        name: explicit_name.into(),
+                        updated_ns: 100,
+                    }),
+                )
+                .await
+                .unwrap();
+            let digest = ai_memory_hooks::SessionDigest::load(&store.reader, ws, proj, sid)
+                .await
+                .unwrap();
+            let mut page = ai_memory_hooks::synthesize_session_page(ws, proj, sid, agent, &digest);
+            ai_memory_hooks::disambiguate_session_page_title(
+                &store.reader,
+                &ActorContext::anonymous(),
+                sid,
+                &mut page,
+            )
+            .await;
+            wiki.write_page(WritePageRequest {
+                workspace_id: ws,
+                project_id: proj,
+                path: page.path,
+                frontmatter: page.frontmatter_json,
+                body: page.body,
+                tier: page.tier,
+                pinned: page.pinned,
+                title: None,
+                admission_ctx: None,
+                author_id: None,
+                actor: ActorContext::anonymous(),
+                evidence: Vec::new(),
+                trust_class: page.trust_class,
+            })
+            .await
+            .unwrap();
+        }
+
+        for (query, sid, expected_title) in [
+            (
+                "Coordinate runtime audit",
+                parent_sid,
+                "Coordinate runtime audit",
+            ),
+            (
+                "Inspect runtime API",
+                child_a_sid,
+                "Inspect the runtime API",
+            ),
+            (
+                "Check build packaging",
+                child_b_sid,
+                "Check build and packaging",
+            ),
+        ] {
+            let response = call_tool_json(
+                server
+                    .memory_query(
+                        Parameters(QueryArgs {
+                            kind: None,
+                            tier: None,
+                            path_prefix: None,
+                            tag: None,
+                            query: query.into(),
+                            limit: Some(5),
+                            project: None,
+                            workspace: None,
+                            scopes: Vec::new(),
+                            global: None,
+                            include_expired: None,
+                            include_superseded: None,
+                            pin_first: None,
+                            explain: None,
+                            as_of: None,
+                            answer: None,
+                            min_relevance: None,
+                            reasoning: None,
+                        }),
+                        test_optional_parts(),
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let expected_path = format!("sessions/{sid}.md");
+            let hits = response["hits"].as_array().unwrap();
+            assert!(
+                hits.iter().any(|hit| {
+                    hit["path"].as_str() == Some(expected_path.as_str())
+                        && hit["title"].as_str() == Some(expected_title)
+                }),
+                "memory_query({query:?}) must find {expected_path} titled {expected_title:?}: {response}"
+            );
+        }
+    }
 }
