@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Redacted credentials written with a `=>` separator, such as a Ruby or
+  Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a
+  PHP or Perl array's `'password' => '…'`, in the server sanitizer's
+  `auth_header` and bare `token` rules. The env-variable rules and the client
+  companion's scrub already accepted `=>`, so lowercase keys such as
+  `password`, `apiKey` and `clientSecret` were stored in clear while
+  `DB_PASSWORD => …` was redacted. (#2823)
+
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
   `Copilot`, `Pi`, `OMP`, `Command Code`, `OpenCode`, `OpenCode 2`, and `Crush`)
