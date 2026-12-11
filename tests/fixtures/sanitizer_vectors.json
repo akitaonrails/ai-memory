@@ -21,7 +21,10 @@
     {"input": "secret_key_base = 'fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000'", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000"},
     {"input": "%{\"secret_key_base\" => \"fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000\", \"port\" => 4000}", "secret": "fake0000fake0000fake0000fake0000fake0000fake0000fake0000fake0000", "kept": ["port"]},
     {"input": "{'user': 'admin', 'password': 'FAKEfake0123456789abcdef', 'port': 5432}", "secret": "FAKEfake0123456789abcdef", "kept": ["'user': 'admin'", "'port': 5432"]},
-    {"input": "{ user: 'admin', apiKey: 'FAKEfake0123456789abcdef', port: 5432 }", "secret": "FAKEfake0123456789abcdef", "kept": ["user: 'admin'", "port: 5432"]}
+    {"input": "{ user: 'admin', apiKey: 'FAKEfake0123456789abcdef', port: 5432 }", "secret": "FAKEfake0123456789abcdef", "kept": ["user: 'admin'", "port: 5432"]},
+    {"input": "{\"user\" => \"admin\", \"password\" => \"FAKEfake0123456789abcdef\", \"port\" => 5432}", "secret": "FAKEfake0123456789abcdef", "kept": ["\"user\" => \"admin\"", "\"port\" => 5432"]},
+    {"input": "{:password => 'FAKEfake0123456789abcdef'}", "secret": "FAKEfake0123456789abcdef"},
+    {"input": "$db = ['password' => 'FAKEfake0123456789abcdef', 'host' => 'localhost'];", "secret": "FAKEfake0123456789abcdef", "kept": ["'host' => 'localhost'"]}
   ],
   "invisibles": [
     "\u200b",

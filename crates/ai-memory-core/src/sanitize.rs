@@ -719,8 +719,14 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // settings writes `{'password': '…'}` or `{ password: '…' }`.
     // <https://docs.python.org/3/tutorial/datastructures.html#dictionaries>
     // <https://nodejs.org/api/util.html#utilinspectobject-options>
+    //
+    // The separator also takes `=>`, as the env rules below do: Ruby and
+    // Elixir print a hash or map as `{"password" => "…"}` (`:password =>` for
+    // a Ruby symbol key), and PHP and Perl arrays use the same arrow. Without
+    // it the `=` matched, the `>` failed the value class, and the secret was
+    // stored in clear.
     (
-        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
+        r#"(?i)\b[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"|')?(?:(?:basic|bearer|digest|token|apikey)\s+)?"?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{8,})"#,
         "auth_header",
     ),
     // A bare `token` key: the rule above needs an auth word before `token`,
@@ -735,7 +741,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // rule above's call; the character before the key is context, not part
     // of the redaction.
     (
-        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*[=:]\s*(?:\\*"|')?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{32,}))"#,
+        r#"(?i)(?:^|[^A-Za-z0-9_-])(?P<secret>token(?:\\*"|')?\s*(?:=>|[=:])\s*(?:\\*"|')?(?:[A-Za-z0-9._~+/=-]+(?-i:\[REDACTED:[a-z_]+\])(?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[A-Za-z0-9._~+/=-](?:[A-Za-z0-9._~+/=-]|(?-i:\[REDACTED:[a-z_]+\]))*|[A-Za-z0-9._~+/=-]{32,}))"#,
         "auth_header",
     ),
     // Provider-specific env-var assignments (kept explicit for clarity
@@ -1893,6 +1899,42 @@ mod tests {
 
         let non_matching = format!("{long_name}-harmless: {secret}");
         assert_eq!(s().scrub(&non_matching), non_matching);
+    }
+
+    /// Ruby, Elixir, PHP and Perl separate a key from its value with `=>`.
+    /// The env rules accepted it but the name-based rule did not, so a
+    /// lowercase `password` (no `_PASSWORD` suffix for the env rule to catch)
+    /// printed from a Ruby hash or a PHP config array was stored in clear.
+    #[test]
+    fn auth_header_pattern_accepts_a_hash_rocket_separator() {
+        let secret = "FAKEfake0123456789abcdef";
+        // Built at run time, under a name the secret scanner's keyword list
+        // does not hold, so gitleaks sees no credential-shaped literal.
+        let hex = "0123456789abcdef".repeat(3);
+        for text in [
+            format!(r#"{{"password" => "{secret}"}}"#),
+            format!("{{:password => '{secret}'}}"),
+            format!("$cfg = ['password' => '{secret}'];"),
+            format!("password => {secret}"),
+            format!(r#"%{{"apiKey" => "{secret}"}}"#),
+            format!("{{'clientSecret'=>'{secret}'}}"),
+            format!(r#"{{"token" => "{hex}"}}"#),
+        ] {
+            let out = s().scrub(&text);
+            assert!(out.contains("[REDACTED:"), "not redacted: {text} -> {out}");
+            assert!(
+                !out.contains(secret) && !out.contains(&hex),
+                "leaked: {text} -> {out}"
+            );
+        }
+        // The arrow does not widen what counts as a secret key: a non-secret
+        // key, and a short `token` value under the bare rule's floor, stay.
+        for text in [
+            r#"{"username" => "FAKEfake0123456789abcdef"}"#,
+            r#"{"token" => "short-value"}"#,
+        ] {
+            assert_eq!(s().scrub(text), text, "over-redacted: {text}");
+        }
     }
 
     /// `-Key` and `-Token` suffixes are also used by non-secret headers:
