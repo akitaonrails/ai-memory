@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Held the local embedding model download to a per-file ceiling instead of
+  buffering whatever the host sent before the pinned checksum ran, mirroring
+  the ceiling the reranker already applies. (#2834)
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to
