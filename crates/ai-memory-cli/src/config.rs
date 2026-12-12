@@ -320,8 +320,10 @@ pub struct RerankEndpointSettings {
     pub url: Option<String>,
     /// Model (or gateway alias) sent with every request.
     pub model: Option<String>,
-    /// Name of the environment variable holding the bearer credential,
-    /// never the credential itself. Required for a non-loopback URL.
+    /// Name of the environment variable holding the credential (sent as
+    /// `Authorization: Bearer` for `rerank-api` and `decisions-choice`, or
+    /// `x-goog-api-key` for `gemini-decisions`), never the credential itself.
+    /// Required for a non-loopback URL.
     pub api_key_env: Option<String>,
 }
 
@@ -737,17 +739,21 @@ pub struct Config {
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
-    /// gateway named by `[rerank_endpoint]`; `rerank-api` posts to the
-    /// `/rerank` endpoint `[rerank_endpoint]` names; `local`
-    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
-    /// cross-encoder in process with no API key or data egress.
+    /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
+    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
+    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
+    /// `local` (alias `hs-rerank-1`) runs the pinned
+    /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
+    /// data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
     /// `[rerank_endpoint]`: the explicit destination, model and credential
     /// for `reranker = "rerank-api"`, and the opt-in gateway for
-    /// `reranker = "decisions-choice"`. Unset by default; no field is ever
-    /// inferred from another provider's settings.
+    /// `reranker = "decisions-choice"` and `reranker = "gemini-decisions"`.
+    /// Unset by default; no field is ever inferred from another provider's
+    /// settings.
     pub rerank_endpoint: RerankEndpointSettings,
     /// Wall-clock budget, in seconds, for one rerank call before the search
     /// answers from the pre-rerank order. Defaults to
@@ -1293,6 +1299,22 @@ impl RuntimeEnv {
     #[must_use]
     pub fn and_openai_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
         self.openai_api_key = Some(SecretString::from(api_key.into()));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gemini_api_key_for_tests(api_key: impl Into<String>) -> Self {
+        Self {
+            gemini_api_key: Some(SecretString::from(api_key.into())),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_gemini_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.gemini_api_key = Some(SecretString::from(api_key.into()));
         self
     }
 
@@ -2967,6 +2989,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    GeminiDecisions,
     /// Score candidates with one request to the `[rerank_endpoint]` API.
     RerankApi,
     /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
@@ -3952,13 +3976,17 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
+    /// `decisions-choice`, `gemini-decisions`, `rerank-api`, `local` /
+    /// `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
             Some(value) if value.eq_ignore_ascii_case("llm") => Ok(Some(RerankerBackend::Llm)),
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
+            }
+            Some(value) if value.eq_ignore_ascii_case("gemini-decisions") => {
+                Ok(Some(RerankerBackend::GeminiDecisions))
             }
             Some(value) if value.eq_ignore_ascii_case("rerank-api") => {
                 Ok(Some(RerankerBackend::RerankApi))
@@ -3972,7 +4000,7 @@ impl Config {
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `rerank-api`, or `local`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`)"
                 )))
             }
         }
@@ -8345,7 +8373,23 @@ input_token_safety_margin = {margin}
                 Some(RerankerBackend::RerankApi)
             );
         }
-        for value in ["cross-encoder", "rerank_api", "cohere", "rerank"] {
+        for value in ["gemini-decisions", "GEMINI-DECISIONS", " Gemini-Decisions "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::GeminiDecisions)
+            );
+        }
+        for value in [
+            "cross-encoder",
+            "rerank_api",
+            "cohere",
+            "rerank",
+            "gemini_decisions",
+        ] {
             let cfg = Config {
                 reranker: Some(value.into()),
                 ..Config::default()
@@ -8357,8 +8401,9 @@ input_token_safety_margin = {margin}
                 "{err}"
             );
             assert!(
-                err.to_string()
-                    .contains("only `llm`, `decisions-choice`, `rerank-api`, or `local`"),
+                err.to_string().contains(
+                    "only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`"
+                ),
                 "{err}"
             );
         }

@@ -1033,6 +1033,8 @@ diag-building-llm-provider-chains = criando cadeias de provedores LLM a partir d
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requer AI_MEMORY_LLM_PROVIDER ou um provedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requer OPENAI_API_KEY e llm_model
 diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requer GEMINI_API_KEY ou GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api precisa de uma rerank_endpoint.url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requer [rerank_endpoint] com url e model (e api_key_env para uma url que não seja de loopback); nenhum endpoint ou chave é inferido
 diag-jail-encoding-choices = codificando as escolhas do jail

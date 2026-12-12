@@ -547,3 +547,229 @@ async fn rerank_endpoint_is_ignored_when_no_direct_reranker_uses_it() {
     let setup = configure(&config, fixture().await, &ProviderHealth::default()).unwrap();
     assert!(setup.server.rerank_stage().is_none());
 }
+
+const GEMINI_SENTINEL: &str = "SYNTHETIC_GEMINI_API_KEY_SENTINEL";
+
+/// Loopback stand-in for `POST /v1beta/decisions` (Gemini Decisions `score`).
+async fn gemini_decisions_responder() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let recorded = seen.clone();
+    let app = axum::Router::new().route(
+        "/v1beta/decisions",
+        axum::routing::post(
+            move |headers: HeaderMap, body: axum::Json<serde_json::Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let api_key = headers
+                        .get("x-goog-api-key")
+                        .map(|value| value.to_str().unwrap_or_default().to_owned());
+                    assert!(
+                        headers.get(axum::http::header::AUTHORIZATION).is_none(),
+                        "Gemini Decisions must authenticate via x-goog-api-key, not Authorization"
+                    );
+                    recorded.lock().unwrap().push((api_key, body.0));
+                    axum::Json(serde_json::json!({
+                        "answers": {
+                            "c1": {
+                                "type": "score",
+                                "score": 0.3,
+                                "confidence": 0.9,
+                                "probabilities": { "0": 0.75, "1": 0.20, "2": 0.05, "3": 0.0 }
+                            },
+                            "c2": {
+                                "type": "score",
+                                "score": 1.2,
+                                "confidence": 0.6,
+                                "probabilities": { "0": 0.10, "1": 0.60, "2": 0.30, "3": 0.0 }
+                            },
+                            "c3": {
+                                "type": "score",
+                                "score": 2.7,
+                                "confidence": 0.8,
+                                "probabilities": { "0": 0.0, "1": 0.05, "2": 0.20, "3": 0.75 }
+                            }
+                        },
+                        "usage": {
+                            "total_input_tokens": 210,
+                            "total_output_tokens": 0,
+                            "total_tokens": 210
+                        }
+                    }))
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), seen)
+}
+
+#[tokio::test]
+async fn gemini_decisions_direct_requires_key_and_uses_default_model_without_generative_provider() {
+    let missing_key = Config {
+        reranker: Some("gemini-decisions".into()),
+        runtime_env: RuntimeEnv::with_openai_api_key_for_tests(SENTINEL),
+        ..Config::default()
+    };
+    let error = match configure(&missing_key, fixture().await, &ProviderHealth::default()) {
+        Ok(_) => panic!("gemini-decisions without GEMINI_API_KEY must refuse startup"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(
+        error.contains(
+            "AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY"
+        ),
+        "unexpected error: {error}"
+    );
+    assert!(!error.contains(SENTINEL));
+
+    // Ambient generative llm_model / llm_base_url do not break or override
+    // direct gemini-decisions (which targets gemini-decision-1 on Gemini).
+    let configured = Config {
+        reranker: Some("gemini-decisions".into()),
+        llm_model: Some("gemini-4-hydrogen".into()),
+        llm_base_url: Some("http://127.0.0.1:11434/v1".into()),
+        rerank_timeout_secs: 15,
+        runtime_env: RuntimeEnv::with_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..Config::default()
+    };
+    let setup = configure(&configured, fixture().await, &ProviderHealth::default()).expect(
+        "gemini-decisions with GEMINI_API_KEY must configure without a generative provider",
+    );
+    assert!(setup.llm_providers.default.is_none());
+    let stage = setup
+        .server
+        .rerank_stage()
+        .expect("gemini-decisions must install a rerank stage");
+    assert_eq!(stage.reranker().name(), "gemini-decisions");
+    assert_eq!(
+        stage.reranker().model(),
+        ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL
+    );
+    assert_eq!(stage.timeout(), Duration::from_secs(15));
+
+    // Coexistence with an active generative LLM provider (both Gemini chat
+    // with a different model and a local openai-compat endpoint): the
+    // generative provider builds normally while direct gemini-decisions stays
+    // pinned to gemini-decision-1.
+    let with_gemini_chat = Config {
+        reranker: Some("gemini-decisions".into()),
+        llm_provider: Some("gemini".into()),
+        llm_model: Some("gemini-4-hydrogen".into()),
+        runtime_env: RuntimeEnv::with_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..Config::default()
+    };
+    let setup = configure(
+        &with_gemini_chat,
+        fixture().await,
+        &ProviderHealth::default(),
+    )
+    .expect("gemini-decisions must coexist with llm_provider=gemini");
+    assert_eq!(
+        setup.llm_providers.default.as_ref().unwrap().model(),
+        "gemini-4-hydrogen"
+    );
+    assert_eq!(
+        setup.server.rerank_stage().unwrap().reranker().model(),
+        ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL
+    );
+
+    let with_ollama = Config {
+        reranker: Some("gemini-decisions".into()),
+        llm_provider: Some("openai-compat".into()),
+        llm_model: Some("qwen3:8b".into()),
+        llm_base_url: Some("http://127.0.0.1:11434/v1".into()),
+        runtime_env: RuntimeEnv::with_gemini_api_key_for_tests(GEMINI_SENTINEL),
+        ..Config::default()
+    };
+    let setup = configure(&with_ollama, fixture().await, &ProviderHealth::default())
+        .expect("gemini-decisions must coexist with llm_provider=openai-compat");
+    assert_eq!(
+        setup.llm_providers.default.as_ref().unwrap().model(),
+        "qwen3:8b"
+    );
+    assert_eq!(
+        setup.server.rerank_stage().unwrap().reranker().model(),
+        ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL
+    );
+}
+
+/// Adversarial: with `[rerank_endpoint]`, gemini-decisions calls the configured
+/// gateway path with only the named credential in `x-goog-api-key`, never
+/// `GEMINI_API_KEY` or `OPENAI_API_KEY`.
+#[tokio::test]
+async fn gemini_decisions_gateway_reorders_with_only_the_named_x_goog_api_key() {
+    let (url, seen) = gemini_decisions_responder().await;
+    let health = ProviderHealth::default();
+    let mut config = endpoint_config(
+        "gemini-decisions",
+        format!("{url}/v1beta/decisions"),
+        "gateway/gemini-decision-alias",
+    );
+    config.runtime_env = config
+        .runtime_env
+        .and_gemini_api_key_for_tests(GEMINI_SENTINEL);
+    let setup = configure(&config, fixture().await, &health).unwrap();
+    assert!(setup.llm_providers.default.is_none());
+    let stage = setup.server.rerank_stage().unwrap();
+    assert_eq!(stage.reranker().name(), "gemini-decisions");
+    assert_eq!(stage.reranker().model(), "gateway/gemini-decision-alias");
+    assert_eq!(rank(&stage).await, ["c", "b", "a"]);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0.as_deref(), Some(GATEWAY_SENTINEL));
+    assert_eq!(seen[0].1["model"], "gateway/gemini-decision-alias");
+    assert_eq!(seen[0].1["questions"].as_object().unwrap().len(), 3);
+
+    let snapshot = health.snapshot();
+    let row = snapshot
+        .llm_workloads
+        .iter()
+        .find(|row| row.workload == LlmWorkload::Rerank)
+        .unwrap();
+    assert_eq!((row.calls, row.successes, row.errors), (1, 1, 0));
+    assert_eq!(
+        (
+            row.reported_input_tokens,
+            row.reported_output_tokens,
+            row.usage_reported_calls
+        ),
+        (210, 0, 1)
+    );
+}
+
+#[tokio::test]
+async fn gemini_decisions_gateway_refuses_unsafe_endpoints_without_leaking_keys() {
+    let remote_without_key = Config {
+        rerank_endpoint: crate::config::RerankEndpointSettings {
+            url: Some("https://gateway.example/v1beta/decisions".into()),
+            model: Some("gemini-decision-1".into()),
+            api_key_env: None,
+        },
+        ..endpoint_config("gemini-decisions", String::new(), "gemini-decision-1")
+    };
+    let plain_http_remote = endpoint_config(
+        "gemini-decisions",
+        "http://gateway.example/v1beta/decisions".into(),
+        "gemini-decision-1",
+    );
+    for (config, needle) in [
+        (remote_without_key, "requires a credential"),
+        (plain_http_remote, "invalid rerank endpoint"),
+    ] {
+        let error = match configure(&config, fixture().await, &ProviderHealth::default()) {
+            Ok(_) => panic!("unsafe gemini-decisions gateway must refuse startup"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains(needle), "{error}");
+        assert!(
+            !error.contains(SENTINEL)
+                && !error.contains(GATEWAY_SENTINEL)
+                && !error.contains(GEMINI_SENTINEL)
+        );
+    }
+}

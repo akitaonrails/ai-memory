@@ -278,6 +278,7 @@ A reclassificação por LLM é uma opção ativada separadamente por meio de `AI
 um provedor de LLM compatível e configurado.
 `AI_MEMORY_RERANKER=decisions-choice` usa o OpenAI Decisions diretamente com `OPENAI_API_KEY` e um `llm_model` explícito, sem provedor generativo; suas probabilidades são relativas ao conjunto de candidatos, então deixe `min_relevance` indefinido.
 Uma tabela `[rerank_endpoint]` faz a chamada passar por um gateway nomeado, só com a credencial que a tabela nomeia.
+`AI_MEMORY_RERANKER=gemini-decisions` chama a Gemini Decisions API do Google (`POST /v1beta/decisions`, `gemini-decision-1`) com `GEMINI_API_KEY` ou `GOOGLE_API_KEY` (ou um gateway explícito `[rerank_endpoint]`), sem provedor generativo; suas pontuações `score` normalizadas em `[0, 1]` por candidato funcionam com `min_relevance`.
 `AI_MEMORY_RERANKER=rerank-api` envia uma requisição `/rerank` no formato da Cohere (Cohere, Jina, vLLM, OpenRouter) à URL, ao modelo e com a credencial que `[rerank_endpoint]` nomeia; suas pontuações normalizadas em `[0, 1]` funcionam com `min_relevance`.
 
 Verifique: use explicações de consultas e diagnósticos para inspecionar os streams ativos

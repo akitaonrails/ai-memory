@@ -756,8 +756,9 @@ OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
 (`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
 Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
-explicit gateway), or any Cohere-style `/rerank` endpoint
-(`reranker = "rerank-api"`). Configuration lives
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set

@@ -13,6 +13,23 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- `reranker = "gemini-decisions"` (`AI_MEMORY_RERANKER=gemini-decisions`) adds
+  a direct post-fusion reranker backed by Google's Gemini Decisions API
+  (`POST /v1beta/decisions`, default model `gemini-decision-1`, authenticated
+  via `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `x-goog-api-key`) without
+  requiring a generative provider or reading `llm_model` / `llm_base_url`.
+  Each eligible `memory_query` evaluates up to 30 bounded candidates in a
+  single pass with one 4-level `score` question per candidate (zero output
+  tokens, no internal page-version IDs sent) and normalizes each expected score
+  in `[0, 3]` to `[0, 1]`, compatible with `min_relevance`. The adapter pins
+  credentials to `https://generativelanguage.googleapis.com:443` (or an
+  explicit `[rerank_endpoint]` gateway with only its named `api_key_env` in
+  `x-goog-api-key`), bypasses inherited proxies, refuses redirects and retries,
+  caps request/response bytes (64 KiB / 1 MiB), shares foreground LLM slots,
+  and records validated `usage` on the `rerank` workload (including on
+  malformed answers or `prompt_feedback.block_reason` responses, while HTTP 400
+  safety blocks fail closed without reported usage).
+
 - MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
   `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
   `<data dir>/mcp.json` (`$MINIMAX_DATA_DIR`, else `~/.minimax`), or the

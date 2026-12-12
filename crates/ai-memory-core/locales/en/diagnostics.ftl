@@ -14,6 +14,8 @@ diag-building-llm-provider-chains = building LLM provider chains from config
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model
 diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model (and api_key_env for a non-loopback url); no endpoint or key is inferred
 diag-aborted-no-input = aborted (no input)
