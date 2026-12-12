@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
   caps request/response bytes (64 KiB / 1 MiB), shares foreground LLM slots,
   and records validated `usage` on the `rerank` workload (including on
   malformed answers or `prompt_feedback.block_reason` responses, while HTTP 400
-  safety blocks fail closed without reported usage).
+  safety blocks fail closed without reported usage). (#2836)
 
 - MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
   `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
