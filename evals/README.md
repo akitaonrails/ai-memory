@@ -357,8 +357,7 @@ Measures the real retrieval stack against
 haystacks). Nothing is mocked:
 
 1. a real `ai-memory serve` subprocess starts on a fresh temp data dir
-   (zero-LLM: no consolidation LLM, no embedder, no reranker — fully
-   deterministic and offline);
+   (offline by default, with no consolidation LLM, embedder or reranker);
 2. each question's haystack replays through `POST /hook/batch` at the
    production hook cadence (`session-start`, `user-prompt-submit` per
    user turn, `stop` with the opt-in assistant excerpt per assistant
@@ -637,7 +636,7 @@ explain setting the same when comparing latency because the explanation adds
 work to the query.
 
 ```bash
-# Determinism check — baseline == candidate ⇒ accuracy/context delta = 0:
+# Run the same configuration twice to measure run-to-run variation:
 cargo run --release -p ai-memory-eval -- retrieval --candidate --sample 2
 
 # Vectors off vs on, full run:
@@ -685,8 +684,32 @@ Configs and question sets may differ, and older reports that lack later
 optional fields, including the digest, still load. Empty runs and runs with
 no shared questions remain supported.
 The comparison labels show each report's recorded concurrency when available.
-Use the same concurrency when comparing code revisions to control for
-differences in the scheduling of ingest and queries.
+Keep both the question set and concurrency fixed when comparing revisions.
+Each worker queries its project as soon as it finishes ingesting that
+question. Other workers can still be adding rows to the same FTS5 tables.
+Project filters restrict which rows can match, but
+[BM25](https://www.sqlite.org/fts5.html#the_bm25_function) uses statistics
+from the whole table. Even with embeddings off, a hit near a cutoff can
+move as the corpus grows.
+
+For a small control from [#1854](https://github.com/akitaonrails/ai-memory/issues/1854),
+run these two LongMemEval-S questions with the same build and compare the
+two reports. Check hit@10 for `57f827a0` and `vector_stream_active` for both.
+The exact ranks depend on when each query runs.
+
+```bash
+for n in 1 2; do
+    cargo run --release -p ai-memory-eval -- retrieval --fetch \
+        --question-id 57f827a0,71017276 --concurrency "$n" \
+        --embeddings none --query-arg explain=true \
+        --server-env AI_MEMORY_RETRIEVAL__OBSERVATION_STREAM=true \
+        --server-env AI_MEMORY_EVAL_SKIP_WIKI_CHECKPOINTS=1
+done
+```
+
+`--concurrency 1` serializes the workers, but earlier questions still
+contribute to the index. To isolate one question, repeat the command with
+only `--question-id 57f827a0` in a fresh run on each side.
 
 ```bash
 cargo run --release -p ai-memory-eval -- retrieval-compare \
@@ -740,7 +763,7 @@ per field: `--qa-grader-provider`/`-model`/`-base-url`/`-api-key`/
 **Gating:** if `--qa` is set but the provider/key cannot be resolved, the run
 prints a SKIP line and continues with QA off (retrieval metrics unaffected),
 exiting success — so a keyless CI stays green. The default non-QA path stays
-zero-LLM and deterministic.
+zero-LLM.
 
 ```bash
 # Keep keys in the process env only for the run; never echo a key.
