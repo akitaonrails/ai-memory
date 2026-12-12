@@ -1110,6 +1110,29 @@ pub(crate) fn build_grok_payload(
     )
 }
 
+/// `setup-agent` stages scripts on the host. The executable rendering this
+/// config may only exist inside the container.
+#[must_use]
+pub(crate) fn build_dsh_setup_payload(
+    emit_root: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+) -> serde_json::Value {
+    let platform = HookCommandPlatform::from_env_override().unwrap_or(if cfg!(windows) {
+        HookCommandPlatform::Windows
+    } else {
+        HookCommandPlatform::Posix
+    });
+    build_hook_payload_for_platform(
+        &DSH_EVENTS,
+        emit_root,
+        server_url,
+        auth_token,
+        HookShape::Nested,
+        HookCommandContext::new(platform, "dsh", None, None),
+    )
+}
+
 /// DeepSeek Harness (DSH) hook payload: a Claude Code `hooks.json` document
 /// the official `@deepseek-ai/dsh-hooks-claude-code` bridge consumes via its
 /// `configPath` setting. Commands are rendered for the current platform
