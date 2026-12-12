@@ -58,17 +58,27 @@ const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
 
 /// Read and trim the key. Errors name the file, never its contents.
 fn read_key(path: &Path) -> LlmResult<SecretString> {
-    let meta = std::fs::metadata(path)
+    use std::io::Read as _;
+
+    // Bound the read rather than the file's length: a `metadata` check races a
+    // file that grows between the stat and the read, so the size cap would not
+    // actually bound what gets allocated.
+    let file = std::fs::File::open(path)
         .map_err(|e| LlmError::Auth(format!("read API key file {}: {e}", path.display())))?;
-    if meta.len() > MAX_KEY_FILE_BYTES {
+    let mut buf = Vec::new();
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| LlmError::Auth(format!("read API key file {}: {e}", path.display())))?;
+    if buf.len() as u64 > MAX_KEY_FILE_BYTES {
         return Err(LlmError::Auth(format!(
             "API key file {} exceeds {} bytes",
             path.display(),
             MAX_KEY_FILE_BYTES
         )));
     }
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| LlmError::Auth(format!("read API key file {}: {e}", path.display())))?;
+    let raw = String::from_utf8(buf).map_err(|e| {
+        LlmError::Auth(format!("API key file {} is not UTF-8: {e}", path.display()))
+    })?;
     let key = raw.trim();
     if key.is_empty() {
         return Err(LlmError::Auth(format!(
@@ -103,5 +113,21 @@ mod tests {
         let err = read_key(&path).unwrap_err();
         assert!(matches!(err, LlmError::Auth(_)), "{err:?}");
         assert!(err.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn a_key_file_over_the_cap_is_refused_while_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+
+        // One byte past the cap. The reader must stop at the cap, so a file
+        // that grows between a stat and the read can no longer decide how
+        // much memory this allocates.
+        std::fs::write(&path, vec![b'a'; (MAX_KEY_FILE_BYTES + 1) as usize]).unwrap();
+        let err = read_key(&path).unwrap_err();
+        assert!(matches!(err, LlmError::Auth(_)), "{err:?}");
+        let rendered = err.to_string();
+        assert!(rendered.contains("exceeds"), "{rendered}");
+        assert!(rendered.contains(&path.display().to_string()), "{rendered}");
     }
 }

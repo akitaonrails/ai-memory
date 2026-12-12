@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Bounded the API key file read by the 16 KiB cap itself, through a capped
+  reader instead of a length check that a file growing between the check and
+  the read could invalidate. (#2830)
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to
