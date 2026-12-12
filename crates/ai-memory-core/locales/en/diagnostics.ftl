@@ -1108,3 +1108,9 @@ diag-profile-disconnect-incomplete = profile disconnect did not complete
 diag-profile-hook-unsupported = profile hook is not a supported generated command
 
 diag-profile-instruction-quoted = profile instruction ownership marker is quoted
+
+diag-hermes-config-home = could not locate the Hermes home for config.yaml
+diag-hermes-config-merge = cannot merge this Hermes config.yaml without changing existing settings. Run without --apply and merge the preview manually
+diag-hermes-plugin-lifecycle = Hermes plugin detected. Review the existing ai-memory { $event } hook before applying the tool hooks
+diag-hermes-hook-store = Could not store the hook credential. Leaving Hermes config.yaml unchanged.
+diag-hermes-hook-approval = Approve the hooks in Hermes and restart the gateway.

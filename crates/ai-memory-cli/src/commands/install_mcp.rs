@@ -160,7 +160,11 @@ pub(crate) fn run_with_opencode_dialect(
             McpClient::Muse | McpClient::Freebuff | McpClient::Hermes
         ) || (runs_bridge && config.data_dir_explicit))
     {
-        args.bridge_data_dir = Some(config.data_dir.clone());
+        args.bridge_data_dir = Some(if args.client == McpClient::Hermes {
+            super::path_util::canonical_prefix(&config.data_dir)
+        } else {
+            config.data_dir.clone()
+        });
     }
     // An explicit `--auth-token` for an entry that runs `mcp-bridge` goes where
     // the hooks keep theirs, `<data_dir>/auth-token`, and the bridge reads it

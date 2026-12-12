@@ -1386,14 +1386,18 @@ fn run_with_hook_connection(
                 let path = args
                     .config_file
                     .as_deref()
-                    .context("missing Hermes config.yaml path")?;
+                    .context("could not locate the Hermes home for config.yaml")?;
                 let plugin = hermes_plugin_for_config(&config.runtime_env, Some(path));
                 let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
                 // Keep the masked preview fallback when the credential store
                 // failed. Never put an inline token in a Hermes command.
                 if printed_auth.is_some() {
                     eprintln!(
-                        "Could not store the hook credential. Leaving Hermes config.yaml unchanged."
+                        "{}",
+                        crate::localization::diagnostic(
+                            i18n,
+                            "Could not store the hook credential. Leaving Hermes config.yaml unchanged."
+                        )
                     );
                     return render_hermes(
                         &server_url,
@@ -1403,10 +1407,13 @@ fn run_with_hook_connection(
                         plugin.as_deref(),
                     );
                 }
+                // Writing the profile can create a missing parent of the
+                // data dir. Use the same spelling on the first and later runs.
+                let data_dir = super::path_util::canonical_prefix(&config.data_dir);
                 let block = super::render_shared::build_hermes_hooks_yaml(
                     &server_url,
                     None,
-                    Some(&config.data_dir),
+                    Some(&data_dir),
                     strategy,
                     hermes_hook_set(plugin.as_deref()),
                 );
@@ -1414,9 +1421,13 @@ fn run_with_hook_connection(
                     super::hermes_config::merge(existing, "hooks", &block)
                 })?;
                 println!(
-                    "✓ {} {}. Approve the hooks in Hermes and restart the gateway.",
+                    "✓ {} {}. {}",
                     outcome.verb(),
-                    path.display()
+                    super::show::terminal_text(&path.display().to_string()),
+                    crate::localization::diagnostic(
+                        i18n,
+                        "Approve the hooks in Hermes and restart the gateway."
+                    )
                 );
                 Ok(())
             }
@@ -1711,7 +1722,7 @@ fn run_with_hook_connection(
         AgentChoice::Hermes => render_hermes(
             &server_url,
             auth,
-            &config.data_dir,
+            &super::path_util::canonical_prefix(&config.data_dir),
             strategy,
             hermes_plugin_for_config(&config.runtime_env, args.config_file.as_deref()).as_deref(),
         ),

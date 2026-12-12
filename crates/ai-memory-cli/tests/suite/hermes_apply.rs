@@ -2,6 +2,34 @@ use std::fs;
 
 use crate::e2e_support::hermetic;
 
+#[cfg(unix)]
+#[test]
+fn first_install_under_a_symlink_keeps_the_same_data_dir_on_reapply() {
+    for installer in [
+        ["install-hooks", "--agent", "hermes"],
+        ["install-mcp", "--client", "hermes"],
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(home.path(), &link).unwrap();
+        let profile = link.join("new-profile");
+        let apply = || {
+            let out = hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+                .env("HERMES_HOME", &profile)
+                .arg("--data-dir")
+                .arg(profile.join("ai-memory-client"))
+                .args(installer)
+                .arg("--apply")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            fs::read(profile.join("config.yaml")).unwrap()
+        };
+        let first = apply();
+        assert_eq!(apply(), first);
+    }
+}
+
 #[test]
 fn hermes_installers_share_one_config_without_changing_other_entries_or_approvals() {
     let home = tempfile::tempdir().unwrap();
