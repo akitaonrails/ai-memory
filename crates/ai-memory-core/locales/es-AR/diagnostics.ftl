@@ -1119,3 +1119,9 @@ diag-invalid-page-path = ruta de página no válida: { $value0 }
 diag-profile-disconnect-incomplete = la desconexión del perfil no se completó
 diag-profile-hook-unsupported = el hook del perfil no es un comando generado compatible
 diag-profile-instruction-quoted = el marcador de propiedad de las instrucciones del perfil está entre comillas
+
+diag-hermes-config-home = no se pudo encontrar el directorio de Hermes para config.yaml
+diag-hermes-config-merge = no se puede actualizar el config.yaml de Hermes sin cambiar la configuración existente. Ejecutá el comando sin --apply e incorporá la vista previa a mano
+diag-hermes-plugin-lifecycle = Se detectó el plugin de Hermes. Revisá el hook { $event } existente de ai-memory antes de aplicar los hooks de herramientas
+diag-hermes-hook-store = No se pudo guardar la credencial del hook. El config.yaml de Hermes queda sin cambios.
+diag-hermes-hook-approval = Aprobá los hooks en Hermes y reiniciá el gateway.

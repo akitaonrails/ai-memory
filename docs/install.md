@@ -2453,10 +2453,17 @@ ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
 Hermes splits each configured `command` with `shlex.split` and runs it with
 **no shell**, passing the event JSON on stdin, so the generated entry invokes
 the native `ai-memory hook` command directly (the same exec-form shape Zero and
-ZCode use) and there is no script bundle to stage. ai-memory never writes the
-file, `--apply` included: the Hermes `config.yaml` is YAML you also edit, and
-Hermes gates user hooks behind its own acceptance prompt (`hooks_auto_accept`).
-Paste the block, let Hermes accept it, and restart Hermes and its gateway.
+ZCode use) and there is no script bundle to stage. Paste the block or add
+`--apply` to the command above to install the hooks directly. Approve them
+in Hermes and restart Hermes and its gateway.
+
+Both installers accept `--apply` and an optional `--config-file` for a
+specific profile. They add missing entries, keep existing commands first
+and back up an existing file before replacing it. Running the same command
+again leaves the file alone. Neither command changes hook approvals.
+If an ai-memory entry differs or the YAML layout cannot be merged safely,
+run without `--apply` and review the preview. Remove old entries by hand
+when changing the server or uninstalling.
 
 Hermes runs a hook only when its exact `(event, command)` pair is in that
 home's `shell-hooks-allowlist.json`, or when `hooks_auto_accept`,
@@ -2547,7 +2554,7 @@ a rewritten JSON `cwd`.
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
 When it is installed in `$HERMES_HOME/plugins/ai-memory`, `install-hooks` and
-`setup-agent` print only the two tool events, so prompts are not captured twice
+`setup-agent` generate only the two tool events, so prompts are not captured twice
 and the handoff is not claimed twice. If you install the plugin later, delete
 the four lifecycle entries. The check only asks whether that directory exists
 where the command runs: a plugin disabled with `hermes plugins disable` but
@@ -2556,7 +2563,8 @@ under a profile's `HERMES_HOME` is seen only when the command runs with that
 `HERMES_HOME`. Adjust the pasted block by hand in either case.
 
 For MCP, `ai-memory install-mcp --client hermes` prints an `mcp_servers:` entry
-for the same file (see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
+for the same file. Add `--apply` to install it
+(see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
 does not read MCP server instructions, so also install the skills:
 `ai-memory install-skills --scope global --agent hermes` writes them to the
 Hermes home's `skills/` (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on
@@ -2612,22 +2620,22 @@ volumes:
   hermes-home:
 ```
 
-Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
-with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
-omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
-`install-mcp`, and `install-skills` as the `hermes` user inside the container so
-the generated commands record `/usr/local/bin/ai-memory` and
-`http://ai-memory:49374`:
+Run these commands as the `hermes` user inside the container. This records
+the container's binary path and server URL in `/opt/data/config.yaml`.
+Run the hooks installer first so it stores the shared credential in
+`/opt/data/ai-memory-client/auth-token` with mode `0600`. The MCP bridge
+can read that file even when Hermes filters its environment.
 
 ```bash
 docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
-docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes --apply
 docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
 ```
 
-Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
-and approve the hooks once (`hermes --accept-hooks chat` or
-`HERMES_ACCEPT_HOOKS=1`).
+Approve the hooks once in the same profile by starting an interactive
+Hermes session inside the container, then restart the gateway. To preview
+the YAML without changing the file, omit `--apply` from `install-hooks`
+or `install-mcp`.
 
 **Remote-server scope and `ignore_paths` trade-offs in containers:**
 

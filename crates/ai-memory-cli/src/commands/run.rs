@@ -5298,27 +5298,8 @@ fn effective_store(
     } else {
         cwd.join(root)
     };
-    std::fs::canonicalize(&absolute).unwrap_or_else(|_| canonical_prefix(&clean_path(&absolute)))
-}
-
-/// Canonicalize the deepest existing ancestor and keep the missing tail, so a
-/// store that does not exist yet still compares equal to the same directory
-/// once it does (on macOS, `/var` vs `/private/var`).
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    std::fs::canonicalize(&absolute)
+        .unwrap_or_else(|_| path_util::canonical_prefix(&clean_path(&absolute)))
 }
 
 fn remember_session_store(

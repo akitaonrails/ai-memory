@@ -2,9 +2,8 @@
 //! snippet for any supported client.
 //!
 //! The snippet format and the config-file location differ across
-//! clients. We render the *content* the user needs to paste; we
-//! deliberately do not auto-edit their config (formats are evolving
-//! upstream and a bad merge is very user-visible).
+//! clients. The default is a preview. Clients with a config writer
+//! also support an explicit `--apply`.
 //!
 //! For clients that don't support remote MCP servers in their JSON
 //! config (Claude Desktop today), the rendered snippet uses the
@@ -88,10 +87,7 @@ pub(crate) fn run_with_opencode_dialect(
     };
     if args.config_file.is_none()
         && !config.runtime_env.process_env().is_empty()
-        && !matches!(
-            args.client,
-            McpClient::Pi | McpClient::Dsh | McpClient::Hermes
-        )
+        && !matches!(args.client, McpClient::Pi | McpClient::Dsh)
     {
         args.config_file = Some(mcp_config_path_with(args.client, &|name| {
             config.runtime_env.var_os(name)
@@ -164,7 +160,11 @@ pub(crate) fn run_with_opencode_dialect(
             McpClient::Muse | McpClient::Freebuff | McpClient::Hermes
         ) || (runs_bridge && config.data_dir_explicit))
     {
-        args.bridge_data_dir = Some(config.data_dir.clone());
+        args.bridge_data_dir = Some(if args.client == McpClient::Hermes {
+            super::path_util::canonical_prefix(&config.data_dir)
+        } else {
+            config.data_dir.clone()
+        });
     }
     // An explicit `--auth-token` for an entry that runs `mcp-bridge` goes where
     // the hooks keep theirs, `<data_dir>/auth-token`, and the bridge reads it
@@ -574,6 +574,11 @@ pub(crate) fn existing_entry_endpoint(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
+    if client == McpClient::Hermes {
+        let root: serde_json::Value = serde_saphyr::from_str(&text)
+            .map_err(|_| anyhow::anyhow!("parsing {}", path.display()))?;
+        return Ok(entry_endpoint(&root["mcp_servers"][name]).map(str::to_owned));
+    }
     if matches!(client, McpClient::Codex | McpClient::Grok) {
         let doc: toml_edit::DocumentMut = text
             .parse()
@@ -946,7 +951,15 @@ pub(crate) fn mcp_config_path_with(
         McpClient::Dsh => bail!(
             "DeepSeek Harness has no fixed MCP config file; merge the printed snippet into $DSH_HOME/profiles/<profile>/cordis.patch.yml."
         ),
-        McpClient::Hermes => bail!(HERMES_MCP_APPLY_GUIDANCE),
+        McpClient::Hermes => super::path_util::hermes_home_in(
+            env("HERMES_HOME"),
+            env("LOCALAPPDATA"),
+            env("HERMES_DATA_DIR_SUFFIX"),
+            home().ok().as_deref(),
+            cfg!(windows),
+        )
+        .context("could not locate the Hermes home for config.yaml")?
+        .join("config.yaml"),
         // OMP reads mcp.json from its agent dir, the one its extensions live
         // in, so a profile, PI_CODING_AGENT_DIR or PI_CONFIG_DIR moves it too.
         McpClient::Omp => {
@@ -1408,11 +1421,11 @@ fn apply_to_config_file(
     if matches!(args.client, McpClient::Dsh) {
         bail!(dsh_mcp_apply_guidance(args));
     }
-    if matches!(args.client, McpClient::Hermes) {
-        bail!(HERMES_MCP_APPLY_GUIDANCE);
-    }
     let path = resolve_config_file(args)?;
     let outcome = match args.client {
+        McpClient::Hermes => apply_atomic(&path, |existing| {
+            super::hermes_config::merge(existing, "mcp_servers", &render_hermes_snippet(args))
+        })?,
         McpClient::Codex => apply_atomic(&path, |existing| {
             mutate_toml(existing, |doc| codex_upsert_mcp_server(doc, args))
         })?,
@@ -3003,7 +3016,7 @@ fn dsh_mcp_apply_guidance(args: &InstallMcpArgs) -> String {
 /// `~/.hermes/config.yaml` (`$HERMES_HOME/config.yaml`), keyed by server name
 /// with `command`/`args` for a stdio server
 /// (<https://hermes-agent.nousresearch.com/docs/user-guide/features/mcp>,
-/// v0.22.2). Print the entry to merge by hand; --apply is refused.
+/// v0.22.2). Preview and apply share the same bridge entry.
 ///
 /// The entry is always the session-less stdio bridge. Hermes passes an MCP
 /// server a filtered environment with no session id in it, so the client is
@@ -3022,7 +3035,8 @@ fn render_hermes(args: &InstallMcpArgs) -> String {
         "# Hermes Agent - merge the entry below into the `mcp_servers:` map of\n\
          # the Hermes home's config.yaml (`$HERMES_HOME`, else `~/.hermes` or\n\
          # `%LOCALAPPDATA%\\hermes` on Windows), then restart\n\
-         # Hermes; a running gateway reloads MCP servers within about a minute.\n\
+         # Hermes. Use --apply to add the entry to that file automatically.\n\
+         # A running gateway reloads MCP servers within about a minute.\n\
          #\n\
          # Hermes does not read an MCP server's instructions, so the routing\n\
          # rules reach the model through the ai-memory skills\n\
@@ -3051,9 +3065,6 @@ fn render_hermes_snippet(args: &InstallMcpArgs) -> String {
     }
     out
 }
-
-/// Why `install-mcp --client hermes --apply` writes nothing, and what to do.
-const HERMES_MCP_APPLY_GUIDANCE: &str = "Hermes Agent keeps MCP servers in its home's config.yaml (`$HERMES_HOME`, else `~/.hermes`, or `%LOCALAPPDATA%\\hermes` on Windows), a YAML file ai-memory does not edit; refusing to write MCP config. Re-run without --apply to print the mcp_servers entry, then merge it into that config.yaml.";
 
 fn render_pi(args: &InstallMcpArgs) -> Result<String> {
     Ok(pi_mcp_render_guidance(args))
@@ -4366,17 +4377,22 @@ mod tests {
     }
 
     #[test]
-    fn hermes_apply_and_config_path_are_refused_with_guidance() {
+    fn hermes_apply_respects_config_file_and_preserves_an_existing_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("config.yaml");
         let mut args = args_with_token(McpClient::Hermes);
+        args.config_file = Some(file.clone());
         args.apply = true;
-        let error = apply_to_config_file(&ai_memory_core::i18n::Localizer::default(), &args)
-            .expect_err("apply must be refused");
-        let message = format!("{error}");
-        assert!(message.contains("config.yaml"), "{message}");
-        assert!(message.contains("without --apply"), "{message}");
-        assert!(!message.contains("test-token-deadbeef"), "{message}");
-        let error = mcp_config_path(McpClient::Hermes).expect_err("no writable config");
-        assert!(format!("{error}").contains("config.yaml"));
+        let i18n = ai_memory_core::i18n::Localizer::default();
+        apply_to_config_file(&i18n, &args).unwrap();
+        let installed = fs::read_to_string(&file).unwrap();
+        assert_eq!(installed.trim_end(), render_hermes_snippet(&args));
+        assert!(!installed.contains("test-token-deadbeef"));
+        let original = "mcp_servers:\n  ai-memory:\n    command: something-else\n";
+        fs::write(&file, original).unwrap();
+        assert!(apply_to_config_file(&i18n, &args).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
         assert!(json_mcp_location(McpClient::Hermes).is_none());
         assert!(build_json_mcp_entry(&args_for(McpClient::Hermes)).is_err());
     }
@@ -5355,7 +5371,7 @@ mod tests {
         let config = file_token_config(tmp.path());
         let url = DEFAULT_MCP_URL;
         for &client in <McpClient as clap::ValueEnum>::value_variants() {
-            if matches!(client, McpClient::Pi | McpClient::Dsh | McpClient::Hermes) {
+            if matches!(client, McpClient::Pi | McpClient::Dsh) {
                 continue; // no config file: an extension, and print-only
             }
             let ext = if matches!(client, McpClient::Codex | McpClient::Grok) {
@@ -5521,14 +5537,15 @@ mod tests {
     fn bridge_entries_name_a_data_dir_the_install_was_given() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("client-data");
+        // Hermes resolves the existing parent even before client-data exists.
+        // The Windows runner's TEMP can use an 8.3 alias such as RUNNER~1.
+        let resolved = tmp.path().canonicalize().unwrap().join("client-data");
+        let hermes_dir = crate::commands::path_util::display_path(&resolved);
         let installed = |config: &Config, label: &str| {
             let mut bridges = 0;
             for &client in <McpClient as clap::ValueEnum>::value_variants() {
-                if matches!(
-                    client,
-                    McpClient::Pi | McpClient::Dsh | McpClient::Zcode | McpClient::Hermes
-                ) {
-                    continue; // no config file, print-only, HTTP-only, and YAML print-only
+                if matches!(client, McpClient::Pi | McpClient::Dsh | McpClient::Zcode) {
+                    continue; // no config file, print-only, or HTTP-only
                 }
                 let ext = if matches!(client, McpClient::Codex | McpClient::Grok) {
                     "toml"
@@ -5541,10 +5558,18 @@ mod tests {
                 if text.contains("mcp-bridge") {
                     bridges += 1;
                 }
-                let names_dir = text.contains("--data-dir") && names_path(&text, &data_dir);
+                let expected_dir = if client == McpClient::Hermes {
+                    Path::new(&hermes_dir)
+                } else {
+                    &data_dir
+                };
+                let names_dir = text.contains("--data-dir") && names_path(&text, expected_dir);
                 let expected = match label {
                     "explicit" => text.contains("mcp-bridge"),
-                    "default" => matches!(client, McpClient::Muse | McpClient::Freebuff),
+                    "default" => matches!(
+                        client,
+                        McpClient::Muse | McpClient::Freebuff | McpClient::Hermes
+                    ),
                     _ => false,
                 };
                 assert_eq!(names_dir, expected, "{label} {client:?}: {text}");

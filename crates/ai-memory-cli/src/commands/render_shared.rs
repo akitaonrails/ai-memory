@@ -1433,9 +1433,8 @@ pub(crate) const HERMES_HOOK_TIMEOUT_SECONDS: u64 = 20;
 /// `KEY=value script` prefix every shell-run harness gets would be parsed as
 /// extra argv entries. The native platform already emits the argv form
 /// (`<exe> [--data-dir …] hook --event … --agent hermes --server-url …`), and
-/// the YAML single-quote keeps any POSIX quoting inside it intact. ai-memory
-/// deliberately does not write the file: it is YAML the installer would have
-/// to splice, and Hermes gates user hooks behind its own acceptance prompt.
+/// the YAML single-quote keeps any POSIX quoting inside it intact. Both
+/// preview and apply leave approval to Hermes.
 #[must_use]
 pub(crate) fn build_hermes_hooks_yaml(
     server_url: &str,

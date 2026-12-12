@@ -3,6 +3,26 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
+/// Canonicalize the deepest existing ancestor and keep the missing tail, so a
+/// store that does not exist yet still compares equal to the same directory
+/// once it does (on macOS, `/var` vs `/private/var`).
+pub(super) fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Create `dir` (and its parents) `0700` on Unix. On Windows every newly
 /// created directory component gets an access list naming only the current
 /// account ([`restrict_to_owner`]), which everything later created inside it
