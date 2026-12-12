@@ -11,6 +11,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+## [3.7.5] - 2026-12-12
+
 ### Fixed
 
 - Bounded the API key file read by the 16 KiB cap itself, through a capped
@@ -7826,7 +7828,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.5...HEAD
+[3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2
