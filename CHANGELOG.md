@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Refused a symlinked transcript on Windows. The opener now uses
+  `FILE_FLAG_OPEN_REPARSE_POINT` and rejects a handle that still reports
+  `FILE_ATTRIBUTE_REPARSE_POINT`, which closes the check-to-open window the
+  Unix device/inode comparison already covered. (#2859)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed

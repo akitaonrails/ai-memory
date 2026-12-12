@@ -5335,7 +5335,30 @@ fn open_no_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+/// Windows has no `O_NOFOLLOW`. `FILE_FLAG_OPEN_REPARSE_POINT` opens a reparse
+/// point itself instead of following it, and the attribute check then refuses
+/// it, which closes the check-to-open race the Unix `dev`/`ino` comparison
+/// covers. A run that is still a regular file opens exactly as before.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // winnt.h: do not traverse the reparse point, and a handle whose
+    // attributes still name one is the symlink or junction being refused.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(not_a_regular_file(path));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_no_follow(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
@@ -8410,6 +8433,37 @@ mod tests {
         let dangling = dir.path().join("dangling.jsonl");
         symlink(dir.path().join("missing.jsonl"), &dangling).unwrap();
         assert!(open_regular_transcript(&dangling).is_err());
+    }
+
+    /// The same refusal on Windows, where there is no `O_NOFOLLOW`: the opener
+    /// asks for the reparse point itself and the attribute check rejects it.
+    /// Creating a link needs `SeCreateSymbolicLinkPrivilege` (admin or Developer
+    /// Mode), so an unprivileged run reports the skip instead of passing.
+    #[cfg(windows)]
+    #[test]
+    fn a_symlinked_transcript_is_refused_on_windows() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("session.jsonl");
+        std::fs::write(&real, b"{\"type\":\"user\"}\n").unwrap();
+
+        let link = dir.path().join("link.jsonl");
+        if let Err(error) = symlink_file(&real, &link) {
+            eprintln!("skipping: this process cannot create a symlink: {error}");
+            return;
+        }
+
+        assert!(
+            open_regular_transcript(&real).is_ok(),
+            "the file a session names still opens"
+        );
+        let error = open_regular_transcript(&link).expect_err("a symlink must be refused");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(
+            open_transcript(ManagedHarness::Codex, &link).is_err(),
+            "the refusal holds through open_transcript"
+        );
     }
 
     #[test]
