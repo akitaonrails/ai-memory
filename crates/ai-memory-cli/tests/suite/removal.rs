@@ -2980,6 +2980,78 @@ fn muse_install_and_uninstall_round_trip_preserves_user_entries() {
     );
 }
 
+/// Re-running `install-hooks --agent mcode` after an upgrade rewrites the
+/// plugin manifest's `version`. The prior copy must not be left inside the
+/// plugin directory: `uninstall` deletes only the two files it owns, so a
+/// sibling `.bak-<ts>` would keep `plugins/ai-memory/` from being pruned.
+#[test]
+fn mcode_reinstall_keeps_backups_out_of_the_plugin_directory_so_uninstall_prunes_it() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let relocated = home.path().join("custom-minimax");
+    let install = || {
+        let out = command_with_home(home.path())
+            .env("MINIMAX_DATA_DIR", &relocated)
+            .args(["install-hooks", "--agent", "mcode", "--apply"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "install-hooks failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    install();
+    let plugin_root = relocated.join("plugins/ai-memory");
+    let manifest_path = plugin_root.join(".claude-plugin/plugin.json");
+
+    // An install from an older release: same manifest, older version.
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["version"] = serde_json::Value::from("0.0.1");
+    write_file(&manifest_path, &manifest.to_string());
+    install();
+
+    fn backups_under(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let path = entry.path();
+            if path.is_dir() {
+                backups_under(&path, out);
+            } else if path.to_string_lossy().contains(".bak-") {
+                out.push(path);
+            }
+        }
+    }
+    let mut stray = Vec::new();
+    backups_under(&plugin_root, &mut stray);
+    assert!(stray.is_empty(), "backups inside the plugin: {stray:?}");
+    // The prior manifest is still recoverable, from the data dir.
+    let kept = std::fs::read_dir(home.path().join(".ai-memory-data/backups/mcode-plugin"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert!(
+        kept.iter()
+            .any(|name| name.starts_with("mcode-plugin-manifest-") && name.ends_with(".json")),
+        "{kept:?}"
+    );
+
+    let uninstall = command_with_home(home.path())
+        .env("MINIMAX_DATA_DIR", &relocated)
+        .args(["uninstall", "--apply", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "uninstall failed: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(
+        !plugin_root.exists(),
+        "owned plugins/ai-memory directory must be pruned after an upgrade"
+    );
+}
+
 #[test]
 fn mcode_uninstall_removes_owned_plugin_directory_and_preserves_shared_plugin() {
     let _guard = cli_test_lock();

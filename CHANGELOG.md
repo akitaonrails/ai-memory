@@ -24,9 +24,12 @@ version in [`docs/changelog/`](docs/changelog/):
   only to `MINIMAX_PROJECT_DIR`, `SessionStart` delivers the prior handoff,
   `setup` and `backup-agents`/`restore-agents` cover the relocated data
   directory and plugins, and `uninstall` removes the MCP entry and prunes the
-  owned plugin directory. mcode fires `SessionEnd` only on archive or after 30
-  idle minutes, so `finalize-session --agent mcode` closes a finished session.
-  Sessions record the new `mcode` agent kind (V123). (#2816)
+  owned plugin directory, also after an upgrade: a re-run of `install-hooks`
+  keeps the prior plugin files under ai-memory's data dir
+  (`backups/mcode-plugin/`), not inside the plugin. mcode fires `SessionEnd`
+  only on archive or after 30 idle minutes, so `finalize-session --agent
+  mcode` closes a finished session.
+  Sessions record the new `mcode` agent kind (V123). (#2816, #2828)
 
 - Generated `sessions/<id>.md` wiki pages now prefer the session's scoped
   harness thread name (`_ai_memory_session_name` and the Codex session index,
