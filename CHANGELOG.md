@@ -43,6 +43,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `<data_dir>/hook-spool/` without bound. A full spool now drops the new
   undelivered event, as the native writer does. (#2822)
 
+- Fixed `ai-memory doctor` reporting no Hermes hooks when PyYAML aligned
+  the list markers with their event names in `config.yaml`. (#2841)
+
 - Redacted credentials written with a `=>` separator, such as a Ruby or
   Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a
   PHP or Perl array's `'password' => '…'`, in the server sanitizer's
