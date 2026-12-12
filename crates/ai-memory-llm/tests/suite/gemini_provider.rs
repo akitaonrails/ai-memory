@@ -6,7 +6,8 @@ use std::sync::Arc;
 use ai_memory_llm::fallback::{Candidate, FallbackLlmProvider};
 use ai_memory_llm::health::{ProviderHealth, ProviderHealthStatus};
 use ai_memory_llm::{
-    ChatRequest, GeminiProvider, LlmError, LlmOperationId, LlmProvider, LlmWorkload,
+    ChatRequest, ExtraHeaders, GeminiProvider, LlmError, LlmOperationId, LlmProvider, LlmWorkload,
+    ProviderAuth, ProviderChoice, ProviderConfig, ReasoningEffort, build_provider,
 };
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -240,4 +241,60 @@ async fn gemini_budget_stop_keeps_profile_call_and_error_accounting() {
         Some("truncated-response")
     );
     assert_eq!(snapshot.llm.status, ProviderHealthStatus::Error);
+}
+
+#[tokio::test]
+async fn factory_built_gemini_sends_thinking_level_and_ignores_thought_parts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-4-hydrogen:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "chain of thought", "thought": true },
+                        { "text": r#"{"items":["ok"]}"# }
+                    ]
+                },
+                "finishReason": "STOP"
+            }],
+            "usageMetadata": { "promptTokenCount": 12, "candidatesTokenCount": 5 },
+            "modelVersion": "gemini-4-hydrogen"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = build_provider(ProviderConfig {
+        provider: ProviderChoice::Gemini,
+        model: "gemini-4-hydrogen".into(),
+        auth: ProviderAuth::required_api_key_from_env(
+            "GEMINI_API_KEY",
+            Some(SecretString::from("synthetic-test-key")),
+        ),
+        base_url: Some(server.uri()),
+        compat_strict: false,
+        compat_disable_thinking: false,
+        compat_stream: None,
+        request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
+        reasoning_effort: Some(ReasoningEffort::Low),
+        extra_headers: ExtraHeaders::default(),
+        request_metadata_headers: false,
+    })
+    .unwrap();
+
+    let value = provider
+        .complete_structured_raw(request("Classify"), schema())
+        .await
+        .unwrap();
+    assert_eq!(value, json!({ "items": ["ok"] }));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body.pointer("/generationConfig/thinkingConfig"),
+        Some(&json!({ "thinkingLevel": "LOW" }))
+    );
 }

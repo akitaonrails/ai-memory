@@ -140,6 +140,27 @@ export AI_MEMORY_LLM_PROVIDER=vertex
 ai-memory llm-test --provider vertex --model gemini-3.5-flash --prompt "Reply with OK"
 ```
 
+Tanto `gemini` quanto `vertex` respeitam `AI_MEMORY_LLM_REASONING_EFFORT`
+(`llm_reasoning_effort`): modelos Gemini 3 e Gemini 4 mapeiam o valor para
+`generationConfig.thinkingConfig.thinkingLevel` (limitado aos níveis publicados
+por modelo: `LOW`/`MEDIUM`/`HIGH`/`XHIGH` em `gemini-4-neon` e
+`gemini-4-hydrogen`, `LOW`/`MEDIUM`/`HIGH` em `gemini-4-carbon`,
+`gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash` e `gemini-3.1-pro`,
+`MINIMAL`/`LOW`/`MEDIUM`/`HIGH` em `gemini-3-flash`, `gemini-3.1-flash-lite`,
+`gemini-3.5-flash`, `gemini-3.5-flash-lite` e `gemini-3.6-flash`, e
+`LOW`/`HIGH` em `gemini-3-pro`), enquanto modelos Gemini 2.5 mapeiam para
+`thinkingBudget` (`0` para `none` em 2.5 Flash / Flash-Lite, `1024` para
+`minimal`/`low` e `none` em 2.5 Pro, `8192` para `medium`, `24576` para `high`
+ou superior). Deixar `llm_reasoning_effort` indefinido mantém os padrões
+atuais: `thinkingBudget: 0` em `gemini-2.5-flash` (incluindo `-lite`),
+`gemini-3.5-flash` (não-lite) e `gemini-3.8-flash` (não-lite), e omitido nos
+demais modelos para que o padrão do modelo seja usado. Defina
+`llm_reasoning_effort = "low"` ao usar `gemini-4-hydrogen` ou `gemini-4-neon`
+para consolidação ou auto-improve, evitando gastar o orçamento padrão `HIGH` de
+pensamento em cada chamada. Tokens de pensamento contam dentro de
+`maxOutputTokens`, portanto elevar o esforço em cargas estruturadas pode exigir
+um orçamento de saída maior.
+
 O modo `file` de armazenamento de credenciais do Codex é aceito. `auto` funciona apenas quando sua
 credencial efetiva estiver presente em `auth.json`; credenciais somente de chaveiro (keyring) e efêmeras
 não são lidas e produzem um erro acionável de arquivo de autenticação ausente.

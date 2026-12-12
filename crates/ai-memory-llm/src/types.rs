@@ -350,8 +350,11 @@ pub struct ChatResponse {
 /// - Anthropic Messages: `output_config.effort` plus adaptive/disabled
 ///   `thinking` on models that accept those fields
 /// - ChatGPT/Codex Responses: `reasoning.effort` (same OpenAI wire clamp)
+/// - Gemini / Vertex AI `generateContent`: `generationConfig.thinkingConfig`
+///   (`thinkingLevel` on Gemini 3 and Gemini 4 models, clamped per model;
+///   `thinkingBudget` on Gemini 2.5 models)
 ///
-/// Gemini and Copilot ignore the key.
+/// Copilot and Cursor ignore the key.
 ///
 /// Omitting the config key (Rust `None`) leaves the model default;
 /// [`Self::None`] is the wire value `none` (disable reasoning where the

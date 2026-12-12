@@ -1801,8 +1801,10 @@ AI_MEMORY_LLM_REASONING_EFFORT  optional reasoning/thinking effort
                            mapped per provider: OpenAI `reasoning_effort`,
                            OpenRouter `reasoning.effort`, xAI Grok
                            `reasoning_effort`, Anthropic `output_config.effort`,
-                           Codex `reasoning.effort`. Gemini and Copilot
-                           ignore the key. Host-unsupported values are
+                           Codex `reasoning.effort`, Gemini / Vertex
+                           `generationConfig.thinkingConfig` (`thinkingLevel` on
+                           Gemini 3/4, `thinkingBudget` on Gemini 2.5). Copilot
+                           and Cursor ignore the key. Host-unsupported values are
                            clamped to each provider's published enum.
 AI_MEMORY_LLM_HEADERS      optional extra HTTP headers on every chat request, as
                            comma-separated `Name=Value` (or `Name: Value`) entries;
