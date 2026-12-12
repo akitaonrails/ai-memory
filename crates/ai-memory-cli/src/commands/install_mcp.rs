@@ -5537,6 +5537,10 @@ mod tests {
     fn bridge_entries_name_a_data_dir_the_install_was_given() {
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("client-data");
+        // Hermes resolves the existing parent even before client-data exists.
+        // The Windows runner's TEMP can use an 8.3 alias such as RUNNER~1.
+        let resolved = tmp.path().canonicalize().unwrap().join("client-data");
+        let hermes_dir = crate::commands::path_util::display_path(&resolved);
         let installed = |config: &Config, label: &str| {
             let mut bridges = 0;
             for &client in <McpClient as clap::ValueEnum>::value_variants() {
@@ -5554,7 +5558,12 @@ mod tests {
                 if text.contains("mcp-bridge") {
                     bridges += 1;
                 }
-                let names_dir = text.contains("--data-dir") && names_path(&text, &data_dir);
+                let expected_dir = if client == McpClient::Hermes {
+                    Path::new(&hermes_dir)
+                } else {
+                    &data_dir
+                };
+                let names_dir = text.contains("--data-dir") && names_path(&text, expected_dir);
                 let expected = match label {
                     "explicit" => text.contains("mcp-bridge"),
                     "default" => matches!(
