@@ -11,6 +11,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Bounded the hook's stdin read at the spool entry cap instead of reading the
+  whole event into memory before parsing it. A payload past 10 MiB could be
+  written to the spool but never read back out of it, so the front door now
+  refuses to allocate for it, on both the native payload path and the
+  Antigravity `statusline` path. (#2858)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
