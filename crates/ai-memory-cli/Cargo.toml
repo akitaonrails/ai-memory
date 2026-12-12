@@ -90,6 +90,7 @@ rmcp = { workspace = true, features = [
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false }
 rustls = { workspace = true }
 serde.workspace = true
+serde-saphyr = { workspace = true, features = ["deserialize"] }
 serde_json.workspace = true
 subtle.workspace = true
 parking_lot.workspace = true

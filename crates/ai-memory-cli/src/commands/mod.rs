@@ -61,6 +61,7 @@ pub mod generate_auth_token;
 pub mod grant;
 pub mod handoffs;
 pub mod healthcheck;
+mod hermes_config;
 pub mod hook;
 pub mod hook_capture;
 pub mod hook_drain_process;

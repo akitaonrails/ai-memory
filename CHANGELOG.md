@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `--apply` support to `install-hooks --agent hermes` and
+  `install-mcp --client hermes`. Both commands can add missing entries to
+  the profile's `config.yaml` with a backup. Hermes still handles hook
+  approval. (#2827)
+
 - Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
   `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
   Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model
