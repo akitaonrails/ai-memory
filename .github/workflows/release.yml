@@ -397,7 +397,7 @@ jobs:
           target: runtime-prebuilt-amd64
           platforms: linux/amd64
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-          provenance: false
+          provenance: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/ai-memory
 
       - name: Export amd64 digest
@@ -459,7 +459,7 @@ jobs:
           target: runtime-prebuilt-arm64
           platforms: linux/arm64
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-          provenance: false
+          provenance: true
           tags: ${{ secrets.DOCKERHUB_USERNAME }}/ai-memory
           cache-from: type=gha
           cache-to: type=gha,mode=max

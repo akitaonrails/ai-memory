@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Changed
+
+- Published SLSA provenance attestations for the container images. The amd64
+  and arm64 release jobs now pass `provenance: true`, so a published image
+  digest can be traced to the workflow, repository and commit that produced
+  it, the way the native artefacts already ship `.sha256` sidecars. (#2860)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
