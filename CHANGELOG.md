@@ -88,7 +88,7 @@ version in [`docs/changelog/`](docs/changelog/):
   adoption, ordered candidates using regular `.db-wal` sidecar write times, and
   passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
   `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
-  without injecting `--conversation`.
+  without injecting `--conversation`. (#2845)
 
 - Corrected the Hermes hook installer and guide to explain how to close
   one idle gateway session by ID or enable the server-wide idle sweep.
