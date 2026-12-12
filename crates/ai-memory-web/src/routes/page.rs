@@ -80,7 +80,6 @@ pub(crate) async fn handler(
         markdown::strip_leading_h1(&markdown_doc.body, &meta.title),
         &workspace,
         &project,
-        &page_path,
     );
 
     // The far end of each link is filtered by what the viewer may read, so a

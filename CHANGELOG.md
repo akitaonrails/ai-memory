@@ -317,12 +317,6 @@ version in [`docs/changelog/`](docs/changelog/):
   buffering whatever the host sent before the pinned checksum ran, mirroring
   the ceiling the reranker already applies. (#2834)
 
-- Resolved ordinary Markdown links in the web UI against the directory of
-  the page being shown, as the link index already did. On a nested page,
-  `[x](b.md)` and `[x](../decisions/my%20note.md#details)` now open the
-  linked page instead of the wrong page or a 404, and a link that climbs
-  above the project root renders as `#`. (#2839)
-
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to
