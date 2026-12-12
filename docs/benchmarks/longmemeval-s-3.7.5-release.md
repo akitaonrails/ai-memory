@@ -9,7 +9,9 @@ covers all 470 answerable LongMemEval-S questions in the default zero-LLM FTS
 mode and with the in-process local embedder, both with the observation stream
 on and the reranker off (the shipped defaults).
 
-- commit: `0d44459222d8fbcedc5ac0f05ab61aeddc639b22` (the release commit)
+- commit: `0d44459222d8fbcedc5ac0f05ab61aeddc639b22`. The tagged commit differs
+  from it only by reverting a web-renderer link change (#2839) that
+  retrieval never calls.
 - dataset: `longmemeval_s` (sha256 `08d8dad4be43ee20…`)
 - hardware: AMD Ryzen 9 7950X3D 16-Core Processor (32 threads)
 - commands, after building `ai-memory` and `ai-memory-eval` in release mode:
