@@ -1132,6 +1132,74 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
     assert!(!html.contains("Sibling target") && !html.contains("Foreign target"));
 }
 
+/// #2839: on a nested page, an ordinary Markdown link renders to the page
+/// the link index records for it, so a link exported page-relative (OKF)
+/// still navigates after it is imported back.
+#[tokio::test]
+async fn nested_page_markdown_links_render_to_the_indexed_targets() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    for target in ["concepts/b.md", "decisions/my note.md", "b.md"] {
+        wiki.write_page(wiki_req(ws, project, target, "target"))
+            .await
+            .unwrap();
+    }
+    wiki.write_page(wiki_req(
+        ws,
+        project,
+        "concepts/a.md",
+        "[sibling](b.md) [decision](<../decisions/my note.md#details>) \
+         [out](../../outside.md)",
+    ))
+    .await
+    .unwrap();
+
+    let links = store
+        .reader
+        .page_links(ws, project, "concepts/a.md".into(), None)
+        .await
+        .unwrap();
+    let mut indexed: Vec<&str> = links.links.iter().map(|l| l.path.as_str()).collect();
+    indexed.sort_unstable();
+    assert_eq!(indexed, ["concepts/b.md", "decisions/my note.md"]);
+
+    let response = router(store.reader.clone(), wiki.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/concepts/a.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    for href in [
+        "href=\"w/default/scratch/p/concepts/b.md\">sibling",
+        "href=\"w/default/scratch/p/decisions/my%20note.md#details\">decision",
+        "href=\"#\">out",
+    ] {
+        assert!(html.contains(href), "missing {href}: {html}");
+    }
+    assert!(
+        !html.contains("href=\"w/default/scratch/p/b.md\">sibling"),
+        "{html}"
+    );
+    assert!(!html.contains("href=\"../"), "{html}");
+}
+
 #[tokio::test]
 async fn smoke_page_not_found_returns_404() {
     let (_tmp, store, wiki) = setup().await;
