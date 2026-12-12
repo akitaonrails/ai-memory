@@ -11,12 +11,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
-### Changed
-
-- Added a `cargo` Dependabot entry for the workspace root, so the crates and
-  `evals` get reviewed version bumps instead of relying only on the advisory
-  driven `cargo-deny` and `cargo audit` gates. (#2831)
-
 ### Fixed
 
 - Bounded the API key file read by the 16 KiB cap itself, through a capped
@@ -176,6 +170,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
 
 - Documented Atlara as an endpoint for the existing `openai-compat` provider.
+  (#2837)
 
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)

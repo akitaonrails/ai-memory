@@ -3822,11 +3822,9 @@ calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
 [Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
 configures the LLM only; configure embeddings separately.
 
-[Atlara](https://atlara.ai) is a local-first, OpenAI-compatible AI API that
-serves open models (DeepSeek, GLM, Qwen) and Claude, GPT and Gemini with one
-key, and also uses the existing `openai-compat` provider. Create a key at
-https://cloud.atlara.ai and pass it through the generic compatibility
-credential:
+[Atlara](https://atlara.ai) serves an OpenAI-compatible API and also uses the
+existing `openai-compat` provider. Create a key at https://cloud.atlara.ai and
+pass it through the generic compatibility credential:
 
 ```bash
 -e AI_MEMORY_LLM_PROVIDER=openai-compat

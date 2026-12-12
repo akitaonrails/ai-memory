@@ -2445,7 +2445,11 @@ export AI_MEMORY_AUTH_TOKEN
 ENVTOK_STAGED=$(ai_memory_env_token_header_file)
 assert_eq "the env token stages a header path" "1" "$([ -n "$ENVTOK_STAGED" ] && printf 1 || printf 0)"
 assert_eq "the staged header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_STAGED" 2>/dev/null || printf missing)"
-assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)"
+# Git Bash maps NTFS ACLs onto a synthetic mode, so `ls -l` cannot show 0600.
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)" ;;
+esac
 rm -f "$ENVTOK_STAGED"
 unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 

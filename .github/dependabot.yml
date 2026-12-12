@@ -30,3 +30,8 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 5
+    # One grouped PR a month instead of one per crate; security updates
+    # still arrive as their own PRs.
+    groups:
+      cargo:
+        patterns: ["*"]
