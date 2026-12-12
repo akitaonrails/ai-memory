@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `DB_PASSWORD => …` was redacted. (#2823)
 
 - Kept WebVTT captions whose cue identifiers look like comments, styles,
-  or regions. The document importer previously dropped those captions.
+  or regions. The document importer previously dropped those captions. (#2838)
 
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
