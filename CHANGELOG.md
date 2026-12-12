@@ -37,6 +37,10 @@ version in [`docs/changelog/`](docs/changelog/):
   across page splits, and fail closed when a single record breaches a page cap.
   (#2814)
 
+- Preserved FTS5 proximity searches such as `NEAR(alpha beta, 2)`. Search
+  previously returned pages with only one term or with the terms too far
+  apart, including matches from the CJK and Arabic indexes.
+
 - Matched unspaced CJK queries of three or more characters against a bounded,
   deduplicated set of overlapping bigram `OR` terms alongside the contiguous
   bigram phrase in `pages_cjk_fts` and `observations_cjk_fts`, so
