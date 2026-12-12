@@ -122,6 +122,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored the Windows CLI build with warnings denied by compiling the
   managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
 
+- Fixed `setup-agent --agent dsh` to point all seven bridge commands at
+  the scripts copied to the host by default. With `--host-prefix`, the
+  commands previously referenced the container's executable even when
+  the host had no native installation. (#2425)
+
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
   and hookless session finalization, upgrading a linked `<uuid>` run to its

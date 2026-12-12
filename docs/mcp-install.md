@@ -764,6 +764,12 @@ it to the same DSH version or `@next`.) Then reload or restart the profile.
 Without `--apply`, `install-hooks --agent dsh` prints the same `hooks.json` and
 patch fragment for a manual merge.
 
+If the binary runs only in a container, use `setup-agent --agent dsh` with
+`--to` set to the mounted hooks directory and `--host-prefix` set to its path
+on the host. Save the printed JSON as `<host-prefix>/dsh/hooks.json` and
+merge the printed Cordis patch. The commands use the staged scripts by
+default. A local `install-hooks` still uses the native binary by default.
+
 Two bridge constraints shape DSH capture:
 
 - The bridge delivers only seven Claude Code events (`SessionStart`,
