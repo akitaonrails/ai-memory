@@ -2620,22 +2620,22 @@ volumes:
   hermes-home:
 ```
 
-Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
-with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
-omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
-`install-mcp`, and `install-skills` as the `hermes` user inside the container so
-the generated commands record `/usr/local/bin/ai-memory` and
-`http://ai-memory:49374`:
+Run these commands as the `hermes` user inside the container. This records
+the container's binary path and server URL in `/opt/data/config.yaml`.
+Run the hooks installer first so it stores the shared credential in
+`/opt/data/ai-memory-client/auth-token` with mode `0600`. The MCP bridge
+can read that file even when Hermes filters its environment.
 
 ```bash
-docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes
-docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes --apply
 docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
 ```
 
-Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
-and approve the hooks once (`hermes --accept-hooks chat` or
-`HERMES_ACCEPT_HOOKS=1`).
+Approve the hooks once in the same profile by starting an interactive
+Hermes session inside the container, then restart the gateway. To preview
+the YAML without changing the file, omit `--apply` from `install-hooks`
+or `install-mcp`.
 
 **Remote-server scope and `ignore_paths` trade-offs in containers:**
 
