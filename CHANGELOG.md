@@ -114,7 +114,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Kept sessions open when a new prompt or lifecycle event arrived after
   the idle sweep selected them, even if the summary already included the
-  new activity. This also keeps a resumed session's handoff claimed. (#2827)
+  new activity. This also keeps a resumed session's handoff claimed. (#2843)
 
 - Closed the outgoing OMP session on a successful `/new` so its wiki summary
   is written while OMP stays open. (#2792)
