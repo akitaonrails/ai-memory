@@ -27,7 +27,7 @@ version in [`docs/changelog/`](docs/changelog/):
   (`thinkingBudget: 0` on 2.5 Flash/Flash-Lite, 3.5 Flash non-lite, and 3.8
   Flash non-lite; omitted elsewhere). `GeminiProvider` also skips response
   parts marked `thought: true` so thought summaries never mix into structured
-  JSON output.
+  JSON output. (#2835)
 
 - MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
   `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
