@@ -617,8 +617,9 @@ fn thinking_config_for(
     match effort {
         // `none` must never think more than leaving the key unset: the Flash
         // models whose unset default is `thinkingBudget: 0` keep it.
-        Some(ReasoningEffort::None) => default_thinking_config_for(model).or_else(|| {
-            GeminiThinkingProfile::parse(model).map(|p| p.config_for(ReasoningEffort::None))
+        Some(ReasoningEffort::None) => GeminiThinkingProfile::parse(model).map(|p| {
+            default_thinking_config_for(model)
+                .unwrap_or_else(|| p.config_for(ReasoningEffort::None))
         }),
         Some(effort) => GeminiThinkingProfile::parse(model).map(|p| p.config_for(effort)),
         None => default_thinking_config_for(model),
