@@ -13,6 +13,14 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Resolved ordinary Markdown links in a nested page's web view from that
+  page's directory, as the link index already did. An exported OKF page such
+  as `concepts/a.md` linking `../decisions/my%20note.md#details` or a sibling
+  `b.md` now opens `decisions/my note.md` and `concepts/b.md` under the web
+  mount, instead of a 404 outside it or a root page with the same name.
+  Root pages, including the OKF bundle index, and `[[wikilinks]]` resolve from
+  the project root as before. (#2839)
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to

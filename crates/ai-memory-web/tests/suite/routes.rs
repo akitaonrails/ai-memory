@@ -1132,6 +1132,92 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
     assert!(!html.contains("Sibling target") && !html.contains("Foreign target"));
 }
 
+/// #2839: a nested page's body links open the pages its link index lists.
+/// The body is what `export-okf` writes for `concepts/a.md`: page-relative
+/// Markdown links, one climbing to a sibling directory with a fragment.
+#[tokio::test]
+async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    for (path, body) in [
+        ("decisions/my note.md", "# Decision\n\n## Details\n\nWhy."),
+        ("concepts/b.md", "# Sibling\n\nNested sibling."),
+        // A root page with the sibling's name: the old renderer opened it.
+        ("b.md", "# Root decoy\n\nUnrelated."),
+        (
+            "concepts/a.md",
+            "[decision](<../decisions/my note.md#details>) and [sibling](b.md)",
+        ),
+    ] {
+        wiki.write_page(wiki_req(ws, proj, path, body))
+            .await
+            .unwrap();
+    }
+    let links = store
+        .reader
+        .page_links(ws, proj, "concepts/a.md".into(), None)
+        .await
+        .unwrap();
+    let mut indexed: Vec<&str> = links.links.iter().map(|l| l.path.as_str()).collect();
+    indexed.sort_unstable();
+    assert_eq!(indexed, ["concepts/b.md", "decisions/my note.md"]);
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/concepts/a.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    assert!(
+        html.contains(r##"href="w/default/scratch/p/decisions/my%20note.md#details""##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"href="w/default/scratch/p/concepts/b.md""#),
+        "{html}"
+    );
+    assert!(
+        !html.contains(r#"href="w/default/scratch/p/b.md""#),
+        "{html}"
+    );
+    assert!(!html.contains(r#"href="../decisions"#), "{html}");
+
+    for (uri, text) in [
+        ("/w/default/scratch/p/decisions/my%20note.md", "Why."),
+        ("/w/default/scratch/p/concepts/b.md", "Nested sibling."),
+    ] {
+        let target = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(target.status(), StatusCode::OK, "{uri}");
+        let body = axum::body::to_bytes(target.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(text), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn smoke_page_not_found_returns_404() {
     let (_tmp, store, wiki) = setup().await;

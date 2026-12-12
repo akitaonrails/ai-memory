@@ -1138,6 +1138,16 @@ fn normalize_link_target(raw: &str, page_path: &PagePath, wikilink: bool) -> Opt
     resolve_relative(page_path, &target, wikilink)
 }
 
+/// Resolve the decoded path of an ordinary Markdown link the way
+/// [`extract_links`] indexes it: from the project root when it starts with
+/// `/`, otherwise from the directory of `page_path`, applying `.` and `..`
+/// segments. Returns `None` when the path names nothing or climbs above the
+/// project root. Wikilinks are project-root relative and do not use this.
+#[must_use]
+pub fn resolve_markdown_link_path(page_path: &PagePath, target: &str) -> Option<String> {
+    resolve_relative(page_path, target, false)
+}
+
 fn resolve_relative(page_path: &PagePath, target: &str, root_relative: bool) -> Option<String> {
     let mut parts: Vec<&str> = if root_relative || target.starts_with('/') {
         Vec::new()
