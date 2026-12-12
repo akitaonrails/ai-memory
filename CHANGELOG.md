@@ -14,37 +14,23 @@ version in [`docs/changelog/`](docs/changelog/):
 ### Added
 
 - Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
-  `generationConfig.thinkingConfig` for both the `gemini` and `vertex`
-  providers. Gemini 3 and Gemini 4 models emit `thinkingLevel` clamped to each
-  model's published enum (`LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-neon` and
-  `gemini-4-hydrogen`, `LOW`/`MEDIUM`/`HIGH` on `gemini-4-carbon`,
-  `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.1-pro`,
-  `MINIMAL`/`LOW`/`MEDIUM`/`HIGH` on `gemini-3-flash`, `gemini-3.1-flash-lite`,
-  `gemini-3.5-flash`, `gemini-3.5-flash-lite` and `gemini-3.6-flash`, and
-  `LOW`/`HIGH` on `gemini-3-pro`), and Gemini 2.5 models emit `thinkingBudget`
-  (`0` for `none` on 2.5 Flash/Flash-Lite, `1024`/`8192`/`24576` otherwise).
-  Leaving `llm_reasoning_effort` unset keeps the existing defaults unchanged
-  (`thinkingBudget: 0` on 2.5 Flash/Flash-Lite, 3.5 Flash non-lite, and 3.8
-  Flash non-lite; omitted elsewhere). `GeminiProvider` also skips response
-  parts marked `thought: true` so thought summaries never mix into structured
-  JSON output. (#2835)
+  `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
+  Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model
+  accepts, and Gemini 2.5 models get a `thinkingBudget` (`1024`, `8192` or
+  `24576`). `none` keeps thinking off wherever the unset default already does
+  (`thinkingBudget: 0` on 2.5 Flash and Flash-Lite and on 3.5 and 3.8 Flash).
+  Models with no known thinking levels get no `thinkingConfig`, and response
+  parts marked `thought: true` no longer mix into structured output. (#2835)
 
-- `reranker = "gemini-decisions"` (`AI_MEMORY_RERANKER=gemini-decisions`) adds
-  a direct post-fusion reranker backed by Google's Gemini Decisions API
-  (`POST /v1beta/decisions`, default model `gemini-decision-1`, authenticated
-  via `GEMINI_API_KEY` or `GOOGLE_API_KEY` in `x-goog-api-key`) without
-  requiring a generative provider or reading `llm_model` / `llm_base_url`.
-  Each eligible `memory_query` evaluates up to 30 bounded candidates in a
-  single pass with one 4-level `score` question per candidate (zero output
-  tokens, no internal page-version IDs sent) and normalizes each expected score
-  in `[0, 3]` to `[0, 1]`, compatible with `min_relevance`. The adapter pins
-  credentials to `https://generativelanguage.googleapis.com:443` (or an
-  explicit `[rerank_endpoint]` gateway with only its named `api_key_env` in
-  `x-goog-api-key`), bypasses inherited proxies, refuses redirects and retries,
-  caps request/response bytes (64 KiB / 1 MiB), shares foreground LLM slots,
-  and records validated `usage` on the `rerank` workload (including on
-  malformed answers or `prompt_feedback.block_reason` responses, while HTTP 400
-  safety blocks fail closed without reported usage). (#2836)
+- Added `reranker = "gemini-decisions"` (`AI_MEMORY_RERANKER=gemini-decisions`),
+  a post-fusion reranker that scores up to 30 `memory_query` candidates in one
+  call to Google's Gemini Decisions API (`gemini-decision-1`), with
+  `GEMINI_API_KEY` or `GOOGLE_API_KEY`. It needs no generative provider. The
+  query and bounded candidate titles and snippets go to Google, so it is off
+  unless configured. The key is sent only to
+  `generativelanguage.googleapis.com` or a named `[rerank_endpoint]` gateway,
+  with no proxy, redirects or retries and capped request and response sizes.
+  Scores map to `[0, 1]`, so `min_relevance` still applies. (#2836)
 
 - MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
   `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
@@ -264,6 +250,15 @@ version in [`docs/changelog/`](docs/changelog/):
   `install-hooks`, `install-mcp`, `setup`, `backup-agents`, `restore-agents`,
   `doctor`, and transcript backfill followed `QWEN_HOME`. Verified against
   Qwen Code 0.29.6. (#2771)
+
+### Changed
+
+- `llm_reasoning_effort` now also applies to `gemini` and `vertex`, including
+  when they serve as a fallback or per-task provider. Before #2835 they
+  ignored it. An install that sets `high` for another provider now has Gemini
+  thinking at `HIGH` (or a 24,576-token budget on 2.5) too. Thinking tokens
+  count against the output limit, so unset the key or raise the output limit
+  if structured calls come back truncated. (#2835)
 
 ### Fixed
 

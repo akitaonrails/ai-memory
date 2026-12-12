@@ -615,6 +615,11 @@ fn thinking_config_for(
     effort: Option<ReasoningEffort>,
 ) -> Option<GeminiThinkingConfig> {
     match effort {
+        // `none` must never think more than leaving the key unset: the Flash
+        // models whose unset default is `thinkingBudget: 0` keep it.
+        Some(ReasoningEffort::None) => default_thinking_config_for(model).or_else(|| {
+            GeminiThinkingProfile::parse(model).map(|p| p.config_for(ReasoningEffort::None))
+        }),
         Some(effort) => GeminiThinkingProfile::parse(model).map(|p| p.config_for(effort)),
         None => default_thinking_config_for(model),
     }
@@ -1108,14 +1113,12 @@ mod tests {
     #[case::carbon_minimal("gemini-4-carbon", ReasoningEffort::Minimal, "LOW")]
     #[case::carbon_xhigh_clamps("gemini-4-carbon", ReasoningEffort::XHigh, "HIGH")]
     #[case::argon_max_clamps("gemini-4-argon", ReasoningEffort::Max, "HIGH")]
-    #[case::flash_38_none_clamps("gemini-3.8-flash", ReasoningEffort::None, "LOW")]
     #[case::flash_38_medium("gemini-3.8-flash", ReasoningEffort::Medium, "MEDIUM")]
     #[case::flash_38_xhigh_clamps("gemini-3.8-flash", ReasoningEffort::XHigh, "HIGH")]
     #[case::flash_37_low("gemini-3.7-flash", ReasoningEffort::Low, "LOW")]
     #[case::pro_31_minimal_clamps("gemini-3.1-pro-preview", ReasoningEffort::Minimal, "LOW")]
     #[case::pro_31_xhigh_clamps("gemini-3.1-pro-preview", ReasoningEffort::XHigh, "HIGH")]
     #[case::flash_36_minimal("gemini-3.6-flash", ReasoningEffort::Minimal, "MINIMAL")]
-    #[case::flash_35_none("gemini-3.5-flash", ReasoningEffort::None, "MINIMAL")]
     #[case::flash_35_high("gemini-3.5-flash", ReasoningEffort::High, "HIGH")]
     #[case::flash_35_lite_minimal("gemini-3.5-flash-lite", ReasoningEffort::Minimal, "MINIMAL")]
     #[case::flash_35_lite_low("gemini-3.5-flash-lite", ReasoningEffort::Low, "LOW")]
@@ -1146,6 +1149,9 @@ mod tests {
     #[case::flash_high("gemini-2.5-flash", ReasoningEffort::High, 24_576)]
     #[case::flash_xhigh_clamps("gemini-2.5-flash", ReasoningEffort::XHigh, 24_576)]
     #[case::pro_none_cannot_disable("gemini-2.5-pro", ReasoningEffort::None, 1_024)]
+    // The Flash models whose unset default disables thinking keep it off.
+    #[case::flash_35_none_keeps_default("gemini-3.5-flash", ReasoningEffort::None, 0)]
+    #[case::flash_38_none_keeps_default("gemini-3.8-flash", ReasoningEffort::None, 0)]
     #[case::pro_medium("gemini-2.5-pro", ReasoningEffort::Medium, 8_192)]
     #[case::pro_max_clamps("gemini-2.5-pro", ReasoningEffort::Max, 24_576)]
     fn reasoning_effort_maps_to_thinking_budget_on_gemini_25(
