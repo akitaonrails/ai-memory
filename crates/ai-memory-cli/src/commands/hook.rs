@@ -2098,8 +2098,7 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
     if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
     {
-        let mut stdin_bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+        let stdin_bytes = read_capped_stdin(std::io::stdin());
         let runtime_env = RuntimeEnv::from_process();
         let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
         let code = run_antigravity_statusline(
@@ -2114,8 +2113,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         }
         return Ok(());
     }
-    let mut payload = String::new();
-    std::io::stdin().read_to_string(&mut payload).ok();
+    let payload = read_capped_stdin_string(std::io::stdin());
     let mut stdout = std::io::stdout();
     run_with_payload(
         data_dir,
@@ -2125,6 +2123,28 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         spawn_background_drainer,
     )
     .await
+}
+
+/// Cap on hook stdin. It matches the spool entry cap, because a payload past
+/// that size can be written to the spool but never read back, so the front
+/// door refuses to allocate for it instead of reading it whole and failing
+/// later.
+const MAX_HOOK_STDIN_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
+    buf
+}
+
+/// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
+    let mut payload = String::new();
+    let _ = reader
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_string(&mut payload);
+    payload
 }
 
 /// Observe an Antigravity CLI `statusLine` payload on stdin, update the
@@ -4385,6 +4405,34 @@ fn resolve_data_dir_with(data_dir: Option<&Path>, runtime_env: &RuntimeEnv) -> P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_capped_stdin_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
+    }
+
+    #[test]
+    fn read_capped_stdin_keeps_a_normal_payload_intact() {
+        let payload = br#"{"agent":"claude-code","event":"user-prompt-submit"}"#.to_vec();
+        let read = read_capped_stdin(std::io::Cursor::new(payload.clone()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_keeps_a_normal_payload_intact() {
+        let payload = r#"{"agent":"claude-code","event":"session-end"}"#;
+        let read = read_capped_stdin_string(std::io::Cursor::new(payload.as_bytes()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin_string(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
+    }
 
     #[test]
     fn auto_handoff_env_forwards_only_an_explicit_opt_out() {
