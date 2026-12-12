@@ -56,6 +56,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
   without injecting `--conversation`.
 
+- Corrected the Hermes hook installer and guide to explain how to close
+  one idle gateway session by ID or enable the server-wide idle sweep.
+  Documented the shared gateway directory reported on Hermes 1.0.1. (#2827)
+
 - Refused renaming the `default` workspace through `/admin/rename-workspace`.
   Hook capture for a checkout without a workspace marker, the global
   preferences scope and the profiles find that workspace by name, so the
