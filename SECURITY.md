@@ -169,7 +169,7 @@ what the project is and is not designed to defend against.
   manipulated; operators and agents must verify security-sensitive claims
   against current instructions and the checkout.
 
-- **Search reranking is an outbound-data opt-in only for `llm`, `decisions-choice` and `rerank-api`.** Setting
+- **Search reranking is an outbound-data opt-in only for `llm`, `decisions-choice`, `gemini-decisions` and `rerank-api`.** Setting
   `AI_MEMORY_RERANKER=local` (alias `hs-rerank-1`) runs the MIT-licensed
   `hindsight-ai/hs-rerank-1` Candle cross-encoder in-process on CPU with zero
   query or snippet egress; like the local embedding models, its only network
@@ -180,11 +180,12 @@ what the project is and is not designed to defend against.
   titles and search snippets to the configured LLM provider.
   `AI_MEMORY_RERANKER=decisions-choice` sends those values directly to OpenAI Decisions, together with the candidate page-version IDs, which are time-ordered UUIDs that reveal each version's creation time.
   Its API key goes only to `https://api.openai.com:443`; an HTTP loopback IP override never receives Authorization, and all redirects are rejected.
+  `AI_MEMORY_RERANKER=gemini-decisions` sends the query and bounded titles and snippets (no page IDs) directly to Google's Gemini Decisions API (`https://generativelanguage.googleapis.com:443/v1beta/decisions`) with `GEMINI_API_KEY` / `GOOGLE_API_KEY` in `x-goog-api-key`, omitting credentials on loopback test origins and rejecting redirects.
   The client ignores inherited proxy settings so a proxy cannot forward a loopback request off-host.
-  With a `[rerank_endpoint]` table, `decisions-choice` sends them to that gateway instead, and
+  With a `[rerank_endpoint]` table, `decisions-choice` and `gemini-decisions` send them to that gateway instead, and
   `AI_MEMORY_RERANKER=rerank-api` sends the query and bounded titles and snippets to the `/rerank`
-  URL the table names. Both send only the credential `api_key_env` names (never `OPENAI_API_KEY` by
-  inference), and only over `https` or plain `http` to a loopback IP literal; userinfo, query and
+  URL the table names. All three send only the credential `api_key_env` names (never `OPENAI_API_KEY`
+  or `GEMINI_API_KEY` by inference), and only over `https` or plain `http` to a loopback IP literal; userinfo, query and
   fragment URLs are refused at startup, and redirects and inherited proxies are not followed.
   Managed writes use
   ai-memory's sanitizer, but manually edited wiki files can contain unsanitized
