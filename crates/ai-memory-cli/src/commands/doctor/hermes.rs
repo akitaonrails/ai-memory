@@ -145,121 +145,33 @@ fn auto_accept(config: &str) -> bool {
 /// runs `ai-memory hook --agent hermes`, with each command stripped as
 /// Hermes strips it before matching the allowlist.
 ///
-/// A narrow reader for the block style `install-hooks --agent hermes` prints
-/// and PyYAML writes back (plain, single- and double-quoted scalars, folded
-/// over several lines); the workspace carries no YAML parser. A flow-style
-/// `hooks: {...}` reads as no hooks.
+/// Decode just the hooks block. PyYAML escapes non-ASCII characters and
+/// line breaks in long commands, and Hermes compares their decoded values.
 fn ai_memory_hooks(config: &str) -> Vec<(String, String)> {
-    let lines: Vec<&str> = config.lines().collect();
+    #[derive(serde::Deserialize)]
+    struct HookConfig {
+        hooks: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let Ok(config) = serde_saphyr::from_str::<HookConfig>(config) else {
+        return Vec::new();
+    };
     let mut hooks = Vec::new();
-    let mut in_hooks = false;
-    let mut event_indent = None;
-    let mut event = None;
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
-        index += 1;
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - trimmed.len();
-        if indent == 0 {
-            in_hooks = strip_comment(trimmed).trim_end() == "hooks:";
-            event_indent = None;
-            event = None;
-            continue;
-        }
-        if !in_hooks {
-            continue;
-        }
-        let event_indent = *event_indent.get_or_insert(indent);
-        // PyYAML aligns a sequence's dashes with its event key, so the
-        // next list item at this depth still belongs to the same event.
-        let list_item = trimmed == "-" || trimmed.starts_with("- ");
-        if indent < event_indent || (indent == event_indent && !list_item) {
-            event = strip_comment(trimmed)
-                .trim_end()
-                .strip_suffix(':')
-                .map(str::to_owned);
-            continue;
-        }
-        let entry = trimmed.strip_prefix('-').map_or(trimmed, str::trim_start);
-        let (Some(value), Some(event)) = (entry.strip_prefix("command:"), event.as_ref()) else {
+    for (event, entries) in config.hooks {
+        let Some(entries) = entries.as_array() else {
             continue;
         };
-        // Fold continuation lines only when they are indented past the
-        // `command:` key, not merely past the `-` that introduces the entry.
-        // A sibling key such as `timeout:` aligned with `command:` ends the
-        // scalar instead of being swallowed into the command (#2669).
-        let key_indent = indent + (trimmed.len() - entry.len());
-        let (command, consumed) = scalar(value, &lines[index..], key_indent);
-        index += consumed;
-        let command = command.trim().to_owned();
-        if is_ai_memory_hermes_hook(&command) {
-            hooks.push((event.clone(), command));
+        for entry in entries {
+            let Some(command) = entry.get("command").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let command = command.trim();
+            if is_ai_memory_hermes_hook(command) {
+                hooks.push((event.clone(), command.to_owned()));
+            }
         }
     }
     hooks
-}
-
-/// A YAML scalar starting at `first`, continued over `rest` when it folds onto
-/// more lines than the key's (`indent`). Returns the value and how many lines
-/// of `rest` it used.
-fn scalar(first: &str, rest: &[&str], indent: usize) -> (String, usize) {
-    let first = first.trim_start();
-    let quote = first.chars().next().filter(|c| *c == '\'' || *c == '"');
-    let Some(quote) = quote else {
-        let mut value = strip_comment(first).trim_end().to_owned();
-        let mut used = 0;
-        for line in rest {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() || line.len() - trimmed.len() <= indent {
-                break;
-            }
-            value.push(' ');
-            value.push_str(strip_comment(trimmed).trim_end());
-            used += 1;
-        }
-        return (value, used);
-    };
-    let mut text = first[1..].to_owned();
-    let mut used = 0;
-    loop {
-        if let Some(value) = close_quoted(&text, quote) {
-            return (value, used);
-        }
-        let Some(line) = rest.get(used) else {
-            // Unterminated: Hermes would not load this config at all.
-            return (String::new(), used);
-        };
-        text.push(' ');
-        text.push_str(line.trim());
-        used += 1;
-    }
-}
-
-/// The unescaped value of a quoted scalar whose opening quote is already
-/// consumed, or `None` while its closing quote is still on a later line.
-fn close_quoted(text: &str, quote: char) -> Option<String> {
-    let mut value = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            ('\'', '\'') if chars.peek() == Some(&'\'') => {
-                chars.next();
-                value.push('\'');
-            }
-            ('"', '\\') => match chars.next()? {
-                'n' => value.push('\n'),
-                't' => value.push('\t'),
-                other => value.push(other),
-            },
-            (_, c) if c == quote => return Some(value),
-            (_, c) => value.push(c),
-        }
-    }
-    None
 }
 
 /// A YAML comment starts at a `#` after whitespace, outside a quoted scalar
@@ -441,6 +353,44 @@ plugins:
         let reports = reports(root.path());
         assert_eq!(reports[0].hook_events, ["pre_tool_call", "on_session_end"]);
         assert!(reports[0].not_allowlisted.is_empty());
+    }
+
+    /// PyYAML's default safe_dump escapes non-ASCII paths and wraps long
+    /// double-quoted scalars. Hermes matches the decoded command exactly.
+    #[test]
+    fn matches_approved_commands_with_pyyaml_escapes_and_continuations() {
+        let root = tempfile::tempdir().unwrap();
+        let command = HOOK.replace("/data", "/home/José/中文/🐈");
+        let yaml = r#"hooks:
+  pre_tool_call:
+  - command: "/opt/ai-memory --data-dir /home/Jos\xE9/\u4E2D\u6587/\U0001F408 hook\
+      \ --event pre-tool-use --agent hermes --server-url http://127.0.0.1:49374"
+    timeout: 20
+"#;
+        write_home(root.path(), yaml, &[("pre_tool_call", &command)]);
+        let report = &reports(root.path())[0];
+        assert_eq!(report.hook_events, ["pre_tool_call"]);
+        assert!(report.not_allowlisted.is_empty());
+    }
+
+    #[test]
+    fn only_reads_commands_directly_in_hook_entries() {
+        let yaml = format!(
+            "model: custom
+hooks:
+  output_spill:
+    command: {END}
+  pre_tool_call:
+    - command: [ignored]
+    - metadata:
+        command: {END}
+    - command: {HOOK}
+"
+        );
+        assert_eq!(
+            ai_memory_hooks(&yaml),
+            [("pre_tool_call".into(), HOOK.into())]
+        );
     }
 
     /// Plain, double-quoted and folded scalars all read back as one command;
