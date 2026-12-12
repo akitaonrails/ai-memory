@@ -3800,6 +3800,25 @@ calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
 [Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
 configures the LLM only; configure embeddings separately.
 
+[Atlara](https://atlara.ai) is a local-first, OpenAI-compatible AI API that
+serves open models (DeepSeek, GLM, Qwen) and Claude, GPT and Gemini with one
+key, and also uses the existing `openai-compat` provider. Create a key at
+https://cloud.atlara.ai and pass it through the generic compatibility
+credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.atlara.ai/v1
+-e AI_MEMORY_LLM_MODEL=DeepSeek-V4.1-Flash
+-e LLM_API_KEY="$ATLARA_API_KEY"
+```
+
+Model ids are case-sensitive, e.g. `DeepSeek-V4.1-Flash`, `GLM-5.3` or
+`claude-haiku-5.5`; `GET https://api.atlara.ai/v1/models` lists the ids your
+key can use. These models accept the default strict `json_schema` structured
+calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
+This example configures the LLM only; configure embeddings separately.
+
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the
 `openai-compat` embedder. Create a key at

@@ -152,6 +152,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
 
+- Documented Atlara as an endpoint for the existing `openai-compat` provider.
+
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)
 
