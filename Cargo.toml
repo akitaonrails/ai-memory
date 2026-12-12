@@ -77,10 +77,10 @@ serde = { version = "1", features = ["derive"] }
 # cosmetic diff the user didn't ask for.
 serde_json = { version = "1", features = ["preserve_order"] }
 # Wiki frontmatter YAML. Each crate opts into the half it uses.
-serde-saphyr = { version = "1.3", default-features = false }
+serde-saphyr = { version = "3.0", default-features = false }
 # Zed's settings.json is JSONC despite the .json suffix. Its CST lets
 # install/uninstall preserve comments, trailing commas, and unrelated layout.
-jsonc-parser = { version = "0.33", features = ["cst", "serde_json"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
 
 # Async runtime.
 tokio = { version = "1", features = ["full"] }
@@ -92,7 +92,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 tracing-appender = "0.2"
 
 # Time & IDs.
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 # Config & CLI.
@@ -111,30 +111,30 @@ crossterm = "0.29"
 # Terminal tables need display-cell widths: byte and scalar counts both
 # misalign names containing accented or double-width characters.
 unicode-width = "0.2"
-dirs = "5"
+dirs = "7"
 # Format-preserving TOML editor for install-mcp --apply against
 # Codex's config.toml. Plain `toml` round-trips destroy comments;
 # `toml_edit` doesn't.
-toml_edit = "0.22"
+toml_edit = "0.25"
 
 # Secrets + constant-time / RNG primitives for bearer-token auth.
 secrecy = { version = "0.10", features = ["serde"] }
 subtle = "2"
-getrandom = "0.3"
-base64 = "0.22"
+getrandom = "0.4"
+base64 = "0.23"
 
 # Storage.
 rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
 refinery = { version = "0.10", features = ["rusqlite"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Argon2id PHC for human passwords. Tokens stay SHA-256+pepper (hot-path
 # unique lookup); the slow KDF is reserved for the password class.
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "std"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Filesystem watcher + process inspection.
-notify = "8"
-sysinfo = "0.32"
+notify = "9"
+sysinfo = "0.40"
 fs2 = "0.4"
 libc = "0.2"
 
@@ -161,7 +161,7 @@ axum = "0.8"
 http = "1"
 # Direct dep so tests can use `Router::oneshot` via `ServiceExt`.
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "cors"] }
+tower-http = { version = "0.7", features = ["fs", "cors"] }
 
 # Backup / restore archive format.
 tar = "0.4"
@@ -209,7 +209,7 @@ async-trait = "0.1"
 
 # Testing.
 tempfile = "3"
-rstest = "0.26"
+rstest = "0.29"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
