@@ -1,0 +1,24 @@
+# Plumber configuration: the built-in defaults plus what this repository needs.
+extends: plumber:default
+version: "2.0"
+
+github:
+  controls:
+    githubActionMustComeFromAuthorizedSources:
+      includePlumberDefaults: true
+      # Third-party actions the workflows use, on top of the default trust list.
+      trustedGithubActions:
+        - Swatinem/rust-cache
+        - dorny/paths-filter
+        - taiki-e/install-action
+    # Off because main and the release/* branches have no protection rule
+    # today, a repository setting no pull request can change. Remove this
+    # block once a rule covers them.
+    branchMustBeProtected:
+      enabled: false
+    # Plumber v0.7.24 added this check: tags must be protected by a ruleset.
+    # This repository has no tag ruleset, a setting only an admin can add, so
+    # the check is off here. Delete these lines once tags are protected.
+    # https://getplumber.io/docs/cli/issues/ISSUE-510
+    tagMustBeProtected:
+      enabled: false

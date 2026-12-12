@@ -1633,6 +1633,7 @@ fn github_actions_are_pinned_to_full_commits() {
     let lock = read_repo(".github/workflows/actions.lock");
     let mut lock_workflows: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut lock_deps: BTreeSet<String> = BTreeSet::new();
+    let mut lock_transitive: BTreeSet<String> = BTreeSet::new();
     let mut section = "";
     let mut current_workflow: Option<String> = None;
     let mut current_dep: Option<String> = None;
@@ -1686,6 +1687,12 @@ fn github_actions_are_pinned_to_full_commits() {
                         dep.ends_with(&format!("@{sha}")),
                         "actions.lock commit mismatch for {dep}: {sha}"
                     );
+                } else if let Some(dep) = line
+                    .strip_prefix("            - '")
+                    .and_then(|rest| rest.strip_suffix('\''))
+                {
+                    // an action called by a locked action, recorded under its `uses:`
+                    lock_transitive.insert(dep.to_string());
                 }
             }
             _ => {}
@@ -1696,7 +1703,8 @@ fn github_actions_are_pinned_to_full_commits() {
         used_by_workflow, lock_workflows,
         ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock workflows"
     );
-    let all_used: BTreeSet<String> = used_by_workflow.values().flatten().cloned().collect();
+    let mut all_used: BTreeSet<String> = used_by_workflow.values().flatten().cloned().collect();
+    all_used.extend(lock_transitive);
     assert_eq!(
         all_used, lock_deps,
         ".github/workflows/*.yml uses: pins drifted from .github/workflows/actions.lock dependencies"
