@@ -7839,6 +7839,22 @@ async fn process_authorized(
             None
         };
         if turn_checkpoint && checkpoint_scope.is_none() {
+            // The session ended before this checkpoint arrived, so nothing
+            // below runs, but a rename it carried is already stored and the
+            // page the end wrote still has the old title. OpenCode and
+            // Antigravity report renames only on these checkpoint stops.
+            if display_name_updated || outcome == HookProcessingOutcome::Resumed {
+                refresh_session_page_after_rename(
+                    state,
+                    ws,
+                    proj,
+                    session_id,
+                    admitted.agent_kind(),
+                    session_actor.clone(),
+                    display_name_updated,
+                )
+                .await;
+            }
             if let Some(key) = ingest_key {
                 state.writer.complete_observation_ingest(proj, key).await?;
             }
@@ -8190,7 +8206,8 @@ async fn process_authorized(
         && !checkpoint_wrote_page
         && !turn_checkpoint
         && !matches!(env.event, HookEvent::SessionEnd)
-        && let Err(e) = refresh_existing_session_page_on_rename(
+    {
+        refresh_session_page_after_rename(
             state,
             ws,
             proj,
@@ -8199,13 +8216,7 @@ async fn process_authorized(
             session_actor.clone(),
             display_name_updated,
         )
-        .await
-    {
-        warn!(
-            session = %session_id,
-            error = %e,
-            "session page rename refresh failed; continuing"
-        );
+        .await;
     }
 
     if let Some(key) = ingest_key {
@@ -8213,6 +8224,37 @@ async fn process_authorized(
     }
 
     Ok(outcome)
+}
+
+/// Retitles an already-written session page after a rename. A failure is
+/// logged and dropped: the hook has already stored the rename, and the next
+/// refresh or consolidation picks it up.
+async fn refresh_session_page_after_rename(
+    state: &HookState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    session_id: SessionId,
+    agent_kind: AgentKind,
+    actor: ai_memory_core::ActorContext,
+    display_name_updated: bool,
+) {
+    if let Err(e) = refresh_existing_session_page_on_rename(
+        state,
+        ws,
+        proj,
+        session_id,
+        agent_kind,
+        actor,
+        display_name_updated,
+    )
+    .await
+    {
+        warn!(
+            session = %session_id,
+            error = %e,
+            "session page rename refresh failed; continuing"
+        );
+    }
 }
 
 /// When `_ai_memory_session_name` advances `sessions.display_name` (or an
@@ -36926,6 +36968,91 @@ pub(crate) mod tests {
                     .any(|h| h.path.as_str() == expected_path && h.title == expected_title),
                 "query {query:?} must find {expected_path} titled {expected_title:?}; hits={hits:?}"
             );
+        }
+    }
+
+    /// OpenCode and Antigravity report a rename on a turn-checkpoint `stop`.
+    /// One that arrives after the session ended finds no open session to
+    /// checkpoint and returns early; the rename it stored must still reach the
+    /// page the end wrote, as it does for any other harness's `stop`.
+    #[tokio::test]
+    async fn late_rename_on_a_checkpoint_stop_after_the_session_ended_refreshes_the_page() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        state.wiki = state.wiki.with_store_reader(state.reader.clone());
+
+        for (agent, raw, checkpoint) in [
+            (
+                "opencode",
+                "77777777-7777-4777-8777-777777777777",
+                serde_json::json!({ "turn_checkpoint": true }),
+            ),
+            (
+                "antigravity-cli",
+                "88888888-8888-4888-8888-888888888888",
+                serde_json::json!({
+                    "fullyIdle": true,
+                    "terminationReason": "TERMINATION_REASON_MODEL_STOP",
+                }),
+            ),
+        ] {
+            let sid = SessionId::from_native(raw);
+            let initial = format!("Initial {agent} prompt");
+            let renamed = format!("Renamed {agent} thread");
+            for (event, body) in [
+                (
+                    "user-prompt-submit",
+                    serde_json::json!({ "prompt": initial }),
+                ),
+                ("session-end", serde_json::json!({})),
+            ] {
+                process(
+                    &state,
+                    named_hook_envelope(agent, event, raw, "/repo/app", body, None),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+            }
+            let path = PagePath::new(format!("sessions/{sid}.md")).unwrap();
+            let title = || {
+                state
+                    .wiki
+                    .read_page(state.workspace_id, state.project_id, &path)
+                    .unwrap()
+                    .frontmatter["title"]
+                    .clone()
+            };
+            assert_eq!(title(), initial.as_str(), "{agent}");
+
+            process(
+                &state,
+                named_hook_envelope(
+                    agent,
+                    "stop",
+                    raw,
+                    "/repo/app",
+                    checkpoint.clone(),
+                    Some((renamed.as_str(), "2026-12-10T12:00:00Z")),
+                ),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(title(), renamed.as_str(), "{agent}");
+
+            // Control: a checkpoint `stop` with no rename leaves the page alone.
+            process(
+                &state,
+                named_hook_envelope(agent, "stop", raw, "/repo/app", checkpoint, None),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(title(), renamed.as_str(), "{agent}");
         }
     }
 

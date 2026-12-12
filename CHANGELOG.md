@@ -35,8 +35,9 @@ version in [`docs/changelog/`](docs/changelog/):
   refreshes an already-generated `sessions/<id>.md` title while preserving LLM
   prose and citations on consolidated pages, duplicate names disambiguate with
   `(session <short_id>)`, agent-curated (`consolidated_by: "agent"`) pages stay
-  untouched, and unnamed sessions keep the prompt-derived fallback rules.
-  (#2805, #2815)
+  untouched, and unnamed sessions keep the prompt-derived fallback rules. A
+  rename that OpenCode or Antigravity reports on a turn-checkpoint `stop`
+  arriving after the session ended refreshes the page too. (#2805, #2815, #2825)
 - `memory_write_page` and `memory_write_pages_batch` now accept a checkout
   directory (`cwd`). A write that names no destination goes to the project
   that checkout belongs to instead of the active project, using the same
