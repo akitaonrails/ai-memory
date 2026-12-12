@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Fixed `ai-memory doctor` reporting no Hermes hooks when PyYAML aligned
+  the list markers with their event names in `config.yaml`.
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to

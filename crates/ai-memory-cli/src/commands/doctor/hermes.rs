@@ -174,7 +174,10 @@ fn ai_memory_hooks(config: &str) -> Vec<(String, String)> {
             continue;
         }
         let event_indent = *event_indent.get_or_insert(indent);
-        if indent <= event_indent {
+        // PyYAML aligns a sequence's dashes with its event key, so the
+        // next list item at this depth still belongs to the same event.
+        let list_item = trimmed == "-" || trimmed.starts_with("- ");
+        if indent < event_indent || (indent == event_indent && !list_item) {
             event = strip_comment(trimmed)
                 .trim_end()
                 .strip_suffix(':')
@@ -412,6 +415,32 @@ mod tests {
             "unquoted command with a timeout key should be allowlisted: {:?}",
             reports[0].not_allowlisted
         );
+    }
+
+    #[test]
+    fn reads_indentless_hook_lists_written_by_pyyaml() {
+        let root = tempfile::tempdir().unwrap();
+        let folded = HOOK.replace(" --server-url", "\n      --server-url");
+        let yaml = format!(
+            "hooks:
+  pre_tool_call:
+  - command: {folded}
+    timeout: 20
+  on_session_end:
+  - timeout: 20
+    command: {END}
+plugins:
+  - command: {HOOK}
+"
+        );
+        write_home(
+            root.path(),
+            &yaml,
+            &[("pre_tool_call", HOOK), ("on_session_end", END)],
+        );
+        let reports = reports(root.path());
+        assert_eq!(reports[0].hook_events, ["pre_tool_call", "on_session_end"]);
+        assert!(reports[0].not_allowlisted.is_empty());
     }
 
     /// Plain, double-quoted and folded scalars all read back as one command;
