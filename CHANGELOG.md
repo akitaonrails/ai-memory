@@ -28,6 +28,11 @@ version in [`docs/changelog/`](docs/changelog/):
   loopback including the `::ffff:7f00:1` form `URL` serializes, instead of only
   `localhost`, `[::1]` and `127.x.x.x`. (#2832)
 
+- Kept `AI_MEMORY_AUTH_TOKEN` out of curl's argv in the POSIX shell hooks, at
+  both the lifecycle capture POST and the handoff GET, by staging it as a 0600
+  `Authorization:` header file in the data directory and reading it with the
+  `-H @file` form the installed `auth-header` branch already used. (#2833)
+
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to

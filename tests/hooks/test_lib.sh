@@ -2427,6 +2427,28 @@ assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--
 assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
 assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
 
+# --- invariant: the env-token bearer never becomes a curl argv ------------
+# `AI_MEMORY_AUTH_TOKEN` used to be interpolated into an inline
+# `-H "Authorization: Bearer ..."`, which `ps` shows for the life of the POST.
+# Both capture sites now stage the bearer in a 0600 file that the `-H @file`
+# branch reads (#552); only a read-only data dir keeps an inline header.
+assert_eq "no capture call passes an inline bearer" "0" "$(count_in "$LIB_SH" '-H "Authorization: Bearer')"
+assert_eq "both capture sites stage a bearer header" "2" "$(count_in "$LIB_SH" 'Authorization: Bearer %s')"
+assert_eq "both capture sites reuse the staged file" "2" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+
+ENVTOK_DIR="$TMP/env-token"
+mkdir -p "$ENVTOK_DIR"
+AI_MEMORY_DATA_DIR="$ENVTOK_DIR"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_AUTH_TOKEN="argv-fixture"
+export AI_MEMORY_AUTH_TOKEN
+ENVTOK_STAGED=$(ai_memory_env_token_header_file)
+assert_eq "the env token stages a header path" "1" "$([ -n "$ENVTOK_STAGED" ] && printf 1 || printf 0)"
+assert_eq "the staged header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_STAGED" 2>/dev/null || printf missing)"
+assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)"
+rm -f "$ENVTOK_STAGED"
+unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
+
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
