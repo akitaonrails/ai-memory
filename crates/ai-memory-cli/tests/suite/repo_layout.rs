@@ -265,6 +265,38 @@ fn codeql_workflow_loads_local_models() {
     }
 }
 
+/// `.codex/config.toml` raises Codex's `project_doc_max_bytes` so Codex loads
+/// the whole `AGENTS.md` (#2684). Codex truncates instructions past that budget
+/// with only a warning, so an `AGENTS.md` that outgrows it silently loses its
+/// last sections. Codex shares one budget across every `AGENTS.md` from the
+/// project root down to the working directory; the repository has only the
+/// root one, so a session started anywhere in the checkout loads exactly this
+/// file.
+#[test]
+fn root_agents_md_fits_the_codex_project_doc_budget() {
+    let repo_root = crates_dir()
+        .parent()
+        .expect("crates/ lives in the repository root")
+        .to_path_buf();
+    let config =
+        fs::read_to_string(repo_root.join(".codex/config.toml")).expect("read .codex/config.toml");
+    let config: toml_edit::DocumentMut = config.parse().expect("parse .codex/config.toml");
+    let budget = config
+        .get("project_doc_max_bytes")
+        .and_then(toml_edit::Item::as_integer)
+        .expect(".codex/config.toml must set an integer project_doc_max_bytes");
+    let size = fs::metadata(repo_root.join("AGENTS.md"))
+        .expect("stat AGENTS.md")
+        .len();
+
+    assert!(
+        i64::try_from(size).is_ok_and(|size| size <= budget),
+        "AGENTS.md is {size} bytes, over the {budget}-byte project_doc_max_bytes in \
+         .codex/config.toml, so Codex would truncate it. Move maintainer-only sections \
+         into docs/ and leave a one-line pointer in AGENTS.md."
+    );
+}
+
 fn parse_okf_family_match(
     source: &str,
     fn_marker: &str,
