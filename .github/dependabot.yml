@@ -21,3 +21,12 @@ updates:
       # together by hand.
       - dependency-name: "rust"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+  # The Rust workspace (crates/ + evals/) ships a single lockfile, and the
+  # deny/audit jobs in CI only see known advisories. This keeps the versions
+  # themselves current through reviewed PRs. rust-toolchain.toml pins the
+  # compiler separately, so toolchain bumps stay a deliberate change.
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
