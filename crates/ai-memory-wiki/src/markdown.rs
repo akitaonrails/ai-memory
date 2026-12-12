@@ -1138,6 +1138,22 @@ fn normalize_link_target(raw: &str, page_path: &PagePath, wikilink: bool) -> Opt
     resolve_relative(page_path, &target, wikilink)
 }
 
+/// Resolve the path of an ordinary Markdown link on `page_path` the way the
+/// link index does: relative to the page's own directory, or to the project
+/// root when it starts with `/`.
+///
+/// `target` is the destination's path portion, already split from its
+/// `#fragment` / `?query` and decoded once with
+/// [`decode_markdown_destination_path`]. Dot segments are resolved and a
+/// trailing `/` is dropped, so a directory link yields the directory path.
+/// Returns `None` when the path climbs above the project root, is empty, or
+/// is not a valid [`PagePath`]. The web renderer uses this so a rendered
+/// link points where `page_links` says it does.
+#[must_use]
+pub fn resolve_markdown_link_path(page_path: &PagePath, target: &str) -> Option<PagePath> {
+    resolve_relative(page_path, target, false).and_then(|resolved| PagePath::new(resolved).ok())
+}
+
 fn resolve_relative(page_path: &PagePath, target: &str, root_relative: bool) -> Option<String> {
     let mut parts: Vec<&str> = if root_relative || target.starts_with('/') {
         Vec::new()
@@ -1416,6 +1432,31 @@ mod tests {
             links
                 .iter()
                 .any(|l| l.relation == Some(ai_memory_core::Relation::Fixes))
+        );
+    }
+
+    #[test]
+    fn resolve_markdown_link_path_matches_page_relative_extraction() {
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let resolve =
+            |target: &str| resolve_markdown_link_path(&page, target).map(|p| p.as_str().to_owned());
+        assert_eq!(resolve("b.md").as_deref(), Some("concepts/b.md"));
+        assert_eq!(
+            resolve("../decisions/my note.md").as_deref(),
+            Some("decisions/my note.md")
+        );
+        assert_eq!(
+            resolve("/decisions/b.md").as_deref(),
+            Some("decisions/b.md")
+        );
+        assert_eq!(resolve("./sub/").as_deref(), Some("concepts/sub"));
+        assert_eq!(resolve("../../outside.md"), None);
+        assert_eq!(resolve(".").as_deref(), Some("concepts"));
+        let root = PagePath::new("index.md").unwrap();
+        assert_eq!(resolve_markdown_link_path(&root, "."), None);
+        assert_eq!(
+            resolve_markdown_link_path(&root, "_lint/").map(|p| p.as_str().to_owned()),
+            Some("_lint".to_owned())
         );
     }
 

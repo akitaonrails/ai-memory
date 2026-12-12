@@ -154,9 +154,22 @@ describe("server URL validation", () => {
       ConfigError,
     );
     // Controls: loopback, https, no token, and the explicit opt-in.
-    for (const serverUrl of ["http://127.0.0.1:49374", "http://localhost:49374", "http://[::1]:49374"]) {
+    for (const serverUrl of [
+      "http://127.0.0.1:49374",
+      "http://127.9.9.9:49374",
+      "http://localhost:49374",
+      "http://sub.localhost:49374",
+      "http://[::1]:49374",
+      "http://[0:0:0:0:0:0:0:1]:49374",
+      "http://[::ffff:127.0.0.1]:49374",
+    ]) {
       assert.doesNotThrow(() => new AiMemoryClient({ serverUrl, token: TOKEN }));
     }
+    // Not loopback, even though it is IPv4-mapped.
+    assert.throws(
+      () => new AiMemoryClient({ serverUrl: "http://[::ffff:8.8.8.8]:49374", token: TOKEN }),
+      ConfigError,
+    );
     assert.doesNotThrow(() => new AiMemoryClient({ serverUrl: "https://memory.example.com", token: TOKEN }));
     assert.doesNotThrow(() => new AiMemoryClient({ serverUrl: "http://memory.example.com" }));
     assert.doesNotThrow(

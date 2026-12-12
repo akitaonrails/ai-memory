@@ -127,7 +127,9 @@ from hook paths.
    never delivered a `SessionEnd` (crashed harness, closed terminal) is ended
    by the maintenance tick when `[sessions] idle_end_after_hours` is set, with
    the tick's own page write, the consolidation job and the lifecycle-only
-   handoff release — no additional handoff from the tick. The page write is
+   handoff release — no additional handoff from the tick. Both end paths
+   leave the session open if an observation is newer than the last activity
+   seen at selection, even if the digest includes it. The page write is
    conditional on the page version the selection captured in its own
    statement, and the end stamp is a CAS on `ended_at IS NULL` that also
    re-verifies the session's observation count (the digest's population) and

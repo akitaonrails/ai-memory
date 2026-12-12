@@ -170,8 +170,8 @@ it after every turn) and `on_session_finalize` (the session end). Hermes gates
 user hooks behind its own acceptance prompt (`hooks_auto_accept`), so paste the
 block and let Hermes accept it. [install.md](install.md#hermes-agent-nous-research)
 has the event table, the `TERMINAL_CWD` routing, the per-profile marker for a
-multiplexing gateway's bots and the
-`finalize-session --agent hermes` step for idle gateway sessions.
+multiplexing gateway's bots and both ways to close idle gateway sessions
+(`finalize-session` or the server-wide idle sweep).
 
 `install-mcp --client hermes` (alias `hermes-agent`) prints an entry for the
 `mcp_servers:` map that runs `ai-memory mcp-bridge --no-session-id` over stdio
@@ -763,6 +763,12 @@ dsh plugin --profile <profile> add \
 it to the same DSH version or `@next`.) Then reload or restart the profile.
 Without `--apply`, `install-hooks --agent dsh` prints the same `hooks.json` and
 patch fragment for a manual merge.
+
+If the binary runs only in a container, use `setup-agent --agent dsh` with
+`--to` set to the mounted hooks directory and `--host-prefix` set to its path
+on the host. Save the printed JSON as `<host-prefix>/dsh/hooks.json` and
+merge the printed Cordis patch. The commands use the staged scripts by
+default. A local `install-hooks` still uses the native binary by default.
 
 Two bridge constraints shape DSH capture:
 

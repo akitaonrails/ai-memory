@@ -31,6 +31,68 @@ fn read_repo(path: &str) -> String {
 }
 
 #[test]
+fn setup_agent_dsh_uses_the_scripts_staged_for_the_host() {
+    let temp = tempfile::tempdir().unwrap();
+    let mount = temp.path().join("mount");
+    let host = temp.path().join("Host hooks");
+    let output = super::e2e_support::hermetic(env!("CARGO_BIN_EXE_ai-memory"))
+        .arg("--data-dir")
+        .arg(temp.path().join("data"))
+        .args(["setup-agent", "--agent", "dsh", "--source"])
+        .arg(repo_root().join("hooks"))
+        .arg("--to")
+        .arg(&mount)
+        .arg("--host-prefix")
+        .arg(&host)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The printed hooks.json sits between the instructions and the Cordis patch.
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let payload = serde_json::Deserializer::from_str(&stdout[stdout.find('{').unwrap()..])
+        .into_iter::<serde_json::Value>()
+        .next()
+        .unwrap()
+        .unwrap();
+    let hooks = payload["hooks"].as_object().unwrap();
+    assert_eq!(hooks.len(), 7);
+    for (event, handlers) in hooks {
+        let command = handlers[0]["hooks"][0]["command"].as_str().unwrap();
+        #[cfg(windows)]
+        let command = {
+            use base64::Engine as _;
+            let (_, encoded) = command.split_once("-EncodedCommand ").unwrap();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            let units: Vec<_> = bytes
+                .chunks_exact(2)
+                .map(|u| u16::from_le_bytes([u[0], u[1]]))
+                .collect();
+            String::from_utf16(&units).unwrap()
+        };
+        let ext = if cfg!(windows) { "ps1" } else { "sh" };
+        let stem = match event.as_str() {
+            "SessionStart" => "session-start",
+            "UserPromptSubmit" => "user-prompt-submit",
+            "PreToolUse" => "pre-tool-use",
+            "PostToolUse" => "post-tool-use",
+            "Stop" => "stop",
+            "SubagentStart" => "subagent-start",
+            "SubagentStop" => "subagent-stop",
+            _ => panic!("unexpected DSH event {event}"),
+        };
+        let script = Path::new("dsh").join(format!("{stem}.{ext}"));
+        assert!(mount.join(&script).is_file());
+        let expected = host.join(script);
+        assert!(
+            command.contains(expected.to_str().unwrap()),
+            "{event}: {command}"
+        );
+    }
+}
+
+#[test]
 fn setup_agent_rejects_a_bundle_without_hook_scripts() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("bundle");

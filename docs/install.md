@@ -2487,13 +2487,28 @@ A `delegate_task` child runs as a Hermes session of its own (`platform`
 its first turn must not claim the handoff, and nothing would ever finalize it.
 Its tool events are still captured.
 
-A gateway session that expires idle is never finalized by Hermes. Close it
-from the session's project directory, or name it with `--session-id`:
+Idle time alone does not trigger `on_session_finalize` in a Hermes gateway.
+From the project directory, the first command closes the latest matching
+open session. If several conversations share that project, use the second
+command with the ai-memory session UUID from the session page URL.
 
 ```bash
 ai-memory finalize-session --agent hermes
 ai-memory finalize-session --agent hermes --session-id <id>
 ```
+
+For automatic closure, set the idle threshold in the **server's** configuration.
+This example sets a six-hour threshold.
+
+```toml
+[sessions]
+idle_end_after_hours = 6
+```
+
+With maintenance enabled, the server checks every 15 minutes. The setting
+covers **all agents** and replaces the forget sweep's 48-hour closure. The
+sweep skips sessions owned by active managed runs and creates no handoff.
+The [default threshold](config-properties.md#sessions) is `0` (off).
 
 Hermes reports its own process directory as the payload `cwd`; for a gateway
 that is wherever the gateway started. The hook routes by `TERMINAL_CWD`
@@ -2521,6 +2536,13 @@ when its absolute location proves one: `terminal`'s `workdir`, a file tool's
 process directory and, under `capture_mode = allowlist`, is captured only if
 that directory carries a marker. See [marker-file.md](marker-file.md) for the
 routing rules.
+
+On [Hermes 1.0.1](https://github.com/akitaonrails/ai-memory/issues/2827),
+two sessions in the default profile can share the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
+in both `cwd` and `TERMINAL_CWD`. If a wrapper already knows the session's
+project directory, set `TERMINAL_CWD` to that absolute path **only for the
+hook subprocess**. A valid inherited `TERMINAL_CWD` takes precedence over
+a rewritten JSON `cwd`.
 
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
@@ -3905,6 +3927,23 @@ If reasoning output crowds the token budget on structured JSON consolidation
 calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
 [Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
 configures the LLM only; configure embeddings separately.
+
+[Atlara](https://atlara.ai) serves an OpenAI-compatible API and also uses the
+existing `openai-compat` provider. Create a key at https://cloud.atlara.ai and
+pass it through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.atlara.ai/v1
+-e AI_MEMORY_LLM_MODEL=DeepSeek-V4.1-Flash
+-e LLM_API_KEY="$ATLARA_API_KEY"
+```
+
+Model ids are case-sensitive, e.g. `DeepSeek-V4.1-Flash`, `GLM-5.3` or
+`claude-haiku-5.5`; `GET https://api.atlara.ai/v1/models` lists the ids your
+key can use. These models accept the default strict `json_schema` structured
+calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
+This example configures the LLM only; configure embeddings separately.
 
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the

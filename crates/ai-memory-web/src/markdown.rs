@@ -25,8 +25,16 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd, html};
 /// unless the target carries its own scope. `[[_global:path]]` always
 /// points at the `_global` project in the default workspace. Wikilinks
 /// inside fenced code blocks and inline code are left as literal text.
+///
+/// Ordinary Markdown links resolve against the directory of `page_path`,
+/// the page being rendered, exactly as the wiki's link index resolves them.
 #[must_use]
-pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
+pub fn render_document(
+    body: &str,
+    workspace: &str,
+    project: &str,
+    page_path: &PagePath,
+) -> Rendered {
     // Rewrite `[[wikilinks]]` into ordinary markdown links BEFORE parsing.
     // pulldown-cmark consumes `[...]` as reference-link syntax, so the brackets
     // never survive as a single text node — preprocessing the source is the
@@ -38,7 +46,7 @@ pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
     let mut with_headings = HeadingIdAssigner::new(parser);
     let sanitized = with_headings
         .by_ref()
-        .map(|event| sanitize_event(event, workspace, project));
+        .map(|event| sanitize_event(event, workspace, project, page_path));
     let mut out = String::with_capacity(body.len() + body.len() / 4);
     html::push_html(&mut out, sanitized);
     Rendered {
@@ -47,10 +55,17 @@ pub fn render_document(body: &str, workspace: &str, project: &str) -> Rendered {
     }
 }
 
-/// [`render_document`] without the outline.
+/// [`render_document`] without the outline, for a page at the project root.
 #[cfg(test)]
 fn render(body: &str, workspace: &str, project: &str) -> String {
-    render_document(body, workspace, project).html
+    render_at(body, workspace, project, "index.md")
+}
+
+/// [`render_document`] without the outline, for the page at `page`.
+#[cfg(test)]
+fn render_at(body: &str, workspace: &str, project: &str, page: &str) -> String {
+    let page_path = PagePath::new(page).expect("test page path");
+    render_document(body, workspace, project, &page_path).html
 }
 
 /// Render bundled product docs with repository-aware links, without wiki routing.
@@ -137,10 +152,21 @@ fn options() -> Options {
 /// or a namespace directory like `_lint/`) to a project-scoped URL, so it
 /// resolves under the web mount's `<base href>` instead of against it. An
 /// external URL, anchor, absolute path, or anything with a scheme is left
-/// for [`safe_url`] to handle. Targets are treated as project-root
-/// relative — the same convention `[[wikilinks]]` use — which is what the
-/// OKF bundle-index page and generated cross-references rely on (#603).
-fn scope_relative_link<'a>(dest: CowStr<'a>, workspace: &str, project: &str) -> CowStr<'a> {
+/// for [`safe_url`] to handle.
+///
+/// Targets resolve against the directory of `page_path`, the page being
+/// rendered, through the same resolver the link index uses, so a rendered
+/// link lands on the page `page_links` records (#2839). On a root page that
+/// is the project root, which the OKF bundle-index page relies on (#603).
+/// `[[wikilinks]]` are project-root relative; the preprocessor has already
+/// turned them into `w/<ws>/<proj>/p/…` URLs before this runs. A path that
+/// climbs above the project root renders as `#`.
+fn scope_relative_link<'a>(
+    dest: CowStr<'a>,
+    workspace: &str,
+    project: &str,
+    page_path: &PagePath,
+) -> CowStr<'a> {
     let trimmed = dest.trim();
     // Leave anchors, absolute paths, network paths, and any scheme
     // (http:, mailto:, javascript:, …) to safe_url.
@@ -167,32 +193,27 @@ fn scope_relative_link<'a>(dest: CowStr<'a>, workspace: &str, project: &str) -> 
         return CowStr::Borrowed("#");
     };
     let decoded_path = decoded.as_ref();
-    if decoded_path.is_empty()
-        || decoded_path.contains("..")
-        || decoded_path.starts_with('/')
-        || decoded_path.contains(['\\', ':'])
-    {
-        return if decoded_path == path_part {
-            dest
-        } else {
-            CowStr::Borrowed("#")
-        };
-    }
-    let mut path_part = decoded_path.trim_end_matches('/');
-    while let Some(rest) = path_part.strip_prefix("./") {
-        path_part = rest;
-    }
-    // `.//x` would leave a leading `/` and an empty first segment.
-    if path_part.is_empty() || path_part == "." || path_part.starts_with('/') {
+    // A bare `?query` names no path of its own.
+    if decoded_path.is_empty() {
         return dest;
     }
-    CowStr::Boxed(
-        format!(
-            "{}{suffix}",
-            crate::templates::page_href(workspace, project, path_part)
-        )
-        .into_boxed_str(),
-    )
+    // An encoded leading `/`, separator or scope colon is refused rather
+    // than read as a root-relative or cross-scope target.
+    if decoded_path.starts_with('/') || decoded_path.contains(['\\', ':']) {
+        return CowStr::Borrowed("#");
+    }
+    match ai_memory_wiki::resolve_markdown_link_path(page_path, decoded_path) {
+        Some(resolved) => CowStr::Boxed(
+            format!(
+                "{}{suffix}",
+                crate::templates::page_href(workspace, project, resolved.as_str())
+            )
+            .into_boxed_str(),
+        ),
+        // Climbs above the project root, or names the root itself (`.` on
+        // a root page), which has no page URL.
+        None => CowStr::Borrowed("#"),
+    }
 }
 
 /// Convert `[[target]]` / `[[target|label]]` spans into `[label](href)`
@@ -602,8 +623,15 @@ fn slugify(text: &str) -> String {
     }
 }
 
-fn sanitize_event<'a>(event: Event<'a>, workspace: &str, project: &str) -> Event<'a> {
-    sanitize_event_with_links(event, |url| scope_relative_link(url, workspace, project))
+fn sanitize_event<'a>(
+    event: Event<'a>,
+    workspace: &str,
+    project: &str,
+    page_path: &PagePath,
+) -> Event<'a> {
+    sanitize_event_with_links(event, |url| {
+        scope_relative_link(url, workspace, project, page_path)
+    })
 }
 
 fn sanitize_event_with_links<'a>(
@@ -1485,6 +1513,97 @@ mod tests {
     }
 
     #[test]
+    fn nested_page_sibling_link_resolves_from_the_page_directory() {
+        // #2839: the link index reads `b.md` on `concepts/a.md` as
+        // `concepts/b.md`; the rendered href must agree.
+        let html = render_at("[sibling](b.md)", "default", "scratch", "concepts/a.md");
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/concepts/b.md""#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn nested_page_parent_link_decodes_once_and_keeps_its_fragment() {
+        for body in [
+            "[decision](../decisions/my%20note.md#details)",
+            "[decision](<../decisions/my note.md#details>)",
+        ] {
+            let html = render_at(body, "default", "scratch", "concepts/a.md");
+            assert!(
+                html.contains(r#"href="w/default/scratch/p/decisions/my%20note.md#details""#),
+                "{body}: {html}"
+            );
+            assert!(!html.contains("href=\"../"), "{body}: {html}");
+        }
+    }
+
+    #[test]
+    fn root_page_links_stay_project_root_relative() {
+        let html = render_at(
+            "[foo](concepts/foo.md) [lint](_lint/)",
+            "default",
+            "scratch",
+            "index.md",
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/concepts/foo.md""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/_lint""#),
+            "{html}"
+        );
+    }
+
+    /// Adversarial: a page-relative link that climbs above the project root
+    /// must not render a URL that leaves the project or the web mount, plain
+    /// or percent-encoded. The in-root `..` link is the legitimate control.
+    #[test]
+    fn page_relative_links_cannot_climb_above_the_project_root() {
+        for destination in [
+            "../../outside.md",
+            "../../../../handoff?workspace=default&project=scratch",
+            "%2e%2e/%2e%2e/outside.md",
+            "./../../outside.md",
+        ] {
+            let html = render_at(
+                &format!("[out](<{destination}>)"),
+                "default",
+                "scratch",
+                "concepts/a.md",
+            );
+            assert!(html.contains(r##"href="#""##), "{destination}: {html}");
+            assert!(!html.contains("outside"), "{destination}: {html}");
+            assert!(!html.contains("handoff"), "{destination}: {html}");
+        }
+        let control = render_at("[in](../b.md)", "default", "scratch", "concepts/a.md");
+        assert!(
+            control.contains(r#"href="w/default/scratch/p/b.md""#),
+            "{control}"
+        );
+    }
+
+    #[test]
+    fn nested_page_wikilinks_stay_project_root_relative() {
+        let html = render_at(
+            "[[decisions/b]] and [[b.md]]",
+            "default",
+            "scratch",
+            "concepts/a.md",
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/decisions/b.md""#),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/b.md""#),
+            "{html}"
+        );
+        assert!(!html.contains("p/concepts/"), "{html}");
+    }
+
+    #[test]
     fn relative_link_with_leading_dot_slash_resolves() {
         let html = render(
             "[doc](./notes/foo.md) and [pointy](<./notes/bar.md>)",
@@ -1613,7 +1732,12 @@ mod tests {
     #[test]
     fn outline_ids_are_the_ids_rendered_on_the_headings() {
         let md = "## Intro\n\ntext\n\n### Intro\n\n## Intro\n\n## `Code` & more";
-        let rendered = render_document(md, "default", "scratch");
+        let rendered = render_document(
+            md,
+            "default",
+            "scratch",
+            &PagePath::new("index.md").unwrap(),
+        );
         let ids: Vec<&str> = rendered.outline.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["intro", "intro-1", "intro-2", "code-more"]);
         let levels: Vec<u8> = rendered.outline.iter().map(|h| h.level).collect();
@@ -1657,7 +1781,12 @@ mod reference_document_tests {
                 .contains(r#"href="other.md#nix--nixos">other</a>"#)
         );
 
-        let wiki = super::render_document(body, "default", "scratch");
+        let wiki = super::render_document(
+            body,
+            "default",
+            "scratch",
+            &super::PagePath::new("index.md").unwrap(),
+        );
         assert!(wiki.html.contains(r##"href="#nix--nixos">GitHub</a>"##));
     }
 

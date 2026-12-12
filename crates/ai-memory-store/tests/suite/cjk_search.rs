@@ -398,6 +398,43 @@ async fn cjk_stream_does_not_fuse_back_a_not_excluded_term() {
 }
 
 #[tokio::test]
+async fn near_groups_require_both_terms_within_the_requested_distance() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, project) = scope(&store, "default", "app").await;
+    for (path, title, body) in [
+        ("near.md", "Travel", "東京 大阪"),
+        ("far.md", "Travel", "東京 京都 大阪"),
+        ("one.md", "my-payment-gateway", "東京"),
+    ] {
+        store
+            .writer
+            .upsert_page(page(ws, project, path, title, body))
+            .await
+            .unwrap();
+    }
+
+    for (query, expected) in [
+        ("NEAR(東京 大阪, 0)", vec!["near.md"]),
+        ("NEAR(東京 大阪)", vec!["far.md", "near.md"]),
+        ("title:NEAR(payment gateway, 0)", vec!["one.md"]),
+        (
+            "title:gateway OR NEAR(東京 大阪, 0)",
+            vec!["near.md", "one.md"],
+        ),
+    ] {
+        let hits = store
+            .reader
+            .search_pages_for_project(ws, project, query.into(), 10, None)
+            .await
+            .unwrap();
+        let mut paths: Vec<_> = hits.iter().map(|hit| hit.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn cjk_stream_honours_column_filters() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();

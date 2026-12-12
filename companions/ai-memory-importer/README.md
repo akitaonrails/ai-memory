@@ -258,8 +258,10 @@ PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
-between cues. WebVTT comments are omitted; identifiers such as `NOTE123` keep
-their cue text. WebVTT character references such as `&amp;` and `&#233;` are
+between cues. WebVTT skips comments, styles, and regions. When the next line
+contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
+and the importer keeps the spoken text.
+WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
 
