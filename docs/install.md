@@ -3726,7 +3726,13 @@ accept those fields (Haiku 4.5 omits them because it rejects them, while Haiku
 5.5 receives them; Fable 5 / Mythos 5 / Mythos Preview / Opus 5.5 omit
 `thinking: disabled` because those models reject it, and Sonnet 5.5, which
 rejects it too, receives `thinking: between_tools` for `none`). `ultra` and `persistent` clamp to `max` on OpenAI-style
-hosts. Gemini and Copilot ignore the key.
+hosts. Gemini and Vertex map the key to `generationConfig.thinkingConfig`:
+`thinkingLevel` on Gemini 3 and Gemini 4 models (clamped to each model's
+published levels, e.g. `LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-hydrogen` and
+`gemini-4-neon`, omitting `MINIMAL` where unsupported) and `thinkingBudget` on
+Gemini 2.5 models (`0` for `none` on Flash/Flash-Lite, `1024`/`8192`/`24576`
+otherwise); leaving it unset preserves `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+non-lite and omits `thinkingConfig` elsewhere. Copilot and Cursor ignore the key.
 
 [Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) uses the
 same provider; no Atlas-specific ai-memory provider is needed. Pass its API key

@@ -25,7 +25,8 @@ use crate::google_auth::GoogleAdcTokenSource;
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, Role, StructuredResponse, Usage,
+    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, Role,
+    StructuredResponse, Usage,
 };
 
 /// Default Gemini API base.
@@ -74,6 +75,7 @@ pub struct GeminiProvider {
     base_url: String,
     model: String,
     timeout: Duration,
+    reasoning_effort: Option<ReasoningEffort>,
     extra_headers: ExtraHeaders,
 }
 
@@ -93,6 +95,7 @@ impl GeminiProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             model: model.into(),
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
+            reasoning_effort: None,
             extra_headers: ExtraHeaders::default(),
         })
     }
@@ -132,6 +135,7 @@ impl GeminiProvider {
             },
             model: model.into(),
             timeout: Duration::from_secs(crate::DEFAULT_REQUEST_TIMEOUT_SECS),
+            reasoning_effort: None,
             extra_headers: ExtraHeaders::default(),
         })
     }
@@ -148,6 +152,16 @@ impl GeminiProvider {
     #[must_use]
     pub fn with_timeout_secs(mut self, secs: u64) -> Self {
         self.timeout = Duration::from_secs(secs);
+        self
+    }
+
+    /// Configure reasoning / thinking effort for Gemini and Vertex requests.
+    /// `None` preserves the provider default (`thinkingBudget: 0` on
+    /// 2.5/3.5/3.8 Flash non-lite; omitted elsewhere so the model default
+    /// applies).
+    #[must_use]
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
         self
     }
 
@@ -199,10 +213,30 @@ struct GeminiGenerationConfig {
     response_schema: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize)]
-struct GeminiThinkingConfig {
-    #[serde(rename = "thinkingBudget")]
-    thinking_budget: i32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum GeminiThinkingLevel {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    #[serde(rename = "XHIGH")]
+    XHigh,
+}
+
+/// Mutually exclusive `generationConfig.thinkingConfig` payload: Gemini rejects
+/// requests that send both `thinkingBudget` and `thinkingLevel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum GeminiThinkingConfig {
+    Budget {
+        #[serde(rename = "thinkingBudget")]
+        thinking_budget: i32,
+    },
+    Level {
+        #[serde(rename = "thinkingLevel")]
+        thinking_level: GeminiThinkingLevel,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +267,8 @@ struct GeminiCandidateContent {
 struct GeminiResponsePart {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -342,7 +378,7 @@ impl GeminiProvider {
             system_instruction,
             generation_config: GeminiGenerationConfig {
                 max_output_tokens: request.max_tokens,
-                thinking_config: default_thinking_config_for(&self.model),
+                thinking_config: thinking_config_for(&self.model, self.reasoning_effort),
                 temperature: request.temperature,
                 response_mime_type,
                 response_schema,
@@ -421,6 +457,169 @@ impl GeminiProvider {
     }
 }
 
+/// Thinking configuration capabilities by Gemini model family, modeled from
+/// the official Gemini API and Vertex AI documentation:
+/// - <https://ai.google.dev/gemini-api/docs/thinking#thinking-levels>
+/// - <https://ai.google.dev/gemini-api/docs/openai#thinking>
+/// - <https://docs.cloud.google.com/vertex-ai/generative-ai/docs/thinking>
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GeminiThinkingProfile {
+    /// Gemini 2.5 models use `thinkingBudget` only (`thinkingLevel` returns 400).
+    /// Flash and Flash-Lite accept `0` to turn thinking off; Pro cannot disable it.
+    Budget25 { can_disable: bool },
+    /// Gemini 3 Flash, 3.1 Flash-Lite, 3.5 Flash / Flash-Lite, and 3.6 Flash:
+    /// `thinkingLevel` in `MINIMAL | LOW | MEDIUM | HIGH`.
+    LevelMinimalToHigh,
+    /// Gemini 3.1 Pro, 3.7 Flash, 3.8 Flash, and Gemini 4 Carbon / Argon:
+    /// `thinkingLevel` in `LOW | MEDIUM | HIGH` (`MINIMAL` and `XHIGH` return 400).
+    LevelLowToHigh,
+    /// Gemini 3 Pro (non-image): `thinkingLevel` in `LOW | HIGH` only.
+    LevelLowOrHigh,
+    /// Gemini 4 Neon and Hydrogen: `thinkingLevel` in `LOW | MEDIUM | HIGH | XHIGH`
+    /// (`MINIMAL` and `thinkingBudget` return 400).
+    LevelLowToXHigh,
+}
+
+impl GeminiThinkingProfile {
+    fn parse(model: &str) -> Option<Self> {
+        let lower = model.to_ascii_lowercase();
+        let (_, rest) = lower.split_once("gemini-")?;
+        // Image, live, TTS, and native-audio models follow separate thinking
+        // rules (or reject thinking levels on generateContent); leave them unset.
+        if rest.contains("-image")
+            || rest.contains("-live")
+            || rest.contains("-tts")
+            || rest.contains("-native-audio")
+        {
+            return None;
+        }
+        if matches_model_prefix(rest, "4-neon") || matches_model_prefix(rest, "4-hydrogen") {
+            return Some(Self::LevelLowToXHigh);
+        }
+        if matches_model_prefix(rest, "4-carbon") || matches_model_prefix(rest, "4-argon") {
+            return Some(Self::LevelLowToHigh);
+        }
+        if (matches_model_prefix(rest, "3.8-flash") || matches_model_prefix(rest, "3.7-flash"))
+            && !rest.contains("-lite")
+        {
+            return Some(Self::LevelLowToHigh);
+        }
+        if matches_model_prefix(rest, "3.6-flash")
+            || matches_model_prefix(rest, "3.5-flash")
+            || matches_model_prefix(rest, "3.1-flash-lite")
+            || matches_model_prefix(rest, "3-flash")
+        {
+            return Some(Self::LevelMinimalToHigh);
+        }
+        if matches_model_prefix(rest, "3.1-pro") {
+            return Some(Self::LevelLowToHigh);
+        }
+        if matches_model_prefix(rest, "3-pro") {
+            return Some(Self::LevelLowOrHigh);
+        }
+        if matches_model_prefix(rest, "2.5-flash") {
+            return Some(Self::Budget25 { can_disable: true });
+        }
+        if matches_model_prefix(rest, "2.5-pro") {
+            return Some(Self::Budget25 { can_disable: false });
+        }
+        None
+    }
+
+    fn config_for(self, effort: ReasoningEffort) -> GeminiThinkingConfig {
+        match self {
+            // Token budgets follow Google's published reasoning_effort ->
+            // thinking_budget table: 0 (off on 2.5 Flash / Flash-Lite),
+            // 1,024 (minimal/low), 8,192 (medium), 24,576 (high+).
+            Self::Budget25 { can_disable } => {
+                let thinking_budget = match effort {
+                    ReasoningEffort::None if can_disable => 0,
+                    ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                        1_024
+                    }
+                    ReasoningEffort::Medium => 8_192,
+                    ReasoningEffort::High
+                    | ReasoningEffort::XHigh
+                    | ReasoningEffort::Max
+                    | ReasoningEffort::Ultra
+                    | ReasoningEffort::Persistent => 24_576,
+                };
+                GeminiThinkingConfig::Budget { thinking_budget }
+            }
+            Self::LevelMinimalToHigh => GeminiThinkingConfig::Level {
+                thinking_level: match effort {
+                    ReasoningEffort::None | ReasoningEffort::Minimal => {
+                        GeminiThinkingLevel::Minimal
+                    }
+                    ReasoningEffort::Low => GeminiThinkingLevel::Low,
+                    ReasoningEffort::Medium => GeminiThinkingLevel::Medium,
+                    ReasoningEffort::High
+                    | ReasoningEffort::XHigh
+                    | ReasoningEffort::Max
+                    | ReasoningEffort::Ultra
+                    | ReasoningEffort::Persistent => GeminiThinkingLevel::High,
+                },
+            },
+            Self::LevelLowToHigh => GeminiThinkingConfig::Level {
+                thinking_level: match effort {
+                    ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                        GeminiThinkingLevel::Low
+                    }
+                    ReasoningEffort::Medium => GeminiThinkingLevel::Medium,
+                    ReasoningEffort::High
+                    | ReasoningEffort::XHigh
+                    | ReasoningEffort::Max
+                    | ReasoningEffort::Ultra
+                    | ReasoningEffort::Persistent => GeminiThinkingLevel::High,
+                },
+            },
+            Self::LevelLowOrHigh => GeminiThinkingConfig::Level {
+                thinking_level: match effort {
+                    ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                        GeminiThinkingLevel::Low
+                    }
+                    ReasoningEffort::Medium
+                    | ReasoningEffort::High
+                    | ReasoningEffort::XHigh
+                    | ReasoningEffort::Max
+                    | ReasoningEffort::Ultra
+                    | ReasoningEffort::Persistent => GeminiThinkingLevel::High,
+                },
+            },
+            Self::LevelLowToXHigh => GeminiThinkingConfig::Level {
+                thinking_level: match effort {
+                    ReasoningEffort::None | ReasoningEffort::Minimal | ReasoningEffort::Low => {
+                        GeminiThinkingLevel::Low
+                    }
+                    ReasoningEffort::Medium => GeminiThinkingLevel::Medium,
+                    ReasoningEffort::High => GeminiThinkingLevel::High,
+                    ReasoningEffort::XHigh
+                    | ReasoningEffort::Max
+                    | ReasoningEffort::Ultra
+                    | ReasoningEffort::Persistent => GeminiThinkingLevel::XHigh,
+                },
+            },
+        }
+    }
+}
+
+fn matches_model_prefix(rest: &str, prefix: &str) -> bool {
+    rest == prefix
+        || rest
+            .strip_prefix(prefix)
+            .is_some_and(|tail| tail.starts_with('-'))
+}
+
+fn thinking_config_for(
+    model: &str,
+    effort: Option<ReasoningEffort>,
+) -> Option<GeminiThinkingConfig> {
+    match effort {
+        Some(effort) => GeminiThinkingProfile::parse(model).map(|p| p.config_for(effort)),
+        None => default_thinking_config_for(model),
+    }
+}
+
 fn default_thinking_config_for(model: &str) -> Option<GeminiThinkingConfig> {
     let model = model.to_ascii_lowercase();
     // These matches are substring matches, so `gemini-N.5-flash` also covers
@@ -445,7 +644,7 @@ fn default_thinking_config_for(model: &str) -> Option<GeminiThinkingConfig> {
     let is_35_flash_non_lite = model.contains("gemini-3.5-flash") && !model.contains("-lite");
     let is_38_flash_non_lite = model.contains("gemini-3.8-flash") && !model.contains("-lite");
     if is_25_flash || is_35_flash_non_lite || is_38_flash_non_lite {
-        return Some(GeminiThinkingConfig { thinking_budget: 0 });
+        return Some(GeminiThinkingConfig::Budget { thinking_budget: 0 });
     }
     None
 }
@@ -456,6 +655,7 @@ fn first_text(response: &GeminiResponse) -> Option<String> {
     let joined: String = content
         .parts
         .iter()
+        .filter(|p| !p.thought)
         .filter_map(|p| p.text.as_deref())
         .collect();
     if joined.is_empty() {
@@ -849,5 +1049,157 @@ mod tests {
         let request = ChatRequest::user_prompt("emit json");
         let body = serde_json::to_value(provider.build_request(&request, None)).unwrap();
         assert!(body.pointer("/generationConfig/thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn build_request_omits_thinking_config_for_gemini_4_when_effort_is_unset() {
+        for model in [
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-argon",
+        ] {
+            let provider = GeminiProvider::new(SecretString::from("test-key"), model).unwrap();
+            let body =
+                serde_json::to_value(provider.build_request(&ChatRequest::user_prompt("x"), None))
+                    .unwrap();
+            assert!(
+                body.pointer("/generationConfig/thinkingConfig").is_none(),
+                "{model}: {body}"
+            );
+        }
+    }
+
+    fn request_thinking_config(model: &str, effort: ReasoningEffort) -> Option<serde_json::Value> {
+        let provider = GeminiProvider::new(SecretString::from("test-key"), model)
+            .unwrap()
+            .with_reasoning_effort(Some(effort));
+        let body =
+            serde_json::to_value(provider.build_request(&ChatRequest::user_prompt("x"), None))
+                .unwrap();
+        let config = body.pointer("/generationConfig/thinkingConfig").cloned();
+        if let Some(obj) = config.as_ref().and_then(serde_json::Value::as_object) {
+            // Gemini rejects requests that send both fields together.
+            assert!(
+                !(obj.contains_key("thinkingLevel") && obj.contains_key("thinkingBudget")),
+                "{model} {effort:?}: {body}"
+            );
+        }
+        config
+    }
+
+    #[rstest::rstest]
+    #[case::none("gemini-4-hydrogen", ReasoningEffort::None, "LOW")]
+    #[case::minimal("gemini-4-hydrogen", ReasoningEffort::Minimal, "LOW")]
+    #[case::low("gemini-4-hydrogen", ReasoningEffort::Low, "LOW")]
+    #[case::medium("gemini-4-hydrogen", ReasoningEffort::Medium, "MEDIUM")]
+    #[case::high("gemini-4-hydrogen", ReasoningEffort::High, "HIGH")]
+    #[case::xhigh("gemini-4-hydrogen", ReasoningEffort::XHigh, "XHIGH")]
+    #[case::max("gemini-4-hydrogen", ReasoningEffort::Max, "XHIGH")]
+    #[case::ultra("gemini-4-hydrogen", ReasoningEffort::Ultra, "XHIGH")]
+    #[case::persistent("gemini-4-hydrogen", ReasoningEffort::Persistent, "XHIGH")]
+    #[case::neon_xhigh("gemini-4-neon", ReasoningEffort::XHigh, "XHIGH")]
+    #[case::neon_cyber_low("gemini-4-neon-cyber", ReasoningEffort::None, "LOW")]
+    #[case::qualified_path(
+        "publishers/google/models/gemini-4-hydrogen",
+        ReasoningEffort::Low,
+        "LOW"
+    )]
+    #[case::carbon_minimal("gemini-4-carbon", ReasoningEffort::Minimal, "LOW")]
+    #[case::carbon_xhigh_clamps("gemini-4-carbon", ReasoningEffort::XHigh, "HIGH")]
+    #[case::argon_max_clamps("gemini-4-argon", ReasoningEffort::Max, "HIGH")]
+    #[case::flash_38_none_clamps("gemini-3.8-flash", ReasoningEffort::None, "LOW")]
+    #[case::flash_38_medium("gemini-3.8-flash", ReasoningEffort::Medium, "MEDIUM")]
+    #[case::flash_38_xhigh_clamps("gemini-3.8-flash", ReasoningEffort::XHigh, "HIGH")]
+    #[case::flash_37_low("gemini-3.7-flash", ReasoningEffort::Low, "LOW")]
+    #[case::pro_31_minimal_clamps("gemini-3.1-pro-preview", ReasoningEffort::Minimal, "LOW")]
+    #[case::pro_31_xhigh_clamps("gemini-3.1-pro-preview", ReasoningEffort::XHigh, "HIGH")]
+    #[case::flash_36_minimal("gemini-3.6-flash", ReasoningEffort::Minimal, "MINIMAL")]
+    #[case::flash_35_none("gemini-3.5-flash", ReasoningEffort::None, "MINIMAL")]
+    #[case::flash_35_high("gemini-3.5-flash", ReasoningEffort::High, "HIGH")]
+    #[case::flash_35_lite_minimal("gemini-3.5-flash-lite", ReasoningEffort::Minimal, "MINIMAL")]
+    #[case::flash_35_lite_low("gemini-3.5-flash-lite", ReasoningEffort::Low, "LOW")]
+    #[case::flash_31_lite_none("gemini-3.1-flash-lite", ReasoningEffort::None, "MINIMAL")]
+    #[case::flash_3_minimal("gemini-3-flash-preview", ReasoningEffort::Minimal, "MINIMAL")]
+    #[case::pro_3_low("gemini-3-pro-preview", ReasoningEffort::Minimal, "LOW")]
+    #[case::pro_3_medium_clamps("gemini-3-pro-preview", ReasoningEffort::Medium, "HIGH")]
+    #[case::pro_3_xhigh_clamps("gemini-3-pro-preview", ReasoningEffort::XHigh, "HIGH")]
+    fn reasoning_effort_maps_to_thinking_level_on_gemini_3_and_4(
+        #[case] model: &str,
+        #[case] effort: ReasoningEffort,
+        #[case] expected: &str,
+    ) {
+        let config = request_thinking_config(model, effort).expect("thinkingConfig present");
+        assert_eq!(
+            config,
+            json!({ "thinkingLevel": expected }),
+            "{model} {effort:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::flash_none("gemini-2.5-flash", ReasoningEffort::None, 0)]
+    #[case::flash_lite_none("gemini-2.5-flash-lite", ReasoningEffort::None, 0)]
+    #[case::flash_minimal("gemini-2.5-flash", ReasoningEffort::Minimal, 1_024)]
+    #[case::flash_low("gemini-2.5-flash", ReasoningEffort::Low, 1_024)]
+    #[case::flash_medium("gemini-2.5-flash", ReasoningEffort::Medium, 8_192)]
+    #[case::flash_high("gemini-2.5-flash", ReasoningEffort::High, 24_576)]
+    #[case::flash_xhigh_clamps("gemini-2.5-flash", ReasoningEffort::XHigh, 24_576)]
+    #[case::pro_none_cannot_disable("gemini-2.5-pro", ReasoningEffort::None, 1_024)]
+    #[case::pro_medium("gemini-2.5-pro", ReasoningEffort::Medium, 8_192)]
+    #[case::pro_max_clamps("gemini-2.5-pro", ReasoningEffort::Max, 24_576)]
+    fn reasoning_effort_maps_to_thinking_budget_on_gemini_25(
+        #[case] model: &str,
+        #[case] effort: ReasoningEffort,
+        #[case] expected: i32,
+    ) {
+        let config = request_thinking_config(model, effort).expect("thinkingConfig present");
+        assert_eq!(
+            config,
+            json!({ "thinkingBudget": expected }),
+            "{model} {effort:?}"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_omits_thinking_config_for_unsupported_or_unverified_models() {
+        for model in [
+            "gemini-2.0-flash",
+            "gemini-1.5-pro",
+            "gemini-3.8-flash-lite",
+            "gemini-2.5-flash-image",
+            "gemini-3-pro-image-preview",
+            "gemini-3.1-flash-image",
+            "gemini-4-live",
+            "gemini-2.5-flash-native-audio-preview",
+            "custom-model",
+        ] {
+            for effort in [
+                ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::High,
+            ] {
+                assert!(
+                    request_thinking_config(model, effort).is_none(),
+                    "{model} {effort:?} must omit thinkingConfig"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_text_skips_thought_parts() {
+        let response: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal reasoning", "thought": true },
+                        { "text": "{\"ok\":true}" }
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+        assert_eq!(first_text(&response).as_deref(), Some("{\"ok\":true}"));
     }
 }

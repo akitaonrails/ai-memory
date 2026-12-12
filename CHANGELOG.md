@@ -13,6 +13,22 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
+  `generationConfig.thinkingConfig` for both the `gemini` and `vertex`
+  providers. Gemini 3 and Gemini 4 models emit `thinkingLevel` clamped to each
+  model's published enum (`LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-neon` and
+  `gemini-4-hydrogen`, `LOW`/`MEDIUM`/`HIGH` on `gemini-4-carbon`,
+  `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.1-pro`,
+  `MINIMAL`/`LOW`/`MEDIUM`/`HIGH` on `gemini-3-flash`, `gemini-3.1-flash-lite`,
+  `gemini-3.5-flash`, `gemini-3.5-flash-lite` and `gemini-3.6-flash`, and
+  `LOW`/`HIGH` on `gemini-3-pro`), and Gemini 2.5 models emit `thinkingBudget`
+  (`0` for `none` on 2.5 Flash/Flash-Lite, `1024`/`8192`/`24576` otherwise).
+  Leaving `llm_reasoning_effort` unset keeps the existing defaults unchanged
+  (`thinkingBudget: 0` on 2.5 Flash/Flash-Lite, 3.5 Flash non-lite, and 3.8
+  Flash non-lite; omitted elsewhere). `GeminiProvider` also skips response
+  parts marked `thought: true` so thought summaries never mix into structured
+  JSON output.
+
 - MiniMax Code (`mcode` 0.8.3, alias `minimax-code`) is a supported agent.
   `install-mcp --client mcode` merges an HTTP entry into the `mcpServers` map of
   `<data dir>/mcp.json` (`$MINIMAX_DATA_DIR`, else `~/.minimax`), or the

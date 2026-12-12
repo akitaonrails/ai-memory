@@ -562,7 +562,8 @@ pub struct Config {
     /// `max`, `ultra`, `persistent`. Each provider maps this to its
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`).
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
@@ -9637,6 +9638,29 @@ input_token_safety_margin = {margin}
             data_dir: tmp.path().to_path_buf(),
             llm_provider: Some("openai-oauth".into()),
             llm_reasoning_effort: effort,
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.reasoning_effort, effort);
+    }
+
+    #[rstest]
+    #[case::gemini_low("gemini", Some(ReasoningEffort::Low))]
+    #[case::vertex_xhigh("vertex", Some(ReasoningEffort::XHigh))]
+    #[case::gemini_unset("gemini", None)]
+    fn gemini_and_vertex_provider_config_forward_reasoning_effort(
+        #[case] provider_name: &str,
+        #[case] effort: Option<ReasoningEffort>,
+    ) {
+        let cfg = Config {
+            llm_provider: Some(provider_name.into()),
+            llm_model: Some("gemini-4-hydrogen".into()),
+            llm_reasoning_effort: effort,
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("synthetic-key")),
+                ..RuntimeEnv::default()
+            },
             ..Config::default()
         };
 
