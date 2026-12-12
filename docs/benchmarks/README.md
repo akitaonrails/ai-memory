@@ -13,6 +13,8 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 
 | date | dataset | mode | overall hit@5 | file |
 |---|---|---|---|---|
+| **2026-12-12** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.5 release)** | **0.953** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
+| **2026-12-12** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.5 release)** | **0.943** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
 | **2026-12-02** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.0 release)** | **0.953** | [longmemeval-s-3.7.0-release.md](longmemeval-s-3.7.0-release.md) |
 | **2026-12-02** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.0 release)** | **0.945** | [longmemeval-s-3.7.0-release.md](longmemeval-s-3.7.0-release.md) |
 | **2026-11-18** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.5.0 release)** | **0.953** | [longmemeval-s-3.5.0-release.md](longmemeval-s-3.5.0-release.md) |
@@ -50,6 +52,12 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 | 2026-09-01 | LongMemEval-S (v1) | local embeddings (2.0 default, prior) | 0.823 | [longmemeval-s-2026-09-01-local.md](longmemeval-s-2026-09-01-local.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm, stopword-filtered FTS (prior) | 0.668 | [longmemeval-s-2026-09-01-fts.md](longmemeval-s-2026-09-01-fts.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm (pre-2.0 FTS) | 0.617 | [longmemeval-s-2026-09-01.md](longmemeval-s-2026-09-01.md) |
+
+The 3.7.5 patch-release run matched 3.7.0's FTS numbers in every slice. Local
+`hit@5` moved from 0.945 to 0.943 within its run-to-run variance, and local
+`hit@1` from 0.766 to 0.753, back at the 3.5.0 value; the harness now replays
+each haystack session once per question, so the ingested corpus differs
+slightly. See the [3.7.5 release report](longmemeval-s-3.7.5-release.md).
 
 The 3.4.0 minor-release run matched 3.3.3's FTS numbers overall and in every
 slice, and local `hit@5` moved from 0.943 to 0.940 within its run-to-run
