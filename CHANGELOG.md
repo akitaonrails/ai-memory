@@ -27,6 +27,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `password`, `apiKey` and `clientSecret` were stored in clear while
   `DB_PASSWORD => …` was redacted. (#2823)
 
+- Kept WebVTT captions whose cue identifiers look like comments, styles,
+  or regions. The document importer previously dropped those captions.
+
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
   `Copilot`, `Pi`, `OMP`, `Command Code`, `OpenCode`, `OpenCode 2`, and `Crush`)
