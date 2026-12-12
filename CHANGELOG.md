@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
+  rewrote commands containing non-ASCII paths with escapes and line breaks. (#2827)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
