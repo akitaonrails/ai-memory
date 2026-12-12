@@ -39,7 +39,7 @@ version in [`docs/changelog/`](docs/changelog/):
 
 - Preserved FTS5 proximity searches such as `NEAR(alpha beta, 2)`. Search
   previously returned pages with only one term or with the terms too far
-  apart, including matches from the CJK and Arabic indexes.
+  apart, including matches from the CJK and Arabic indexes. (#2840)
 
 - Matched unspaced CJK queries of three or more characters against a bounded,
   deduplicated set of overlapping bigram `OR` terms alongside the contiguous
