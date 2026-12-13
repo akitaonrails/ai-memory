@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Documented BF16.ai as an endpoint for the existing `openai-compat` provider.
+  (#2867)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed

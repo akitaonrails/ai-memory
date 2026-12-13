@@ -3839,6 +3839,20 @@ key can use. These models accept the default strict `json_schema` structured
 calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
 This example configures the LLM only; configure embeddings separately.
 
+[BF16.ai](https://bf16.ai/docs) is a remote `openai-compat` endpoint.
+Consolidation can automatically send session observations and wiki text to
+BF16.ai. If you can share that data, set `BF16_API_KEY` in your shell.
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.bf16.ai/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen4-35b-a3b-uncensored
+-e LLM_API_KEY="$BF16_API_KEY"
+```
+
+This example configures only the LLM. Keep the full
+[model ID](https://api.bf16.ai/v1/models) for the uncensored Qwen4 35B-A3B variant.
+
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the
 `openai-compat` embedder. Create a key at

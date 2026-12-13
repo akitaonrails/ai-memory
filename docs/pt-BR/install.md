@@ -3796,6 +3796,22 @@ Consulte a [documentação do Nodecode](https://nodecode.ai/docs/cyber) para
 detalhes. Este exemplo configura apenas o LLM; configure embeddings
 separadamente.
 
+O [BF16.ai](https://bf16.ai/docs) é um endpoint remoto do provedor
+`openai-compat`. A consolidação pode enviar automaticamente observações de
+sessão e textos da wiki ao BF16.ai. Se puder compartilhar esses dados,
+defina `BF16_API_KEY` no shell.
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.bf16.ai/v1
+-e AI_MEMORY_LLM_MODEL=qwen/qwen4-35b-a3b-uncensored
+-e LLM_API_KEY="$BF16_API_KEY"
+```
+
+Este exemplo configura apenas o LLM. Mantenha o
+[ID completo do modelo](https://api.bf16.ai/v1/models) para a variante sem
+censura do Qwen4 35B-A3B.
+
 O [AssetFeed](https://assetfeed.com/models/embeddings) fornece um endpoint de
 embeddings no formato da OpenAI e funciona com o embedder `openai-compat`. Crie
 uma chave em https://assetfeed.com/api-keys e passe-a por `EMBEDDING_API_KEY`.
