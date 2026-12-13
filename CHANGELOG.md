@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept project dashboard filters, sort order, and pagination when switching
+  tabs so the next refresh still shows the selected results.
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
