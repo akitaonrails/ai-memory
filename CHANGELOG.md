@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Kept the optional wiki deletion check from skipping real deletions when
+  live pages with non-Markdown or temporary filenames counted toward its
+  missing-page threshold. (#929)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed

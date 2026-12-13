@@ -224,8 +224,10 @@ automatic mutation to a background loop:
 - A page's file must be observed missing on **two consecutive** reconcile
   passes (not one) before anything happens, and the check is re-verified
   against the live filesystem immediately before acting.
-- Only pages the walk could ever have returned are eligible. `bootstrap.md`,
-  `_meta.md`, and `_pending/` sidecars are never candidates, and a project
+- Only pages the walk could ever have returned are eligible. Files without
+  a lowercase `.md` extension and temporary files named `.ai-memory-tmp.*`
+  do not count toward the missing-page threshold. The walk also excludes
+  `bootstrap.md`, `_meta.md`, and `_pending/` sidecars. A project
   whose walk hit `NotFound` (a vanished subdirectory, a whole project
   directory gone mid-pass) contributes no "missing" evidence for that pass.
   `sessions/*.md` pages are excluded too, for an unrelated reason: a
