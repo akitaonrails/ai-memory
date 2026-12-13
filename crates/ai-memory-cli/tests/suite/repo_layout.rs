@@ -267,12 +267,7 @@ fn codeql_workflow_loads_local_models() {
 
 /// `.codex/config.toml` raises Codex's `project_doc_max_bytes` so Codex loads
 /// the whole `AGENTS.md` (#2684). Codex truncates instructions past that budget
-/// with only a warning. Per
-/// <https://developers.openai.com/codex/guides/agents-md>, Codex takes one file
-/// per directory from the project root down to the working directory
-/// (`AGENTS.override.md` first, then `AGENTS.md`, then any
-/// `project_doc_fallback_filenames`) and stops once their combined size reaches
-/// the budget. So every directory's chain must fit, not only the root file.
+/// with only a warning, so every chain the walk below finds must fit.
 #[test]
 fn agents_md_chains_fit_the_codex_project_doc_budget() {
     let repo_root = crates_dir()
@@ -287,20 +282,62 @@ fn agents_md_chains_fit_the_codex_project_doc_budget() {
         .and_then(toml_edit::Item::as_integer)
         .and_then(|budget| u64::try_from(budget).ok())
         .expect(".codex/config.toml must set a non-negative integer project_doc_max_bytes");
-    let mut names = vec!["AGENTS.override.md".to_owned(), "AGENTS.md".to_owned()];
-    if let Some(fallbacks) = config
+    let fallbacks: Vec<String> = config
         .get("project_doc_fallback_filenames")
         .and_then(toml_edit::Item::as_array)
-    {
-        names.extend(
-            fallbacks
+        .map(|names| {
+            names
                 .iter()
-                .filter_map(|name| name.as_str().map(str::to_owned)),
-        );
-    }
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
 
+    let over_budget = codex_chains_over_budget(&repo_root, budget, &fallbacks);
+    assert!(
+        over_budget.is_empty(),
+        "Codex would truncate the instructions it loads in {}: over the {budget}-byte \
+         project_doc_max_bytes in .codex/config.toml. Move maintainer-only sections into \
+         docs/ and leave a one-line pointer, or raise project_doc_max_bytes.",
+        over_budget.join(", ")
+    );
+}
+
+#[test]
+fn codex_chain_walk_follows_the_agents_md_rules() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, bytes: usize| {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x".repeat(bytes)).unwrap();
+    };
+    write("AGENTS.override.md", 10);
+    write("AGENTS.md", 100);
+    write("sub/AGENTS.md", 50);
+    write("sub/deep/NOTES.md", 30);
+    write("nested/.git", 0);
+    write("nested/AGENTS.md", 100);
+
+    assert_eq!(
+        codex_chains_over_budget(root.path(), 70, &["NOTES.md".to_owned()]),
+        ["sub/deep (90 bytes)"]
+    );
+}
+
+/// Directories under `root` where the instructions Codex loads exceed `budget`.
+/// Per <https://developers.openai.com/codex/guides/agents-md>, Codex takes one
+/// file per directory from the project root down to the working directory
+/// (`AGENTS.override.md`, else `AGENTS.md`, else the first fallback name),
+/// skips empty files, and stops once their combined size reaches the budget. A
+/// directory with its own `.git` is a project root of its own (a worktree or
+/// submodule), so its chain starts over and the walk leaves it out.
+fn codex_chains_over_budget(root: &Path, budget: u64, fallbacks: &[String]) -> Vec<String> {
+    let names: Vec<&str> = ["AGENTS.override.md", "AGENTS.md"]
+        .into_iter()
+        .chain(fallbacks.iter().map(String::as_str))
+        .collect();
     let mut over_budget = Vec::new();
-    let mut pending = vec![(repo_root.clone(), 0_u64)];
+    let mut pending = vec![(root.to_path_buf(), 0_u64)];
     while let Some((dir, inherited)) = pending.pop() {
         let loaded = names
             .iter()
@@ -311,7 +348,7 @@ fn agents_md_chains_fit_the_codex_project_doc_budget() {
             });
         let total = inherited + loaded;
         if total > budget {
-            let relative = dir.strip_prefix(&repo_root).unwrap_or(&dir);
+            let relative = dir.strip_prefix(root).unwrap_or(&dir);
             let shown = if relative.as_os_str().is_empty() {
                 Path::new(".")
             } else {
@@ -320,24 +357,21 @@ fn agents_md_chains_fit_the_codex_project_doc_budget() {
             over_budget.push(format!("{} ({total} bytes)", shown.display()));
             continue;
         }
-        for entry in fs::read_dir(&dir).expect("read directory").flatten() {
+        let entries =
+            fs::read_dir(&dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
             let skipped = matches!(
                 entry.file_name().to_str(),
                 Some(".git" | "target" | "node_modules")
             );
-            if !skipped && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                pending.push((entry.path(), total));
+            let own_root = path.join(".git").exists();
+            if !skipped && !own_root && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push((path, total));
             }
         }
     }
-
-    assert!(
-        over_budget.is_empty(),
-        "Codex would truncate the instructions it loads in {}: over the {budget}-byte \
-         project_doc_max_bytes in .codex/config.toml. Move maintainer-only sections into \
-         docs/ and leave a one-line pointer, or raise project_doc_max_bytes.",
-        over_budget.join(", ")
-    );
+    over_budget
 }
 
 fn parse_okf_family_match(
