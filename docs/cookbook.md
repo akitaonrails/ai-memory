@@ -456,10 +456,11 @@ attribution, not a role, and it is empty on anonymous and single-operator
 servers, so treat an empty value as not root. The server itself does not check
 who answers. `/web` shows the mailbox and leaves every message pending.
 
-The list is oldest-first, 50 rows by default and 200 at most, so keep the
-inbox you poll from drained. A companion can wake on the `message_send`
-observer webhook, then list; the webhook carries scope and actor, and the
-orchestrator still polls.
+The list is oldest first, 50 rows per page by default and 200 at most.
+If a full page has no match, pass its last `id` as `after_id` to
+`memory_message_list` and keep looking on the next page. A companion can
+wake on the `message_send` observer webhook, then list. The webhook carries
+scope and actor, and the orchestrator still polls.
 
 Full layout and limits:
 [`agent-messaging.md`](agent-messaging.md#operator-decisions-by-subject-and-body).
