@@ -11,6 +11,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopped `export-okf` from linking to absent directories in the bundle
+  index after their last page was deleted.
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
