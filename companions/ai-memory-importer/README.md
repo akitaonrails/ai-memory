@@ -84,9 +84,10 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text, while fenced code
-blocks and inline code spans stay literal. `--workspace` and `--project` name
-the one destination.
+its new path and a link to anything else becomes plain text. Code blocks and
+inline code spans stay literal, including examples inside lists and block quotes
+and spans that cross line breaks. `--workspace` and `--project` name the one
+destination.
 
 `agentmemory-export --file <export.json> --mapping <mapping.json>` reads the
 `ExportData` JSON file agentmemory's export command writes. It takes a file
