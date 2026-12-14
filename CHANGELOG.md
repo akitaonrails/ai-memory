@@ -36,6 +36,9 @@ version in [`docs/changelog/`](docs/changelog/):
   it, and `export-okf` writes a link to a page in the same directory or below
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
+- Preserved literal `[[...]]` in nested and indented code blocks and
+  multiline code spans during agentmemory vault imports. Reimporting
+  an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
 
 ## [3.7.5] - 2026-12-12
 
