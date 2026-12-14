@@ -40,7 +40,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `ai-memory upgrade` refreshes it, resolving it the way the lifecycle hooks
   in the same refresh do. Upgrades rewrote it to a bare `ai-memory.exe` (or
   `ai-memory`), which fails to start when the binary is not on `PATH` and
-  stops Antigravity token usage from being recorded. (#2870)
+  stops Antigravity token usage from being recorded. `uninstall` now also
+  recognizes Antigravity hooks and the status line when Windows wrote their
+  binary by its 8.3 short name (`AI-MEM~1.EXE`, used for a path with a space),
+  instead of leaving them behind. (#2870)
 
 ## [3.7.5] - 2026-12-12
 

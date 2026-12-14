@@ -3919,6 +3919,15 @@ fn apply_to_antigravity_settings(
     Ok(())
 }
 
+/// Whether a hook command string names an ai-memory binary: `ai-memory`, the
+/// crate's `ai_memory` spelling, or the Windows 8.3 short name `AI-MEM~N` that
+/// Antigravity's unquoted `cmd /c` commands use for a spaced path (#2353).
+/// Callers still gate on the hook argv signature; this only names the binary.
+pub(crate) fn command_names_ai_memory_binary(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("ai-memory") || lower.contains("ai_memory") || lower.contains("ai-mem~")
+}
+
 /// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
 ///
 /// Returns `None` if `command` is not an ai-memory statusline wrapper.
@@ -3927,11 +3936,7 @@ fn apply_to_antigravity_settings(
 /// pre-existing user `statusLine` command via `--chain-command-b64`.
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
-    // The rendered binary may be a Windows 8.3 short path for a spaced
-    // install directory (`AI-MEM~1.EXE`), which keeps only the `ai-mem`
-    // prefix; `ai_memory` covers binaries named after the crate.
-    let lower = command.to_ascii_lowercase();
-    let is_ours = (lower.contains("ai-mem") || lower.contains("ai_memory"))
+    let is_ours = command_names_ai_memory_binary(command)
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));

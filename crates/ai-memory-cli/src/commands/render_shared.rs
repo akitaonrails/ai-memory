@@ -2090,11 +2090,11 @@ pub(crate) fn build_antigravity_statusline_command(
     // beside it keep working (#2870). Script platforms (the Docker wrappers
     // force one) keep the bare name: the host resolves the wrapper from PATH,
     // and this process's own path would be the one inside the container.
-    let exe = if absolute_paths || local_hook_policy_v1_supported() {
-        hook_embedded_exe_path()
-    } else {
-        PathBuf::from(FALLBACK_HOOK_EXE)
-    };
+    let exe = antigravity_statusline_exe(
+        absolute_paths,
+        local_hook_policy_v1_supported(),
+        hook_embedded_exe_path,
+    );
     // The status line uses cmd /c on Windows, like the lifecycle hooks.
     // https://antigravity.google/docs/cli/statusline/#configuration
     let quote = if cfg!(windows) {
@@ -2103,6 +2103,20 @@ pub(crate) fn build_antigravity_statusline_command(
         NativeQuote::Posix
     };
     antigravity_statusline_command_with_exe(&exe, data_dir, chain_command, quote)
+}
+
+/// The binary [`build_antigravity_statusline_command`] names, with the
+/// platform check and the embedded path injected for tests.
+fn antigravity_statusline_exe(
+    absolute_paths: bool,
+    native_platform: bool,
+    embedded: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if absolute_paths || native_platform {
+        embedded()
+    } else {
+        PathBuf::from(FALLBACK_HOOK_EXE)
+    }
 }
 
 fn antigravity_statusline_command_with_exe(
@@ -6147,6 +6161,28 @@ if (inheritOnly) {
         assert_eq!(
             build_antigravity_statusline_command(data_dir, true, None),
             expected
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_exe_follows_the_hook_platform() {
+        let embedded = || PathBuf::from("/opt/ai-memory/bin/ai-memory");
+        // Native hooks embed the binary whether or not absolute paths were
+        // asked for: `upgrade` re-renders with them off (#2870).
+        assert_eq!(
+            antigravity_statusline_exe(false, true, embedded),
+            embedded()
+        );
+        assert_eq!(antigravity_statusline_exe(true, true, embedded), embedded());
+        // A script platform (the Docker wrappers) keeps the bare name the host
+        // resolves from PATH, unless absolute paths were asked for.
+        assert_eq!(
+            antigravity_statusline_exe(false, false, embedded),
+            PathBuf::from(FALLBACK_HOOK_EXE)
+        );
+        assert_eq!(
+            antigravity_statusline_exe(true, false, embedded),
+            embedded()
         );
     }
 
