@@ -354,11 +354,17 @@ fn codex_chains_over_budget(root: &Path, budget: u64, fallbacks: &[String]) -> V
             } else {
                 relative
             };
-            over_budget.push(format!("{} ({total} bytes)", shown.display()));
+            // Forward slashes on every OS, so the report and the fixture
+            // assertion read the same on Windows.
+            let shown = shown.to_string_lossy().replace('\\', "/");
+            over_budget.push(format!("{shown} ({total} bytes)"));
             continue;
         }
-        let entries =
-            fs::read_dir(&dir).unwrap_or_else(|err| panic!("read {}: {err}", dir.display()));
+        // A directory the test cannot list (an untracked, root-owned data dir
+        // in a contributor's checkout) is one Codex cannot run from either.
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             let skipped = matches!(
