@@ -19,6 +19,12 @@ version in [`docs/changelog/`](docs/changelog/):
   `memory_lint` run reported the report itself as a broken link and each run
   returned one more finding than the last. The finding kind, severity and
   page list an LLM returns are escaped the same way. (#2886)
+- Titled a page read from the database fallback the way the disk read does.
+  When the page file was missing, `memory_read_page` returned a blank
+  frontmatter `title` as `""` instead of the body's H1, and `/admin/read-page`
+  (behind `ai-memory read-page`) did the same on both its disk and fallback
+  branches. Both now skip a blank title for the H1, then the path stem.
+  (#2889)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
