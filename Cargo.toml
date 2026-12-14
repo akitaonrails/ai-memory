@@ -124,7 +124,7 @@ getrandom = "0.4"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 
 # Storage.
-rusqlite = { version = "0.41", features = ["bundled", "backup", "fallible_uint"] }
+rusqlite = { version = "0.43", features = ["bundled", "backup", "fallible_uint"] }
 refinery = { version = "0.10", features = ["rusqlite"] }
 sha2 = "0.11"
 # Argon2id PHC for human passwords. Tokens stay SHA-256+pepper (hot-path
