@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Scrubbed provider text before the openai-compat tolerant-fallback debug
+  log. The head/tail excerpt was cut from raw provider output, which can
+  echo prompt content; it now goes through the built-in sanitizer first,
+  like provider error bodies.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
