@@ -1097,6 +1097,21 @@ fn bounded_query_filter<'a>(
     )
 }
 
+/// A `path_prefix` is matched literally, as `memory_recent` matches it: a
+/// nonblank value keeps its spaces, so `"reports/weekly "` never also admits
+/// `reports/weekly-summary.md`. Only an all-blank value means no filter (#2876).
+fn literal_query_filter<'a>(
+    name: &str,
+    value: Option<&'a str>,
+    max_len: usize,
+) -> Result<Option<&'a str>, McpError> {
+    validate_query_filter(
+        name,
+        value.filter(|value| !value.trim().is_empty()),
+        max_len,
+    )
+}
+
 fn validate_query_filter<'a>(
     name: &str,
     value: Option<&'a str>,
@@ -1136,8 +1151,14 @@ fn retrieval_filters_json(
     };
     set("kind", args.kind.as_deref());
     set("tier", args.tier.as_deref());
-    set("path_prefix", args.path_prefix.as_deref());
     set("tag", args.tag.as_deref());
+    // Recorded as matched: literally, not trimmed (#2876).
+    if let Some(prefix) = args.path_prefix.as_deref().filter(|v| !v.trim().is_empty()) {
+        map.insert(
+            "path_prefix".to_string(),
+            serde_json::Value::String(prefix.to_string()),
+        );
+    }
     if include_expired {
         map.insert("include_expired".to_string(), serde_json::Value::Bool(true));
     }
@@ -1159,7 +1180,7 @@ fn query_page_filter(args: &QueryArgs) -> Result<ai_memory_store::PageFilter<'_>
         args.kind.as_deref(),
         ai_memory_core::page::MAX_PAGE_KIND_LEN,
     )?;
-    let path_prefix = bounded_query_filter(
+    let path_prefix = literal_query_filter(
         "path_prefix",
         args.path_prefix.as_deref(),
         MAX_QUERY_PATH_PREFIX_LEN,
@@ -22025,6 +22046,67 @@ mod tests {
             error.to_string().contains("at most 1024 characters"),
             "{error}"
         );
+    }
+
+    /// `memory_query` matches `path_prefix` literally, as `memory_recent`
+    /// does: the trailing space in `reports/weekly ` must not be trimmed away
+    /// to also admit `reports/weekly-summary.md`, and the retrieval history
+    /// records the prefix as matched. A blank prefix still means no filter
+    /// (#2876).
+    #[tokio::test]
+    async fn memory_query_path_prefix_keeps_a_trailing_space_like_recent() {
+        let (_tmp, store, server, ws, proj) = setup_server().await;
+        seed_recent_pages(
+            &store,
+            ws,
+            proj,
+            &["reports/weekly news.md", "reports/weekly-summary.md"],
+        )
+        .await;
+        let query_paths = |prefix: Option<&str>| {
+            let mut args = query_in("scratch", "recent body");
+            args.limit = Some(10);
+            args.path_prefix = prefix.map(str::to_owned);
+            let server = &server;
+            async move {
+                let result = server
+                    .memory_query(Parameters(args), OptionalParts(test_parts_default()))
+                    .await
+                    .unwrap();
+                let mut paths = recent_paths(&tool_json(&result), "hits");
+                paths.sort();
+                paths
+            }
+        };
+
+        let recent = recent_with_prefix(&server, 10, Some("reports/weekly "))
+            .await
+            .unwrap();
+        assert_eq!(
+            recent_paths(&recent, "hits"),
+            vec!["reports/weekly news.md"]
+        );
+        assert_eq!(
+            query_paths(Some("reports/weekly ")).await,
+            vec!["reports/weekly news.md"],
+            "query must keep the trailing space recent keeps"
+        );
+        assert_eq!(
+            query_paths(Some(" \t ")).await,
+            vec!["reports/weekly news.md", "reports/weekly-summary.md"],
+            "a blank prefix must read as omitted"
+        );
+
+        let mut args = query_in("scratch", "recent body");
+        args.path_prefix = Some("reports/weekly ".into());
+        args.tag = Some(" release ".into());
+        let filters: serde_json::Value =
+            serde_json::from_str(&retrieval_filters_json(&args, false, false).unwrap()).unwrap();
+        assert_eq!(filters["path_prefix"], "reports/weekly ");
+        assert_eq!(filters["tag"], "release", "tag handling is unchanged");
+        args.path_prefix = Some("   ".into());
+        args.tag = None;
+        assert_eq!(retrieval_filters_json(&args, false, false), None);
     }
 
     /// A repository that opted into `[recall] default_global` lists recent

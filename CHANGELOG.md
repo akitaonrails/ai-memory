@@ -37,6 +37,12 @@ version in [`docs/changelog/`](docs/changelog/):
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
 
+- Matched `path_prefix` literally in `memory_query` and `/api/v1/search`, as
+  `memory_recent` already did. Both used to trim the value, so a prefix such as
+  `reports/weekly ` also matched `reports/weekly-summary.md` and, with a small
+  `limit`, could push the only literal match out of the results. A blank
+  prefix still means no filter. (#2876)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
