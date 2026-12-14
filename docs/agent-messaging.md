@@ -32,8 +32,8 @@ outbox).
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
-- **Bounded.** Each recipient inbox holds at most 256 pending messages; a full
-  inbox rejects new sends.
+- **Bounded.** Each recipient inbox holds at most 256 pending messages,
+  counting any held for editing; a full inbox rejects new sends.
 - **Epistemic provenance.** A sender may classify a claim as `measured`,
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
@@ -529,7 +529,7 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. The legacy GET-only login cannot
+discards it. A held message still counts toward the inbox's 256-message limit. The legacy GET-only login cannot
 edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow

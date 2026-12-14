@@ -346,6 +346,21 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Counted messages held for editing toward the 256-message inbox limit. A
+  held message left the pending count, so a sender could fill the freed slot,
+  and saving or discarding the edit then put the inbox over the limit, with no
+  bound when repeated. (#2884)
+- Refused page writes at the project's `_meta.md` scope manifest. A
+  `memory_write_page` call with `path: "_meta.md"` replaced the manifest with
+  an ordinary page, and `reindex` then failed for the whole wiki because the
+  manifest no longer named its project. Single and batch writes, patches,
+  auto-improve approvals and checkpoint and version restores now refuse
+  `_meta.md`, its case variants (the same file on macOS and Windows) and a
+  nested `_meta.md`, which the indexer never reads; a project merge refuses a
+  source page at the manifest path. Deleting or expiring a `_meta.md` page an
+  earlier version wrote removes only its index row and keeps the manifest
+  file. A manifest that was already overwritten is rewritten the next time the
+  server starts. (#2882)
 - Documented how to point a memory page at a project ledger kept outside Git
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the

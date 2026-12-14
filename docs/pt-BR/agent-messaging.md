@@ -32,8 +32,8 @@ caixa de saída).
 - **Falha fechada em caso de destinatário desconhecido.** O projeto de destino já deve
   existir (um agente deve ter sido executado lá pelo menos uma vez). Um erro de digitação é rejeitado, não
   transformado em uma caixa de entrada morta que ninguém lê.
-- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes; uma caixa de
-  entrada cheia rejeita novos envios.
+- **Delimitada.** Cada caixa de entrada de destinatário comporta no máximo 256 mensagens pendentes,
+  contando as retidas para edição; uma caixa de entrada cheia rejeita novos envios.
 - **Proveniência epistêmica.** Um remetente pode classificar uma alegação como `measured`,
   `reported`, `inferred` ou `unknown` (o padrão de compatibilidade). Uma alegação
   medida é recusada a menos que inclua `evidence` comprobatória não vazia; ambos
@@ -523,7 +523,7 @@ projeto que contém a caixa de correio e ao projeto do qual a mensagem veio, o
 mesmo acesso que o envio exigiu. Mensagens retidas aparecem como Editing. Um banner acima da lista as contabiliza e vincula
 a elas; Continue editing e Discard changes funcionam a partir de qualquer aba. Fechar uma
 aba do editor deixa a mensagem retida fora da fila até que alguém a salve ou
-descarte. O login legado somente GET não pode
+descarte. Uma mensagem retida continua contando para o limite de 256 mensagens da caixa. O login legado somente GET não pode
 editar.
 
 Colocar uma mensagem na fila não inicia nem desperta um agente, nem o autoriza a seguir

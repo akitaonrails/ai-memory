@@ -7495,8 +7495,9 @@ pub(crate) const UNEXPIRED_MESSAGE_PREDICATE: &str = "(expires_at IS NULL OR exp
 /// Send a message into a recipient project's inbox.
 ///
 /// Fails closed with [`StoreError::InvalidState`] when the recipient inbox is
-/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending — the caller surfaces this
-/// as a full-inbox rejection rather than flooding the recipient.
+/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending or held messages — the
+/// caller surfaces this as a full-inbox rejection rather than flooding the
+/// recipient.
 pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
@@ -7523,14 +7524,17 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         ));
     }
     let tx = conn.transaction()?;
-    // Backpressure: bound the recipient's pending depth. Counting inside the
+    // Backpressure: bound the recipient's pending depth. A message held for
+    // editing counts too, because saving or discarding the edit always returns
+    // it to `pending`. Claim paths and notice counts keep selecting `pending`
+    // only, so counting it here never makes held mail claimable. Expired mail
+    // no longer counts: it is waiting only for the sweep. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.
-    // Expired mail no longer counts: it is waiting only for the sweep.
     let pending: i64 = tx.query_row(
         &format!(
             "SELECT COUNT(*) FROM agent_messages \
-             WHERE to_workspace_id = :ws AND to_project_id = :proj AND state = 'pending' \
-               AND {UNEXPIRED_MESSAGE_PREDICATE}"
+             WHERE to_workspace_id = :ws AND to_project_id = :proj \
+               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
         ),
         rusqlite::named_params! {
             ":ws": m.to_workspace_id.as_bytes(),
@@ -7541,8 +7545,8 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     )?;
     if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
         return Err(StoreError::InvalidState(format!(
-            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending messages); \
-             the recipient must pop or the sender cancel before more can be sent"
+            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending or held messages); \
+             the recipient must pop or finish editing, or the sender cancel, before more can be sent"
         )));
     }
     let id = MessageId::new();

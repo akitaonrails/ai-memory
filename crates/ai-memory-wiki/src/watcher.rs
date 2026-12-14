@@ -1864,7 +1864,7 @@ fn is_tempfile(path: &Path) -> bool {
 /// name, repo path, and optional repository identity coordinates) so the wiki
 /// tree is self-describing. It describes the
 /// scope, it is never a wiki page.
-fn is_manifest_filename(page_path: &PagePath) -> bool {
+pub(crate) fn is_manifest_filename(page_path: &PagePath) -> bool {
     page_path
         .as_str()
         .rsplit('/')

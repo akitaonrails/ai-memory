@@ -2497,7 +2497,7 @@ impl WriterHandle {
     /// Send a cross-project message into a recipient project's inbox (V64).
     ///
     /// Fails when the recipient inbox is already at
-    /// [`crate::ops::MAX_PENDING_INBOX_MESSAGES`] pending.
+    /// [`crate::ops::MAX_PENDING_INBOX_MESSAGES`] pending or held messages.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
