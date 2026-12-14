@@ -2141,7 +2141,9 @@ fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
 /// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
 fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
     let mut payload = String::new();
-    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_string(&mut payload);
+    let _ = reader
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_string(&mut payload);
     payload
 }
 
