@@ -42,7 +42,7 @@ use crate::cli::{
 use crate::commands::render_shared::{
     ANTIGRAVITY_LIFECYCLE_EVENTS, ANTIGRAVITY_TOOL_EVENTS, CODEX_PROFILE, COMMAND_CODE_PROFILE,
     COPILOT_CLI_PROFILE, CURSOR_PROFILE, GEMINI_PROFILE, KIMI_CODE_EVENTS, KIRO_CLI_V2_EVENTS,
-    KIRO_CLI_V3_EVENTS, build_claude_code_payload, build_devin_payload, build_dsh_hooks_payload,
+    KIRO_CLI_V3_EVENTS, build_claude_code_payload, build_devin_payload, build_dsh_setup_payload,
     build_grok_payload, build_pool_settings_yaml, hook_script_for_current_platform, mask_secret,
 };
 use crate::commands::{install_hooks, install_mcp};
@@ -809,14 +809,7 @@ fn emit_pool(emit_root: &Path, args: &SetupAgentArgs) {
 /// hooks.json via `configPath` after the operator merges the patch into
 /// `$DSH_HOME/profiles/<profile>/cordis.patch.yml`.
 fn emit_dsh(emit_root: &Path, args: &SetupAgentArgs) {
-    let payload = build_dsh_hooks_payload(
-        emit_root,
-        &args.server_url,
-        args.auth_token.as_deref(),
-        None,
-        None,
-        false,
-    );
+    let payload = build_dsh_setup_payload(emit_root, &args.server_url, args.auth_token.as_deref());
     println!("# DeepSeek Harness (DSH) — DSH has no fixed agent config file.");
     println!("# Hook scripts (must be reachable from the host that runs DSH):");
     println!("#   {}", emit_root.display());

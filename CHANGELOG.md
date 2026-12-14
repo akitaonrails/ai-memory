@@ -13,19 +13,47 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Resolved ordinary Markdown links in a nested page's web view from that
-  page's directory, as the link index already did. An exported OKF page such
-  as `concepts/a.md` linking `../decisions/my%20note.md#details` or a sibling
-  `b.md` now opens `decisions/my note.md` and `concepts/b.md` under the web
-  mount, instead of a 404 outside it or a root page with the same name.
-  Root pages, including the OKF bundle index, and `[[wikilinks]]` resolve from
-  the project root as before. (#2839)
+- Resolved ordinary Markdown links on a nested page the same way in the web
+  view and in the link index. A link starting with `./` or `../` resolves from
+  the page's directory. A bare target such as `b.md` or `concepts/b.md` opens
+  the project-root page when it exists, else the page beside the linking page
+  when that one exists, and otherwise stays project-root relative as before.
+  An exported OKF page such as `concepts/a.md` linking
+  `../decisions/my%20note.md#details` or a sibling `b.md` now opens
+  `decisions/my note.md` and `concepts/b.md` under the web mount, instead of a
+  404 outside it or a missing root page. Root pages, including the OKF bundle
+  index, and `[[wikilinks]]` resolve from the project root as before. (#2839)
+
+## [3.7.5] - 2026-12-12
+
+### Fixed
+
+- Bounded the API key file read by the 16 KiB cap itself, through a capped
+  reader instead of a length check that a file growing between the check and
+  the read could invalidate. (#2830)
+
+- Recognised every loopback spelling the Rust companions already accept in the
+  TypeScript SDK's plain-http token guard: any `*.localhost` name, and IPv6
+  loopback including the `::ffff:7f00:1` form `URL` serializes, instead of only
+  `localhost`, `[::1]` and `127.x.x.x`. (#2832)
+
+- Kept `AI_MEMORY_AUTH_TOKEN` out of curl's argv in the POSIX shell hooks, at
+  both the lifecycle capture POST and the handoff GET, by staging it as a 0600
+  `Authorization:` header file in the data directory and reading it with the
+  `-H @file` form the installed `auth-header` branch already used. (#2833)
+
+- Held the local embedding model download to a per-file ceiling instead of
+  buffering whatever the host sent before the pinned checksum ran, mirroring
+  the ceiling the reranker already applies. (#2834)
 
 - Held the POSIX and PowerShell hook spool writers to the documented
   10,000-entry cap that the native writer already enforced. With the server
   unreachable, the script hooks kept adding entries to
   `<data_dir>/hook-spool/` without bound. A full spool now drops the new
   undelivered event, as the native writer does. (#2822)
+
+- Fixed `ai-memory doctor` reporting no Hermes hooks when PyYAML aligned
+  the list markers with their event names in `config.yaml`. (#2841)
 
 - Redacted credentials written with a `=>` separator, such as a Ruby or
   Elixir hash's `{"password" => "…"}`, a Ruby symbol key's `:password =>`, or a
@@ -34,6 +62,9 @@ version in [`docs/changelog/`](docs/changelog/):
   companion's scrub already accepted `=>`, so lowercase keys such as
   `password`, `apiKey` and `clientSecret` were stored in clear while
   `DB_PASSWORD => …` was redacted. (#2823)
+
+- Kept WebVTT captions whose cue identifiers look like comments, styles,
+  or regions. The document importer previously dropped those captions. (#2838)
 
 - Paged managed-run and hook-attached transcript imports across JSONL and
   SQLite native stores (`Claude`, `Codex`, `Kimi`, `Gemini`, `Kiro`, `Grok`,
@@ -44,6 +75,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `[capture] ignore_paths` tool-call exclusions and Codex memory-agent filtering
   across page splits, and fail closed when a single record breaches a page cap.
   (#2814)
+
+- Preserved FTS5 proximity searches such as `NEAR(alpha beta, 2)`. Search
+  previously returned pages with only one term or with the terms too far
+  apart, including matches from the CJK and Arabic indexes. (#2840)
 
 - Matched unspaced CJK queries of three or more characters against a bounded,
   deduplicated set of overlapping bigram `OR` terms alongside the contiguous
@@ -62,7 +97,11 @@ version in [`docs/changelog/`](docs/changelog/):
   adoption, ordered candidates using regular `.db-wal` sidecar write times, and
   passed Antigravity CLI 1.5.28 utility subcommands (`acp`, `conversations`,
   `login`, `logout`, `mcp`, `mic-serve`, `remote-control`, `usage`) through
-  without injecting `--conversation`.
+  without injecting `--conversation`. (#2845)
+
+- Corrected the Hermes hook installer and guide to explain how to close
+  one idle gateway session by ID or enable the server-wide idle sweep.
+  Documented the shared gateway directory reported on Hermes 1.0.1. (#2827)
 
 - Refused renaming the `default` workspace through `/admin/rename-workspace`.
   Hook capture for a checkout without a workspace marker, the global
@@ -92,6 +131,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Restored the Windows CLI build with warnings denied by compiling the
   managed launcher's Unix signal variants and deadlines only on Unix. (#2813)
 
+- Fixed `setup-agent --agent dsh` to point all seven bridge commands at
+  the scripts copied to the host by default. With `--host-prefix`, the
+  commands previously referenced the container's executable even when
+  the host had no native installation. (#2425)
+
 - Accepted Kiro CLI v3 `cli_<uuid>_<suffix>` sessions migrated from the v2
   engine across `ai-memory run`, managed-run hook admission, transcript export,
   and hookless session finalization, upgrading a linked `<uuid>` run to its
@@ -120,6 +164,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept wikisync from replacing a custom OKF type with the default for its
   page family when importing a repository edit. (#2799)
 
+- Kept sessions open when a new prompt or lifecycle event arrived after
+  the idle sweep selected them, even if the summary already included the
+  new activity. This also keeps a resumed session's handoff claimed. (#2843)
+
 - Closed the outgoing OMP session on a successful `/new` so its wiki summary
   is written while OMP stays open. (#2792)
 
@@ -135,6 +183,9 @@ version in [`docs/changelog/`](docs/changelog/):
   connections and closing the SQLite store. (#2803)
 
 - Documented Nodecode as an endpoint for the existing `openai-compat` provider. (#2804)
+
+- Documented Atlara as an endpoint for the existing `openai-compat` provider.
+  (#2837)
 
 - Documented AssetFeed as an endpoint for the existing `openai-compat` embedder.
   (#2721)
@@ -7784,7 +7835,8 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.7.5...HEAD
+[3.7.5]: https://github.com/akitaonrails/ai-memory/compare/v3.7.4...v3.7.5
 [3.7.4]: https://github.com/akitaonrails/ai-memory/compare/v3.7.3...v3.7.4
 [3.7.3]: https://github.com/akitaonrails/ai-memory/compare/v3.7.2...v3.7.3
 [3.7.2]: https://github.com/akitaonrails/ai-memory/compare/v3.7.1...v3.7.2

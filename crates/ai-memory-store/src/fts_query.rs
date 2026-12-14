@@ -125,6 +125,12 @@ impl Default for FtsStopwords {
 pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
     let bounded = bounded_query_text(raw);
     let raw = bounded.as_ref();
+    // Splitting a NEAR group quotes its opening parenthesis and distance
+    // comma as punctuation. Let SQLite validate the whole expression first.
+    // https://www.sqlite.org/fts5.html#fts5_near_queries
+    if let Some(query) = prepare_near_query(raw) {
+        return query;
+    }
     let explicit_syntax = raw.contains('"')
         || raw.contains('(')
         || raw.contains(')')
@@ -206,6 +212,44 @@ pub fn prepare_fts5_query(raw: &str, stopwords: &FtsStopwords) -> String {
         .join(" OR ")
 }
 
+fn prepare_near_query(raw: &str) -> Option<String> {
+    if !raw.match_indices("NEAR").any(|(start, operator)| {
+        let before = &raw[..start];
+        let after = &raw[start + operator.len()..];
+        (before.is_empty() || before.ends_with(['(', ':']) || before.ends_with(char::is_whitespace))
+            && after.trim_start().starts_with('(')
+            && before.matches('"').count().is_multiple_of(2)
+    }) {
+        return None;
+    }
+
+    // Keep the same column sets as prepare_fts5_token, including on a
+    // sibling of the NEAR group. Leave unfamiliar column syntax to the
+    // normal quoting path. Colons inside a phrase are literal text.
+    let mut query = String::new();
+    for token in fts5_query_tokens(raw) {
+        if !query.is_empty() {
+            query.push(' ');
+        }
+        let inner = token.trim_start_matches('(');
+        query.push_str(&token[..token.len() - inner.len()]);
+        let term = if let Some((column, term)) = inner.split_once(':')
+            && let Some(columns) = content_column_set(column)
+        {
+            query.push_str(columns);
+            query.push(':');
+            term
+        } else {
+            inner
+        };
+        if term.split('"').step_by(2).any(|s| s.contains(':')) {
+            return None;
+        }
+        query.push_str(term);
+    }
+    fts5_query_parses(&query).then_some(query)
+}
+
 fn fts5_query_tokens(raw: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     let mut quotes_left = raw.bytes().filter(|byte| *byte == b'"').count();
@@ -284,6 +328,7 @@ pub(crate) fn cjk_index_terms(raw: &str) -> String {
 pub(crate) fn prepare_cjk_fts5_query(raw: &str) -> Option<String> {
     let bounded = bounded_query_text(raw);
     if bounded.contains('"')
+        || prepare_near_query(&bounded).is_some()
         || bounded
             .split_whitespace()
             .any(|t| matches!(t, "AND" | "NOT" | "NEAR"))
@@ -800,6 +845,31 @@ mod tests {
             Some("\"支\" OR \"韓\"".to_string())
         );
         assert_eq!(prepare_cjk_fts5_query("latin only"), None);
+    }
+
+    #[test]
+    fn near_groups_preserve_valid_fts5_syntax() {
+        for query in [
+            "NEAR(alpha beta)",
+            "NEAR (alpha beta, 2)",
+            "NEAR(\"alpha: beta\" gamma, 3)",
+            "(NEAR(東京 大阪, 0) OR 京都)",
+        ] {
+            assert_parses(query);
+            assert_eq!(prepare_fts5_query(query), query);
+            assert_eq!(prepare_cjk_fts5_query(query), None);
+        }
+        assert_eq!(
+            prepare_fts5_query("(title:gateway OR body:NEAR(\"alpha beta\" gamma, 3))"),
+            "({title title_parts}:gateway OR {body body_parts}:NEAR(\"alpha beta\" gamma, 3))"
+        );
+        assert!(super::prepare_near_query("BODY:NEAR(alpha beta)").is_none());
+        assert_eq!(
+            prepare_fts5_query("title:\"a NEAR(b)\""),
+            "{title title_parts}:\"a NEAR(b)\""
+        );
+        assert_eq!(prepare_cjk_fts5_query("NEAR(大阪"), Some("\"大阪\"".into()));
+        assert_parses(&prepare_fts5_query("NEAR(大阪"));
     }
 
     #[test]
