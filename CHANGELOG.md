@@ -44,6 +44,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
+- Kept project dashboard filters, sort order, and pagination when switching
+  tabs so the next refresh still shows the selected results. (#2864)
 
 ## [3.7.5] - 2026-12-12
 

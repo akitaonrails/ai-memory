@@ -273,6 +273,12 @@ async function main() {
       await cdp.goto(project + '#token-usage', '#token-usage', project + '?tab=tokens');await selected('tokens');
       await cdp.send('Accessibility.enable');const tree = await cdp.send('Accessibility.getFullAXTree');
       assert.equal(tree.nodes.filter(n => !n.ignored && n.role?.value === 'tabpanel').length, 1);
+      await cdp.goto(project+'?tab=sessions&state=open&sort=events#project-panel-sessions','#session-token-table');
+      await tab('agents');await cdp.reload();await selected('agents');
+      const url=new URL(await cdp.evaluate('location.href'));
+      assert.equal(url.searchParams.get('state'),'open');
+      assert.equal(url.searchParams.get('sort'),'events');
+      assert.equal(url.hash,'');
     },
     async recipients() {
       await cdp.goto(base + '/web/inbox?workspace=team&project=app&agent=codex', '#message-to');
@@ -450,10 +456,15 @@ async function main() {
       await cdp.evaluate(`document.getElementById('call-filter').value='unique-tiny-model';document.getElementById('call-filter').dispatchEvent(new Event('input',{bubbles:true}))`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===1&&document.querySelector("[data-call-row]")?.textContent.includes("tiny-newest")'),'Search did not cover calls outside the largest fifty');
       assert.equal(await cdp.evaluate('Number(document.querySelector(".usage-metrics strong").textContent)'),57);
+      await tab('sessions');await tab('tokens');
+      await cdp.reload();await selected('tokens');
+      assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),1,'Switching tabs cleared the response filter');
+      assert.equal(await cdp.evaluate('document.getElementById("call-filter").value'),'unique-tiny-model');
       await cdp.evaluate(`document.getElementById('call-filter').value='';document.querySelector('#call-query').requestSubmit()`);
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===50&&!!document.querySelector("[data-call-page]")'),'Clearing search did not restore the page');
       await cdp.evaluate('document.querySelector("[data-call-page]").click()');
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===7&&new URL(location.href).searchParams.get("calls_offset")==="50"'),'Response pagination lost results');
+      await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
       await cdp.goto(href+'/s/'+sid+'?calls_q=unique-tiny-model','#token-usage');
