@@ -2526,11 +2526,13 @@ async fn handle_read_page(
 
     match state.wiki.read_page_async(ws, proj, &page_path).await {
         Ok(md) => {
-            let title = md
-                .frontmatter
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            // `memory_read_page`'s rule, so a blank or absent frontmatter
+            // title falls back to the H1, then the path stem (#599, #2889).
+            let title = Some(ai_memory_wiki::derive_title(
+                &md.frontmatter,
+                &md.body,
+                &page_path,
+            ));
             let resp = ReadPageResponse {
                 path: page_path.to_string(),
                 workspace: query.workspace,
@@ -2556,11 +2558,11 @@ async fn handle_read_page(
             Ok(Some(stored)) => {
                 let frontmatter: serde_json::Value = serde_json::from_str(&stored.frontmatter_json)
                     .unwrap_or(serde_json::Value::Null);
-                let title = frontmatter
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or(Some(stored.title));
+                let title = Some(ai_memory_wiki::derive_title(
+                    &frontmatter,
+                    &stored.body,
+                    &page_path,
+                ));
                 let resp = ReadPageResponse {
                     path: page_path.to_string(),
                     workspace: query.workspace,
