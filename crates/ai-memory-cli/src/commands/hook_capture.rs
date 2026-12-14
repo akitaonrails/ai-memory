@@ -216,12 +216,17 @@ fn canonical_context_with_cursor(
     };
     let is_cursor = is_cursor_agent || direct(&["cursor_version"]).is_some();
     let cwd = if is_cursor {
-        first_array_path(&["workspace_roots"])
+        first_array_path(&["workspace_roots", "workspacePaths"])
             .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
-            .or_else(|| first_array_path(&["workspacePaths", "workspaceRoots"]))
+            .or_else(|| first_array_path(&["workspaceRoots"]))
     } else {
-        direct(&["cwd", "current_dir", "working_dir", "directory"])
-            .or_else(|| first_array_path(&["workspacePaths", "workspace_roots", "workspaceRoots"]))
+        // Antigravity's `cwd` is the agent's command directory, which a tool
+        // call on a file outside the repository moves; `workspacePaths` names
+        // the mounted workspaces (<https://antigravity.google/docs/hooks>), so
+        // it wins and `cwd` is the fallback (#2888).
+        first_array_path(&["workspacePaths"])
+            .or_else(|| direct(&["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| first_array_path(&["workspace_roots", "workspaceRoots"]))
     }
     .or_else(|| {
         [
@@ -2076,6 +2081,44 @@ mod tests {
             canonical_context(&generated),
             (Some("/generated".into()), Some("nested".into()))
         );
+    }
+
+    /// Antigravity's `cwd` is the agent's command directory, which a tool call
+    /// on a file outside the repository moves; `workspacePaths[0]` must win so
+    /// the event stays in the repository's project (#2888). Both the
+    /// payload-only and the declared-agent entry points route the same way.
+    #[test]
+    fn canonical_context_prefers_antigravity_workspace_paths_over_tool_cwd() {
+        let outside = serde_json::json!({
+            "conversationId": "conv",
+            "cwd": "/home/u/.gemini/antigravity-cli/brain/conv/.system_generated/steps/102",
+            "workspacePaths": ["/workspace/project"],
+            "toolCall": {"name": "read_file", "args": {"Path": "/home/u/schemas/a.json"}}
+        });
+        assert_eq!(
+            canonical_context(&outside),
+            (Some("/workspace/project".into()), Some("conv".into()))
+        );
+        assert_eq!(
+            canonical_context_for_agent(ai_memory_core::AgentKind::AntigravityCli, &outside).0,
+            Some("/workspace/project".into())
+        );
+        for paths in [
+            serde_json::json!([]),
+            serde_json::json!([""]),
+            serde_json::json!([7]),
+        ] {
+            let fallback = serde_json::json!({
+                "conversationId": "conv",
+                "cwd": "/workspace/project",
+                "workspacePaths": paths
+            });
+            assert_eq!(
+                canonical_context(&fallback).0,
+                Some("/workspace/project".into()),
+                "{paths}"
+            );
+        }
     }
 
     /// Cursor routes the workspace directory through `workspace_roots`:

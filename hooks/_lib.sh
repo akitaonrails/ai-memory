@@ -289,22 +289,30 @@ ai_memory_after_key() {
 
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
+    # Antigravity documents `cwd` as the agent's default working directory
+    # for commands and `workspacePaths` as the mounted workspaces
+    # (https://antigravity.google/docs/hooks). A tool call on a file outside
+    # the repository moves `cwd` there, so `workspacePaths[0]` wins and `cwd`
+    # is the fallback when it is missing or empty (#2888).
+    _am_workspace_keys=workspacePaths
     # Cursor stamps `cursor_version` on every hook payload (including when
     # running `~/.claude/settings.json` hooks). Its tool events send a
     # per-command `cwd` alongside `workspace_roots`, so prefer
     # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
     # `cwd` only when `workspace_roots` is missing or empty (#2546).
     if ai_memory_payload_has_top_level_key "$payload" "cursor_version"; then
-        if rest=$(printf '%s' "$payload" | ai_memory_after_key workspace_roots); then
-            raw=$(printf '%s' "$rest" \
-                | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-                | head -n 1)
-            if [ -n "$raw" ]; then
-                ai_memory_json_unescape_path "$raw"
-                return 0
-            fi
-        fi
+        _am_workspace_keys="workspace_roots workspacePaths"
     fi
+    for key in $_am_workspace_keys; do
+        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
+        raw=$(printf '%s' "$rest" \
+            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
+            | head -n 1)
+        if [ -n "$raw" ]; then
+            ai_memory_json_unescape_path "$raw"
+            return 0
+        fi
+    done
     if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
@@ -314,10 +322,9 @@ ai_memory_extract_cwd() {
             return 0
         fi
     fi
-    # Antigravity CLI sends `workspacePaths`, Cursor `workspace_roots`.
     # Older Cursor payloads omit `cwd` on `sessionStart` / `sessionEnd` and
     # send `cwd: ""` on tool events, so an empty match above falls through.
-    for key in workspacePaths workspace_roots; do
+    for key in workspace_roots; do
         rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
         raw=$(printf '%s' "$rest" \
             | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
