@@ -48,6 +48,9 @@ version in [`docs/changelog/`](docs/changelog/):
   tabs so the next refresh still shows the selected results. (#2864)
 - Stopped `export-okf` from linking to absent directories in the bundle
   index after their last page was deleted. (#2866)
+- Kept the optional wiki deletion check from skipping real deletions when
+  live pages with non-Markdown or temporary filenames counted toward its
+  missing-page threshold. (#929, #2865)
 
 ## [3.7.5] - 2026-12-12
 
