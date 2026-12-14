@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `list-projects` listing every workspace when `--workspace` was
+  empty or contained only whitespace. Omit the flag to list all
+  workspaces. (#1774)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
