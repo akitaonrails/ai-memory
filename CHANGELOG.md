@@ -18,18 +18,14 @@ version in [`docs/changelog/`](docs/changelog/):
   written to the spool but never read back out of it, so the front door now
   refuses to allocate for it, on both the native payload path and the
   Antigravity `statusline` path. (#2858)
-
-### Fixed
-
-- Refused a symlinked transcript on Windows. The opener now uses
-  `FILE_FLAG_OPEN_REPARSE_POINT` and rejects a handle that still reports
-  `FILE_ATTRIBUTE_REPARSE_POINT`, which closes the check-to-open window the
-  Unix device/inode comparison already covered. (#2859)
-
-### Fixed
-
+- Refused a symlinked or junctioned transcript on Windows. The opener now
+  opens the reparse point itself and rejects a symbolic link or junction,
+  which closes the check-to-open window the Unix device/inode comparison
+  already covered. Other reparse points, such as OneDrive placeholders, still
+  open normally. (#2859)
 - Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
-  rewrote commands containing non-ASCII paths with escapes and line breaks. (#2827)
+  rewrote commands containing non-ASCII paths with escapes and line breaks.
+  Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
 
 ## [3.7.5] - 2026-12-12
 
