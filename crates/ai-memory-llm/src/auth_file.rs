@@ -7,6 +7,37 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::error::{LlmError, LlmResult};
 
+/// Upper bound on a credential file read. Credential JSON is small (even
+/// an ADC service-account key is a few KiB); the cap exists so a
+/// misconfigured path — a multi-GB file, a FIFO, a dangling symlink target —
+/// fails with a size error instead of an unbounded allocation. Bound the
+/// read itself (`take`), not a `metadata` length, which races a file that
+/// grows between stat and read. Mirrors `api_key_file`.
+pub(crate) const MAX_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Why a capped credential read failed, so each caller keeps its own
+/// error wording for the I/O case.
+#[derive(Debug)]
+pub(crate) enum CappedReadError {
+    Io(std::io::Error),
+    TooLarge,
+}
+
+pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .map_err(CappedReadError::Io)?
+        .take(MAX_CREDENTIAL_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(CappedReadError::Io)?;
+    if buf.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(CappedReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
 pub(crate) fn load_entry<T>(path: &Path, key: &str) -> LlmResult<Option<T>>
 where
     T: DeserializeOwned,
@@ -14,8 +45,22 @@ where
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = std::fs::read(path)
-        .map_err(|e| LlmError::Auth(format!("read auth file {}: {e}", path.display())))?;
+    let bytes = match read_capped(path) {
+        Ok(bytes) => bytes,
+        Err(CappedReadError::TooLarge) => {
+            return Err(LlmError::Auth(format!(
+                "auth file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            )));
+        }
+        Err(CappedReadError::Io(e)) => {
+            return Err(LlmError::Auth(format!(
+                "read auth file {}: {e}",
+                path.display()
+            )));
+        }
+    };
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?;
     let Some(entry) = value.as_object_mut().and_then(|obj| obj.remove(key)) else {
@@ -57,8 +102,22 @@ where
     T: Serialize,
 {
     let mut root = if path.exists() {
-        let bytes = std::fs::read(path)
-            .map_err(|e| LlmError::Auth(format!("read auth file {}: {e}", path.display())))?;
+        let bytes = match read_capped(path) {
+            Ok(bytes) => bytes,
+            Err(CappedReadError::TooLarge) => {
+                return Err(LlmError::Auth(format!(
+                    "auth file {} exceeds {} bytes",
+                    path.display(),
+                    MAX_CREDENTIAL_FILE_BYTES
+                )));
+            }
+            Err(CappedReadError::Io(e)) => {
+                return Err(LlmError::Auth(format!(
+                    "read auth file {}: {e}",
+                    path.display()
+                )));
+            }
+        };
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?
     } else {
@@ -166,6 +225,21 @@ mod tests {
             refresh: "refresh-y".into(),
             expires: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn read_capped_bounds_allocation_and_reports_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.json");
+        std::fs::write(&small, b"{}").unwrap();
+        assert_eq!(read_capped(&small).unwrap(), b"{}");
+
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b'x'; (MAX_CREDENTIAL_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(matches!(read_capped(&big), Err(CappedReadError::TooLarge)));
+
+        let missing = dir.path().join("missing.json");
+        assert!(matches!(read_capped(&missing), Err(CappedReadError::Io(_))));
     }
 
     #[test]
