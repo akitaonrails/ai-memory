@@ -38,7 +38,14 @@ version in [`docs/changelog/`](docs/changelog/):
   (#2839)
 - Included project-relative paths alongside existing titles in consolidation
   prompts so the model can link to a known page even when its title
-  differs from the filename. (#2869)
+  differs from the filename. When the model still links a page by its title,
+  consolidation and auto-improve now point the link at that page's path and
+  keep the title as its label, so `[[Rotate service logs]]` becomes
+  `[[procedures/rotate-logs.md|Rotate service logs]]` instead of a link to a
+  page that never exists. A target that is already a page path is left alone,
+  and so is a title that no page or several pages carry. Other pages written in
+  the same batch or proposed in the same review count, so links between them
+  resolve too. (#2869)
 
 ## [3.7.5] - 2026-12-12
 

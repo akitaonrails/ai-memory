@@ -1443,6 +1443,82 @@ async fn existing_latest_paths_reports_nothing_for_a_restricted_project() {
     assert_eq!(probe().await.unwrap(), vec!["notes/plan.md"]);
 }
 
+/// The title probe consolidation repoints `[[Title]]` wikilinks with
+/// (#2869): it matches titles case-insensitively, reports every page that
+/// carries one (the caller treats two as ambiguous), and never answers from
+/// another project, an expired page or a restricted project.
+#[tokio::test]
+async fn latest_paths_by_titles_stays_inside_the_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (ws, proj) = scope(&store).await;
+    let other = store
+        .writer
+        .get_or_create_project(ws, "other-app".to_string(), None)
+        .await
+        .unwrap();
+    for (project, path, title) in [
+        (proj, "procedures/rotate-logs.md", "Rotate service logs"),
+        (proj, "notes/a.md", "Twin"),
+        (proj, "notes/b.md", "Twin"),
+        (other, "notes/foreign.md", "Foreign plan"),
+    ] {
+        store
+            .writer
+            .upsert_page(page(ws, project, path, title, "body"))
+            .await
+            .unwrap();
+    }
+    let mut expired = page(ws, proj, "notes/expired.md", "Expired note", "gone");
+    expired.expires_at = Some(jiff::Timestamp::from_second(1).unwrap());
+    store.writer.upsert_page(expired).await.unwrap();
+
+    let probe = |project| {
+        store.reader.latest_paths_by_titles(
+            ws,
+            project,
+            vec![
+                "rotate SERVICE logs".to_string(),
+                "Twin".to_string(),
+                "Foreign plan".to_string(),
+                "Expired note".to_string(),
+                "Absent".to_string(),
+            ],
+        )
+    };
+    assert_eq!(
+        probe(proj).await.unwrap(),
+        vec![
+            ("Twin".to_string(), "notes/a.md".to_string()),
+            ("Twin".to_string(), "notes/b.md".to_string()),
+            (
+                "Rotate service logs".to_string(),
+                "procedures/rotate-logs.md".to_string()
+            ),
+        ]
+    );
+    // The other project's page is only visible from its own project.
+    assert_eq!(
+        probe(other).await.unwrap(),
+        vec![("Foreign plan".to_string(), "notes/foreign.md".to_string())]
+    );
+
+    store
+        .writer
+        .set_access_mode(proj, ai_memory_store::AccessMode::Restricted)
+        .await
+        .unwrap();
+    assert!(probe(proj).await.unwrap().is_empty());
+    assert!(
+        store
+            .reader
+            .latest_paths_by_titles(ws, proj, Vec::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Re-writing identical content must not churn a new version.
 ///
 /// Two harnesses syncing the same file would otherwise manufacture a version
