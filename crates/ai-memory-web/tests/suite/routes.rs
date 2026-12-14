@@ -1133,8 +1133,9 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
 }
 
 /// #2839: a nested page's body links open the pages its link index lists.
-/// The body is what `export-okf` writes for `concepts/a.md`: page-relative
-/// Markdown links, one climbing to a sibling directory with a fragment.
+/// `./` and `../` links resolve from the page's directory; a bare link opens
+/// the project-root page when one exists in the same project and the page
+/// beside it otherwise.
 #[tokio::test]
 async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
     let (_tmp, store, wiki) = setup().await;
@@ -1148,14 +1149,24 @@ async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
         .get_or_create_project(ws, "scratch", None)
         .await
         .unwrap();
+    // A root `c.md` in a sibling project must not count as existing here.
+    let other = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, other, "c.md", "# Foreign root c"))
+        .await
+        .unwrap();
     for (path, body) in [
         ("decisions/my note.md", "# Decision\n\n## Details\n\nWhy."),
         ("concepts/b.md", "# Sibling\n\nNested sibling."),
-        // A root page with the sibling's name: the old renderer opened it.
-        ("b.md", "# Root decoy\n\nUnrelated."),
+        ("b.md", "# Root page\n\nAt the root."),
+        ("concepts/c.md", "# Only beside\n\nNo root c."),
         (
             "concepts/a.md",
-            "[decision](<../decisions/my note.md#details>) and [sibling](b.md)",
+            "[decision](<../decisions/my note.md#details>), [sibling](./b.md), \
+             [beside](c.md) and [root](b.md)",
         ),
     ] {
         wiki.write_page(wiki_req(ws, proj, path, body))
@@ -1167,9 +1178,17 @@ async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
         .page_links(ws, proj, "concepts/a.md".into(), None)
         .await
         .unwrap();
-    let mut indexed: Vec<&str> = links.links.iter().map(|l| l.path.as_str()).collect();
+    let mut indexed: Vec<String> = links.links.iter().map(|l| l.path.clone()).collect();
     indexed.sort_unstable();
-    assert_eq!(indexed, ["concepts/b.md", "decisions/my note.md"]);
+    assert_eq!(
+        indexed,
+        [
+            "b.md",
+            "concepts/b.md",
+            "concepts/c.md",
+            "decisions/my note.md"
+        ]
+    );
 
     let app = router(store.reader.clone(), wiki.clone());
     let response = app
@@ -1187,16 +1206,19 @@ async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
         .await
         .unwrap();
     let html = std::str::from_utf8(&body).unwrap();
+    // Only the rendered body: the sidebar lists the index's links too.
+    let start = html.find(r#"<div class="markdown-body">"#).unwrap();
+    let markdown_body = &html[start..start + html[start..].find("</div>").unwrap()];
+    let mut rendered: Vec<String> = markdown_body
+        .split(r#"href="w/default/scratch/p/"#)
+        .skip(1)
+        .filter_map(|rest| rest.split(['"', '#']).next())
+        .map(|href| href.replace("%20", " "))
+        .collect();
+    rendered.sort_unstable();
+    assert_eq!(rendered, indexed, "{markdown_body}");
     assert!(
         html.contains(r##"href="w/default/scratch/p/decisions/my%20note.md#details""##),
-        "{html}"
-    );
-    assert!(
-        html.contains(r#"href="w/default/scratch/p/concepts/b.md""#),
-        "{html}"
-    );
-    assert!(
-        !html.contains(r#"href="w/default/scratch/p/b.md""#),
         "{html}"
     );
     assert!(!html.contains(r#"href="../decisions"#), "{html}");
@@ -1204,6 +1226,8 @@ async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
     for (uri, text) in [
         ("/w/default/scratch/p/decisions/my%20note.md", "Why."),
         ("/w/default/scratch/p/concepts/b.md", "Nested sibling."),
+        ("/w/default/scratch/p/concepts/c.md", "No root c."),
+        ("/w/default/scratch/p/b.md", "At the root."),
     ] {
         let target = app
             .clone()

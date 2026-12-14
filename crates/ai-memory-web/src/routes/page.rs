@@ -81,6 +81,11 @@ pub(crate) async fn handler(
         &workspace,
         &project,
         &page_path,
+        &|link| {
+            state
+                .wiki
+                .page_file_exists(meta.workspace_id, meta.project_id, link)
+        },
     );
 
     // The far end of each link is filtered by what the viewer may read, so a
