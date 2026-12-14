@@ -7123,11 +7123,18 @@ impl AiMemoryServer {
                         let frontmatter: serde_json::Value =
                             serde_json::from_str(&stored.frontmatter_json)
                                 .unwrap_or(serde_json::Value::Null);
-                        let title = frontmatter
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or(Some(stored.title));
+                        let title = [
+                            frontmatter.get("title").and_then(|v| v.as_str()),
+                            Some(stored.title.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(str::trim)
+                        .find(|t| !t.is_empty())
+                        .map_or_else(
+                            || ai_memory_wiki::derive_title(&frontmatter, &stored.body, &page_path),
+                            str::to_string,
+                        );
                         let (sections, sections_truncated) =
                             crate::page_patch::section_hashes(&stored.body);
                         let total_chars = stored.body.chars().count();
@@ -19113,6 +19120,100 @@ mod tests {
             text.contains("db-fallback"),
             "expected fallback diagnostic; got {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_read_page_db_fallback_derives_a_blank_title_like_the_disk_read() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let server = server.with_wiki(Wiki::new(tmp.path(), store.writer.clone()).unwrap());
+        let cases = [
+            (
+                "notes/blank.md",
+                "",
+                "Real Heading",
+                "# Real Heading\n\nbody",
+            ),
+            ("notes/spaces.md", "  ", "", "# From The Body\n\nbody"),
+            ("notes/stem-only.md", "", "", "no heading here"),
+            (
+                "notes/explicit.md",
+                "Explicit",
+                "Explicit",
+                "# Other\n\nbody",
+            ),
+        ];
+        for (path, fm_title, stored_title, body) in cases {
+            store
+                .writer
+                .upsert_page(NewPage {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(path).unwrap(),
+                    title: stored_title.into(),
+                    body: body.into(),
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({"title": fm_title}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: None,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+        }
+        let no_frontmatter_title = "notes/stored-only.md";
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new(no_frontmatter_title).unwrap(),
+                title: "Stored Title".into(),
+                body: "# Body Heading".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+
+        for (path, expected) in [
+            ("notes/blank.md", "Real Heading"),
+            ("notes/spaces.md", "From The Body"),
+            ("notes/stem-only.md", "stem-only"),
+            ("notes/explicit.md", "Explicit"),
+            (no_frontmatter_title, "Stored Title"),
+        ] {
+            let result = server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some(path.into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: None,
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+            let v = call_tool_json(result);
+            assert_eq!(v["served_from"], "db-fallback", "{path}: {v}");
+            assert_eq!(v["title"], expected, "{path}: {v}");
+        }
     }
 
     /// A body under `max_chars` is returned whole, and `truncated`/

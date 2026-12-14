@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Derived the title of a page `memory_read_page` serves from the database the
+  same way as one read from disk. When the file was missing, a blank
+  frontmatter `title` came back as `""` instead of the indexed title or the
+  body's first heading, the case #599 fixed for the disk read. (#2889)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
