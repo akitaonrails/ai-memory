@@ -130,7 +130,7 @@ sha2 = "0.10"
 # Argon2id PHC for human passwords. Tokens stay SHA-256+pepper (hot-path
 # unique lookup); the slow KDF is reserved for the password class.
 argon2 = { version = "0.5", default-features = false, features = ["alloc", "password-hash", "std"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 
 # Filesystem watcher + process inspection.
 notify = "8"
