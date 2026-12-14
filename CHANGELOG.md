@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused page writes, batch writes, auto-improve approvals, checkpoint
+  restores and deletes at a path named `_meta.md`. That file is the scope
+  manifest the engine maintains, so a `memory_write_page` call with
+  `path: "_meta.md"` replaced the project's manifest with an ordinary page,
+  and `reindex` then failed for the whole wiki because the manifest no longer
+  named its project. The watcher already skipped the name. (#2882)
 - Documented how to point a memory page at a project ledger kept outside Git
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the

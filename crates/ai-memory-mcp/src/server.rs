@@ -22225,6 +22225,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_page_refuses_the_scope_manifest_path() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let server = server.with_wiki(wiki);
+        let args = |path: &str, body: &str| WritePageArgs {
+            metadata: Default::default(),
+            path: path.into(),
+            body: body.into(),
+            title: None,
+            tier: None,
+            tags: vec![],
+            pinned: false,
+            project: None,
+            project_id: None,
+            workspace: None,
+            scope: None,
+            expires_at: None,
+            session_id: None,
+            expected_page_id: None,
+            create_only: false,
+        };
+
+        let control = server
+            .memory_write_page(
+                Parameters(args("notes/a.md", "# A\n\nordinary page")),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
+        assert!(call_tool_json(control)["page_id"].is_string());
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        let refused = server
+            .memory_write_page(
+                Parameters(args("_meta.md", "# not a manifest\n\nagent text")),
+                OptionalParts(test_parts_default()),
+            )
+            .await;
+        assert!(refused.is_err(), "writing _meta.md must be refused");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn page_read_and_write_can_target_an_existing_project_by_id() {
         let (tmp, store, server, ws, _default_project) = setup_server().await;
         let target = store

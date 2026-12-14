@@ -24,7 +24,7 @@ use crate::confinement::{
 use crate::error::{WikiError, WikiResult};
 use crate::git::{Checkpoint, GitAdapter};
 use crate::markdown::{Markdown, derive_title, emit, parse};
-use crate::watcher::is_pending_path;
+use crate::watcher::{is_manifest_filename, is_pending_path};
 
 /// Store deletion and best-effort file cleanup from [`Wiki::purge_session`].
 #[derive(Debug, Clone)]
@@ -55,6 +55,17 @@ pub struct MergeProjectFile {
     /// Fully emitted Markdown for a same-path collision. `None` means the
     /// source file is installed unchanged at the target path.
     pub merged_markdown: Option<String>,
+}
+
+fn refuse_scope_manifest(path: &PagePath) -> WikiResult<()> {
+    if is_manifest_filename(path) {
+        return Err(ai_memory_core::MemoryError::InvalidPagePath(format!(
+            "page path {:?}: `_meta.md` is the scope manifest, not a wiki page",
+            path.as_str()
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 fn copy_tree(git: &GitAdapter, source: &Path, target: &Path) -> WikiResult<()> {
@@ -1733,6 +1744,7 @@ impl Wiki {
         path: PagePath,
         rev: &str,
     ) -> WikiResult<PageId> {
+        refuse_scope_manifest(&path)?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
         let rel = PathBuf::from(workspace_id.to_string())
             .join(project_id.to_string())
@@ -1957,6 +1969,7 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<ai_memory_core::UserId>,
     ) -> WikiResult<bool> {
+        refuse_scope_manifest(path)?;
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.read().await;
         // Same-path writers hold this from file rename through upsert; without
@@ -1998,6 +2011,7 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<UserId>,
     ) -> WikiResult<bool> {
+        refuse_scope_manifest(path)?;
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
         self.ensure_project_workspace(workspace_id, project_id)
@@ -2933,6 +2947,7 @@ impl Wiki {
 
         let path = detail.summary.target_path.clone();
         path.ensure_portable()?;
+        refuse_scope_manifest(&path)?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
         let mut frontmatter = serde_json::json!({
             "kind": detail.summary.kind,
@@ -3832,6 +3847,7 @@ impl Wiki {
         // supported platform, before anything is written.
         for req in &requests {
             req.path.ensure_portable()?;
+            refuse_scope_manifest(&req.path)?;
             self.confined_page_path(
                 req.workspace_id,
                 req.project_id,
@@ -4250,6 +4266,7 @@ impl Wiki {
         // page written successfully but uncheckpointable and undeletable
         // through the normal API.
         req.path.ensure_portable()?;
+        refuse_scope_manifest(&req.path)?;
 
         let WritePageRequest {
             workspace_id,
@@ -10268,6 +10285,86 @@ mod tests {
                 std::fs::copy(entry.path(), &to).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn page_writes_and_deletes_refuse_the_scope_manifest_path() {
+        let src = TempDir::new().unwrap();
+        let s1 = Store::open(src.path()).unwrap();
+        let ws = s1.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj = s1
+            .writer
+            .get_or_create_project(ws, "webapp", Some("/repo/webapp".into()))
+            .await
+            .unwrap();
+        let w1 = Wiki::new(src.path(), s1.writer.clone())
+            .unwrap()
+            .with_store_reader(s1.reader.clone());
+        w1.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = w1.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+
+        for path in ["_meta.md", "notes/_meta.md"] {
+            let single = w1
+                .write_page(req(
+                    ws,
+                    proj,
+                    path,
+                    "# not a manifest",
+                    serde_json::json!({}),
+                ))
+                .await;
+            assert!(
+                matches!(
+                    single,
+                    Err(WikiError::Memory(
+                        ai_memory_core::MemoryError::InvalidPagePath(_)
+                    ))
+                ),
+                "write_page({path}) must be refused, got {single:?}"
+            );
+            let batch = w1
+                .apply_batch(vec![
+                    req(ws, proj, "notes/b.md", "beta", serde_json::json!({})),
+                    req(ws, proj, path, "# not a manifest", serde_json::json!({})),
+                ])
+                .await;
+            assert!(
+                matches!(
+                    batch,
+                    Err(WikiError::Memory(
+                        ai_memory_core::MemoryError::InvalidPagePath(_)
+                    ))
+                ),
+                "apply_batch with {path} must be refused, got {batch:?}"
+            );
+            let deleted = w1
+                .delete_page(ws, proj, &PagePath::new(path).unwrap(), None, None)
+                .await;
+            assert!(
+                matches!(
+                    deleted,
+                    Err(WikiError::Memory(
+                        ai_memory_core::MemoryError::InvalidPagePath(_)
+                    ))
+                ),
+                "delete_page({path}) must be refused, got {deleted:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        assert!(!w1.project_root(ws, proj).join("notes/b.md").exists());
+        assert!(!w1.project_root(ws, proj).join("notes/_meta.md").exists());
+        drop(s1);
+
+        let dst = TempDir::new().unwrap();
+        let s2 = Store::open(dst.path()).unwrap();
+        copy_tree(&src.path().join("wiki"), &dst.path().join("wiki"));
+        let w2 = Wiki::new(dst.path(), s2.writer.clone()).unwrap();
+        let summary = w2.reindex_all().await.unwrap();
+        assert_eq!(summary.projects, 1);
+        assert_eq!(summary.pages, 1);
     }
 
     /// End-to-end "DB is rebuildable from files": `backfill_scope_manifests`

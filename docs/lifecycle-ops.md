@@ -264,7 +264,7 @@ Every project's data lives under an isolated, UUID-keyed root on disk:
 │       ├── gotchas/
 │       ├── sessions/
 │       ├── _rules/
-│       ├── _meta.md             # project name, path, optional identity keys
+│       ├── _meta.md             # project name, path, optional identity keys (reserved: page writes and deletes refuse it)
 │       ├── log-YYYY-MM.md      # rolling event log, one file per month
 │       └── bootstrap.md
 └── <other_workspace_id>/
