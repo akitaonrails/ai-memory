@@ -480,6 +480,40 @@ Markdown (`reindex` requer um banco de dados derivado limpo). `explain: true` ex
 e a contribuição RRF da entidade. Índices vazios de entidades não contribuem com candidatos
 ou pontuação, e páginas expiradas permanecem excluídas, a menos que `include_expired: true`.
 
+### Manter fora do Git o registro oficial de um projeto
+
+Alguns projetos guardam decisões aprovadas e resultados medidos num registro
+local que não faz parte de um checkout Git. Por exemplo, o procedimento ou a
+tabela de resultados de um laboratório pode ficar ao lado do checkout sem poder
+ser importado para uma memória compartilhada. Use a página de memória como um
+ponteiro, não como uma segunda cópia do registro:
+
+1. Mantenha o local oficial nas instruções confiáveis do projeto. Numa página
+   de memória com escopo de projeto, registre apenas um caminho relativo ou ID
+   de fonte não sensível, um título ou ID de registro e o SHA-256 dos bytes
+   exatos que foram revisados. Omita qualquer campo que o público da memória
+   não deva ver.
+2. Quando um resultado for recuperado, resolva-o a partir desse local
+   confiável, não de um caminho absoluto devolvido pela memória. Leia a fonte
+   atual e compare o digest dela com o digest revisado. Por exemplo, a partir
+   do diretório confiável do projeto, um registro sintético pode ser conferido
+   com `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS) ou
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. Se o arquivo sumiu ou o digest mudou, trate a página de memória só como uma
+   pista. Confronte-a com o registro atual e, para uma afirmação que afeta uma
+   decisão, com o resultado que a sustenta. Não atualize o digest só para
+   eliminar a divergência; isso marcaria como revisado um conteúdo que ninguém
+   revisou. Mesmo um digest igual confirma os bytes, não a veracidade da
+   afirmação.
+
+Isto é uma convenção local de revisão, não uma validação automática do
+ai-memory. `source_files` e `check-diff` servem para arquivos do repositório
+ligados a commits Git; eles não conferem um digest registrado numa nota
+Markdown. A página de memória não aprova uma atualização do registro nem
+autoriza publicá-la.
+
 ## Gravação de metadados de página
 
 `memory_write_page` e `POST /admin/write-page` aceitam os mesmos campos opcionais
