@@ -578,6 +578,30 @@ fn bounded_search_filter<'a>(
     let Some(value) = trimmed_opt(value) else {
         return Ok(None);
     };
+    validate_search_filter(name, value, max_len)
+}
+
+/// `path_prefix` keeps a nonblank value as given, as `memory_query` and
+/// `memory_recent` do, so `"reports/weekly "` does not also match
+/// `reports/weekly-summary.md`. An all-blank value means no filter (#2876).
+#[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
+fn literal_search_filter<'a>(
+    name: &str,
+    value: Option<&'a str>,
+    max_len: usize,
+) -> Result<Option<&'a str>, Response> {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    validate_search_filter(name, value, max_len)
+}
+
+#[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
+fn validate_search_filter<'a>(
+    name: &str,
+    value: &'a str,
+    max_len: usize,
+) -> Result<Option<&'a str>, Response> {
     if value.chars().take(max_len + 1).count() > max_len || value.chars().any(char::is_control) {
         return Err(json_error(
             StatusCode::BAD_REQUEST,
@@ -600,7 +624,7 @@ fn search_page_filter(
         request.kind.as_deref(),
         ai_memory_core::page::MAX_PAGE_KIND_LEN,
     )?;
-    let path_prefix = bounded_search_filter(
+    let path_prefix = literal_search_filter(
         "path_prefix",
         request.path_prefix.as_deref(),
         MAX_QUERY_PATH_PREFIX_LEN,

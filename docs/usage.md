@@ -492,6 +492,36 @@ Markdown (`reindex` requires a clean derived database). `explain: true` exposes
 and the entity RRF contribution. Empty entity indexes contribute no candidates
 or score, and expired pages remain excluded unless `include_expired: true`.
 
+### Keep a project ledger authoritative outside Git
+
+Some projects keep approved decisions and measured results in a local ledger
+that is not part of a Git checkout. For example, a lab's procedure or result
+table may live beside the checkout and cannot be imported into a shared memory
+store. Use the memory page as a pointer, not as a second copy of the ledger:
+
+1. Keep the authoritative location in trusted project instructions. In a
+   project-scoped memory page, record only a non-sensitive relative path or
+   source ID, a heading or record ID, and the SHA-256 of the exact bytes that
+   were reviewed. Omit any field your memory audience should not see.
+2. When a result is recalled, resolve it against that trusted location, not
+   an absolute path returned by memory. Read the current source and compare
+   its digest with the reviewed digest. For example, from the trusted project
+   directory, a synthetic ledger can be checked with
+   `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS), or
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. If the file is missing or the digest changed, treat the memory page as a
+   lead only. Reconcile it against the current ledger and, for a claim that
+   affects a decision, its supporting result. Do not refresh the digest just
+   to clear the mismatch; that would mark unreviewed content as reviewed.
+   Even a matching digest confirms the bytes, not the truth of the claim.
+
+This is a local review convention, not automatic ai-memory validation.
+`source_files` and `check-diff` are for repository files tied to Git commits;
+they do not check a digest recorded in a Markdown note. The memory page
+neither approves a ledger update nor authorizes publishing it.
+
 ## Writing page metadata
 
 `memory_write_page` and `POST /admin/write-page` accept the same optional

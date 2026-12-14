@@ -298,6 +298,17 @@ The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
 secret scrubbing.
 
+`ai-memory message list` shows 50 pending messages by default and up to
+200 with `--limit`. To read the next page from the shell, use
+`ai-memory call` with the same workspace and project. Replace `<last-id>`
+with the last row's `id` from the first command.
+
+```sh
+ai-memory message list --workspace default --project project-b --limit 200 --json
+ai-memory call memory_message_list \
+    '{"workspace":"default","project":"project-b","limit":200,"after_id":"<last-id>"}'
+```
+
 Both CLI and MCP sends run `message_send` admission against the **recipient**
 scope: deciding webhooks run before insertion, and observers run asynchronously
 only after a successful commit. With no matching webhook configured, send
@@ -441,26 +452,26 @@ structured decision companion is still separate; see
 
 ### How the asker sees the answer
 
-Poll `memory_message_list` on the asking project's inbox. Take the oldest
-pending row whose subject is exactly `decision-reply: ` plus the saved
-`message_id`. List is oldest-first and returns pending rows only, at most
-`limit` of them (default 50, maximum 200), with no offset. A reply that sits
-behind more than `limit` older pending rows is outside that page, so keep this
-inbox drained: pop mail you have finished with, and cancel questions you have
-given up on. A project used only for these replies stays inside the window.
+Poll `memory_message_list` on the asking project's inbox. Look for the
+oldest pending row whose subject is exactly `decision-reply: ` plus the
+saved question ID. Results are oldest first, 50 per page by default and
+200 at most. If a full page has no match, pass the last row's `id` as
+`after_id` on the next call. Repeat until you find a match or reach a
+short or empty page. Start each new poll at the first page. Reading
+another page leaves unrelated mail pending.
 
 Each row includes `id`, `subject`, `body`, `state` (`pending`),
 `from_owner_user`, `from_workspace_id`, `from_project_id`, and `from_agent`.
 Judge who answered from `from_owner_user` (the sender credential, when the
-call authenticated as a user) and from the sender project. A message sent
-through MCP or `ai-memory message send` records `from_agent` as `other`; the
-credential and the sender project are the provenance.
+call authenticated as a user) and the sender project. `from_agent` identifies
+a harness. MCP can record a session's harness or one declared by the sender.
+`ai-memory message send` records `other`.
 
-Pop that reply with its `message_id` when you accept it. A pop claims it
-once. Leave it listed until then so a retry still sees it. Then
-`memory_message_cancel` the question, so the mailbox drops the stale ask.
-Cancelling the question leaves the reply where it is: the reply was sent by
-the answerer and sits in the asker's inbox.
+When you accept the answer, pass the reply's own `id` as `message_id` to
+`memory_message_pop`. Leave it pending until then so a retry can find it.
+Pass the saved question ID to `memory_message_cancel` to retract the
+original question. Canceling the question has no effect on the reply
+in the asker's inbox.
 
 Further replies to the same id can still arrive. The convention is that the
 oldest pending match is the answer; pop or leave the rest as ordinary mail.

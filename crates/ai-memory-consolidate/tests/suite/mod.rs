@@ -6,6 +6,7 @@ mod abstract_backfill;
 mod access_breadth_sweep;
 mod aging_lifecycle;
 mod auto_improve_compaction;
+mod auto_improve_title_links;
 mod bounded_session_load;
 mod code_stale_and_ungrounded;
 mod cold_cluster_sweep;

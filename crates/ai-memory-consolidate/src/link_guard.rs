@@ -10,7 +10,15 @@
 //! (brackets dropped, label kept) so the prose still reads. Resolved links
 //! survive byte-identical; same-project `[[target]]` links are by design
 //! allowed to dangle (the target may be written later) and are never
-//! touched.
+//! de-linked.
+//!
+//! One same-project case is repaired instead (#2869): a model that links a
+//! known page by its title (`[[Rotate service logs]]`) instead of its path
+//! leaves a link to `Rotate service logs.md`, which no page will ever hold.
+//! [`title_link_redirects`] repoints such a link at the one page in the
+//! project, or the one page of the same batch, that carries the title. A
+//! target that is already a page path wins, and an unknown or ambiguous
+//! title stays a pending forward link.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -177,6 +185,79 @@ pub(crate) async fn unresolved_generated_links(
         }
     }
     Ok(result)
+}
+
+/// Redirects, keyed as [`ai_memory_wiki::extract_links`] keys a same-project
+/// link, for every link in `bodies` written with a page title where a path
+/// belongs (#2869): the target does not name a latest page or a page in
+/// `siblings` (`(title, path)` of the other pages written with it), and
+/// exactly one such page or sibling carries a title that normalizes to the
+/// same key, ignoring ASCII case.
+/// Apply the result with [`ai_memory_wiki::retarget_title_wikilinks`].
+///
+/// The title probe is confined to the source project, like every other
+/// lookup here, so a title link never points into another project.
+pub(crate) async fn title_link_redirects(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    bodies: &[(&PagePath, &str)],
+    siblings: &[(String, String)],
+) -> Result<BTreeMap<String, String>, ai_memory_store::StoreError> {
+    let sibling_paths: BTreeSet<&str> = siblings.iter().map(|(_, path)| path.as_str()).collect();
+    let mut candidates: BTreeSet<String> = BTreeSet::new();
+    for (page_path, body) in bodies {
+        for link in ai_memory_wiki::extract_links(body, page_path) {
+            if link.workspace.is_none()
+                && link.project.is_none()
+                && !sibling_paths.contains(link.path.as_str())
+            {
+                candidates.insert(link.path.as_str().to_string());
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let existing: BTreeSet<String> = reader
+        .existing_latest_paths(
+            workspace_id,
+            project_id,
+            candidates.iter().cloned().collect(),
+        )
+        .await?
+        .into_iter()
+        .collect();
+    candidates.retain(|key| !existing.contains(key));
+    let titles: Vec<String> = candidates
+        .iter()
+        .filter_map(|key| key.strip_suffix(".md").map(str::to_string))
+        .collect();
+    if titles.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let stored = reader
+        .latest_paths_by_titles(workspace_id, project_id, titles)
+        .await?;
+    // Lower-cased key -> every distinct path whose title normalizes to it.
+    let mut by_key: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (title, path) in stored.into_iter().chain(siblings.iter().cloned()) {
+        if let Some(key) = ai_memory_wiki::normalize_wikilink_path(&title) {
+            by_key
+                .entry(key.as_str().to_ascii_lowercase())
+                .or_default()
+                .insert(path);
+        }
+    }
+    let mut redirects = BTreeMap::new();
+    for key in candidates {
+        if let Some(paths) = by_key.get(&key.to_ascii_lowercase())
+            && let [path] = Vec::from_iter(paths).as_slice()
+        {
+            redirects.insert(key, (*path).clone());
+        }
+    }
+    Ok(redirects)
 }
 
 /// Rewrite `body`, replacing every wikilink whose key is in `unresolved`

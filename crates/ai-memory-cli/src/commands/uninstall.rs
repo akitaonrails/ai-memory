@@ -1490,7 +1490,7 @@ pub(crate) fn hook_command_is_ours(command: &str) -> bool {
         return true;
     }
     let lower = command.to_ascii_lowercase();
-    (lower.contains("ai-memory") || lower.contains("ai_memory"))
+    install_hooks::command_names_ai_memory_binary(command)
         && lower.contains(" hook --event ")
         && lower.contains(" --agent ")
         && lower.contains(" --server-url ")
@@ -1503,8 +1503,7 @@ fn hook_entry_is_ours(entry: &serde_json::Value) -> bool {
     if hook_command_is_ours(command) {
         return true;
     }
-    let lower = command.to_ascii_lowercase();
-    if !(lower.contains("ai-memory") || lower.contains("ai_memory")) {
+    if !install_hooks::command_names_ai_memory_binary(command) {
         return false;
     }
     let Some(args) = entry.get("args").and_then(|a| a.as_array()) else {
@@ -3151,6 +3150,31 @@ mod tests {
         // without our hook subcommand is not claimed.
         assert!(!hook_command_is_ours(
             r#""C:\bin\ai_memory_helper.exe" --do-something-else"#
+        ));
+    }
+
+    /// Antigravity runs its hook commands through `cmd /c` unquoted, so a
+    /// spaced Windows path is written by its 8.3 short name (#2353), which
+    /// shortens `ai-memory` to `AI-MEM~1`. Uninstall must still find those
+    /// hooks instead of leaving dead entries behind (#2870).
+    #[test]
+    fn strip_antigravity_hooks_removes_short_path_native_entries() {
+        let content = r#"{
+          "ai-memory": {
+            "Stop": [
+              {"type":"command","command":"C:\\PROGRA~1\\AI-MEM~1\\AI-MEM~1.EXE --data-dir C:\\Users\\JANEDO~1\\AppData\\Local\\AI-MEM~1 hook --event stop --agent antigravity-cli --server-url http://127.0.0.1:49374"},
+              {"type":"command","command":"C:\\Tools\\AI-HELP~1.EXE --event stop"}
+            ]
+          }
+        }"#;
+        let out = strip_antigravity_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["ai-memory.Stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        let kept = v["ai-memory"]["Stop"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "the unrelated user hook stays: {kept:?}");
+        // The argv signature still gates a short name.
+        assert!(!hook_command_is_ours(
+            r"C:\PROGRA~1\AI-MEM~1\TOOL.EXE --run"
         ));
     }
 

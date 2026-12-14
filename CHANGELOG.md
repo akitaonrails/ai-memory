@@ -346,6 +346,8 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Documented how to point a memory page at a project ledger kept outside Git
+  and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the
   whole event into memory before parsing it. A payload past 10 MiB could be
   written to the spool but never read back out of it, so the front door now
@@ -369,6 +371,56 @@ version in [`docs/changelog/`](docs/changelog/):
   it, and `export-okf` writes a link to a page in the same directory or below
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
+- Preserved literal `[[...]]` in nested and indented code blocks and
+  multiline code spans during agentmemory vault imports. Reimporting
+  an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
+- Fixed `list-projects` listing every workspace when `--workspace` was
+  empty or contained only whitespace. Omit the flag to list all
+  workspaces. (#1774, #2879)
+- Kept project dashboard filters, sort order, and pagination when switching
+  tabs so the next refresh still shows the selected results. (#2864)
+- Stopped `export-okf` from linking to absent directories in the bundle
+  index after their last page was deleted. (#2866)
+- Kept the optional wiki deletion check from skipping real deletions when
+  live pages with non-Markdown or temporary filenames counted toward its
+  missing-page threshold. (#929, #2865)
+- Kept the binary path in the Antigravity CLI `statusLine.command` when
+  `ai-memory upgrade` refreshes it, resolving it the way the lifecycle hooks
+  in the same refresh do. Upgrades rewrote it to a bare `ai-memory.exe` (or
+  `ai-memory`), which fails to start when the binary is not on `PATH` and
+  stops Antigravity token usage from being recorded. `uninstall` now also
+  recognizes Antigravity hooks and the status line when Windows wrote their
+  binary by its 8.3 short name (`AI-MEM~1.EXE`, used for a path with a space),
+  instead of leaving them behind. (#2870)
+- Included project-relative paths alongside existing titles in consolidation
+  prompts so the model can link to a known page even when its title
+  differs from the filename. When the model still links a page by its title,
+  consolidation and auto-improve now point the link at that page's path and
+  keep the title as its label, so `[[Rotate service logs]]` becomes
+  `[[procedures/rotate-logs.md|Rotate service logs]]` instead of a link to a
+  page that never exists. A target that is already a page path is left alone,
+  and so is a title that no page or several pages carry. Other pages written in
+  the same batch or proposed in the same review count, so links between them
+  resolve too. (#2869)
+
+- Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
+  instead of succeeding without it. OKF treats only a lowercase `.md` name as a
+  concept, so the export now names the page to rename, as it does for a concept
+  at a reserved filename. (#2863)
+
+- Matched `path_prefix` literally in `memory_query` and `/api/v1/search`, as
+  `memory_recent` already did. Both used to trim the value, so a prefix such as
+  `reports/weekly ` also matched `reports/weekly-summary.md` and, with a small
+  `limit`, could push the only literal match out of the results. A blank
+  prefix still means no filter. (#2876)
+- Kept public tool results when a paged transcript import ends between a tool
+  call and its result. A hook-attached `Stop` reads one page, so a page that
+  ended on a call left the result to the next `Stop` or `SessionEnd`, which
+  could not pair it with its call and, under `[capture] ignore_paths`,
+  silently dropped it. Hook-attached and managed-run imports now read up to
+  two more pages to finish an open tool turn. If the window still ends inside
+  one, a `SessionEnd` or managed-run import records a loss note, so the drop
+  is no longer silent. (#2880)
 
 - Wiki pages whose frontmatter continues a quoted value on a line indented
   no further than its key, or behind a tab (`title: "first` then `second"`),

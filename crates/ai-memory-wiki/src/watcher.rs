@@ -880,6 +880,8 @@ fn reconcile_delete_breaker_threshold(total_candidates: usize) -> usize {
 /// walk structurally never returns, so their absence from a walk's page list
 /// proves nothing about whether their file still exists — without this
 /// filter every one of them would look "missing" on every single pass.
+/// The walk also skips non-Markdown and temporary files. Counting live rows
+/// with those names as missing can trip the circuit breaker for the scope.
 ///
 /// More conservative than the walk's own ledger check
 /// ([`is_reserved_page_file`]), which reads a candidate ledger file's first
@@ -903,7 +905,8 @@ fn reconcile_delete_breaker_threshold(total_candidates: usize) -> usize {
 /// is excluded until `move-session` is fixed to relocate the file too
 /// (tracked as a follow-up).
 fn could_have_been_walked(path: &PagePath) -> bool {
-    if is_pending_path(path) {
+    let file = Path::new(path.as_str());
+    if !is_markdown(file) || is_tempfile(file) || is_pending_path(path) {
         return false;
     }
     if is_manifest_filename(path) || path.as_str() == "bootstrap.md" {
@@ -3335,6 +3338,41 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reconcile_delete_counts_only_files_the_walk_can_return() {
+        let (tmp, store, wiki, ws, proj) = setup_reconcile_delete().await;
+        // Three live rows skipped by the walk plus one real deletion used
+        // to exceed the breaker threshold of three for this five-page wiki.
+        let pages = [
+            "legacy/one",
+            "legacy/two",
+            "legacy/three",
+            "notes/live.md",
+            "notes/gone.md",
+        ];
+        for path in pages {
+            write_and_index(&wiki, &tmp, ws, proj, path, "indexed").await;
+        }
+        std::fs::remove_file(proj_dir(&tmp, ws, proj).join("notes/gone.md")).unwrap();
+
+        let mut streaks = MissingStreaks::new();
+        for expected in [0, 1] {
+            let stats = reconcile(&wiki, &mut streaks, &mut IndexedFingerprints::new())
+                .await
+                .unwrap();
+            assert_eq!(stats.circuit_broken_scopes, 0);
+            assert_eq!(stats.tombstoned_missing, expected);
+        }
+        for path in pages {
+            let latest = store
+                .reader
+                .latest_page_id_by_ids(ws, proj, path.into())
+                .await
+                .unwrap();
+            assert_eq!(latest.is_some(), path != "notes/gone.md", "{path}");
+        }
+    }
+
     /// `could_have_been_walked` (design item #1, plus the B2 sessions
     /// exclusion) is the path-only filter applied to the DB-side candidate
     /// snapshot, mirroring the walk's own skip rules. `_pending/` sidecars
@@ -3352,6 +3390,9 @@ mod tests {
             "bootstrap.md",
             "_meta.md",
             "notes/_meta.md",
+            "notes/extensionless",
+            "notes/upper.MD",
+            "notes/.ai-memory-tmp.draft.md",
             "log.md",
             "log-2024-01.md",
             session_path.as_str(),

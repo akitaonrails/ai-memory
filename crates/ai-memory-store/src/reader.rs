@@ -14731,6 +14731,68 @@ impl ReaderPool {
         .await
     }
 
+    /// Return `(title, path)` for every latest unexpired page in this scope
+    /// whose title equals one of `titles`, ignoring ASCII case, in a single
+    /// query. Consolidation and auto-improve use it to repoint a generated
+    /// `[[Title]]` wikilink at the one page that carries that title (#2869).
+    ///
+    /// A `restricted` project reports nothing, exactly as
+    /// [`Self::existing_latest_paths`] does, for the same reason.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_paths_by_titles(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        titles: Vec<String>,
+    ) -> StoreResult<Vec<(String, String)>> {
+        if titles.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let mut distinct: Vec<String> = titles;
+            distinct.sort();
+            distinct.dedup();
+            let placeholders = std::iter::repeat_n("?", distinct.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let ttl = not_expired("pg", "?3");
+            let sql = format!(
+                "SELECT pg.title, pg.path FROM pages pg \
+                 JOIN projects p ON p.id = pg.project_id \
+                 JOIN workspaces w ON w.id = p.workspace_id \
+                 WHERE pg.workspace_id = ?1 AND pg.project_id = ?2 AND pg.is_latest = 1{ttl} \
+                   AND (p.access_mode <> 'restricted' \
+                        OR (w.name = '{global_ws}' AND p.name = '{global_proj}')) \
+                   AND pg.title COLLATE NOCASE IN ({placeholders}) \
+                 ORDER BY pg.path",
+                global_ws = ai_memory_core::DEFAULT_WORKSPACE_NAME,
+                global_proj = ai_memory_core::GLOBAL_SCOPE_PROJECT,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let ws_bytes = workspace_id.as_bytes();
+            let proj_bytes = project_id.as_bytes();
+            let now = now_us();
+            let mut binds: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(distinct.len() + 3);
+            binds.push(ws_bytes as &dyn rusqlite::ToSql);
+            binds.push(proj_bytes as &dyn rusqlite::ToSql);
+            binds.push(&now as &dyn rusqlite::ToSql);
+            for t in &distinct {
+                binds.push(t as &dyn rusqlite::ToSql);
+            }
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut found = Vec::new();
+            for r in rows {
+                found.push(r?);
+            }
+            Ok(found)
+        })
+        .await
+    }
+
     /// Return whether the latest version of one fully scoped page is expired.
     /// Returns `None` when the path has no latest indexed row.
     ///
