@@ -335,8 +335,10 @@ Rules:
   narrow the candidate set **before** ranking, on both forms. They require
   an explicit project or scope: a global request that sets one is `400`.
   `tier` is one of `working`, `episodic`, `semantic` or `procedural`
-  (case-insensitive; anything else is `400`). `kind`, `path_prefix` and
-  `tag` are trimmed, and an empty value means no filter.
+  (case-insensitive; anything else is `400`). `kind` and `tag` are
+  trimmed. `path_prefix` is literal, as in `memory_query` and
+  `memory_recent`: `reports/weekly ` keeps its trailing space. An empty or
+  all-blank value of any of them means no filter.
 - `snippet` contains FTS5 HTML markers (`<mark>…</mark>`) around the
   matched terms.
 - A **global** search (no scope) is FTS5 over every project the caller may
