@@ -787,6 +787,56 @@ async fn operations_pending_mail_is_filtered_before_history_pagination() {
 }
 
 #[tokio::test]
+async fn operations_pending_mail_skips_expired_messages_before_pagination() {
+    let (_tmp, store, wiki, ws, project, _) = fixture().await;
+    let app = router(store.reader.clone(), wiki);
+    let live = queue_message(&app).await;
+    // A full page of newer messages expires before the next forget sweep.
+    for _ in 0..50 {
+        queue_message(&app).await;
+    }
+    let live_id = live.parse::<ai_memory_core::MessageId>().unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1 WHERE id <> ?2",
+            rusqlite::params![
+                jiff::Timestamp::now().as_microsecond() - 1,
+                live_id.as_bytes()
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, project)
+            .await
+            .unwrap(),
+        1
+    );
+
+    for suffix in ["", "&state=pending", "&box=outbox&state=pending", "&state="] {
+        let request = Request::builder()
+            .uri(format!("/inbox?workspace=team&project=app{suffix}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = text(response).await;
+        let rows = page.matches(r#"class="mail-row""#).count();
+        if suffix == "&state=" {
+            assert_eq!(rows, 50, "all history still includes unswept mail");
+        } else {
+            assert_eq!(
+                rows, 1,
+                "pending rows should match the badge for {suffix:?}"
+            );
+            assert!(page.contains(&live), "the live message belongs on page one");
+        }
+    }
+}
+
+#[tokio::test]
 async fn operations_browser_send_and_inbox_reads_preserve_pending_state() {
     let (_tmp, store, wiki, ws, project, _) = fixture().await;
     let app = router(store.reader.clone(), wiki);
