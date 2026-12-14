@@ -215,7 +215,7 @@ async-trait = "0.1"
 
 # Testing.
 tempfile = "3"
-rstest = "0.26"
+rstest = "0.29"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
