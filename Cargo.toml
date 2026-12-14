@@ -111,7 +111,7 @@ crossterm = "0.29"
 # Terminal tables need display-cell widths: byte and scalar counts both
 # misalign names containing accented or double-width characters.
 unicode-width = "0.2"
-dirs = "5"
+dirs = "7"
 # Format-preserving TOML editor for install-mcp --apply against
 # Codex's config.toml. Plain `toml` round-trips destroy comments;
 # `toml_edit` doesn't.
