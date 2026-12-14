@@ -22964,6 +22964,7 @@ mod tests {
             project: None,
             project_id: None,
             workspace: None,
+            cwd: None,
             scope: None,
             expires_at: None,
             session_id: None,
@@ -22993,7 +22994,8 @@ mod tests {
         let batch = server
             .memory_write_pages_batch(
                 Parameters(BatchWritePagesArgs {
-                    workspace: "default".into(),
+                    workspace: Some("default".into()),
+                    cwd: None,
                     project: None,
                     project_id: Some(proj.to_string()),
                     pages: vec![
