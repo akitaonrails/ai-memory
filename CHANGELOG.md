@@ -27,6 +27,19 @@ version in [`docs/changelog/`](docs/changelog/):
   rewrote commands containing non-ASCII paths with escapes and line breaks.
   Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
 
+### Fixed
+
+- Resolved ordinary Markdown links on a nested page the same way in the web
+  view and in the link index. A link starting with `./` or `../` resolves from
+  the page's directory. A bare link such as `b.md` or `concepts/b.md` opens the
+  project-root page when it exists, else the page beside the linking page when
+  that one exists, and otherwise the project-root page as before. An exported
+  OKF page such as `concepts/a.md` linking `../decisions/my%20note.md` now
+  opens `decisions/my note.md` under the web mount instead of a 404 outside
+  it, and `export-okf` writes a link to a page in the same directory or below
+  with a leading `./`. `[[wikilinks]]` still resolve from the project root.
+  (#2839)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
