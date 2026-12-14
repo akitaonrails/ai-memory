@@ -3928,8 +3928,10 @@ fn apply_to_antigravity_settings(
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
     // The rendered binary may be a Windows 8.3 short path for a spaced
-    // install directory (`AI-MEM~1.EXE`), which keeps only this prefix.
-    let is_ours = command.to_ascii_lowercase().contains("ai-mem")
+    // install directory (`AI-MEM~1.EXE`), which keeps only the `ai-mem`
+    // prefix; `ai_memory` covers binaries named after the crate.
+    let lower = command.to_ascii_lowercase();
+    let is_ours = (lower.contains("ai-mem") || lower.contains("ai_memory"))
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));
