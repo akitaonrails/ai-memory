@@ -1030,6 +1030,16 @@ async fn write_report_page(
     Ok(())
 }
 
+/// Finding text quotes feedback reasons and LLM output, which may carry
+/// `[[...]]` or `[label](path)`. Escaped, the report shows the same text but
+/// is not indexed as linking to those targets, so the next run does not flag
+/// the report itself as a broken link.
+fn escape_link_syntax(text: &str) -> String {
+    text.replace('\\', r"\\")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
+}
+
 fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String {
     let mut buf = String::new();
     buf.push_str("# Lint findings\n\n");
@@ -1043,9 +1053,9 @@ fn render_markdown(report: &LintReport, llm_checked_at: Option<&str>) -> String 
     }
     for (i, f) in report.findings.iter().enumerate() {
         buf.push_str(&format!("## {} — {} ({})\n\n", i + 1, f.kind, f.severity));
-        buf.push_str(&format!("{}\n\n", f.message));
+        buf.push_str(&format!("{}\n\n", escape_link_syntax(&f.message)));
         if let Some(detail) = &f.detail {
-            buf.push_str(&format!("{detail}\n\n"));
+            buf.push_str(&format!("{}\n\n", escape_link_syntax(detail)));
         }
         if !f.pages.is_empty() {
             buf.push_str("Pages:\n");

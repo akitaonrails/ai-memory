@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Escaped link syntax in finding text written to `_lint/report.md`. A
+  feedback reason or LLM finding that quoted a `[[project:path]]` or
+  `[label](path)` link was indexed as a link from the report, so the next
+  `memory_lint` run reported the report itself as a broken link and each run
+  returned one more finding than the last. (#2886)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
