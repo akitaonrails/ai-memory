@@ -57,13 +57,28 @@ pub struct MergeProjectFile {
     pub merged_markdown: Option<String>,
 }
 
+/// True when `path` is the project's scope manifest file on some supported
+/// filesystem. `Wiki::read_scope_meta` opens `<project root>/_meta.md`, and
+/// APFS and NTFS resolve `_META.md` or `_Meta.md` to that same file, so the
+/// rule folds case the way those filesystems do, on every platform (#462).
+fn aliases_scope_manifest(path: &PagePath) -> bool {
+    !path.as_str().contains('/') && ai_memory_core::portable_page_key(path.as_str()) == "_meta.md"
+}
+
+fn manifest_path_error(path: &PagePath) -> WikiError {
+    ai_memory_core::MemoryError::InvalidPagePath(format!(
+        "page path {:?}: `_meta.md` is the scope manifest, not a wiki page",
+        path.as_str()
+    ))
+    .into()
+}
+
+/// Refuse a page write that would replace the scope manifest, or land in a
+/// file named `_meta.md` that the watcher and `reindex_all` never index
+/// (#2882).
 fn refuse_scope_manifest(path: &PagePath) -> WikiResult<()> {
-    if is_manifest_filename(path) {
-        return Err(ai_memory_core::MemoryError::InvalidPagePath(format!(
-            "page path {:?}: `_meta.md` is the scope manifest, not a wiki page",
-            path.as_str()
-        ))
-        .into());
+    if aliases_scope_manifest(path) || is_manifest_filename(path) {
+        return Err(manifest_path_error(path));
     }
     Ok(())
 }
@@ -945,6 +960,14 @@ impl Wiki {
         pages: Vec<MergeProjectFile>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<ai_memory_store::MergeProjectSummary> {
+        // A source row at the manifest path (written before #2882) would be
+        // copied over the target project's manifest.
+        if let Some(page) = pages
+            .iter()
+            .find(|page| aliases_scope_manifest(&page.store.path))
+        {
+            return Err(manifest_path_error(&page.store.path));
+        }
         let _guard = self.mutation_lock.write().await;
         self.inspect_project_tree(workspace_id, source_project)?;
         self.inspect_project_tree(workspace_id, target_project)?;
@@ -1744,7 +1767,6 @@ impl Wiki {
         path: PagePath,
         rev: &str,
     ) -> WikiResult<PageId> {
-        refuse_scope_manifest(&path)?;
         self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
         let rel = PathBuf::from(workspace_id.to_string())
             .join(project_id.to_string())
@@ -1824,6 +1846,7 @@ impl Wiki {
         keep_own_generated_at: bool,
         restore_trust: RestoreTrust,
     ) -> WikiResult<PageId> {
+        refuse_scope_manifest(&path)?;
         let (id, body, abstract_text) = {
             let _guard = self.mutation_lock.read().await;
             // Restore shares the writer/reindex lock, including the disk read
@@ -1969,7 +1992,6 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<ai_memory_core::UserId>,
     ) -> WikiResult<bool> {
-        refuse_scope_manifest(path)?;
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.read().await;
         // Same-path writers hold this from file rename through upsert; without
@@ -2011,7 +2033,6 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<UserId>,
     ) -> WikiResult<bool> {
-        refuse_scope_manifest(path)?;
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
         self.ensure_project_workspace(workspace_id, project_id)
@@ -2188,6 +2209,14 @@ impl Wiki {
         removal: PageStoreRemoval,
     ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
+        // A `_meta.md` row is one an older release wrote before #2882; the
+        // watcher never indexes that file, so the row is all there is to
+        // remove and the file stays the manifest. A case variant may be the
+        // manifest itself on APFS or NTFS, so it is refused instead.
+        let keep_file = path.as_str() == "_meta.md";
+        if !keep_file && aliases_scope_manifest(path) {
+            return Err(manifest_path_error(path));
+        }
         let mut resolved_ctx = None;
         if let Some(chain) = &self.admission_chain {
             let mut ctx = admission_ctx.unwrap_or_default();
@@ -2198,10 +2227,14 @@ impl Wiki {
             resolved_ctx = Some(ctx);
         }
         let abs = self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
-        let quarantined = match quarantine_file(&self.git, &abs) {
-            Ok(path) => path,
-            Err(WikiError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let quarantined = if keep_file {
+            None
+        } else {
+            match quarantine_file(&self.git, &abs) {
+                Ok(path) => path,
+                Err(WikiError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
         };
 
         let delete_result = match removal {
@@ -2294,7 +2327,9 @@ impl Wiki {
             .latest_page_id_by_ids(workspace_id, project_id, path.as_str().to_string())
             .await?;
         let abs = self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
-        if current_latest.is_none() && abs.try_exists()? {
+        // The manifest is not a page: indexing it here would turn a legacy
+        // `_meta.md` tombstone (#2882) into a page row holding the manifest.
+        if current_latest.is_none() && !aliases_scope_manifest(path) && abs.try_exists()? {
             // Deliberately drops any `PendingEmbed`: this whole function runs
             // under the exclusive write lock (`_guard` above, held until
             // return), and embedding must never happen while that lock is
@@ -10287,8 +10322,45 @@ mod tests {
         }
     }
 
+    fn invalid_page_path<T: std::fmt::Debug>(result: &WikiResult<T>) -> bool {
+        matches!(
+            result,
+            Err(WikiError::Memory(
+                ai_memory_core::MemoryError::InvalidPagePath(_)
+            ))
+        )
+    }
+
+    /// A page row at `_meta.md`, as a release before #2882 could write one.
+    async fn legacy_manifest_row(store: &Store, ws: WorkspaceId, proj: ProjectId) -> PageId {
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("_meta.md").unwrap(),
+                title: "legacy".into(),
+                body: "agent text written before #2882".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: vec![],
+                author_id: None,
+                expires_at: None,
+                entities: vec![],
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// #2882: every page write door refuses the scope manifest path in each
+    /// spelling that reaches the manifest file (`_meta.md`, and its case
+    /// variants on APFS/NTFS) or a file the indexer never reads (a nested
+    /// `_meta.md`). The manifest bytes survive and the tree still rebuilds.
     #[tokio::test]
-    async fn page_writes_and_deletes_refuse_the_scope_manifest_path() {
+    async fn page_writes_refuse_the_scope_manifest_path() {
         let src = TempDir::new().unwrap();
         let s1 = Store::open(src.path()).unwrap();
         let ws = s1.writer.get_or_create_workspace("acme").await.unwrap();
@@ -10306,7 +10378,7 @@ mod tests {
         let manifest = w1.project_root(ws, proj).join("_meta.md");
         let before = std::fs::read_to_string(&manifest).unwrap();
 
-        for path in ["_meta.md", "notes/_meta.md"] {
+        for path in ["_meta.md", "notes/_meta.md", "_META.md", "_Meta.md"] {
             let single = w1
                 .write_page(req(
                     ws,
@@ -10316,15 +10388,7 @@ mod tests {
                     serde_json::json!({}),
                 ))
                 .await;
-            assert!(
-                matches!(
-                    single,
-                    Err(WikiError::Memory(
-                        ai_memory_core::MemoryError::InvalidPagePath(_)
-                    ))
-                ),
-                "write_page({path}) must be refused, got {single:?}"
-            );
+            assert!(invalid_page_path(&single), "write_page({path}): {single:?}");
             let batch = w1
                 .apply_batch(vec![
                     req(ws, proj, "notes/b.md", "beta", serde_json::json!({})),
@@ -10332,27 +10396,48 @@ mod tests {
                 ])
                 .await;
             assert!(
-                matches!(
-                    batch,
-                    Err(WikiError::Memory(
-                        ai_memory_core::MemoryError::InvalidPagePath(_)
-                    ))
-                ),
-                "apply_batch with {path} must be refused, got {batch:?}"
+                invalid_page_path(&batch),
+                "apply_batch with {path}: {batch:?}"
             );
-            let deleted = w1
-                .delete_page(ws, proj, &PagePath::new(path).unwrap(), None, None)
+            let id = stage_one(&s1, ws, proj, path, "# proposed manifest").await;
+            let approved = w1
+                .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
                 .await;
             assert!(
-                matches!(
-                    deleted,
-                    Err(WikiError::Memory(
-                        ai_memory_core::MemoryError::InvalidPagePath(_)
-                    ))
-                ),
-                "delete_page({path}) must be refused, got {deleted:?}"
+                invalid_page_path(&approved),
+                "approve({path}): {approved:?}"
             );
         }
+        // Lowercase spellings that are distinct files everywhere stay pages.
+        w1.write_page(req(
+            ws,
+            proj,
+            "notes/_Meta.md",
+            "nested",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+
+        // Restore doors: the manifest's own checkpointed bytes, and a legacy
+        // page version at the manifest path.
+        w1.commit_all("checkpoint with manifest").unwrap();
+        let restored = w1
+            .restore_page_from_checkpoint(ws, proj, PagePath::new("_meta.md").unwrap(), "HEAD")
+            .await;
+        assert!(
+            invalid_page_path(&restored),
+            "checkpoint restore: {restored:?}"
+        );
+        let legacy = legacy_manifest_row(&s1, ws, proj).await;
+        let restored = w1
+            .restore_page_from_version(ws, proj, PagePath::new("_meta.md").unwrap(), legacy)
+            .await;
+        assert!(
+            invalid_page_path(&restored),
+            "version restore: {restored:?}"
+        );
+
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
         assert!(!w1.project_root(ws, proj).join("notes/b.md").exists());
         assert!(!w1.project_root(ws, proj).join("notes/_meta.md").exists());
@@ -10364,7 +10449,160 @@ mod tests {
         let w2 = Wiki::new(dst.path(), s2.writer.clone()).unwrap();
         let summary = w2.reindex_all().await.unwrap();
         assert_eq!(summary.projects, 1);
-        assert_eq!(summary.pages, 1);
+        assert_eq!(summary.pages, 2);
+    }
+
+    /// #2882 upgrade path: a `_meta.md` row a pre-fix release wrote can be
+    /// deleted, evicted or decayed without the manifest file going with it;
+    /// a case variant, which APFS/NTFS resolve to the manifest, is refused;
+    /// a nested `_meta.md` is an ordinary orphan file and is removed.
+    #[tokio::test]
+    async fn page_deletes_never_remove_the_scope_manifest_file() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+        let meta = PagePath::new("_meta.md").unwrap();
+        let latest = |store: &Store| {
+            let reader = store.reader.clone();
+            async move {
+                reader
+                    .latest_page_id_by_ids(ws, proj, "_meta.md".into())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        legacy_manifest_row(&store, ws, proj).await;
+        assert!(wiki.delete_page(ws, proj, &meta, None, None).await.unwrap());
+        assert_eq!(latest(&store).await, None);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let id = legacy_manifest_row(&store, ws, proj).await;
+        assert!(
+            wiki.delete_page_if_latest(ws, proj, &meta, id, None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let id = legacy_manifest_row(&store, ws, proj).await;
+        assert!(
+            wiki.evict_page_if_latest(ws, proj, &meta, id, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        // The decay tombstone's cleanup must not index the manifest as a page.
+        wiki.hard_delete_decay_tombstone(ws, proj, &meta, id, i64::MAX)
+            .await
+            .unwrap();
+        assert_eq!(latest(&store).await, None);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        for alias in ["_META.md", "_Meta.md"] {
+            let deleted = wiki
+                .delete_page(ws, proj, &PagePath::new(alias).unwrap(), None, None)
+                .await;
+            assert!(
+                invalid_page_path(&deleted),
+                "delete_page({alias}): {deleted:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let nested = PagePath::new("notes/_meta.md").unwrap();
+        std::fs::write(wiki.abs_path(ws, proj, &nested), "orphan").unwrap();
+        assert!(
+            wiki.delete_page(ws, proj, &nested, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!wiki.abs_path(ws, proj, &nested).exists());
+    }
+
+    /// #2882 upgrade path: a manifest a pre-fix release replaced with a page
+    /// is rewritten by the startup backfill, after which the tree rebuilds.
+    #[tokio::test]
+    async fn startup_backfill_repairs_a_manifest_overwritten_by_a_page() {
+        let src = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&src).await;
+        wiki.write_page(req(ws, proj, "notes/a.md", "alpha", serde_json::json!({})))
+            .await
+            .unwrap();
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, "---\ntype: Note\n---\n# not a manifest\n").unwrap();
+        legacy_manifest_row(&store, ws, proj).await;
+
+        assert_eq!(wiki.backfill_scope_manifests().await.unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+        drop((wiki, store));
+
+        let dst = TempDir::new().unwrap();
+        let fresh = Store::open(dst.path()).unwrap();
+        copy_tree(&src.path().join("wiki"), &dst.path().join("wiki"));
+        let rebuilt = Wiki::new(dst.path(), fresh.writer.clone()).unwrap();
+        assert_eq!(rebuilt.reindex_all().await.unwrap().pages, 1);
+    }
+
+    /// #2882: a legacy source row at the manifest path would be copied over
+    /// the target project's manifest, so the merge is refused before any
+    /// file moves.
+    #[tokio::test]
+    async fn merge_project_refuses_a_source_page_at_the_scope_manifest_path() {
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, source) = scoped(&tmp).await;
+        let target = store
+            .writer
+            .get_or_create_project(ws, "target", None)
+            .await
+            .unwrap();
+        wiki.write_page(req(
+            ws,
+            target,
+            "notes/t.md",
+            "target",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        wiki.write_page(req(
+            ws,
+            source,
+            "notes/s.md",
+            "source",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let target_manifest = wiki.project_root(ws, target).join("_meta.md");
+        let before = std::fs::read_to_string(&target_manifest).unwrap();
+        let legacy = legacy_manifest_row(&store, ws, source).await;
+
+        let merged = wiki
+            .merge_project(
+                ws,
+                source,
+                target,
+                vec![MergeProjectFile {
+                    store: MergeProjectPage {
+                        path: PagePath::new("_meta.md").unwrap(),
+                        source_page_id: legacy,
+                        target_page_id: None,
+                        merged_page: None,
+                    },
+                    merged_markdown: None,
+                }],
+                None,
+            )
+            .await;
+        assert!(invalid_page_path(&merged), "merge: {merged:?}");
+        assert_eq!(std::fs::read_to_string(&target_manifest).unwrap(), before);
+        assert!(wiki.project_root(ws, source).join("notes/s.md").exists());
     }
 
     /// End-to-end "DB is rebuildable from files": `backfill_scope_manifests`

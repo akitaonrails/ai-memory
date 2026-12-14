@@ -22225,7 +22225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_page_refuses_the_scope_manifest_path() {
+    async fn page_tools_never_overwrite_or_remove_the_scope_manifest() {
         let (tmp, store, server, ws, proj) = setup_server().await;
         let wiki = Wiki::new(tmp.path(), store.writer.clone())
             .unwrap()
@@ -22267,6 +22267,42 @@ mod tests {
             )
             .await;
         assert!(refused.is_err(), "writing _meta.md must be refused");
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        let batch = server
+            .memory_write_pages_batch(
+                Parameters(BatchWritePagesArgs {
+                    workspace: "default".into(),
+                    project: None,
+                    project_id: Some(proj.to_string()),
+                    pages: vec![
+                        batch_entry("imported/a.md", "# A", true, None),
+                        batch_entry("_META.md", "# not a manifest", true, None),
+                    ],
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await;
+        assert!(
+            batch.is_err(),
+            "a batch naming the manifest must be refused"
+        );
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+
+        // Deleting the manifest path is acknowledged and leaves the file.
+        server
+            .memory_delete_page(
+                Parameters(DeletePageArgs {
+                    scope: None,
+                    path: "_meta.md".into(),
+                    project: None,
+                    workspace: None,
+                    expected_page_id: None,
+                }),
+                OptionalParts(test_parts_default()),
+            )
+            .await
+            .unwrap();
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
     }
 
