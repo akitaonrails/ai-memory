@@ -33,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
 use flate2::read::GzDecoder;
@@ -534,7 +535,7 @@ fn parse_sha256_sidecar(text: &str, expected_filename: &str) -> Result<String> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn extract_release_archive(bytes: &[u8], dest: &Path, asset: &str) -> Result<()> {

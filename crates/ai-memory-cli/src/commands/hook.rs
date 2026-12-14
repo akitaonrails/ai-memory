@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
+use ai_memory_core::{AgentKind, ManagedRunId, SessionId, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
@@ -525,10 +525,9 @@ fn briefed_marker_path(
 fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
     session_id.map_or_else(
         || {
-            format!(
-                "{:x}",
-                Sha256::digest(format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes())
-            )
+            lower_hex(Sha256::digest(
+                format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes(),
+            ))
         },
         sanitize_briefed_key,
     )
@@ -1477,7 +1476,7 @@ fn antigravity_prompt_ingest_key(
         || format!("offset:{}", prompt.line_offset),
         |step| format!("step:{step}"),
     );
-    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let text = lower_hex(Sha256::digest(prompt.text.as_bytes()));
     let created_at = prompt.created_at.as_deref().unwrap_or("");
     let mut hasher = Sha256::new();
     for part in [
@@ -1490,7 +1489,7 @@ fn antigravity_prompt_ingest_key(
         hasher.update(part.len().to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("agy_{}", &digest[..60])
 }
 
@@ -1543,7 +1542,7 @@ fn native_tool_ingest_key(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(lower_hex(hasher.finalize()))
 }
 
 /// Recovered Antigravity prompts (and optional turn-final reply) ready to
@@ -12768,10 +12767,9 @@ mod tests {
         assert_eq!(stdout, b"AMWS-HANDOFF-DELTA\n");
         let first = first_request(&mut requests).await.unwrap();
         assert!(first.contains("&briefing=true"), "{first}");
-        let expected_key = format!(
-            "{:x}",
-            Sha256::digest(format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes())
-        );
+        let expected_key = lower_hex(Sha256::digest(
+            format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes(),
+        ));
         assert!(data_dir.join("briefed").join(expected_key).is_file());
 
         let mut stdout = Vec::new();

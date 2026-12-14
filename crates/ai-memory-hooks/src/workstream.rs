@@ -13,7 +13,7 @@ use ai_memory_core::{
     ManagedProjectCandidatesResponse, ManagedProjectScope, ManagedRunContextResponse, ManagedRunId,
     ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity, NewWorkstreamEvent,
     PrepareManagedRunRequest, PrepareManagedRunResponse, RenameManagedWorkstreamRequest,
-    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId,
+    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId, lower_hex,
 };
 use ai_memory_store::{
     FinishWorkstreamRun, LegacyWorkstreamFingerprints, PrepareWorkstreamRun, ReaderPool,
@@ -1750,7 +1750,7 @@ fn write_segment(
         bytes.push(b'\n');
     }
     let digest = Sha256::digest(&bytes);
-    let digest_hex = format!("{digest:x}");
+    let digest_hex = lower_hex(digest);
     let relative = PathBuf::from("workstreams")
         .join(workstream_id.to_string())
         .join("segments")

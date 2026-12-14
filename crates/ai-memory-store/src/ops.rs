@@ -10,7 +10,7 @@ use ai_memory_core::{
     AgentKind, EntityId, HandoffAcceptance, HandoffId, IdentityKey, LinkTarget, MessageClaim,
     MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage, NewSession, NewSessionUsage,
     ObservationId, ObservationKind, OwnerFilter, PageEvidence, PageEvidenceKind, PageId, PagePath,
-    ProjectId, SessionId, SourceObservations, TrustClass, WorkspaceId,
+    ProjectId, SessionId, SourceObservations, TrustClass, WorkspaceId, lower_hex,
 };
 
 /// Summary returned by [`reorg_sessions`] and exposed via
@@ -4365,7 +4365,7 @@ fn recovery_event_identity(obs: &NewObservation, agent: Option<&str>) -> String 
         }
     }
     hasher.update(obs.occurred_at.unwrap_or_default().to_be_bytes());
-    format!("{digest:x}", digest = hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 /// Claim a project-scoped ingest key and append its observation atomically.

@@ -623,6 +623,17 @@ mod tests {
     use ai_memory_core::NewUser;
     use rusqlite::Connection;
 
+    /// Stored token hashes must survive dependency upgrades byte for byte:
+    /// a changed digest would lock every existing DB-user token out.
+    #[test]
+    fn hash_token_matches_pinned_sha256_vector() {
+        let hash = hash_token("aim_test", &TokenPepper::new("pepper"));
+        assert_eq!(
+            ai_memory_core::lower_hex(hash),
+            "11b12e0ae838eadec9105ebb0dbd1296deabd150ba89c9ee3005783c35bbe3dd"
+        );
+    }
+
     fn fresh_conn() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
