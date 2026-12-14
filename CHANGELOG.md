@@ -26,6 +26,11 @@ version in [`docs/changelog/`](docs/changelog/):
   `FILE_ATTRIBUTE_REPARSE_POINT`, which closes the check-to-open window the
   Unix device/inode comparison already covered. (#2859)
 
+### Fixed
+
+- Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
+  rewrote commands containing non-ASCII paths with escapes and line breaks. (#2827)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
