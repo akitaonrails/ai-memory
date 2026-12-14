@@ -161,6 +161,7 @@ export const TOOL_COVERAGE: Readonly<Record<string, ToolClassification>> = {
       "to_project",
       "to_agent",
       "to_session",
+      "expires_at",
       "from_workspace",
       "from_project",
       "from_agent",

@@ -11252,6 +11252,7 @@ mod tests {
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
                     evidence: None,
+                    expires_at: None,
                 })
                 .await
                 .unwrap();

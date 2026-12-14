@@ -751,11 +751,15 @@ describe("handoffs", () => {
 describe("messages", () => {
   it("send uses the client scope as sender and names the recipient", async () => {
     const { server, memory } = setup();
-    server.tools.set("memory_message_send", () => ({ message_id: payloads.MESSAGE_ID }));
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      expires_at: "2026-12-31T23:59:59.999999Z",
+    }));
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
       toSession: "codex-session-a",
+      expiresAt: "2026-12-31",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
@@ -767,6 +771,7 @@ describe("messages", () => {
       to_project: "other",
       to_agent: "codex",
       to_session: "codex-session-a",
+      expires_at: "2026-12-31",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -776,6 +781,7 @@ describe("messages", () => {
       evidence: "tests/export.test.ts:42",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
+    assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
     assert.equal(sent.truncated, undefined);
     assert.equal(sent.truncatedFields, undefined);
   });
@@ -809,6 +815,7 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.evidence, "source message 42");
     assert.equal(listed.messages[0]?.toAgent, null);
     assert.equal(listed.messages[0]?.toSession, null);
+    assert.equal(listed.messages[0]?.expiresAt, null);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -1212,6 +1219,7 @@ describe("wire names", () => {
         to: OTHER,
         toAgent: "codex",
         toSession: "s",
+        expiresAt: "2999-01-01",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",

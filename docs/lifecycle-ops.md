@@ -1060,6 +1060,15 @@ in the selected workspace and project, in bounded batches using
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
 
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.

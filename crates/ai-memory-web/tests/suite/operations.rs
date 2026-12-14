@@ -1849,6 +1849,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             body: "do the thing".into(),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            expires_at: None,
         })
         .await
         .unwrap()

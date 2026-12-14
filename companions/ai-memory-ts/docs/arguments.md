@@ -196,6 +196,7 @@ Methods: `messages.send`
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
 | `to_session` | `toSession` |
+| `expires_at` | `expiresAt` |
 | `from_workspace` | `fromWorkspace` |
 | `from_project` | `fromProject` |
 | `from_agent` | `fromAgent` |

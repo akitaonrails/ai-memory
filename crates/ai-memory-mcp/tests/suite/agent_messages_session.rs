@@ -401,3 +401,64 @@ async fn a_declared_session_id_is_honoured_only_for_a_session_the_caller_can_see
         .expect("pop");
     assert_eq!(own["message"]["id"], id);
 }
+
+/// `memory_message_send`'s `expires_at` (#2857) is validated like a page's
+/// and must be in the future: a bad value is refused and queues nothing. A
+/// valid one is echoed and listed; once it passes, the message leaves the
+/// listing and a pop by id is refused with `message_expired`.
+#[tokio::test]
+async fn expires_at_is_validated_listed_and_ends_delivery() {
+    let h = Harness::new().await;
+    for (raw, reason) in [
+        ("someday", "invalid expires_at"),
+        ("2020-01-01T00:00:00Z", "must be in the future"),
+    ] {
+        let error = h
+            .send(STATIC, json!({ "expires_at": raw }))
+            .await
+            .expect_err("a bad expiry is refused");
+        assert!(error.contains(reason), "{raw}: {error}");
+    }
+    assert_eq!(h.pending_in_b().await, 0);
+
+    let sent = h
+        .send(STATIC, json!({ "expires_at": "2999-06-30" }))
+        .await
+        .expect("a future date is accepted");
+    assert_eq!(sent["expires_at"], "2999-06-30T23:59:59.999999Z");
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+    let listed = h
+        .call(
+            STATIC,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": RECIPIENT }),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["messages"][0]["expires_at"], sent["expires_at"]);
+
+    rusqlite::Connection::open(h.store.db_path())
+        .expect("db")
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1",
+            [jiff::Timestamp::now().as_microsecond() - 1],
+        )
+        .expect("expire");
+    let listed = h
+        .call(
+            STATIC,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": RECIPIENT }),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["messages"], json!([]));
+    assert_eq!(h.pending_in_b().await, 0);
+    let error = h
+        .pop(STATIC, json!({ "message_id": id }))
+        .await
+        .expect_err("an expired message is refused by id");
+    assert!(error.contains("message_expired"), "{error}");
+    let popped = h.pop(STATIC, json!({})).await.expect("queue pop runs");
+    assert!(popped["message"].is_null(), "{popped}");
+}

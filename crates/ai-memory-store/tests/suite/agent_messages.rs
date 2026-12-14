@@ -131,6 +131,7 @@ fn message(
         body: body.into(),
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
+        expires_at: None,
     }
 }
 
@@ -1421,4 +1422,247 @@ async fn purge_scoped_to_a_project_leaves_other_projects_mail() {
         workspace.removed, 1,
         "c to d crosses into the team workspace"
     );
+}
+
+/// Move a message's expiry into the past, as time passing would.
+fn expire_now(store: &Store, id: ai_memory_core::MessageId) {
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1 WHERE id = ?2",
+            rusqlite::params![jiff::Timestamp::now().as_microsecond() - 1, id.as_bytes()],
+        )
+        .unwrap();
+}
+
+fn in_an_hour() -> Option<jiff::Timestamp> {
+    Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1))
+}
+
+/// Expired mail (#2857) leaves every delivery path at once: both mailbox
+/// listings, the briefing and notice counts, the queue pop and the pop by id,
+/// which says why. Mail that has not expired yet, and mail without an expiry,
+/// is delivered as before.
+#[tokio::test]
+async fn expired_mail_is_hidden_counted_out_and_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let mut stale = message(a, b, "main moved to abc123");
+    stale.expires_at = in_an_hour();
+    let stale = store.writer.insert_message(stale).await.unwrap();
+    let mut fresh = message(a, b, "server upgraded");
+    fresh.expires_at = in_an_hour();
+    let fresh = store.writer.insert_message(fresh).await.unwrap();
+    let forever = store
+        .writer
+        .insert_message(message(a, b, "no expiry"))
+        .await
+        .unwrap();
+
+    let listed = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 3, "nothing has expired yet");
+    assert!(listed[0].expires_at.is_some());
+    assert_eq!(listed[2].expires_at, None);
+
+    expire_now(&store, stale);
+    for mailbox in [MessageBox::Inbox, MessageBox::Outbox] {
+        let (ws, proj) = if matches!(mailbox, MessageBox::Inbox) {
+            b
+        } else {
+            a
+        };
+        let ids: Vec<_> = store
+            .reader
+            .list_messages(ws, proj, mailbox, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, [fresh, forever], "{mailbox:?} hides expired mail");
+    }
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .reader
+            .pending_messages_for_agent(b.0, b.1, AgentKind::Other, None)
+            .await
+            .unwrap(),
+        2
+    );
+
+    let error = store
+        .writer
+        .pop_message(claim(b), Some(stale))
+        .await
+        .expect_err("an expired message cannot be popped by id");
+    assert!(error.to_string().contains("message_expired"), "{error}");
+    let popped = store
+        .writer
+        .pop_message(claim(b), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(popped.id, fresh, "the queue pop skips expired mail");
+}
+
+/// The expired-by-id reason is given only to a claimant that could otherwise
+/// have taken the message, so it reveals nothing about mail addressed to a
+/// different harness: that caller gets the same empty result as before.
+#[tokio::test]
+async fn expired_mail_for_another_harness_pops_as_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let mut directed = message(a, b, "codex only");
+    directed.to_agent = Some(AgentKind::Codex);
+    directed.expires_at = in_an_hour();
+    let id = store.writer.insert_message(directed).await.unwrap();
+    expire_now(&store, id);
+
+    let mut other = claim(b);
+    other.claiming_agent = AgentKind::ClaudeCode;
+    assert!(
+        store
+            .writer
+            .pop_message(other, Some(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut codex = claim(b);
+    codex.claiming_agent = AgentKind::Codex;
+    let error = store
+        .writer
+        .pop_message(codex, Some(id))
+        .await
+        .expect_err("its own harness is told it expired");
+    assert!(error.to_string().contains("message_expired"), "{error}");
+}
+
+/// The store refuses an expiry that is already past, the last gate behind the
+/// tool-level validation (#2857).
+#[tokio::test]
+async fn a_past_expiry_is_refused_at_the_store_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let mut late = message(a, b, "too late");
+    late.expires_at = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1));
+    let error = store
+        .writer
+        .insert_message(late)
+        .await
+        .expect_err("a past expiry is refused");
+    assert!(error.to_string().contains("expires_at"), "{error}");
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        0
+    );
+}
+
+/// Expired mail waiting for the sweep does not hold a slot in the bounded
+/// inbox, so a full inbox of stale notices cannot block new mail.
+#[tokio::test]
+async fn expired_mail_does_not_fill_the_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    for i in 0..MAX_PENDING_INBOX_MESSAGES {
+        let mut m = message(a, b, &format!("notice {i}"));
+        m.expires_at = in_an_hour();
+        store.writer.insert_message(m).await.unwrap();
+    }
+    assert!(
+        store
+            .writer
+            .insert_message(message(a, b, "one too many"))
+            .await
+            .is_err(),
+        "control: a full inbox refuses"
+    );
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1",
+            [jiff::Timestamp::now().as_microsecond() - 1],
+        )
+        .unwrap();
+    store
+        .writer
+        .insert_message(message(a, b, "fits again"))
+        .await
+        .expect("expired mail frees its slot");
+}
+
+/// The forget sweep's message pass deletes only this inbox's expired pending
+/// mail (#2857): a preview counts without deleting, a claimed message past
+/// its expiry is history and stays, and another project's expired mail is
+/// left to that project's own sweep.
+#[tokio::test]
+async fn purge_expired_messages_deletes_only_this_inboxs_expired_pending_mail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let c = project(&store, "team", "bystander").await;
+    let send = |to, body: &'static str| {
+        let mut m = message(a, to, body);
+        m.expires_at = in_an_hour();
+        store.writer.insert_message(m)
+    };
+    let expired = send(b, "stale").await.unwrap();
+    let live = send(b, "live").await.unwrap();
+    let claimed = send(b, "claimed").await.unwrap();
+    let foreign = send(c, "other inbox").await.unwrap();
+    store
+        .writer
+        .pop_message(claim(b), Some(claimed))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in [expired, claimed, foreign] {
+        expire_now(&store, id);
+    }
+    let now = jiff::Timestamp::now().as_microsecond();
+    let preview = store
+        .writer
+        .purge_expired_messages(b.0, b.1, now, PurgeMode::Preview)
+        .await
+        .unwrap();
+    assert_eq!(preview, 1);
+    let removed = store
+        .writer
+        .purge_expired_messages(b.0, b.1, now, PurgeMode::Commit)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    for (id, kept) in [
+        (expired, false),
+        (live, true),
+        (claimed, true),
+        (foreign, true),
+    ] {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_messages WHERE id = ?1",
+                [id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(n == 1, kept, "{id}");
+    }
 }

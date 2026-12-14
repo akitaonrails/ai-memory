@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.send` accepts `expiresAt` (sent as `expires_at`), an RFC 3339
+  instant or a `YYYY-MM-DD` date after which the server stops delivering the
+  message, and returns the stored `expiresAt`. Listed and popped messages
+  expose `expiresAt`. (#2857)
 - `handoffs.list` accepts `state`, `acceptedBySession` and `after` and returns
   `hasMore` and `nextAfter`; the new `handoffs.history` reads the same listing
   as lifecycle metadata only (`metadata_only`). Handoff rows from both

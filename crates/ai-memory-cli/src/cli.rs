@@ -888,6 +888,9 @@ pub struct MessageSendArgs {
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,
+    /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
+    #[arg(long)]
+    pub expires_at: Option<String>,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).

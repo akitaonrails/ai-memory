@@ -107,6 +107,7 @@ cli-help-root-message-send-subject-help = { "Asunto opcional de una línea" }
 cli-help-root-message-send-nature-help = { "Cómo sabe el remitente lo que afirma" }
 cli-help-root-message-send-evidence-help = { "Evidencia de respaldo. El servidor la exige con `--nature measured`" }
 cli-help-root-message-send-to-session-help = { "Solo esta sesión del proyecto destinatario puede tomar el mensaje" }
+cli-help-root-message-send-expires-at-help = { "Deja de entregar el mensaje después de este instante (RFC 3339 o AAAA-MM-DD)" }
 cli-help-root-message-send-body-help = { "Cuerpo del mensaje. Si se omite, se lee el cuerpo completo de stdin" }
 cli-help-root-message-send-from-workspace-help = { "Espacio de trabajo remitente (por defecto, el alcance resuelto)" }
 cli-help-root-message-send-from-project-help = { "Proyecto remitente (por defecto, el alcance resuelto)" }

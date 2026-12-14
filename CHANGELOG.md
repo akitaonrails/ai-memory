@@ -13,6 +13,19 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Inbox messages can expire. `memory_message_send` takes an optional
+  `expires_at` (CLI `message send --expires-at`, `/messages/send`
+  `expires_at`), an RFC 3339 instant or a `YYYY-MM-DD` date meaning the end of
+  that day in UTC, as for pages. A past or unparseable value is refused and
+  nothing is queued. From that instant the message is left out of
+  `memory_message_list`, the CLI listing, `/web`, `memory_briefing`'s pending
+  count and the inbox notices, no longer counts against the 256-message inbox
+  bound, and is skipped by a queue pop; a pop by id is refused with
+  `message_expired` (HTTP 409). The next forget sweep of the recipient project
+  deletes it and reports it as `expired_messages`. Listings show each
+  message's `expires_at`. V124 adds the nullable column, so existing mail never
+  expires. (#2857)
+
 - Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
   `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
   Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model

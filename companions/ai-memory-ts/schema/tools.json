@@ -571,6 +571,12 @@
           "string"
         ]
       },
+      "expires_at": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "from_agent": {
         "type": [
           "null",

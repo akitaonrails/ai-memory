@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 123);
+        assert_eq!(version, 124);
         run(&mut conn).unwrap();
     }
 
@@ -458,6 +458,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(index, 1);
+    }
+
+    /// V124 adds `expires_at` without expiring existing mail: a message queued
+    /// before the upgrade keeps NULL and stays pending (#2857).
+    #[test]
+    fn v124_leaves_existing_messages_without_expiry() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 123).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, expires_at): (String, Option<i64>) = conn
+            .query_row("SELECT state, expires_at FROM agent_messages", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((state.as_str(), expires_at), ("pending", None));
     }
 
     /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An

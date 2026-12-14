@@ -6394,6 +6394,7 @@ async fn send_mail(
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            expires_at: None,
         })
         .await
         .unwrap();

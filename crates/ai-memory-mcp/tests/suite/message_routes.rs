@@ -166,6 +166,7 @@ impl Fixture {
                 body: "mail-body-sentinel".into(),
                 nature: MessageNature::Unknown,
                 evidence: None,
+                expires_at: None,
             })
             .await
             .unwrap()
@@ -487,4 +488,57 @@ async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
     let (status, popped) = f.post(alice, "/messages/pop", as_alices_session).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["id"], id);
+}
+
+/// `/messages/send` validates `expires_at` like the MCP tool (#2857): a past
+/// or unparseable value is a 400 that queues nothing; a future one is listed
+/// with its expiry. Once it has passed the message leaves the listing and a
+/// pop by id is a 409 naming the reason.
+#[tokio::test]
+async fn message_expiry_is_validated_listed_and_refused_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    let expiring = |at: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["expires_at"] = json!(at);
+        body
+    };
+    for refused in ["2020-01-01", "next tuesday"] {
+        let (status, error) = f.post(alice, "/messages/send", expiring(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("expires_at"),
+            "{error}"
+        );
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f
+        .post(alice, "/messages/send", expiring("2999-01-01"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(
+        inbox["messages"][0]["expires_at"],
+        "2999-01-01T23:59:59.999999Z"
+    );
+
+    rusqlite::Connection::open(f.store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1",
+            [jiff::Timestamp::now().as_microsecond() - 1],
+        )
+        .unwrap();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(inbox["messages"], json!([]));
+    let mut by_id = scope("open-b");
+    by_id["message_id"] = json!(id);
+    let (status, error) = f.post(alice, "/messages/pop", by_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("message_expired"),
+        "{error}"
+    );
 }

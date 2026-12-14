@@ -110,6 +110,7 @@ cli-help-root-message-send-subject-help = { "Optional one-line subject" }
 cli-help-root-message-send-nature-help = { "How the sender knows the claim" }
 cli-help-root-message-send-evidence-help = { "Supporting evidence. Required by the server for `--nature measured`" }
 cli-help-root-message-send-to-session-help = { "Only this session of the recipient project may collect the message" }
+cli-help-root-message-send-expires-at-help = { "Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD)" }
 cli-help-root-message-send-body-help = { "Message body. Omitted reads the full body from stdin" }
 cli-help-root-message-send-from-workspace-help = { "Sender workspace (defaults to the resolved scope)" }
 cli-help-root-message-send-from-project-help = { "Sender project (defaults to the resolved scope)" }

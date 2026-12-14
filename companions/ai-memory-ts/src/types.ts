@@ -1049,6 +1049,13 @@ export interface SendMessageArgs {
    */
   toSession?: string;
   /**
+   * Stop delivering the message after this instant: an RFC 3339 timestamp or
+   * a `YYYY-MM-DD` date (the end of that day, UTC), in the future. After it
+   * the message is no longer listed or counted, a pop by id is refused, and
+   * the forget sweep deletes it. Omit for mail that waits until popped.
+   */
+  expiresAt?: string;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -1082,6 +1089,8 @@ export interface FieldTruncation {
 export interface SendMessageResult {
   /** Message id. */
   readonly messageId: string;
+  /** The expiry the server stored, as an RFC 3339 instant, or `null` for none. */
+  readonly expiresAt: string | null;
   /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
@@ -1117,6 +1126,8 @@ export interface Message {
   readonly toAgent: string | null;
   /** The one session that may claim the message, or `null` when any may. */
   readonly toSession: string | null;
+  /** When the message stops being delivered, or `null` when it does not expire. */
+  readonly expiresAt: string | null;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */

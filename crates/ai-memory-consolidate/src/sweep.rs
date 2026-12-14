@@ -229,6 +229,9 @@ pub struct SweepReport {
     pub expired: Vec<ExpiredPage>,
     /// Number of page-version rows permanently deleted on this pass.
     pub hard_deleted: usize,
+    /// Pending inbox messages of this project whose `expires_at` has passed
+    /// (#2857): deleted on a real run, counted on `dry_run`.
+    pub expired_messages: usize,
     /// Observations the prune predicate matched. Reported in both modes; `0`
     /// when observation retention is disabled, which is the default.
     pub observations_prunable: usize,
@@ -1041,6 +1044,23 @@ pub(crate) async fn run_sweep_at(
         }
     }
 
+    // Expired inbox mail (#2857). Messages have no Markdown file, so like the
+    // observation prune this runs without a wiki handle. Recipient-scoped:
+    // each project's sweep clears its own inbox.
+    let expired_messages = writer
+        .purge_expired_messages(
+            workspace_id,
+            project_id,
+            now_us,
+            if dry_run {
+                ai_memory_store::PurgeMode::Preview
+            } else {
+                ai_memory_store::PurgeMode::Commit
+            },
+        )
+        .await?;
+    let expired_messages = usize::try_from(expired_messages).unwrap_or(usize::MAX);
+
     // Event ledger pass, last: files, not pages, so nothing above depends on it
     // and it depends on nothing above. Both modes list; only a real run deletes.
     let ledger_outcome = match wiki {
@@ -1067,6 +1087,7 @@ pub(crate) async fn run_sweep_at(
         merged,
         expired,
         hard_deleted,
+        expired_messages,
         observations_prunable,
         observations_pruned,
         observation_prune_sessions,

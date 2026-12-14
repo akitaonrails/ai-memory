@@ -77,6 +77,7 @@ cli-message-no-pending-mailbox-messages-for-workspace-project = No hay mensajes 
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensajes { $value0 } pendientes para { $value1 }/{ $value2 } (los más antiguos primero):
 cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }solo la sesión { $value0 } puede tomarlo
+cli-message-expires-at = { "    " }vence el { $value0 }
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No hay mensajes pendientes en la bandeja de entrada de { $value0 }/{ $value1 }.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requiere exactamente uno de --id <ID_MENSAJE> o --all
 cli-message-cancelled-message-in-workspace-project = { $value1 ->

@@ -1046,6 +1046,16 @@ totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução d
 simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
 `token_call_tools_prunable` sem excluir nada.
 
+### Mensagens expiradas na caixa de entrada (`forget-sweep`)
+
+Uma mensagem enviada com `expires_at` (#2857) deixa de ser entregue nesse
+instante. A varredura de esquecimento do projeto destinatário então a apaga
+enquanto ainda está pendente e informa quantas em `expired_messages`; um dry run
+as conta sem apagar. Mensagens reivindicadas, canceladas ou em edição não são
+tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
+removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
+enviadas sem expiração.
+
 ### `backfill-session-summaries`
 
 Sessões encerradas antes de as páginas `sessions/<id>.md` passarem a ser gravadas automaticamente podem manter captura bruta que `[decay] observation_retention_days` nunca poda: não têm `summary_page_id` nem watermark. Este comando grava a mesma página determinística do término automático por inatividade e depois carimba os dois campos num compare-and-set por sessão. Não faz chamada de LLM, job de consolidação nem handoff.

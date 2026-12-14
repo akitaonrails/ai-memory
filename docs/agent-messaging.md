@@ -55,7 +55,7 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session. The same project is a valid recipient. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant. The same project is a valid recipient. |
 | `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
@@ -112,6 +112,34 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+### Expiring mail
+
+Many messages are status notices that go stale within hours ("main is now
+`<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
+(CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
+instant. It takes the same values as a page's `expires_at`: an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
+must be in the future; a past or unparseable one is refused and nothing is
+queued.
+
+From that instant the message:
+
+- is left out of `memory_message_list` (inbox and outbox), the CLI listing,
+  the `/web` project cards and pending view, `memory_briefing`'s
+  `pending_message_count`, and the session-start and mid-session inbox
+  notices;
+- is skipped by a queue pop, and a pop by `message_id` is refused with
+  `message_expired` (HTTP 409 on `/messages/pop`). That reason is given only to
+  a caller that could otherwise have claimed the message, so it says nothing
+  about mail addressed to another harness or session;
+- no longer counts against the 256-message inbox bound;
+- is deleted by the next forget sweep of the recipient project, whose report
+  counts it as `expired_messages`. A dry run counts without deleting. Claimed
+  and cancelled messages are left to `message purge`, whatever their expiry.
+
+Listings return each message's `expires_at` (null when it does not expire).
+Messages sent before 3.8 have no expiry and wait as before.
 
 **In Claude (project B), receiving:**
 
@@ -186,6 +214,8 @@ ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Freeze promotions until the release lands."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 

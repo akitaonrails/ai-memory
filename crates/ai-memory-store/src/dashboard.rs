@@ -129,7 +129,8 @@ impl ReaderPool {
     /// Pending mail this harness and session could claim, without claiming:
     /// shared mail, mail addressed to `agent`, and mail addressed to `session`
     /// (#2745). Mail addressed to another session is not counted; without a
-    /// session only unaddressed mail is, matching the pop predicate.
+    /// session only unaddressed mail is. Expired mail is not counted (#2857).
+    /// The count reads the pop's own claim predicate.
     pub async fn pending_messages_for_agent(
         &self,
         ws: WorkspaceId,
@@ -137,10 +138,24 @@ impl ReaderPool {
         agent: AgentKind,
         session: Option<SessionId>,
     ) -> StoreResult<u64> {
-        self.with_conn(move |conn| Ok(conn.query_row(
-            "SELECT COUNT(*) FROM agent_messages WHERE to_workspace_id=?1 AND to_project_id=?2 AND state='pending' AND (to_agent IS NULL OR to_agent=?3) AND (to_session_id IS NULL OR to_session_id=?4)",
-            params![ws.as_bytes(),project.as_bytes(),agent.as_str(),session.as_ref().map(|s| &s.as_bytes()[..])],|r|r.get(0)
-        )?)).await
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM agent_messages \
+                     WHERE to_workspace_id = :ws AND to_project_id = :proj AND {}",
+                    crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+                ),
+                rusqlite::named_params! {
+                    ":ws": ws.as_bytes(),
+                    ":proj": project.as_bytes(),
+                    ":agent": agent.as_str(),
+                    ":session": session.as_ref().map(|s| &s.as_bytes()[..]),
+                    ":now": jiff::Timestamp::now().as_microsecond(),
+                },
+                |r| r.get(0),
+            )?)
+        })
+        .await
     }
 
     /// Read queued and historical mail without claiming it. The opposite

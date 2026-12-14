@@ -49,6 +49,8 @@ struct AgentMessage {
     to_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +104,8 @@ struct SendRequest<'a> {
     evidence: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     to_session: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<&'a str>,
     body: &'a str,
 }
 
@@ -112,6 +116,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(Some(args.to_workspace.as_str()), "--to-workspace")?;
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
     super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
+    super::refuse_empty_explicit(args.expires_at.as_deref(), "--expires-at")?;
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -150,6 +155,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
             to_session: args.to_session.as_deref(),
+            expires_at: args.expires_at.as_deref(),
             body: &body,
         },
     )
@@ -303,6 +309,15 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                 i18n.format(
                     "cli-message-for-session",
                     &[("value0", super::show::terminal_text(session).to_string())]
+                )
+            )?;
+        }
+        if let Some(expires_at) = m.expires_at.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-expires-at",
+                    &[("value0", super::show::terminal_text(expires_at).to_string())]
                 )
             )?;
         }
@@ -879,6 +894,7 @@ mod tests {
             claimed_at: None,
             to_agent: None,
             to_session: None,
+            expires_at: None,
         }
     }
 
@@ -1068,6 +1084,7 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1092,6 +1109,7 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1114,6 +1132,7 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1134,6 +1153,7 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(

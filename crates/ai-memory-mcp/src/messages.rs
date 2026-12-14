@@ -210,6 +210,9 @@ pub(crate) struct SendBody {
     /// session the caller can see in the recipient project.
     #[serde(default)]
     to_session: Option<String>,
+    /// Optional expiry (#2857): RFC 3339 or `YYYY-MM-DD`, in the future.
+    #[serde(default)]
+    expires_at: Option<String>,
     body: String,
 }
 
@@ -299,6 +302,14 @@ pub(crate) async fn send(
         ));
     }
 
+    let expires_at = req
+        .expires_at
+        .as_deref()
+        .map(|raw| ai_memory_core::parse_message_expires_at(raw, jiff::Timestamp::now()))
+        .transpose()
+        .map_err(|reason| (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))))?
+        .flatten();
+
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
         &state,
@@ -325,6 +336,7 @@ pub(crate) async fn send(
         body,
         nature: req.nature,
         evidence,
+        expires_at,
     };
 
     // Admission is asked at the crossing point, the recipient scope.
@@ -469,7 +481,8 @@ pub(crate) async fn pop(
             ))
         }
         Ok(None) => Ok((StatusCode::OK, Json(json!({ "message": null })))),
-        Err(e) => Err(internal_err(e.to_string())),
+        // `message_expired` (#2857) is a caller error, like a full inbox.
+        Err(e) => Err(store_err(e)),
     }
 }
 

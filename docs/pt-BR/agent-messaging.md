@@ -55,7 +55,7 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada. O mesmo projeto é um destinatário válido. |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante. O mesmo projeto é um destinatário válido. |
 | `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
@@ -112,6 +112,36 @@ Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicada
 exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
+
+### Mensagens que expiram
+
+Muitas mensagens são avisos de status que ficam velhos em poucas horas ("a
+main agora é `<sha>`", "a revisão terminou"). Defina `expires_at` em
+`memory_message_send` (CLI `--expires-at`, `expires_at` em `/messages/send`)
+para encerrar a entrega num instante. Aceita os mesmos valores do
+`expires_at` de uma página: um instante RFC 3339, ou uma data `AAAA-MM-DD`,
+que significa o fim desse dia em UTC. O valor precisa estar no futuro; um
+valor passado ou ilegível é recusado e nada entra na fila.
+
+A partir desse instante a mensagem:
+
+- some de `memory_message_list` (inbox e outbox), da listagem da CLI, dos
+  cartões de projeto e da vista de pendentes do `/web`, do
+  `pending_message_count` do `memory_briefing` e dos avisos de caixa de
+  entrada no início e no meio da sessão;
+- é pulada pelo pop da fila, e um pop por `message_id` é recusado com
+  `message_expired` (HTTP 409 em `/messages/pop`). Esse motivo só é dado a
+  quem poderia reivindicar a mensagem, então não revela nada sobre mensagens
+  endereçadas a outro harness ou sessão;
+- deixa de contar no limite de 256 mensagens da caixa de entrada;
+- é apagada pela próxima varredura de esquecimento do projeto destinatário,
+  cujo relatório a conta em `expired_messages`. Um dry run conta sem apagar.
+  Mensagens reivindicadas e canceladas ficam para o `message purge`, qualquer
+  que seja a expiração.
+
+As listagens retornam o `expires_at` de cada mensagem (null quando não
+expira). Mensagens enviadas antes da 3.8 não têm expiração e esperam como
+antes.
 
 **No Claude (projeto B), recebendo:**
 
@@ -186,6 +216,8 @@ ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Congelem as promoções até o release sair."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 

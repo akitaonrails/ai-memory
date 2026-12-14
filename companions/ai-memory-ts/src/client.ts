@@ -787,6 +787,7 @@ export class MessagesNamespace {
     const to = validateScope(a.to, `${where} to`);
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
+    if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
     const decoded = await this.#core.invoke(
       "memory_message_send",
       wire({
@@ -794,6 +795,7 @@ export class MessagesNamespace {
         to_project: to.project,
         to_agent: a.toAgent,
         to_session: a.toSession,
+        expires_at: a.expiresAt,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -808,6 +810,7 @@ export class MessagesNamespace {
     const o = record(decoded, "memory_message_send");
     return {
       messageId: str(o, "message_id", "memory_message_send"),
+      expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
       ...truncation(o),
       raw: o,
     };
