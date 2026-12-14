@@ -13,6 +13,21 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Inbox mail can be broadcast to every session of the recipient project.
+  `memory_message_send` takes `broadcast: true` (CLI `message send
+  --broadcast`, `/messages/send` `broadcast`), optionally with `to_agent` to
+  reach only that harness's sessions; `to_session` is refused with it. Each
+  session pops a broadcast once, and the message stays pending for the others
+  until it expires or its sender cancels it, so pairing it with `expires_at` is
+  recommended. A pop that names no session cannot claim it. Listings mark it
+  `broadcast: true`, and a session recorded in the project also sees
+  `claimed_by_caller`. `claimable_only` and the inbox notice drop a broadcast
+  the session already popped, and `/web` and the CLI label it. The send result
+  echoes `broadcast`, and the CLI names the queued message and the cancel
+  command when an older server ignored the flag. V125 adds the column and a
+  per-session receipt table whose rows leave with their message or session.
+  (#2855)
+
 - `memory_message_list` takes `claimable_only: true` (CLI `message list
   --claimable-only`, `GET /messages?claimable_only=true`) to list only the
   inbox mail the calling session could pop: shared mail, mail for its harness

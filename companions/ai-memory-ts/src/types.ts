@@ -1056,6 +1056,13 @@ export interface SendMessageArgs {
    */
   expiresAt?: string;
   /**
+   * Let every session of the recipient project (of `toAgent`, when set) pop
+   * the message once, instead of the first pop taking it. It stays pending
+   * until it expires or you cancel it, so pair it with `expiresAt`. Cannot be
+   * combined with `toSession`.
+   */
+  broadcast?: boolean;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -1091,6 +1098,8 @@ export interface SendMessageResult {
   readonly messageId: string;
   /** The expiry the server stored, as an RFC 3339 instant, or `null` for none. */
   readonly expiresAt: string | null;
+  /** Whether the server queued the message as broadcast mail. */
+  readonly broadcast: boolean;
   /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
@@ -1128,6 +1137,14 @@ export interface Message {
   readonly toSession: string | null;
   /** When the message stops being delivered, or `null` when it does not expire. */
   readonly expiresAt: string | null;
+  /** Whether every session may pop the message once (broadcast mail). */
+  readonly broadcast: boolean;
+  /**
+   * For broadcast mail listed or popped as a session recorded in the
+   * recipient project: whether that session already popped it. `undefined`
+   * for ordinary mail, or when the server knows no session for the caller.
+   */
+  readonly claimedByCaller: boolean | undefined;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */

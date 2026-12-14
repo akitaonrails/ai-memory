@@ -51,6 +51,10 @@ struct AgentMessage {
     to_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by_caller: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +76,10 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    /// Echoed by a server that queued broadcast mail (#2855). An older
+    /// server ignores the field and queues claim-once mail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -110,6 +118,8 @@ struct SendRequest<'a> {
     to_session: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
     body: &'a str,
 }
 
@@ -160,10 +170,23 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             evidence: args.evidence.as_deref(),
             to_session: args.to_session.as_deref(),
             expires_at: args.expires_at.as_deref(),
+            broadcast: args.broadcast,
             body: &body,
         },
     )
     .await?;
+    if args.broadcast && !resp.broadcast {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-broadcast",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -339,6 +362,14 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                     &[("value0", super::show::terminal_text(expires_at).to_string())]
                 )
             )?;
+        }
+        if m.broadcast {
+            let key = if m.claimed_by_caller == Some(true) {
+                "cli-message-broadcast-claimed"
+            } else {
+                "cli-message-broadcast"
+            };
+            outln!("{}", i18n.format(key, &[]))?;
         }
     }
     Ok(())
@@ -914,6 +945,8 @@ mod tests {
             to_agent: None,
             to_session: None,
             expires_at: None,
+            broadcast: false,
+            claimed_by_caller: None,
         }
     }
 
@@ -1104,6 +1137,7 @@ mod tests {
             body: None,
             json: false,
             expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1129,6 +1163,7 @@ mod tests {
             body: None,
             json: false,
             expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1152,6 +1187,7 @@ mod tests {
             body: None,
             json: false,
             expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1173,6 +1209,7 @@ mod tests {
             body: None,
             json: false,
             expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(

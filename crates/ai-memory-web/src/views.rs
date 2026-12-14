@@ -46,6 +46,8 @@ pub(crate) struct MessageRow {
     /// When the message stops being delivered, or empty when it does not
     /// expire (#2857).
     pub expires: String,
+    /// Every session may collect it once (#2855).
+    pub broadcast: bool,
     pub state: String,
     pub state_label: String,
     pub when: String,

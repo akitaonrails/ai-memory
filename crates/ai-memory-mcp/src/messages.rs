@@ -305,6 +305,10 @@ pub(crate) struct SendBody {
     /// Optional expiry (#2857): RFC 3339 or `YYYY-MM-DD`, in the future.
     #[serde(default)]
     expires_at: Option<String>,
+    /// Every session of the recipient project may claim it once (#2855).
+    /// Cannot be combined with `to_session`.
+    #[serde(default)]
+    broadcast: bool,
     body: String,
 }
 
@@ -401,6 +405,16 @@ pub(crate) async fn send(
         .transpose()
         .map_err(|reason| (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))))?
         .flatten();
+    if req.broadcast
+        && req
+            .to_session
+            .as_deref()
+            .is_some_and(|raw| !raw.trim().is_empty())
+    {
+        return Err(bad_request(
+            "broadcast mail goes to every session; drop to_session or broadcast",
+        ));
+    }
 
     let actor = actor.map(|Extension(actor)| actor);
     let to_session = visible_session(
@@ -429,6 +443,7 @@ pub(crate) async fn send(
         nature: req.nature,
         evidence,
         expires_at,
+        broadcast: req.broadcast,
     };
 
     // Admission is asked at the crossing point, the recipient scope.
@@ -463,10 +478,13 @@ pub(crate) async fn send(
             .await;
         state.wiki.notify_operation_observers(&ctx);
     }
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "message_id": id.to_string() })),
-    ))
+    // `broadcast` is echoed only when set, so a client can tell this server
+    // from an older one that would have queued claim-once mail instead.
+    let mut reply = json!({ "message_id": id.to_string() });
+    if req.broadcast {
+        reply["broadcast"] = json!(true);
+    }
+    Ok((StatusCode::OK, Json(reply)))
 }
 
 #[derive(Debug, Deserialize)]

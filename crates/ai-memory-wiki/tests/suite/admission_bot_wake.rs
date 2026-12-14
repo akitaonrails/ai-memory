@@ -556,6 +556,7 @@ fn mail(f: &MailFixture, to_agent: Option<AgentKind>) -> NewAgentMessage {
         nature: MessageNature::Unknown,
         evidence: None,
         expires_at: None,
+        broadcast: false,
     }
 }
 

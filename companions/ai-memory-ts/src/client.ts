@@ -18,6 +18,7 @@ import {
   array,
   bool,
   briefing,
+  flag,
   handoff,
   handoffMetadata,
   list,
@@ -788,6 +789,9 @@ export class MessagesNamespace {
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
     if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
+    if (a.broadcast === true && a.toSession !== undefined) {
+      throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_send",
       wire({
@@ -796,6 +800,7 @@ export class MessagesNamespace {
         to_agent: a.toAgent,
         to_session: a.toSession,
         expires_at: a.expiresAt,
+        broadcast: a.broadcast === true ? true : undefined,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -811,6 +816,7 @@ export class MessagesNamespace {
     return {
       messageId: str(o, "message_id", "memory_message_send"),
       expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
+      broadcast: flag(o, "broadcast"),
       ...truncation(o),
       raw: o,
     };

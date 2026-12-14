@@ -10965,8 +10965,35 @@ impl ReaderPool {
         limit: usize,
         after: Option<MessageId>,
     ) -> StoreResult<Vec<AgentMessage>> {
-        self.message_page(workspace_id, project_id, mailbox, limit, after, None)
+        self.message_page(workspace_id, project_id, mailbox, limit, after, None, None)
             .await
+    }
+
+    /// [`Self::list_messages_after`] for the inbox, read on behalf of
+    /// `viewer`: each broadcast message (#2855) carries `claimed_by_caller`,
+    /// whether that session already claimed it. The caller has already
+    /// checked that `viewer` is a session it may act as.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_inbox_as(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+        after: Option<MessageId>,
+        viewer: SessionId,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            workspace_id,
+            project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            None,
+            Some(viewer),
+        )
+        .await
     }
 
     /// Page the inbox mail one claimant could pop (#2856): exactly the rows
@@ -10990,10 +11017,12 @@ impl ReaderPool {
             limit,
             after,
             Some((claim.claiming_agent, claim.claiming_session)),
+            claim.claiming_session,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn message_page(
         &self,
         workspace_id: WorkspaceId,
@@ -11002,6 +11031,7 @@ impl ReaderPool {
         limit: usize,
         after: Option<MessageId>,
         claimant: Option<(AgentKind, Option<SessionId>)>,
+        viewer: Option<SessionId>,
     ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
@@ -11028,17 +11058,20 @@ impl ReaderPool {
                 String::new()
             };
             let sql = format!(
-                "SELECT {cols} FROM agent_messages \
+                "SELECT {cols}, {claimed} FROM agent_messages \
                  WHERE {predicate} AND state = 'pending' AND {unexpired}{cursor} \
                  ORDER BY created_at ASC, id ASC LIMIT {limit}",
                 cols = crate::ops::MESSAGE_COLUMNS,
+                claimed = crate::ops::CLAIMED_BY_VIEWER_COLUMN,
             );
             let now = jiff::Timestamp::now().as_microsecond();
             let after = after.map(|id| *id.as_bytes());
+            let viewer = viewer.map(|s| *s.as_bytes());
             let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
                 (":ws", workspace_id.as_bytes() as &dyn rusqlite::ToSql),
                 (":proj", project_id.as_bytes()),
                 (":now", &now),
+                (":viewer", &viewer),
             ];
             if let Some(after) = after.as_ref() {
                 binds.push((":after", after));
@@ -11050,7 +11083,13 @@ impl ReaderPool {
                 binds.push((":session", &session));
             }
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(binds.as_slice(), crate::ops::row_to_agent_message)?;
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                let claimed: Option<bool> = row.get(crate::ops::MESSAGE_COLUMN_COUNT)?;
+                Ok(crate::ops::row_to_agent_message(row)?.map(|mut message| {
+                    message.claimed_by_caller = claimed;
+                    message
+                }))
+            })?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row??);

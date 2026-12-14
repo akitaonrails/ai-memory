@@ -372,6 +372,9 @@ export function message(value: unknown, where: string): Message {
     toAgent: nullableStr(o, "to_agent", where),
     toSession: nullableStr(o, "to_session", where),
     expiresAt: nullableStr(o, "expires_at", where),
+    broadcast: flag(o, "broadcast"),
+    claimedByCaller:
+      typeof o["claimed_by_caller"] === "boolean" ? o["claimed_by_caller"] : undefined,
     fromOwner: nullableStr(o, "from_owner_user", where),
     raw: o,
   };

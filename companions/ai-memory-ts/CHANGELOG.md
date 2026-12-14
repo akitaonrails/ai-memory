@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.send` accepts `broadcast` to queue mail that every session of the
+  recipient project can pop once, refuses it together with `toSession`, and
+  returns `broadcast`. Listed and popped messages expose `broadcast` and, for
+  a session the server recognises, `claimedByCaller`. (#2855)
 - `messages.list` accepts `claimableOnly` (sent as `claimable_only`), with
   optional `agent` and `sessionId`, to list only the inbox mail this session
   could claim with `messages.pop`. (#2856)

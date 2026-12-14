@@ -1056,6 +1056,13 @@ tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
 removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
 enviadas sem expiração.
 
+Uma transmissão (#2855) continua pendente depois que sessões a reivindicam,
+então a varredura a apaga quando expira, não importa quantas sessões a
+retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
+recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
+`message purge` e no `purge-project`; o `merge-project` leva os recibos junto
+com as mensagens.
+
 ### `backfill-session-summaries`
 
 Sessões encerradas antes de as páginas `sessions/<id>.md` passarem a ser gravadas automaticamente podem manter captura bruta que `[decay] observation_retention_days` nunca poda: não têm `summary_page_id` nem watermark. Este comando grava a mesma página determinística do término automático por inatividade e depois carimba os dois campos num compare-and-set por sessão. Não faz chamada de LLM, job de consolidação nem handoff.

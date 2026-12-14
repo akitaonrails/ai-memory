@@ -6395,6 +6395,7 @@ async fn send_mail(
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
             expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap();
@@ -6419,6 +6420,65 @@ async fn get_text(
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The inbox page marks broadcast mail (#2855), which every session may
+/// collect once, and leaves ordinary mail unmarked.
+#[tokio::test]
+async fn web_inbox_marks_broadcast_mail() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let note = "Broadcast: every session can collect it once";
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(
+        &store,
+        (ws, sender),
+        (ws, recipient),
+        "Ordinary",
+        "one taker",
+    )
+    .await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Ordinary"), "{body}");
+    assert!(!body.contains(note), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Everyone".to_owned()),
+            body: "all sessions".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+            expires_at: None,
+            broadcast: true,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(body.matches(note).count(), 1, "{body}");
 }
 
 /// The mailbox shows a project only mail addressed TO it, escapes the

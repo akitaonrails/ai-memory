@@ -1999,6 +1999,7 @@ async fn assert_messages_keep_canonical_twin_nonempty(mailbox: ai_memory_core::M
         nature: MessageNature::Unknown,
         evidence: None,
         expires_at: None,
+        broadcast: false,
     };
     let unrelated = store
         .writer

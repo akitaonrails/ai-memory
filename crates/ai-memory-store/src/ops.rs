@@ -7447,6 +7447,8 @@ pub(crate) fn row_to_agent_message(
                         "bad expires_at: {e}"
                     )))
                 })?,
+            broadcast: row.get::<_, i64>(17)? != 0,
+            claimed_by_caller: None,
         })
     })())
 }
@@ -7454,7 +7456,11 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent, to_session_id, expires_at";
+     nature, evidence, to_agent, to_session_id, expires_at, broadcast";
+
+/// How many columns [`MESSAGE_COLUMNS`] selects: the index of a column
+/// appended after it.
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
 
 /// The mail a claimant may claim, as a `WHERE` fragment over an unaliased
 /// `agent_messages`. It binds `:agent` (the claiming harness), `:session` (the
@@ -7465,11 +7471,22 @@ pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id
 /// listing can never offer a message the pop would refuse. Session-addressed
 /// mail (#2745) needs that session, which NULL never equals, so a claim
 /// without a session sees unaddressed mail only. Expired mail (#2857) is
-/// claimable by nobody.
+/// claimable by nobody. Broadcast mail (#2855) needs a session too, and only
+/// one that has no receipt for it yet.
 pub(crate) const CLAIMABLE_MESSAGE_PREDICATE: &str = "state = 'pending' \
      AND (expires_at IS NULL OR expires_at > :now) \
      AND (to_agent IS NULL OR to_agent = :agent) \
-     AND (to_session_id IS NULL OR to_session_id = :session)";
+     AND (to_session_id IS NULL OR to_session_id = :session) \
+     AND (broadcast = 0 OR (:session IS NOT NULL AND NOT EXISTS ( \
+          SELECT 1 FROM agent_message_receipts r \
+          WHERE r.message_id = agent_messages.id AND r.session_id = :session)))";
+
+/// For a listing read on behalf of `:viewer`: whether that session already
+/// claimed a broadcast message (#2855), NULL for claim-once mail or without a
+/// viewer. Appended after [`MESSAGE_COLUMNS`].
+pub(crate) const CLAIMED_BY_VIEWER_COLUMN: &str = "CASE WHEN broadcast = 1 AND :viewer IS NOT NULL \
+     THEN EXISTS (SELECT 1 FROM agent_message_receipts r \
+                  WHERE r.message_id = agent_messages.id AND r.session_id = :viewer) END";
 
 /// Pending mail that has not expired, as a `WHERE` fragment binding `:now`.
 /// Listings and counts that are not about one claimant use it (#2857).
@@ -7489,6 +7506,11 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     {
         return Err(StoreError::InvalidState(
             "evidence_required: measured messages require non-empty evidence".into(),
+        ));
+    }
+    if m.broadcast && m.to_session.is_some() {
+        return Err(StoreError::InvalidState(
+            "broadcast mail cannot be addressed to one session".into(),
         ));
     }
     let now = Timestamp::now().as_microsecond();
@@ -7534,9 +7556,9 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent, to_session_id, expires_at \
+             nature, evidence, to_agent, to_session_id, expires_at, broadcast \
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, \
-                   ?16)",
+                   ?16, ?17)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7554,6 +7576,7 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             m.to_agent.map(|a| a.as_str()),
             m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
             expires_at,
+            i64::from(m.broadcast),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7626,10 +7649,10 @@ pub(crate) fn pop_message_in_transaction(
     };
     // Guard 1: metadata lookup, scoped to the recipient coordinate. A message
     // addressed to another project (or already popped/cancelled) is invisible.
-    let exists: bool = tx
+    let broadcast: Option<bool> = tx
         .query_row(
             &format!(
-                "SELECT 1 FROM agent_messages \
+                "SELECT broadcast FROM agent_messages \
                  WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
                    AND {CLAIMABLE_MESSAGE_PREDICATE}"
             ),
@@ -7637,11 +7660,10 @@ pub(crate) fn pop_message_in_transaction(
                 ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
                 ":session": session, ":now": now,
             },
-            |_| Ok(true),
+            |row| Ok(row.get::<_, i64>(0)? != 0),
         )
-        .optional()?
-        .is_some();
-    if !exists {
+        .optional()?;
+    let Some(broadcast) = broadcast else {
         // A pop by id of mail this claimant could have taken before it
         // expired gets a reason instead of an empty result (#2857). The
         // lookup is the claim predicate with expiry switched off, so it says
@@ -7669,27 +7691,52 @@ pub(crate) fn pop_message_in_transaction(
             }
         }
         return Ok(None);
-    }
-    // Guard 2: atomic compare-and-set. Only one racing session flips
-    // 'pending' -> 'claimed'; a loser changes 0 rows and gets nothing.
-    let changed = tx.execute(
-        &format!(
-            "UPDATE agent_messages SET state = 'claimed', claimed_at = :now, \
+    };
+    // Guard 2: atomic compare-and-set. For claim-once mail only one racing
+    // session flips 'pending' -> 'claimed'; a loser changes 0 rows and gets
+    // nothing. Broadcast mail (#2855) stays pending: the claim is this
+    // session's receipt, inserted only while the predicate still holds, and
+    // the (message, session) primary key turns a second claim by the same
+    // session into a no-op, so a session claims it at most once.
+    let changed = if broadcast {
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO agent_message_receipts \
+                     (message_id, session_id, claimed_at, claimed_by_agent, claimed_by_user) \
+                 SELECT id, :session, :now, :agent, :user FROM agent_messages \
+                 WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                   AND broadcast = 1 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    } else {
+        tx.execute(
+            &format!(
+                "UPDATE agent_messages SET state = 'claimed', claimed_at = :now, \
                  claimed_by_session = :session, claimed_by_agent = :agent, \
                  claimed_by_user = :user \
              WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
-               AND {CLAIMABLE_MESSAGE_PREDICATE}"
-        ),
-        rusqlite::named_params! {
-            ":now": now,
-            ":session": session,
-            ":agent": agent,
-            ":user": claim.claiming_user.as_deref(),
-            ":id": target.as_bytes(),
-            ":ws": ws,
-            ":proj": proj,
-        },
-    )?;
+               AND broadcast = 0 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    };
     if changed == 0 {
         return Ok(None);
     }
@@ -7717,7 +7764,13 @@ pub(crate) fn pop_message_in_transaction(
             row_to_agent_message,
         )
         .optional()?
-        .transpose()?;
+        .transpose()?
+        .map(|mut message| {
+            if message.broadcast {
+                message.claimed_by_caller = Some(true);
+            }
+            message
+        });
     Ok(message)
 }
 
@@ -21513,6 +21566,7 @@ pub(crate) mod tests {
                         to_agent: None,
                         to_session: None,
                         expires_at: None,
+                        broadcast: false,
                     },
                 )
                 .unwrap();

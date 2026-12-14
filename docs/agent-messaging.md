@@ -55,8 +55,8 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once. The same project is a valid recipient. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
@@ -159,6 +159,43 @@ From that instant the message:
 Listings return each message's `expires_at` (null when it does not expire).
 Messages sent before 3.8 have no expiry and wait as before.
 
+### Broadcast mail
+
+Ordinary mail is claimed once: the first session to pop it takes it from
+everyone else. Some notices are for every session working in a project ("the
+API moved to v2", "main is frozen until the release lands"). Set `broadcast:
+true` on `memory_message_send` (CLI `--broadcast`, `/messages/send`
+`broadcast`) and each session of the recipient project can pop the message
+once.
+
+- **Who receives it.** Every session of the recipient project, or with
+  `to_agent` every session of that harness there. `to_session` cannot be
+  combined with `broadcast` and is refused: mail for one session is ordinary
+  addressed mail.
+- **Claiming it.** A pop records a receipt for the claiming session instead of
+  taking the message. The same session never gets it twice, by queue or by
+  `message_id`, even when two of its pops race. A pop that names no session
+  (a static client that passes no `session_id`) cannot claim a broadcast,
+  because there is no session to record the receipt for.
+- **How long it lasts.** A broadcast stays pending until it expires or its
+  sender cancels it. Popping does not finish it, so pair it with `expires_at`.
+  A cancel or the expiry ends it for every session at once, including those
+  that never popped it. The forget sweep deletes it once expired, and `message
+  purge` once cancelled; its receipts go with it.
+- **What listings show.** Each message carries `broadcast`. When the caller
+  is a session recorded in the project, broadcast mail also carries
+  `claimed_by_caller`, true once that session popped it. `claimable_only`, the
+  inbox notices and the CLI's queue pop leave out a broadcast the session
+  already popped. `/web` and the CLI label broadcast mail.
+
+Receipts belong to a message and to a session and leave with either, so a
+project purge, a session purge and the finished-mail purge leave no orphans.
+Merging one project into another carries its broadcasts and their receipts,
+so a session that popped one before the merge does not get it again. The send
+result echoes `broadcast: true`; the CLI checks for it and, when an older
+server ignored the flag and queued ordinary mail, names the queued message
+and the `message cancel` command to retract it.
+
 **In Claude (project B), receiving:**
 
 > "Check my ai-memory inbox."
@@ -235,6 +272,8 @@ ai-memory message send --to-workspace default --to-project project-b \
 ai-memory message pop --session <your-session-id>   # mail addressed to you
 ai-memory message send --to-workspace default --to-project project-b \
     --expires-at 2026-12-31 "Freeze promotions until the release lands."
+ai-memory message send --to-workspace default --to-project project-b \
+    --broadcast --expires-at 2026-12-31 "The API moved to v2."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 

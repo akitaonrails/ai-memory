@@ -603,3 +603,129 @@ async fn claimable_only_refuses_another_sessions_view() {
         .expect("session A's own view");
     assert_eq!(bodies(&a_view), ["work on your branch"]);
 }
+
+/// Broadcast mail (#2855) over the MCP transport: two Codex sessions and a
+/// Claude Code session share project-b (invariant #16). Each pops the
+/// broadcast once, by queue, and a second pop by queue or by id returns
+/// nothing; the listing says which sessions already claimed it, and
+/// `claimable_only` drops it for them. A caller without a session cannot
+/// claim it, a static caller naming a session that already claimed it gets
+/// nothing, and `to_session` cannot be combined with it.
+#[tokio::test]
+async fn broadcast_reaches_each_session_once_over_mcp() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session_of(h.b, "claude-session", None, AgentKind::ClaudeCode)
+        .await;
+    let err = h
+        .send(
+            STATIC,
+            json!({ "broadcast": true, "to_session": SESSION_A }),
+        )
+        .await
+        .expect_err("a broadcast for one session is refused");
+    assert!(err.contains("drop to_session or broadcast"), "{err}");
+    let sent = h
+        .send(STATIC, json!({ "broadcast": true }))
+        .await
+        .expect("send broadcast");
+    assert_eq!(sent["broadcast"], true);
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+
+    let none = h.pop(STATIC, json!({})).await.expect("pop runs");
+    assert!(none["message"].is_null(), "a claim needs a session: {none}");
+    for session in [SESSION_A, SESSION_B, "claude-session"] {
+        let me = as_session(session);
+        let listed = h.list_b(me, json!({})).await.expect("list");
+        assert_eq!(listed["messages"][0]["broadcast"], true, "{listed}");
+        assert_eq!(listed["messages"][0]["claimed_by_caller"], false);
+        let popped = h.pop(me, json!({})).await.expect("pop");
+        assert_eq!(popped["message"]["id"], id.as_str(), "{session}: {popped}");
+        assert_eq!(popped["message"]["claimed_by_caller"], true);
+        let again = h.pop(me, json!({})).await.expect("pop runs");
+        assert!(again["message"].is_null(), "{session}: {again}");
+        let by_id = h
+            .pop(me, json!({ "message_id": id }))
+            .await
+            .expect("pop runs");
+        assert!(by_id["message"].is_null(), "{session}: {by_id}");
+        let listed = h.list_b(me, json!({})).await.expect("list");
+        assert_eq!(listed["messages"][0]["claimed_by_caller"], true);
+        let claimable = h
+            .list_b(me, json!({ "claimable_only": true }))
+            .await
+            .expect("claimable list");
+        assert_eq!(claimable["messages"], json!([]), "{session}");
+    }
+    let static_a = h
+        .pop(STATIC, json!({ "session_id": SESSION_A, "message_id": id }))
+        .await
+        .expect("pop runs");
+    assert!(static_a["message"].is_null(), "{static_a}");
+    let plain = h.list_b(STATIC, json!({})).await.expect("list");
+    assert!(plain["messages"][0].get("claimed_by_caller").is_none());
+    assert_eq!(h.pending_in_b().await, 1, "a broadcast stays pending");
+}
+
+/// A session of another project cannot claim a broadcast queued for
+/// project-b or learn which sessions claimed it (#2855): naming it as a
+/// static `session_id` is refused like any foreign session, and as a
+/// session-aware caller it claims as no session at all and gets nothing.
+/// Control: a project-b session then claims the untouched broadcast.
+#[tokio::test]
+async fn another_projects_session_cannot_claim_or_inspect_a_broadcast() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.c, "c-session", None).await;
+    let sent = h
+        .send(STATIC, json!({ "broadcast": true }))
+        .await
+        .expect("send broadcast");
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+
+    for extra in [
+        json!({ "session_id": "c-session" }),
+        json!({ "session_id": "c-session", "message_id": id }),
+    ] {
+        let err = h
+            .pop(STATIC, extra.clone())
+            .await
+            .expect_err("a foreign session is refused");
+        assert!(err.contains("not a session you can see"), "{extra}: {err}");
+    }
+    let err = h
+        .list_b(
+            STATIC,
+            json!({ "claimable_only": true, "session_id": "c-session" }),
+        )
+        .await
+        .expect_err("a foreign session's view is refused");
+    assert!(err.contains("not a session you can see"), "{err}");
+    let outsider = as_session("c-session");
+    let popped = h
+        .pop(outsider, json!({ "message_id": id }))
+        .await
+        .expect("pop runs");
+    assert!(popped["message"].is_null(), "{popped}");
+    let listed = h.list_b(outsider, json!({})).await.expect("list");
+    assert!(
+        listed["messages"][0].get("claimed_by_caller").is_none(),
+        "{listed}"
+    );
+    let own = h
+        .call(
+            outsider,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": ELSEWHERE }),
+        )
+        .await
+        .expect("own inbox");
+    assert_eq!(own["messages"], json!([]));
+
+    let popped = h
+        .pop(as_session(SESSION_A), json!({ "message_id": id }))
+        .await
+        .expect("pop");
+    assert_eq!(popped["message"]["id"], id.as_str(), "{popped}");
+}

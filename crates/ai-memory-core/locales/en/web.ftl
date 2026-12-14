@@ -689,6 +689,7 @@ web-untitled-message = Untitled message
 web-any-project-agent = Any project agent
 web-for-session-only = Only session { $value0 } can collect it
 web-message-expires-at = Expires { $value0 }
+web-message-broadcast = Broadcast: every session can collect it once
 web-saving = Saving…
 web-approved-prefix = { "Approved " }
 web-rejected-prefix = { "Rejected " }

@@ -1850,6 +1850,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
             expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()

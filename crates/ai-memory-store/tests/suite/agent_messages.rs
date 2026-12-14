@@ -132,6 +132,7 @@ fn message(
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
         expires_at: None,
+        broadcast: false,
     }
 }
 
@@ -1801,4 +1802,498 @@ async fn sibling_sessions_see_only_their_own_claimable_mail() {
         .map(|m| m.body)
         .collect();
     assert_eq!(rest, ["mail 1", "mail 3"]);
+}
+
+fn as_session(to: (WorkspaceId, ProjectId), agent: AgentKind, session: SessionId) -> MessageClaim {
+    MessageClaim {
+        claiming_agent: agent,
+        claiming_session: Some(session),
+        ..claim(to)
+    }
+}
+
+fn broadcast(
+    from: (WorkspaceId, ProjectId),
+    to: (WorkspaceId, ProjectId),
+    body: &str,
+) -> NewAgentMessage {
+    NewAgentMessage {
+        broadcast: true,
+        ..message(from, to, body)
+    }
+}
+
+fn receipts(store: &Store, id: ai_memory_core::MessageId) -> i64 {
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agent_message_receipts WHERE message_id = ?1",
+            [id.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Broadcast mail (#2855) reaches every session of the recipient project
+/// once (invariant #16): each of three sessions, two of them the same
+/// harness, pops it by queue; none pops it twice, by queue or by id; a claim
+/// without a session gets nothing; the message stays pending for the others,
+/// and each session's listing and session-start notice count say whether it
+/// already claimed it.
+#[tokio::test]
+async fn broadcast_mail_reaches_every_session_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let sessions = [
+        (AgentKind::Codex, session(&store, b, AgentKind::Codex).await),
+        (AgentKind::Codex, session(&store, b, AgentKind::Codex).await),
+        (
+            AgentKind::ClaudeCode,
+            session(&store, b, AgentKind::ClaudeCode).await,
+        ),
+    ];
+    let id = store
+        .writer
+        .insert_message(broadcast(a, b, "the API moved to v2"))
+        .await
+        .unwrap();
+
+    assert!(
+        store
+            .writer
+            .pop_message(claim(b), Some(id))
+            .await
+            .unwrap()
+            .is_none(),
+        "a claim without a session has no receipt to record"
+    );
+    for (n, (agent, session)) in sessions.into_iter().enumerate() {
+        let me = as_session(b, agent, session);
+        let listed = store
+            .reader
+            .list_inbox_as(b.0, b.1, 50, None, session)
+            .await
+            .unwrap();
+        assert_eq!(listed[0].claimed_by_caller, Some(false));
+        let notice = || {
+            store
+                .reader
+                .pending_messages_for_agent(b.0, b.1, agent, Some(session))
+        };
+        assert_eq!(notice().await.unwrap(), 1);
+        let popped = store
+            .writer
+            .pop_message(me.clone(), None)
+            .await
+            .unwrap()
+            .expect("each session claims the broadcast once");
+        assert_eq!(popped.id, id);
+        assert!(popped.broadcast);
+        assert_eq!(popped.claimed_by_caller, Some(true));
+        assert!(
+            store
+                .writer
+                .pop_message(me.clone(), None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .writer
+                .pop_message(me.clone(), Some(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "a second claim by id is refused too"
+        );
+        assert!(
+            store
+                .reader
+                .list_claimable_messages(me, 50, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let listed = store
+            .reader
+            .list_inbox_as(b.0, b.1, 50, None, session)
+            .await
+            .unwrap();
+        assert_eq!(listed[0].claimed_by_caller, Some(true));
+        assert_eq!(
+            notice().await.unwrap(),
+            0,
+            "the notice drops a claimed broadcast"
+        );
+        assert_eq!(receipts(&store, id), n as i64 + 1);
+    }
+    let plain = store
+        .reader
+        .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert_eq!(plain.len(), 1, "a broadcast stays pending after claims");
+    assert!(plain[0].broadcast);
+    assert_eq!(plain[0].state, MessageState::Pending);
+    assert_eq!(plain[0].claimed_by_caller, None);
+
+    // Claim-once mail in the same inbox keeps its single delivery.
+    let once = store
+        .writer
+        .insert_message(message(a, b, "claim once"))
+        .await
+        .unwrap();
+    let first = as_session(b, sessions[0].0, sessions[0].1);
+    let second = as_session(b, sessions[1].0, sessions[1].1);
+    assert_eq!(
+        store
+            .writer
+            .pop_message(first, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        once
+    );
+    assert!(
+        store
+            .writer
+            .pop_message(second, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Concurrent pops by the same session record one claim (#2855): the
+/// (message, session) key turns the loser into a no-op, by id and by queue,
+/// while a sibling session racing alongside still gets its own copy.
+#[tokio::test]
+async fn concurrent_pops_by_one_session_claim_a_broadcast_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let one = as_session(
+        b,
+        AgentKind::Codex,
+        session(&store, b, AgentKind::Codex).await,
+    );
+    let other = as_session(
+        b,
+        AgentKind::Codex,
+        session(&store, b, AgentKind::Codex).await,
+    );
+    for by_id in [true, false] {
+        let id = store
+            .writer
+            .insert_message(broadcast(a, b, "race"))
+            .await
+            .unwrap();
+        let target = by_id.then_some(id);
+        let (r1, r2, r3) = tokio::join!(
+            store.writer.pop_message(one.clone(), target),
+            store.writer.pop_message(one.clone(), target),
+            store.writer.pop_message(other.clone(), target),
+        );
+        let mine = [r1.unwrap(), r2.unwrap()]
+            .into_iter()
+            .flatten()
+            .filter(|m| m.id == id)
+            .count();
+        assert_eq!(
+            mine, 1,
+            "one session claims a broadcast once (by_id={by_id})"
+        );
+        assert_eq!(r3.unwrap().map(|m| m.id), Some(id));
+        assert_eq!(receipts(&store, id), 2);
+        store
+            .writer
+            .cancel_messages(a.0, a.1, Some(id))
+            .await
+            .unwrap();
+    }
+}
+
+/// `to_agent` narrows a broadcast to one harness's sessions; `to_session`
+/// cannot be combined with it, at the store boundary too (#2855).
+#[tokio::test]
+async fn a_broadcast_can_name_a_harness_but_not_a_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let codex = session(&store, b, AgentKind::Codex).await;
+    let claude = session(&store, b, AgentKind::ClaudeCode).await;
+
+    let mut one_session = broadcast(a, b, "nope");
+    one_session.to_session = Some(codex);
+    let error = store
+        .writer
+        .insert_message(one_session)
+        .await
+        .expect_err("a broadcast for one session is a contradiction");
+    assert!(error.to_string().contains("broadcast"), "{error}");
+
+    let mut codex_only = broadcast(a, b, "codex sessions only");
+    codex_only.to_agent = Some(AgentKind::Codex);
+    let id = store.writer.insert_message(codex_only).await.unwrap();
+    assert!(
+        store
+            .writer
+            .pop_message(as_session(b, AgentKind::ClaudeCode, claude), Some(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .writer
+            .pop_message(as_session(b, AgentKind::Codex, codex), Some(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The sender's cancel and the expiry end a broadcast for every session at
+/// once, including those that have not claimed it yet, and deleting the
+/// message (finished-mail purge, forget sweep) takes its receipts with it
+/// (#2855).
+#[tokio::test]
+async fn cancel_and_expiry_end_a_broadcast_for_everyone_and_purges_drop_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let early = as_session(
+        b,
+        AgentKind::Codex,
+        session(&store, b, AgentKind::Codex).await,
+    );
+    let late = as_session(
+        b,
+        AgentKind::Codex,
+        session(&store, b, AgentKind::Codex).await,
+    );
+
+    let cancelled = store
+        .writer
+        .insert_message(broadcast(a, b, "retracted"))
+        .await
+        .unwrap();
+    let mut expiring = broadcast(a, b, "stale soon");
+    expiring.expires_at = in_an_hour();
+    let expiring = store.writer.insert_message(expiring).await.unwrap();
+    for id in [cancelled, expiring] {
+        store
+            .writer
+            .pop_message(early.clone(), Some(id))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    store
+        .writer
+        .cancel_messages(a.0, a.1, Some(cancelled))
+        .await
+        .unwrap();
+    expire_now(&store, expiring);
+
+    assert!(
+        store
+            .writer
+            .pop_message(late.clone(), Some(cancelled))
+            .await
+            .unwrap()
+            .is_none(),
+        "a cancelled broadcast is gone for the sessions that never claimed it"
+    );
+    let error = store
+        .writer
+        .pop_message(late.clone(), Some(expiring))
+        .await
+        .expect_err("an expired broadcast says why");
+    assert!(error.to_string().contains("message_expired"), "{error}");
+    assert!(
+        store
+            .reader
+            .list_claimable_messages(late, 50, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let cutoff = now_us();
+    after(cutoff).await;
+    store
+        .writer
+        .purge_finished_messages(MessagePurgeScope::All, cutoff + 1, PurgeMode::Commit)
+        .await
+        .unwrap();
+    assert!(!exists(&store, b, cancelled).await);
+    assert_eq!(receipts(&store, cancelled), 0);
+    assert_eq!(receipts(&store, expiring), 1);
+    store
+        .writer
+        .purge_expired_messages(b.0, b.1, now_us(), PurgeMode::Commit)
+        .await
+        .unwrap();
+    assert!(!exists(&store, b, expiring).await);
+    assert_eq!(receipts(&store, expiring), 0);
+}
+
+/// Receipts follow their message and their session through project
+/// lifecycle operations (#2855): a merged project's broadcast keeps its
+/// receipts, so a session that claimed it before the merge cannot claim it
+/// again; purging a session drops only that session's receipt; purging the
+/// recipient project drops the rest, with no orphan rows.
+#[tokio::test]
+async fn broadcast_receipts_survive_a_merge_and_leave_with_a_purge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let src = project(&store, "team", "old-name").await;
+    let dst = project(&store, "team", "new-name").await;
+    let claimed = session(&store, src, AgentKind::Codex).await;
+    let purged = session(&store, src, AgentKind::Codex).await;
+    let id = store
+        .writer
+        .insert_message(broadcast(a, src, "for everyone"))
+        .await
+        .unwrap();
+    for session in [claimed, purged] {
+        store
+            .writer
+            .pop_message(as_session(src, AgentKind::Codex, session), Some(id))
+            .await
+            .unwrap()
+            .unwrap();
+        store.writer.end_session(session, None).await.unwrap();
+    }
+    store
+        .writer
+        .merge_project(src.0, src.1, dst.1, Vec::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(receipts(&store, id), 2, "a merge carries the receipts");
+    assert!(
+        store
+            .writer
+            .pop_message(as_session(dst, AgentKind::Codex, claimed), Some(id))
+            .await
+            .unwrap()
+            .is_none(),
+        "a session that claimed before the merge cannot claim again"
+    );
+    let newcomer = session(&store, dst, AgentKind::Codex).await;
+    assert!(
+        store
+            .writer
+            .pop_message(as_session(dst, AgentKind::Codex, newcomer), Some(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    store
+        .writer
+        .purge_session(
+            dst.0,
+            dst.1,
+            purged,
+            None,
+            ai_memory_store::Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        receipts(&store, id),
+        2,
+        "only the purged session's receipt left"
+    );
+    store
+        .writer
+        .purge_project(
+            dst.0,
+            dst.1,
+            "team/new-name",
+            None,
+            true,
+            ai_memory_store::Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    let orphans: i64 = conn
+        .query_row("SELECT COUNT(*) FROM agent_message_receipts", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(orphans, 0);
+    let violations: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0);
+}
+
+/// A session of another project cannot claim a broadcast or see it in its
+/// own inbox (#2855): the receipt is recorded only through a claim scoped to
+/// the recipient coordinate.
+#[tokio::test]
+async fn another_projects_session_cannot_list_or_claim_a_broadcast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let c = project(&store, "team", "bystander").await;
+    let outsider = session(&store, c, AgentKind::Codex).await;
+    let id = store
+        .writer
+        .insert_message(broadcast(a, b, "for b only"))
+        .await
+        .unwrap();
+    let theirs = as_session(c, AgentKind::Codex, outsider);
+    assert!(
+        store
+            .writer
+            .pop_message(theirs.clone(), Some(id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .reader
+            .list_claimable_messages(theirs, 50, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .reader
+            .list_inbox_as(c.0, c.1, 50, None, outsider)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(receipts(&store, id), 0);
+    // Control: the recipient's own session claims it.
+    let insider = session(&store, b, AgentKind::Codex).await;
+    assert!(
+        store
+            .writer
+            .pop_message(as_session(b, AgentKind::Codex, insider), Some(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

@@ -9247,6 +9247,7 @@ pub(crate) mod tests {
                     nature: ai_memory_core::MessageNature::Unknown,
                     evidence: None,
                     expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -9726,6 +9727,7 @@ pub(crate) mod tests {
                 nature: ai_memory_core::MessageNature::Unknown,
                 evidence: None,
                 expires_at: None,
+                broadcast: false,
             })
             .await
             .unwrap();

@@ -1069,6 +1069,13 @@ without deleting. Claimed, cancelled and held messages are not touched: claimed
 and cancelled mail stays until `ai-memory message purge` removes it. This pass
 is always on, and changes nothing for mail sent without an expiry.
 
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
+
 ### `backfill-session-summaries`
 
 Sessions that ended before `sessions/<id>.md` pages were written automatically can keep raw capture that `[decay] observation_retention_days` never prunes: they have neither a `summary_page_id` nor a watermark. This command writes the same rule-based page the idle auto-end writes, then stamps both fields in one compare-and-set per session. No LLM call, consolidation job or handoff is created.

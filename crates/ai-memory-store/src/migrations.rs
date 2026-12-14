@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 124);
+        assert_eq!(version, 125);
         run(&mut conn).unwrap();
     }
 
@@ -483,6 +483,45 @@ mod tests {
             })
             .unwrap();
         assert_eq!((state.as_str(), expires_at), ("pending", None));
+    }
+
+    /// V125 leaves existing mail claim-once: a message queued before the
+    /// upgrade reads `broadcast = 0`, and the receipt table cascades from its
+    /// message and its session (#2855).
+    #[test]
+    fn v125_keeps_existing_messages_claim_once_and_cascades_receipts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 124).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let broadcast: i64 = conn
+            .query_row("SELECT broadcast FROM agent_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(broadcast, 0);
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1);
+             INSERT INTO agent_message_receipts(message_id,session_id,claimed_at,claimed_by_agent)
+                 VALUES(zeroblob(16),zeroblob(16),6,'codex');
+             DELETE FROM agent_messages;",
+        )
+        .unwrap();
+        let receipts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_message_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(receipts, 0, "a receipt leaves with its message");
     }
 
     /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An

@@ -677,6 +677,7 @@ web-untitled-message = Mensaje sin título
 web-any-project-agent = Cualquier agente del proyecto
 web-for-session-only = Solo la sesión { $value0 } puede tomarlo
 web-message-expires-at = Vence el { $value0 }
+web-message-broadcast = Difusión: cada sesión puede tomarlo una vez
 web-saving = Guardando…
 web-approved-prefix = { "Aprobada: " }
 web-rejected-prefix = { "Rechazada: " }

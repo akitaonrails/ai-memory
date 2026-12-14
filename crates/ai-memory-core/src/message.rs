@@ -175,6 +175,12 @@ pub struct NewAgentMessage {
     /// cancelled. Callers parse it with [`parse_message_expires_at`].
     #[serde(default)]
     pub expires_at: Option<Timestamp>,
+    /// Broadcast mail (#2855): every session of the recipient project (of
+    /// `to_agent`, when set) may claim it once, and a claim leaves it pending
+    /// for the others until it expires or its sender cancels it. Cannot be
+    /// combined with `to_session`.
+    #[serde(default)]
+    pub broadcast: bool,
 }
 
 /// Parse a message's `expires_at` the way a page's is parsed (an RFC 3339
@@ -268,6 +274,14 @@ pub struct AgentMessage {
     /// When the message stops being delivered, or `None` for no expiry
     /// (#2857).
     pub expires_at: Option<Timestamp>,
+    /// Whether every session may claim it once (#2855) instead of exactly one
+    /// session claiming it.
+    pub broadcast: bool,
+    /// For broadcast mail read on behalf of a known session: whether that
+    /// session already claimed it. `None` for claim-once mail, or when the
+    /// reader named no session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_by_caller: Option<bool>,
 }
 
 #[cfg(test)]
