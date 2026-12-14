@@ -134,7 +134,7 @@ parking_lot = "0.13"
 
 # Filesystem watcher + process inspection.
 notify = "9"
-sysinfo = "0.32"
+sysinfo = "0.40"
 fs2 = "0.4"
 libc = "0.2"
 
