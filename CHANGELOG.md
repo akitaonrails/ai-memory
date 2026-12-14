@@ -28,8 +28,9 @@ version in [`docs/changelog/`](docs/changelog/):
   When the page file was missing, `memory_read_page` returned a blank
   frontmatter `title` as `""` instead of the body's H1, and `/admin/read-page`
   (behind `ai-memory read-page`) did the same on both its disk and fallback
-  branches. Both now skip a blank title for the H1, then the path stem.
-  (#2889)
+  branches. Both now skip a blank title: the database fallback uses the
+  indexed title, then the H1, then the path stem, and the admin route uses the
+  H1, then the path stem. (#2889, #2891)
 - Routed Antigravity hook events by `workspacePaths[0]` instead of `cwd`.
   Antigravity documents `cwd` as the agent's default command directory, and a
   tool call on a file outside the repository (a schema directory, a
