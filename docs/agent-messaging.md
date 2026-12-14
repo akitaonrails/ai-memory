@@ -159,6 +159,14 @@ From that instant the message:
 Listings return each message's `expires_at` (null when it does not expire).
 Messages sent before 3.8 have no expiry and wait as before.
 
+An older server can accept a send while ignoring `--expires-at`. The CLI
+rejects past or malformed dates before sending. For a valid deadline it
+checks the `expires_at` instant returned by `/messages/send` at the queue's
+microsecond precision. If the server does not confirm it, the CLI exits
+with an error and prints the queued message ID. The message may still be
+delivered. Use `ai-memory message
+cancel --id <id>` in the sending project before resending.
+
 ### Broadcast mail
 
 Ordinary mail is claimed once: the first session to pop it takes it from

@@ -478,9 +478,12 @@ pub(crate) async fn send(
             .await;
         state.wiki.notify_operation_observers(&ctx);
     }
-    // `broadcast` is echoed only when set, so a client can tell this server
-    // from an older one that would have queued claim-once mail instead.
+    // Echo only requested delivery options. Older servers accept unknown
+    // fields but queue ordinary mail with no expiry.
     let mut reply = json!({ "message_id": id.to_string() });
+    if let Some(at) = expires_at {
+        reply["expires_at"] = json!(at.to_string());
+    }
     if req.broadcast {
         reply["broadcast"] = json!(true);
     }

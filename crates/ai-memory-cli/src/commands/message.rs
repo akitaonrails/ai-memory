@@ -76,6 +76,8 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
     /// Echoed by a server that queued broadcast mail (#2855). An older
     /// server ignores the field and queues claim-once mail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -131,6 +133,14 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
     super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
     super::refuse_empty_explicit(args.expires_at.as_deref(), "--expires-at")?;
+    // An older server ignores expires_at entirely, even for a past date.
+    let requested_expiry = args
+        .expires_at
+        .as_deref()
+        .map(|raw| ai_memory_core::parse_message_expires_at(raw, jiff::Timestamp::now()))
+        .transpose()
+        .map_err(|_| anyhow::anyhow!("{}", i18n.text("cli-message-invalid-expiry")))?
+        .flatten();
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -180,6 +190,25 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             "{}",
             i18n.format(
                 "cli-message-server-does-not-broadcast",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
+
+    if let Some(expected) = requested_expiry
+        && resp
+            .expires_at
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            != Some(expected)
+    {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-unconfirmed-expiry",
                 &[(
                     "value0",
                     super::show::terminal_text(&resp.message_id).to_string()
@@ -1120,6 +1149,68 @@ mod tests {
             error.to_string().contains("--workspace was passed empty"),
             "unexpected error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn send_requires_an_expiry_receipt_only_when_requested() {
+        let endpoint = serve(Router::new().route(
+            "/messages/send",
+            post(|Json(request): Json<Value>| async move {
+                let mut reply = json!({"message_id": "queued-123"});
+                if request["expires_at"]
+                    .as_str()
+                    .is_some_and(|s| s.contains('T'))
+                {
+                    reply["expires_at"] = json!("2999-01-01T00:00:00Z");
+                }
+                Json(reply)
+            }),
+        ))
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            server_url: endpoint.url,
+            server_url_explicit: true,
+            ..Config::default()
+        };
+        let args = |expires_at: Option<&str>| MessageSendArgs {
+            from_workspace: Some("team".into()),
+            from_project: Some("sender".into()),
+            to_workspace: "team".into(),
+            to_project: "receiver".into(),
+            subject: None,
+            nature: "unknown".into(),
+            evidence: None,
+            to_session: None,
+            body: Some("Status update".into()),
+            json: true,
+            expires_at: expires_at.map(str::to_owned),
+            broadcast: false,
+        };
+        send(&config, args(None)).await.unwrap();
+        for invalid in ["yesterday", "2001-01-01"] {
+            let error = send(&config, args(Some(invalid)))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("--expires-at") && !error.contains("queued-123"),
+                "{error}"
+            );
+        }
+        send(&config, args(Some("2998-12-31T21:00:00.000000789-03:00")))
+            .await
+            .unwrap();
+        for unconfirmed in ["2999-01-01", "2999-01-02T00:00:00Z"] {
+            let error = send(&config, args(Some(unconfirmed)))
+                .await
+                .unwrap_err()
+                .to_string();
+            for expected in ["--expires-at", "queued-123", "message cancel"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
     }
 
     #[tokio::test]
