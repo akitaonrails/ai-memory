@@ -86,7 +86,7 @@ version in [`docs/changelog/`](docs/changelog/):
   index after their last page was deleted. (#2866)
 - Fixed `ai-memory-wikisync sync` refusing an unchanged export when the
   Markdown body fit the 8 MiB limit but its frontmatter pushed the file
-  over it. The limit on new and edited repository files still applies.
+  over it. The limit on new and edited repository files still applies. (#2894)
 - Kept the optional wiki deletion check from skipping real deletions when
   live pages with non-Markdown or temporary filenames counted toward its
   missing-page threshold. (#929, #2865)
