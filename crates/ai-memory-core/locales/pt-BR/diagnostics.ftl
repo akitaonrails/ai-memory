@@ -749,6 +749,7 @@ diag-run-profile-environment-value-for-is-invalid = no perfil de execução { $n
 diag-run-profile-repeats-environment-key-with-different = o perfil de execução { $name } repete a chave de ambiente { $key } com maiúsculas/minúsculas diferentes
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT precisa ser true ou false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens precisa ser pelo menos 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens precisa ser pelo menos 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions precisa ser pelo menos 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent precisa ser pelo menos 1 (recebido 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT conta execuções simultâneas
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project precisa ser pelo menos 1 (recebido 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT limita chamadas simultâneas em segundo plano por projeto

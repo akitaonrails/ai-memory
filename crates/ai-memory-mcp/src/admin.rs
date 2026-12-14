@@ -3004,6 +3004,7 @@ async fn handle_auto_improve(
         min_session_duration_secs: req.min_session_duration_secs,
         min_confidence: req.min_confidence,
         max_input_tokens: req.max_input_tokens,
+        max_output_tokens: state.auto_improve_review_config.max_output_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
         // Server-owned like the eval policy: the admin body cannot widen what

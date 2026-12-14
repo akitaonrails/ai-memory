@@ -2226,6 +2226,8 @@ pub struct AutoImproveSettings {
     pub min_confidence: f32,
     /// Approximate bytes/4 budget for the complete reviewer input.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the session reviewer.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Maximum existing patchable pages included for patch proposals.
@@ -2353,6 +2355,7 @@ impl Default for AutoImproveSettings {
                 ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             max_patchable_pages: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_PAGES,
             patchable_page_prefixes: default_patchable_page_prefixes(),
@@ -3318,6 +3321,9 @@ impl Config {
             )
             .map_err(|message| anyhow::anyhow!(message))?,
         );
+        if config.auto_improve.max_output_tokens == 0 {
+            anyhow::bail!("auto_improve.max_output_tokens must be at least 1");
+        }
         // One scorer per gate: an operator who set both meant one of them, and
         // silently ignoring the builtin (as the gate does) would leave a config
         // that reads as if it ran both (#1638).
@@ -5618,6 +5624,15 @@ mod tests {
     }
 
     #[test]
+    fn auto_improve_rejects_zero_output_budget() {
+        let error = load_with_toml("[auto_improve]\nmax_output_tokens = 0\n").unwrap_err();
+        assert!(
+            error.to_string().contains("auto_improve.max_output_tokens"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn profile_min_sessions_and_do_not_record_are_configurable() {
         let cfg = load_with_toml(
             "[profile]\nmin_sessions = 3\ndo_not_record = [\"salary\", \"\", \"pnpm\"]\n",
@@ -5980,6 +5995,7 @@ mod tests {
             DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE
         );
         assert_eq!(cfg.auto_improve.max_input_tokens, 24_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 16_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 5);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 8);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 8_000);
@@ -8536,6 +8552,7 @@ input_token_safety_margin = {margin}
             min_session_duration_secs = 45
             min_confidence = 0.9
             max_input_tokens = 12000
+            max_output_tokens = 28000
             max_proposals_per_run = 2
             max_patchable_pages = 3
             max_patchable_body_chars = 4096
@@ -8596,6 +8613,7 @@ input_token_safety_margin = {margin}
         assert_eq!(cfg.auto_improve.min_session_duration_secs, 45);
         assert_eq!(cfg.auto_improve.min_confidence, 0.9);
         assert_eq!(cfg.auto_improve.max_input_tokens, 12_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 28_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 2);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 3);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 4_096);

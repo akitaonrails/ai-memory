@@ -697,6 +697,9 @@ min_confidence = 0.75
 # Session reviews count the system prompt, response schema and an envelope
 # reserve within this approximate bytes/4 input budget.
 max_input_tokens = 24000
+# Server-side output limit for each manual or scheduled session review.
+# Raise it if the model spends the budget on reasoning before the JSON.
+# max_output_tokens = 16000
 max_proposals_per_run = 5
 include_raw_fallback = false
 proposal_actor = "auto_improve"
