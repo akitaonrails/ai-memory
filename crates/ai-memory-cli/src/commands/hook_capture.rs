@@ -844,10 +844,11 @@ fn build_marker_query_suffix(
     let marker = selection.as_ref().map(|selection| selection.path.clone());
     let scope = hook_scope_from_selection(cwd, default_strategy, selection);
     let (mut drop_subagent, mut default_global) = (None, None);
-    let (mut briefing, mut briefing_budget) = (None, None);
+    let (mut briefing, mut briefing_budget, mut briefing_extra) = (None, None, None);
     let (mut profile_contribute, mut profile_consume) = (None, None);
     let mut default_result_limit = None;
     let mut min_relevance = None;
+    let mut extra_scopes = None;
     let mut handoff_delivery = None;
     let mut recovery_delivery = None;
     // `[workstream]` hook-driven attach opt-in (#2113). Off unless the nearest
@@ -870,6 +871,9 @@ fn build_marker_query_suffix(
         if let Some(key) = briefing_key {
             briefing = parse_toml_flag(&marker, key.marker_key());
             briefing_budget = parse_toml_flag(&marker, "max_chars");
+            // `[briefing] include_extra_scopes = true` adds the shared
+            // projects' pinned and `_rules/` pages to the brief (#2696).
+            briefing_extra = parse_toml_flag(&marker, "include_extra_scopes");
         }
         // `[profile] contribute` / `consume` (quoted or bare), always sent
         // explicitly once a marker resolved: a falsy value sends `0`, anything
@@ -888,6 +892,11 @@ fn build_marker_query_suffix(
         // semantics as the limit: an absent key sends empty, clearing the stored
         // floor. The server validates the `0.0..=1.0` range.
         min_relevance = Some(parse_toml_flag(&marker, "min_relevance").unwrap_or_default());
+        // `[recall] extra_scopes = "ws/proj, ws/proj"` — shared projects a
+        // single-project `memory_query` also searches (#2696). Same
+        // resolved-marker semantics: an absent key sends empty, clearing the
+        // stored list. The server parses, caps and authorizes every entry.
+        extra_scopes = Some(parse_toml_flag(&marker, "extra_scopes").unwrap_or_default());
         handoff_delivery = delivery_flag_value(crate::marker::parse_toml_flag_outside_section(
             &marker,
             "recovery",
@@ -970,6 +979,9 @@ fn build_marker_query_suffix(
     if let Some(val) = min_relevance {
         qs.push_str(&format!("&min_relevance={}", url_encode(&val)));
     }
+    if let Some(val) = extra_scopes {
+        qs.push_str(&format!("&extra_scopes={}", url_encode(&val)));
+    }
     if delivery_forwarding == DeliveryForwarding::Forward {
         if let Some(value) = handoff_delivery {
             qs.push_str(&format!("&handoff={value}"));
@@ -990,6 +1002,9 @@ fn build_marker_query_suffix(
     }
     if let Some(val) = briefing_budget.filter(|v| !v.is_empty()) {
         qs.push_str(&format!("&briefing_budget={}", url_encode(&val)));
+    }
+    if let Some(val) = briefing_extra.filter(|v| !v.is_empty()) {
+        qs.push_str(&format!("&briefing_extra_scopes={}", url_encode(&val)));
     }
     // Hook-driven workstream attach (#2113): only sent when the marker opted in,
     // so a repository without `[workstream] attach_direct_launches` sends nothing
@@ -2648,6 +2663,48 @@ drop_subagent_captures = "true"
         assert!(!none.contains("default_result_limit"), "{none}");
     }
 
+    /// `[recall] extra_scopes` is forwarded as written for the server to parse
+    /// and authorize, a resolved marker without it sends it empty (clearing the
+    /// stored list), no marker sends nothing, and the key makes a marker a
+    /// settings boundary. `[briefing] include_extra_scopes` rides with the
+    /// brief opt-in (#2696).
+    #[test]
+    fn marker_query_suffix_forwards_recall_extra_scopes() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let inner = tmp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::write(
+            tmp.path().join(".ai-memory.toml"),
+            "workspace = \"outer\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[recall]\nextra_scopes = \"default/org-context, acme/shared\" # org\n\
+             [briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n",
+        )
+        .unwrap();
+        let qs = marker_query_suffix(inner.to_str().unwrap(), None);
+        assert!(
+            qs.contains("&extra_scopes=default%2Forg-context%2C%20acme%2Fshared"),
+            "{qs}"
+        );
+        assert!(qs.contains("&briefing_extra_scopes=true"), "{qs}");
+        assert!(
+            !qs.contains("workspace=outer"),
+            "a [recall] extra_scopes marker is a settings boundary: {qs}"
+        );
+        let outer = marker_query_suffix(tmp.path().to_str().unwrap(), None);
+        assert!(
+            outer.contains("&extra_scopes=&") || outer.ends_with("&extra_scopes="),
+            "{outer}"
+        );
+        assert!(!outer.contains("briefing_extra_scopes"), "{outer}");
+        let bare = tempfile::TempDir::new().unwrap();
+        let none = marker_query_suffix(bare.path().to_str().unwrap(), None);
+        assert!(!none.contains("extra_scopes"), "{none}");
+    }
+
     /// `[retrieval] min_relevance` is forwarded as written for the server to
     /// validate; a resolved marker without the key sends it empty (clearing the
     /// stored floor), and no marker forwards nothing (#2038).
@@ -2750,7 +2807,7 @@ drop_subagent_captures = "true"
         .unwrap();
         let marker = inner.join(".ai-memory.toml");
         let unchanged = format!(
-            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=",
+            "&cwd={}&profile_contribute=1&profile_consume=1&default_result_limit=&min_relevance=&extra_scopes=",
             url_encode(inner.to_str().unwrap())
         );
 

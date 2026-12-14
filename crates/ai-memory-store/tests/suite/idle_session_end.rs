@@ -42,6 +42,7 @@ fn backdated(started_at_us: i64, actor_user: Option<String>) -> NewSession {
         cwd: Some("/repo".into()),
         actor_user,
         origin: None,
+        lineage: None,
     }
 }
 

@@ -139,6 +139,7 @@ pub(crate) fn agent_label(kind: ai_memory_core::AgentKind) -> &'static str {
         AgentKind::Cline => "Cline",
         AgentKind::QwenCode => "Qwen Code",
         AgentKind::Qoder => "Qoder",
+        AgentKind::MinimaxCode => "MiniMax Code",
         AgentKind::Other => "Other",
     }
 }
@@ -592,6 +593,8 @@ pub(crate) struct PageView {
     pub supersedes_href: String,
     /// Rendered markdown body (HTML, trusted).
     pub body_html: String,
+    /// Markdown source of the body, for the copy and download actions.
+    pub markdown: String,
     /// Link to this page's version history.
     pub history_href: String,
     /// h2/h3 headings of the body, empty with fewer than two.

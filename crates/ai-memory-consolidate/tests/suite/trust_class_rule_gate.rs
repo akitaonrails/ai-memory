@@ -53,6 +53,7 @@ async fn seed_session(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

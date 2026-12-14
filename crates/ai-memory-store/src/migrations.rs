@@ -320,7 +320,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 118);
+        assert_eq!(version, 123);
         run(&mut conn).unwrap();
     }
 
@@ -385,6 +385,142 @@ mod tests {
         );
         let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
         assert_eq!(id, [0; 16]);
+    }
+
+    /// V119 adds `cancelled_at` without touching existing mail: a message
+    /// cancelled before the upgrade keeps no cancellation time, so `message
+    /// purge` falls back to its `created_at` (#2694).
+    #[test]
+    fn v119_adds_cancelled_at_and_leaves_existing_messages_unstamped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','cancelled',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, created_at, cancelled_at): (String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT state, created_at, cancelled_at FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), created_at, cancelled_at),
+            ("cancelled", 5, None)
+        );
+    }
+
+    /// V120 adds `to_session_id` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL, so it stays claimable by any
+    /// session exactly as before (#2745), and the session inbox index exists.
+    #[test]
+    fn v120_leaves_existing_messages_unaddressed_and_indexes_the_session_inbox() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 119).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, to_agent, to_session): (String, Option<String>, Option<Vec<u8>>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_session_id FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_session),
+            ("pending", Some("codex"), None)
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_messages_session_inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+    }
+
+    /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An
+    /// install upgraded with an open automatic handoff keeps the row as it
+    /// was, with a NULL lineage: the lineage of every session that never set
+    /// `AI_MEMORY_LINEAGE`, so its delivery is unchanged.
+    #[test]
+    fn v121_adds_null_lineage_to_existing_sessions_and_handoffs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,cwd,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'claude-code','/repo',1,2);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_session_id,from_agent,cwd,
+                                  summary,open_questions,next_steps,files_touched,state,
+                                  created_at,manual)
+                 VALUES(x'00000000000000000000000000000001',zeroblob(16),zeroblob(16),
+                        zeroblob(16),'claude-code','/repo','before the upgrade','[]','[]','[]',
+                        'open',3,0);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (session_lineage, handoff): (Option<String>, (Option<String>, String, String)) = (
+            conn.query_row("SELECT lineage FROM sessions", [], |row| row.get(0))
+                .unwrap(),
+            conn.query_row("SELECT lineage, summary, state FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap(),
+        );
+        assert_eq!(session_lineage, None);
+        assert_eq!(
+            handoff,
+            (None, "before the upgrade".to_owned(), "open".to_owned())
+        );
+    }
+
+    #[test]
+    fn v122_adds_nullable_project_extra_scopes_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'pre_v122',1);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let extra_scopes: Option<String> = conn
+            .query_row(
+                "SELECT extra_scopes FROM projects WHERE name = 'pre_v122'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            extra_scopes, None,
+            "rows written before V122 must default to NULL extra_scopes"
+        );
     }
 
     #[test]
@@ -1158,6 +1294,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1218,6 +1355,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1292,6 +1430,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1366,6 +1505,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1435,6 +1575,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1537,6 +1678,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1611,6 +1753,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1701,6 +1844,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1824,6 +1968,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -1947,6 +2092,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2055,6 +2201,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2165,6 +2312,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2257,6 +2405,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2409,12 +2558,178 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
 
         for name in [
             "idx_sessions_open_owner",
+            "sessions_ws_proj_pairing_ai",
+            "sessions_clear_display_name_on_scope_change",
+            "auto_improve_scheduler_claims_session_pairing_ai",
+            "session_consolidation_jobs_session_pairing_ai",
+        ] {
+            let kind = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "trigger"
+            };
+            assert_eq!(schema_object_count(&conn, kind, name), 1, "missing {name}");
+        }
+    }
+
+    /// V123 expands the persisted session kind again, for MiniMax Code, without
+    /// losing the session graph, the V108 `origin` and V121 `lineage` columns,
+    /// or the rows that reference it.
+    #[test]
+    fn v122_to_v123_preserves_sessions_and_accepts_mcode() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 122).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let workspace_id = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+        let project_id =
+            crate::ops::get_or_create_project(&mut conn, &workspace_id, "project", None).unwrap();
+        let existing = SessionId::new();
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_at, \
+              ended_observation_count, actor_user, display_name, display_name_updated_ns, \
+              origin, lineage) \
+             VALUES (?1, ?2, ?3, 'qoder', '/repo', 1, 2, 7, 'user:alice', 'named', 99, \
+                     'automation', 'conv-1')",
+            params![
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+        // V122 cannot store a MiniMax Code session yet.
+        assert!(
+            conn.execute(
+                "INSERT INTO sessions \
+                 (id, workspace_id, project_id, agent_kind, started_at) \
+                 VALUES (?1, ?2, ?3, 'mcode', 1)",
+                params![
+                    SessionId::new().as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+            )
+            .is_err(),
+            "the V122 CHECK must reject mcode"
+        );
+        conn.execute(
+            "INSERT INTO ingest_keys (project_id, key, seen_at, session_id, agent_kind) \
+             VALUES (?1, 'k1', 1, ?2, 'qoder')",
+            params![project_id.as_bytes(), existing.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, title, body, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'prompt', 'kept', 'kept body', 1)",
+            params![
+                uuid::Uuid::new_v4().as_bytes(),
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let preserved: (
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT agent_kind, cwd, ended_observation_count, actor_user, \
+                 display_name, display_name_updated_ns \
+                 FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "qoder".into(),
+                "/repo".into(),
+                7,
+                Some("user:alice".into()),
+                Some("named".into()),
+                Some(99)
+            )
+        );
+        let launch: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT origin, lineage FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            launch,
+            (Some("automation".into()), Some("conv-1".into())),
+            "the V108 origin and V121 lineage survive the rebuild"
+        );
+        let observations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![existing.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observations, 1, "the session's observations survive");
+        for table in ["ingest_keys", "observations"] {
+            let dangling: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(dangling, 0, "{table} must still reference sessions");
+        }
+
+        crate::ops::begin_session(
+            &mut conn,
+            &NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::MinimaxCode,
+                cwd: Some("/repo".into()),
+                actor_user: Some("user:alice".into()),
+                origin: None,
+                lineage: None,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "idx_sessions_open_owner",
+            "idx_sessions_open_started",
+            "idx_sessions_summary_backfill_ended",
             "sessions_ws_proj_pairing_ai",
             "sessions_clear_display_name_on_scope_change",
             "auto_improve_scheduler_claims_session_pairing_ai",
@@ -2450,6 +2765,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2874,6 +3190,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2972,6 +3289,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3143,6 +3461,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3228,6 +3547,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3407,6 +3727,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3536,6 +3857,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();

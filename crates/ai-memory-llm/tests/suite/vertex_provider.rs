@@ -5,7 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use ai_memory_llm::{
-    ChatRequest, GeminiProvider, LlmError, LlmProvider, VertexAuth, vertex_base_url,
+    ChatRequest, CredentialSource, ExtraHeaders, GeminiProvider, LlmError, LlmProvider,
+    ProviderAuth, ProviderChoice, ProviderConfig, ReasoningEffort, VertexAuth, build_provider,
+    vertex_base_url,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -401,4 +403,62 @@ async fn a_project_from_the_credentials_file_is_checked_like_an_explicit_one() {
         "{err}"
     );
     assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn factory_built_vertex_sends_thinking_level_on_the_wire() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(token("vertex-access-1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(
+            "/v1/projects/billing-project/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply("ok")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_credentials(dir.path(), &authorized_user(&server, None));
+
+    let provider = build_provider(ProviderConfig {
+        provider: ProviderChoice::Vertex,
+        model: "gemini-4-hydrogen".into(),
+        auth: ProviderAuth::vertex(
+            Some(file),
+            Some("billing-project".into()),
+            "global".into(),
+            CredentialSource::TokenFile,
+        ),
+        base_url: Some(server.uri()),
+        compat_strict: false,
+        compat_disable_thinking: false,
+        compat_stream: None,
+        request_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
+        reasoning_effort: Some(ReasoningEffort::XHigh),
+        extra_headers: ExtraHeaders::default(),
+        request_metadata_headers: false,
+    })
+    .unwrap();
+
+    let response = provider
+        .complete(ChatRequest::user_prompt("hi"))
+        .await
+        .expect("vertex completion");
+    assert_eq!(response.text, "ok");
+
+    let requests = server.received_requests().await.unwrap();
+    let generate = requests
+        .iter()
+        .find(|r| r.url.path() != "/token")
+        .expect("generate request");
+    let body: Value = serde_json::from_slice(&generate.body).unwrap();
+    assert_eq!(
+        body.pointer("/generationConfig/thinkingConfig"),
+        Some(&json!({ "thinkingLevel": "XHIGH" }))
+    );
 }

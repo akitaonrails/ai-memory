@@ -1,0 +1,11 @@
+name: ai-memory
+version: 0.1.0
+description: Store Hermes session memory in a remote ai-memory server over HTTP.
+hooks:
+  - system_prompt_block
+  - prefetch
+  - queue_prefetch
+  - sync_turn
+  - on_session_end
+python_dependencies:
+  - httpx>=0.27

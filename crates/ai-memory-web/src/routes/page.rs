@@ -173,6 +173,7 @@ pub(crate) async fn handler(
         supersedes_path,
         supersedes_href,
         body_html: rendered.html,
+        markdown: markdown_doc.body,
         history_href,
         outline,
         cited_by,

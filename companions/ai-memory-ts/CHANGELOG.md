@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `handoffs.list` accepts `state`, `acceptedBySession` and `after` and returns
+  `hasMore` and `nextAfter`; the new `handoffs.history` reads the same listing
+  as lifecycle metadata only (`metadata_only`). Handoff rows from both
+  `handoffs.list` and `api.handoffs` expose `fromSessionId` and
+  `acceptedBySession`. (#2733)
 - `pages.patch` accepts `global: true` (sent as `scope: "global"`) to patch a
   page in the reserved global scope, matching `pages.read`. (#2362)
 - `messages.list` accepts `afterId` (sent as `after_id`) to page the pending

@@ -215,6 +215,9 @@ pub(crate) fn installed_hook_url(config: &Config, args: &InstallHooksArgs) -> Op
         (AgentChoice::Codex, None) => {
             fs::read_to_string(codex_hooks_path(&config.runtime_env).ok()?).ok()?
         }
+        (AgentChoice::Mcode, None) => {
+            fs::read_to_string(mcode_hooks_path(&config.runtime_env).ok()?).ok()?
+        }
         // DSH's hook config is the `hooks.json` its `--apply` generates beside
         // the staged scripts, which DSH's patch points at.
         (AgentChoice::Dsh, None) => fs::read_to_string(
@@ -744,13 +747,18 @@ pub(crate) fn ibm_bob_settings_path() -> anyhow::Result<std::path::PathBuf> {
         .join("settings.json"))
 }
 
-/// `~/.qwen/settings.json` — Qwen Code's user settings. MCP servers and
-/// lifecycle hooks share this file (`mcpServers` and `hooks`).
+/// `~/.qwen/settings.json` (or `$QWEN_HOME/settings.json`) — Qwen Code's user
+/// settings. MCP servers and lifecycle hooks share this file (`mcpServers` and
+/// `hooks`).
 pub(crate) fn qwen_code_settings_path() -> anyhow::Result<std::path::PathBuf> {
-    Ok(home_dir()
-        .context("could not locate $HOME for ~/.qwen/settings.json")?
-        .join(".qwen")
-        .join("settings.json"))
+    qwen_code_settings_path_in(std::env::var_os("QWEN_HOME"))
+}
+
+/// [`qwen_code_settings_path`] with the `QWEN_HOME` value passed in.
+fn qwen_code_settings_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(install_mcp::qwen_home_in(env_override)?.join("settings.json"))
 }
 
 /// `~/.qoder/settings.json` shared by Qoder CLI and IDE.
@@ -759,6 +767,31 @@ pub(crate) fn qoder_settings_path() -> anyhow::Result<std::path::PathBuf> {
         .context("could not locate $HOME for ~/.qoder/settings.json")?
         .join(".qoder")
         .join("settings.json"))
+}
+
+/// Directory name of the local plugin ai-memory installs for MiniMax Code.
+const MCODE_PLUGIN_NAME: &str = "ai-memory";
+
+/// `<MiniMax data dir>/plugins/ai-memory/hooks/hooks.json` — the hook file of
+/// the local plugin ai-memory installs for MiniMax Code. The data dir is
+/// `$MINIMAX_DATA_DIR`, otherwise `~/.minimax`. mcode discovers and enables
+/// every plugin directory under `plugins/` on its own, and loads its hooks in
+/// the TUI, `mcode exec` and `mcode acp` alike.
+pub(crate) fn mcode_hooks_path(
+    env: &crate::config::RuntimeEnv,
+) -> anyhow::Result<std::path::PathBuf> {
+    mcode_hooks_path_in(env.var_os(install_mcp::MINIMAX_DATA_DIR_ENV))
+}
+
+/// [`mcode_hooks_path`] with the `MINIMAX_DATA_DIR` value passed in.
+pub(crate) fn mcode_hooks_path_in(
+    env_override: Option<std::ffi::OsString>,
+) -> anyhow::Result<std::path::PathBuf> {
+    Ok(install_mcp::minimax_data_dir_in(env_override)?
+        .join("plugins")
+        .join(MCODE_PLUGIN_NAME)
+        .join("hooks")
+        .join("hooks.json"))
 }
 
 /// `~/.config/zero/hooks.json` — Zero's user-level lifecycle hook config
@@ -990,7 +1023,7 @@ fn run_with_hook_connection(
     let needs_inferred_url = args.server_url.is_none() && !config.server_url_configured();
     let needs_inferred_token = args.auth_token.is_none() && config.auth.bearer_token.is_none();
     let inferred = if preserved_hook_url.is_none() && (needs_inferred_url || needs_inferred_token) {
-        infer_installed_mcp_config(i18n, args.agent, mcp_config_path)?
+        infer_installed_mcp_config(i18n, &config.runtime_env, args.agent, mcp_config_path)?
     } else {
         None
     };
@@ -1168,6 +1201,10 @@ fn run_with_hook_connection(
     // Muse's settings file follows XDG_CONFIG_HOME, resolved the same way.
     if args.apply && args.agent == AgentChoice::Muse && args.config_file.is_none() {
         args.config_file = Some(muse_settings_path(&config.runtime_env)?);
+    }
+    // MiniMax Code's plugin hooks file follows MINIMAX_DATA_DIR, resolved the same way.
+    if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
+        args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
     }
     // Preserve an existing `--capture-assistant` opt-in on a bare re-apply. There
     // is no negative flag, so a re-run without `--capture-assistant` (notably the
@@ -1492,6 +1529,13 @@ fn run_with_hook_connection(
                 };
                 apply_to_qoder_settings(&path, &server_url, auth, &config.data_dir, &args)
             }
+            AgentChoice::Mcode => {
+                let path = match &args.config_file {
+                    Some(path) => path.clone(),
+                    None => mcode_hooks_path(&config.runtime_env)?,
+                };
+                apply_to_mcode_plugin(&path, &server_url, auth, &config.data_dir, &args)
+            }
         };
     }
     let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
@@ -1739,6 +1783,13 @@ fn run_with_hook_connection(
         ),
         AgentChoice::QwenCode => render_qwen_code(&server_url, auth, &config.data_dir, strategy),
         AgentChoice::Qoder => render_qoder(&server_url, auth, &config.data_dir, strategy),
+        AgentChoice::Mcode => render_mcode(
+            &server_url,
+            auth,
+            &config.data_dir,
+            strategy,
+            args.absolute_paths,
+        ),
     }
 }
 
@@ -1961,6 +2012,8 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Cline => return None,
             AgentChoice::QwenCode => qwen_code_settings_path().ok()?,
             AgentChoice::Qoder => qoder_settings_path().ok()?,
+            // `run` resolves it into `args.config_file` before any caller.
+            AgentChoice::Mcode => return None,
         }
     };
     std::fs::read_to_string(path).ok()
@@ -2199,6 +2252,7 @@ fn infer_first_toml_mcp_config(
 
 fn infer_installed_mcp_config(
     i18n: &ai_memory_core::i18n::Localizer,
+    env: &crate::config::RuntimeEnv,
     agent: AgentChoice,
     config_path: Option<&Path>,
 ) -> Result<Option<InferredMcpConfig>> {
@@ -2207,6 +2261,9 @@ fn infer_installed_mcp_config(
     };
     let path = match config_path {
         Some(path) => path.to_path_buf(),
+        None if !env.process_env().is_empty() => {
+            install_mcp::mcp_config_path_with(client, &|name| env.var_os(name))?
+        }
         None => install_mcp::mcp_config_path(client)?,
     };
     if agent == AgentChoice::Grok {
@@ -2231,11 +2288,9 @@ fn infer_installed_mcp_config(
         return Ok(None);
     };
     match client {
-        McpClient::ClaudeCode | McpClient::WorkBuddy => Ok(infer_json_mcp_config(
-            &content,
-            &["mcpServers", "ai-memory"],
-            "url",
-        )),
+        McpClient::ClaudeCode | McpClient::WorkBuddy | McpClient::Mcode => Ok(
+            infer_json_mcp_config(&content, &["mcpServers", "ai-memory"], "url"),
+        ),
         // Codex uses `http_headers`; Grok uses `headers`. The shared TOML
         // inferencer accepts both.
         McpClient::Codex => Ok(infer_toml_mcp_config(&content)),
@@ -2440,6 +2495,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         AgentChoice::Cline => Some(McpClient::Cline),
         AgentChoice::QwenCode => Some(McpClient::QwenCode),
         AgentChoice::Qoder => Some(McpClient::Qoder),
+        AgentChoice::Mcode => Some(McpClient::Mcode),
     }
 }
 
@@ -2472,6 +2528,7 @@ pub(crate) fn hook_config_target_with(
         AgentChoice::AntigravityCli => antigravity_hooks_path(),
         AgentChoice::CopilotCli => copilot_cli_hooks_path_in(env("COPILOT_HOME")),
         AgentChoice::GeminiCli => gemini_settings_path_in(env("GEMINI_CLI_HOME")),
+        AgentChoice::QwenCode => qwen_code_settings_path_in(env("QWEN_HOME")),
         AgentChoice::Cline => cline_hooks_path_in(env("HOME")),
         other => anyhow::bail!(
             "{} is not auto-wired by `ai-memory run`",
@@ -2514,6 +2571,7 @@ fn infer_json_mcp_config(
     let hook_server_url = entry
         .get(url_key)
         .and_then(|v| v.as_str())
+        .or_else(|| install_mcp::bridge_entry_url(entry))
         .and_then(hook_server_url_from_mcp_url);
     let auth_token = entry
         .get("headers")
@@ -2696,7 +2754,7 @@ fn bearer_token_from_header(header: &str) -> Option<String> {
 /// inside it is one of our legacy command strings or one of our exec-form native
 /// hook handlers. Used to replace our own entries on re-apply while preserving
 /// hooks that other tools registered under the same event.
-fn is_ai_memory_hook_entry(entry: &serde_json::Value) -> bool {
+pub(crate) fn is_ai_memory_hook_entry(entry: &serde_json::Value) -> bool {
     fn mentions_ai_memory(value: &serde_json::Value) -> bool {
         let Some(command) = value.get("command").and_then(|c| c.as_str()) else {
             return false;
@@ -5492,7 +5550,7 @@ pub(crate) const TS_FIND_SETTINGS_MARKER: &str = r#"function declaresSettings(te
   }
   if (/^\s*aliases\s*=/m.test(text)) return true;
   if (/^\s*server\s*=/m.test(text)) return true;
-  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "attach_direct_launches", "lease_idle_secs"]) {
+  for (const key of ["default_global", "inject_on_session_start", "inject_on_subagent_start", "max_chars", "contribute", "consume", "deliver_on_session_start", "inbox_notice_on_prompt", "default_result_limit", "min_relevance", "extra_scopes", "include_extra_scopes", "attach_direct_launches", "lease_idle_secs"]) {
     if (tomlFlag(text, key) !== undefined) return true;
   }
   return false;
@@ -5576,6 +5634,17 @@ pub(crate) fn ts_apply_marker_params(
   if (/^(0|false|no|off)$/.test((process.env.AI_MEMORY_AUTO_HANDOFF ?? "").trim().toLowerCase())) {
     url.searchParams.set("auto_handoff", "0");
   }
+  // Conversation lineage (#2702), validated like the native hook: unset or
+  // blank sends nothing; an invalid key sends nothing and is reported without
+  // echoing it.
+  const lineage = (process.env.AI_MEMORY_LINEAGE ?? "").trim();
+  if (lineage) {
+    if (/^[A-Za-z0-9._:-]{1,128}$/.test(lineage)) {
+      url.searchParams.set("lineage", lineage);
+    } else {
+      console.warn(`ai-memory hook: ignoring AI_MEMORY_LINEAGE (${Buffer.byteLength(process.env.AI_MEMORY_LINEAGE ?? "")} bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -`);
+    }
+  }
   if (!cwd) return true;
   url.searchParams.set("cwd", cwd);
   let workspace: string | undefined;
@@ -5589,6 +5658,8 @@ pub(crate) fn ts_apply_marker_params(
   let profileConsume: string | undefined;
   let defaultResultLimit: string | undefined;
   let minRelevance: string | undefined;
+  let extraScopes: string | undefined;
+  let briefingExtra: string | undefined;
   let handoffValue: string | undefined;
   let recoveryValue: string | undefined;
   let explicitIdentity: string | undefined;
@@ -5608,6 +5679,8 @@ pub(crate) fn ts_apply_marker_params(
         defaultGlobal = tomlFlag(body, "default_global");
         briefing = tomlFlag(body, "inject_on_session_start");
         briefingBudget = tomlFlag(body, "max_chars");
+        briefingExtra = tomlFlag(body, "include_extra_scopes");
+        extraScopes = tomlFlag(body, "extra_scopes") ?? "";
         profileContribute = profileFlag(tomlFlag(body, "contribute"));
         profileConsume = profileFlag(tomlFlag(body, "consume"));
         handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
@@ -5642,10 +5715,12 @@ pub(crate) fn ts_apply_marker_params(
       defaultGlobal = tomlFlag(body, "default_global");
       briefing = tomlFlag(body, "inject_on_session_start");
       briefingBudget = tomlFlag(body, "max_chars");
+      briefingExtra = tomlFlag(body, "include_extra_scopes");
       profileContribute = profileFlag(tomlFlag(body, "contribute"));
       profileConsume = profileFlag(tomlFlag(body, "consume"));
       defaultResultLimit = tomlFlag(body, "default_result_limit") ?? "";
       minRelevance = tomlFlag(body, "min_relevance") ?? "";
+      extraScopes = tomlFlag(body, "extra_scopes") ?? "";
       handoffValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", true));
       recoveryValue = deliveryFlag(tomlScopedFlag(body, "deliver_on_session_start", "recovery", false));
       explicitIdentity = tomlKey(body, "identity");
@@ -5677,10 +5752,12 @@ pub(crate) fn ts_apply_marker_params(
   if (defaultGlobal) url.searchParams.set("default_global", defaultGlobal);
   if (briefing) url.searchParams.set("briefing", briefing);
   if (briefingBudget) url.searchParams.set("briefing_budget", briefingBudget);
+  if (briefingExtra) url.searchParams.set("briefing_extra_scopes", briefingExtra);
   if (profileContribute) url.searchParams.set("profile_contribute", profileContribute);
   if (profileConsume) url.searchParams.set("profile_consume", profileConsume);
   if (defaultResultLimit !== undefined) url.searchParams.set("default_result_limit", defaultResultLimit);
   if (minRelevance !== undefined) url.searchParams.set("min_relevance", minRelevance);
+  if (extraScopes !== undefined) url.searchParams.set("extra_scopes", extraScopes);
   if (handoffValue !== undefined) url.searchParams.set("handoff", handoffValue);
   if (recoveryValue !== undefined) url.searchParams.set("recovery", recoveryValue);
   return true;
@@ -9620,6 +9697,154 @@ fn render_qwen_code(
     Ok(())
 }
 
+/// Install ai-memory as a local MiniMax Code plugin: write the
+/// `.claude-plugin/plugin.json` manifest and merge ai-memory's entries into the
+/// `hooks` key of the plugin's `hooks/hooks.json`, keeping every other hook,
+/// idempotently. `hooks_path` is that `hooks.json`; the plugin directory is two
+/// levels above it.
+fn apply_to_mcode_plugin(
+    hooks_path: &Path,
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    args: &InstallHooksArgs,
+) -> Result<()> {
+    let plugin_root = hooks_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .context("the MiniMax Code hooks.json path has no plugin directory above it")?;
+    let manifest_path = plugin_root.join(".claude-plugin").join("plugin.json");
+    let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+    let payload = super::render_shared::build_mcode_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        strategy,
+        args.absolute_paths,
+    );
+    let our_hooks = payload
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .context("internal: build_mcode_hooks_payload didn't return a hooks object")?;
+    // mcode loads `<data dir>/plugins/ai-memory/` as a plugin and `uninstall`
+    // deletes only the two files it owns there, so a sibling `.bak-<ts>` would
+    // stay in the plugin and keep its directory from being pruned.
+    let backup = |stem: &str| PrivateBackup {
+        dir: data_dir.join("backups").join("mcode-plugin"),
+        stem: stem.to_owned(),
+    };
+    let manifest_backup = backup("mcode-plugin-manifest");
+    let hooks_backup = backup("mcode-hooks");
+    let manifest_outcome =
+        apply_atomic_with_backup(&manifest_path, Some(&manifest_backup), |existing| {
+            mutate_json(existing, |root| {
+                for (key, value) in mcode_plugin_manifest() {
+                    root.insert(key.to_owned(), serde_json::Value::from(value));
+                }
+                Ok(())
+            })
+        })?;
+    let hooks_outcome = apply_atomic_with_backup(hooks_path, Some(&hooks_backup), |existing| {
+        mutate_json(existing, |root| {
+            let hooks = root
+                .entry("hooks")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .context("`hooks` is present in the MiniMax Code hooks.json but not an object")?;
+            for (event, value) in our_hooks {
+                overlay_event_hooks(hooks, event, value);
+            }
+            Ok(())
+        })
+    })?;
+    let backup_note = format!("backup written under {}", manifest_backup.dir.display());
+    for (path, outcome) in [
+        (&manifest_path, manifest_outcome),
+        (&hooks_path.to_path_buf(), hooks_outcome),
+    ] {
+        println!(
+            "✓ {} {} ({})",
+            outcome.verb(),
+            path.display(),
+            match outcome {
+                ApplyOutcome::Created => "new file",
+                ApplyOutcome::Updated => backup_note.as_str(),
+                ApplyOutcome::NoOp => "already up to date",
+            }
+        );
+    }
+    print!("{MCODE_INSTALL_NOTES}");
+    Ok(())
+}
+
+/// The keys ai-memory owns in its MiniMax Code plugin manifest. mcode reads a
+/// `.claude-plugin/plugin.json` in the Claude Code plugin format.
+fn mcode_plugin_manifest() -> [(&'static str, &'static str); 3] {
+    [
+        ("name", MCODE_PLUGIN_NAME),
+        ("version", env!("CARGO_PKG_VERSION")),
+        (
+            "description",
+            "ai-memory lifecycle hooks: capture and handoff for MiniMax Code",
+        ),
+    ]
+}
+
+const MCODE_INSTALL_NOTES: &str = "\
+# NOTE: MiniMax Code enables every plugin under <data dir>/plugins on its own and
+#       loads its hooks in the TUI, `mcode exec` and `mcode acp`.
+# NOTE: mcode injects SessionStart stdout into the session, so the prior
+#       session's handoff is delivered automatically.
+# NOTE: mcode fires SessionEnd only when a session is archived or has idled for
+#       30 minutes; close a finished session with
+#       `ai-memory finalize-session --agent mcode`.
+# NOTE: start a new mcode session for it to load the new hooks.
+";
+
+/// Print the plugin manifest and `hooks/hooks.json` for the MiniMax Code
+/// plugin (dry-run counterpart of [`apply_to_mcode_plugin`]).
+fn render_mcode(
+    server_url: &str,
+    auth_token: Option<&str>,
+    data_dir: &Path,
+    project_strategy: Option<&str>,
+    absolute_paths: bool,
+) -> Result<()> {
+    let payload = super::render_shared::build_mcode_hooks_payload(
+        server_url,
+        auth_token,
+        Some(data_dir),
+        project_strategy,
+        absolute_paths,
+    );
+    let manifest: serde_json::Map<String, serde_json::Value> = mcode_plugin_manifest()
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), serde_json::Value::from(value)))
+        .collect();
+    let manifest =
+        serde_json::to_string_pretty(&manifest).context("serializing mcode plugin manifest")?;
+    let hooks = serde_json::to_string_pretty(&serde_json::json!({ "hooks": payload["hooks"] }))
+        .context("serializing mcode hook config")?;
+    println!("# MiniMax Code plugin — write these two files under");
+    println!("# ~/.minimax/plugins/ai-memory/ ($MINIMAX_DATA_DIR/plugins/ai-memory/),");
+    println!("# or re-run with --apply to write them in place.");
+    println!("# AI-memory server URL: {server_url}");
+    if auth_token.is_some() {
+        println!("# Auth: this printed snippet embeds the token in each hook command —");
+        println!("#       treat hooks.json as sensitive (chmod 600). `--apply` stores it");
+        println!("#       under the data dir instead.");
+    }
+    print!("{MCODE_INSTALL_NOTES}");
+    println!();
+    println!("# .claude-plugin/plugin.json");
+    println!("{manifest}");
+    println!();
+    println!("# hooks/hooks.json");
+    println!("{hooks}");
+    Ok(())
+}
+
 /// Merge ai-memory's entries into the `hooks` key of Muse's `settings.json`,
 /// keeping `schema_version`, every unknown key and every other hook in it,
 /// idempotently, with a backup next to the file on change. Muse fails every
@@ -11725,6 +11950,111 @@ mod tests {
     }
 
     #[test]
+    fn mcode_apply_writes_a_local_plugin_and_merges_its_hooks_idempotently() {
+        let minimax = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let hooks_path = mcode_hooks_path_in(Some(minimax.path().as_os_str().to_owned())).unwrap();
+        assert_eq!(
+            hooks_path,
+            minimax.path().join("plugins/ai-memory/hooks/hooks.json")
+        );
+        // A hook the user added to the same file must survive the merge.
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        fs::write(
+            &hooks_path,
+            serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{"type": "command", "command": "/usr/local/bin/guard.sh"}]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let args = InstallHooksArgs {
+            absolute_paths: false,
+            agent: AgentChoice::Mcode,
+            config_file: Some(hooks_path.clone()),
+            ..default_hook_args()
+        };
+
+        apply_to_mcode_plugin(&hooks_path, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        let manifest_path = minimax
+            .path()
+            .join("plugins/ai-memory/.claude-plugin/plugin.json");
+        let first_hooks = fs::read_to_string(&hooks_path).unwrap();
+        let first_manifest = fs::read_to_string(&manifest_path).unwrap();
+        apply_to_mcode_plugin(&hooks_path, "http://memory:49374", None, data.path(), &args)
+            .unwrap();
+        assert_eq!(
+            first_hooks,
+            fs::read_to_string(&hooks_path).unwrap(),
+            "re-apply is a no-op"
+        );
+        assert_eq!(first_manifest, fs::read_to_string(&manifest_path).unwrap());
+
+        let manifest: serde_json::Value = serde_json::from_str(&first_manifest).unwrap();
+        assert_eq!(manifest["name"], "ai-memory");
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+
+        let root: serde_json::Value = serde_json::from_str(&first_hooks).unwrap();
+        let events = root["hooks"].as_object().unwrap();
+        // mcode rejects an event outside its list and fails nothing else, so
+        // only events it fires are wired.
+        assert_eq!(
+            events.len(),
+            super::super::render_shared::MCODE_EVENTS.len()
+        );
+        for (event, script) in super::super::render_shared::MCODE_EVENTS {
+            let entries = root["hooks"][event].as_array().unwrap();
+            let ours: Vec<_> = entries
+                .iter()
+                .filter(|entry| is_ai_memory_hook_entry(entry))
+                .collect();
+            assert_eq!(ours.len(), 1, "{event}: exactly one ai-memory entry");
+            let handler = &ours[0]["hooks"][0];
+            assert_eq!(handler["type"], "command", "{event}");
+            // mcode drops a handler whose timeout is not an integer of 1-10 s.
+            let timeout = handler["timeout"].as_u64().expect("integer timeout");
+            assert!((1..=10).contains(&timeout), "{event}: {timeout}");
+            let command = handler["command"].as_str().unwrap();
+            let stem = script.trim_end_matches(".sh");
+            assert!(
+                command.contains(&format!(" hook --event {stem} --agent mcode --server-url ")),
+                "{event}: {command}"
+            );
+            assert!(
+                !command.contains(".sh"),
+                "{event}: no script bundle: {command}"
+            );
+        }
+        let pre = root["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["hooks"][0]["command"], "/usr/local/bin/guard.sh");
+    }
+
+    #[test]
+    fn mcode_apply_refuses_a_hooks_path_with_no_plugin_directory() {
+        let data = TempDir::new().unwrap();
+        let args = InstallHooksArgs {
+            agent: AgentChoice::Mcode,
+            ..default_hook_args()
+        };
+        let error = apply_to_mcode_plugin(
+            Path::new("hooks.json"),
+            "http://memory:49374",
+            None,
+            data.path(),
+            &args,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no plugin directory"), "{error}");
+    }
+
+    #[test]
     fn qoder_apply_merges_native_hooks_and_preserves_shared_settings() {
         let home = TempDir::new().unwrap();
         let data = TempDir::new().unwrap();
@@ -12264,6 +12594,7 @@ mod tests {
         .unwrap();
         let inferred = infer_installed_mcp_config(
             &ai_memory_core::i18n::Localizer::default(),
+            &crate::config::RuntimeEnv::default(),
             AgentChoice::Droid,
             Some(&mcp),
         )
@@ -12278,6 +12609,47 @@ mod tests {
             mcp_client_for_agent(AgentChoice::Droid),
             Some(McpClient::Droid)
         );
+    }
+
+    #[test]
+    fn json_mcp_inference_recovers_server_url_from_stdio_mcp_bridge_entry() {
+        let dir = TempDir::new().unwrap();
+        let mcp = dir.path().join("mcp.json");
+        fs::write(
+            &mcp,
+            serde_json::json!({"mcpServers": {"ai-memory": {
+                "type": "stdio",
+                "command": "ai-memory",
+                "args": [
+                    "mcp-bridge",
+                    "--no-session-id",
+                    "--server-url",
+                    "https://memory.example/mcp"
+                ]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        for agent in [
+            AgentChoice::Mcode,
+            AgentChoice::QwenCode,
+            AgentChoice::ClaudeCode,
+        ] {
+            let inferred = infer_installed_mcp_config(
+                &ai_memory_core::i18n::Localizer::default(),
+                &crate::config::RuntimeEnv::default(),
+                agent,
+                Some(&mcp),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                inferred.hook_server_url.as_deref(),
+                Some("https://memory.example"),
+                "{agent:?}"
+            );
+            assert_eq!(inferred.auth_token, None, "{agent:?}");
+        }
     }
 
     fn default_hook_args() -> InstallHooksArgs {
@@ -15854,6 +16226,8 @@ model = "gpt-5"
             plugin.contains("url.searchParams.set(\"default_result_limit\", defaultResultLimit)")
         );
         assert!(plugin.contains("url.searchParams.set(\"min_relevance\", minRelevance)"));
+        assert!(plugin.contains("url.searchParams.set(\"extra_scopes\", extraScopes)"));
+        assert!(plugin.contains("url.searchParams.set(\"briefing_extra_scopes\", briefingExtra)"));
         assert!(
             plugin
                 .contains("tomlScopedFlag(body, \"deliver_on_session_start\", \"recovery\", true)")
@@ -15870,7 +16244,7 @@ model = "gpt-5"
         ));
         assert!(plugin.contains("if (/^\\s*aliases\\s*=/m.test(text)) return true;"));
         assert!(plugin.contains(
-            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\", \"attach_direct_launches\", \"lease_idle_secs\"])"
+            "for (const key of [\"default_global\", \"inject_on_session_start\", \"inject_on_subagent_start\", \"max_chars\", \"contribute\", \"consume\", \"deliver_on_session_start\", \"inbox_notice_on_prompt\", \"default_result_limit\", \"min_relevance\", \"extra_scopes\", \"include_extra_scopes\", \"attach_direct_launches\", \"lease_idle_secs\"])"
         ));
         assert!(plugin.contains("if (declaresSettings(text)) return marker;"));
         assert!(plugin.contains(
@@ -22136,6 +22510,75 @@ mod identity_parity_tests {
         }
     }
 
+    /// The generated adapters forward a valid `AI_MEMORY_LINEAGE` as
+    /// `lineage` (#2702), like the native hook and the shell bundles: trimmed,
+    /// silent when unset or blank, dropped with a warning that never echoes an
+    /// invalid value.
+    #[test]
+    fn ts_apply_marker_params_forwards_only_a_valid_lineage() {
+        let Some(()) = crate::commands::render_shared::node_strip_types_available() else {
+            return;
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let module = tmp.path().join("lineage.ts");
+        std::fs::write(
+            &module,
+            format!(
+                "{}\nconst url = new URL(\"http://127.0.0.1/hook\");\napplyMarkerParams(url, undefined);\nprocess.stdout.write(url.search);\n",
+                super::ts_apply_marker_params(None, false)
+            ),
+        )
+        .unwrap();
+        let too_long = "a".repeat(129);
+        let max = "a".repeat(128);
+        let max_expected = format!("?lineage={max}");
+        for (value, expected, warns) in [
+            (
+                Some(" orca:bot-7.chat_42 "),
+                "?lineage=orca%3Abot-7.chat_42",
+                false,
+            ),
+            (Some(max.as_str()), max_expected.as_str(), false),
+            (Some("   "), "", false),
+            (None, "", false),
+            (Some("has space"), "", true),
+            (Some("slash/x"), "", true),
+            (Some(too_long.as_str()), "", true),
+        ] {
+            let mut command = Command::new("node");
+            command
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&module)
+                .env_remove("AI_MEMORY_RUN_ID")
+                .env_remove("AI_MEMORY_AUTO_HANDOFF")
+                .env_remove("AI_MEMORY_SESSION_ORIGIN")
+                .env_remove("AI_MEMORY_LINEAGE");
+            if let Some(value) = value {
+                command.env("AI_MEMORY_LINEAGE", value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                expected,
+                "{value:?}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr.contains("ignoring AI_MEMORY_LINEAGE"),
+                warns,
+                "{value:?}: {stderr}"
+            );
+            if let Some(value) = value.filter(|_| warns) {
+                assert!(!stderr.contains(value), "the value is not echoed: {stderr}");
+            }
+        }
+    }
+
     #[test]
     fn portable_home_route_runtime_fixture_agrees() {
         let strips_types = Command::new("node")
@@ -22264,6 +22707,72 @@ mod identity_parity_tests {
         );
         assert!(query.contains("identity_style=path"), "{query}");
         assert!(query.contains("aliases=%5B%22main%22%5D"), "{query}");
+    }
+
+    /// #2696: the generated TypeScript front door reads `[recall]
+    /// extra_scopes` like the native, shell and PowerShell hooks: forwarded
+    /// as written (URL-encoded) with the brief's `include_extra_scopes`
+    /// opt-in, sent empty from a resolved marker without the key, and the key
+    /// alone makes a marker a settings boundary.
+    #[test]
+    fn generated_typescript_forwards_recall_extra_scopes() {
+        if !Command::new("node")
+            .args(["--experimental-strip-types", "-e", "0"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let outer = tmp.path().join("org");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(outer.join(".ai-memory.toml"), "workspace = \"outer\"\n").unwrap();
+        std::fs::write(
+            inner.join(".ai-memory.toml"),
+            "[recall]\nextra_scopes = \"default/org-context, acme/shared\" # org\n\
+             [briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n",
+        )
+        .unwrap();
+        let run = |cwd: &std::path::Path, name: &str| {
+            let module = tmp.path().join(name);
+            let source = format!(
+                "import {{ execFileSync }} from \"node:child_process\";\nimport {{ closeSync, existsSync, openSync, readFileSync, readSync, statSync }} from \"node:fs\";\nimport {{ basename, dirname, join, resolve, sep }} from \"node:path\";\nimport {{ homedir }} from \"node:os\";\nfunction tomlKey(text:string,key:string):string|undefined{{const m=new RegExp(`^\\\\s*${{key}}\\\\s*=\\\\s*\"([^\"]*)\"`,`m`).exec(text);return m?.[1];}}\n{}\n{}\nconst url=new URL(\"http://h/hook\");applyMarkerParams(url,{});process.stdout.write(url.search);",
+                super::TS_REPO_ROOT_PROJECT,
+                super::ts_apply_marker_params(None, true),
+                serde_json::to_string(&cwd.to_string_lossy()).unwrap(),
+            );
+            std::fs::write(&module, source).unwrap();
+            let output = Command::new("node")
+                .args(["--experimental-strip-types", "--no-warnings"])
+                .arg(&module)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+
+        let query = run(&inner, "extra-inner.ts");
+        assert!(
+            query.contains("extra_scopes=default%2Forg-context%2C+acme%2Fshared"),
+            "{query}"
+        );
+        assert!(query.contains("briefing_extra_scopes=true"), "{query}");
+        assert!(!query.contains("workspace=outer"), "{query}");
+        let cleared = run(&outer, "extra-outer.ts");
+        assert!(
+            cleared.contains("&extra_scopes=&") || cleared.ends_with("&extra_scopes="),
+            "{cleared}"
+        );
+        assert!(!cleared.contains("briefing_extra_scopes"), "{cleared}");
     }
 
     /// OMP calls the marker and identity helpers synchronously on every hook,

@@ -384,6 +384,9 @@ pub(crate) fn tool_payload_fields(agent: AgentKind, raw: &Value) -> Option<(&str
         | AgentKind::Dsh
         | AgentKind::QwenCode
         | AgentKind::Qoder
+        // MiniMax Code's Claude-format plugin hooks carry the same three
+        // fields; `tool_use_id` is the provider's call id (mcode 0.8.3).
+        | AgentKind::MinimaxCode
         // Devin CLI's PreToolUse / PostToolUse carry `tool_name` /
         // `tool_input`; an in-tree PostToolUse fixture also has
         // `tool_use_id` (docs.devin.ai lifecycle-hooks).
@@ -492,6 +495,7 @@ pub(crate) fn tool_observation_metadata(
                             | AgentKind::GeminiCli
                             | AgentKind::QwenCode
                             | AgentKind::Qoder
+                            | AgentKind::MinimaxCode
                             | AgentKind::KimiCode
                             | AgentKind::Devin
                     ) {
@@ -1438,6 +1442,11 @@ fn extract(agent: AgentKind, raw: &Value) -> Extracted<'_> {
         | AgentKind::GeminiCli
         | AgentKind::QwenCode
         | AgentKind::Qoder
+        // MiniMax Code renames `bash`, `read`, `write` and `edit` to Claude
+        // Code's names when their input fits Claude's schema and keeps its own
+        // lowercase names otherwise (`read`/`write` take `path`, `edit` takes
+        // `file_path`); either spelling is a shared name (mcode 0.8.3).
+        | AgentKind::MinimaxCode
         | AgentKind::Devin
         | AgentKind::Hermes
         | AgentKind::KiroCli
@@ -1596,7 +1605,10 @@ fn extract(agent: AgentKind, raw: &Value) -> Extracted<'_> {
         // Muse's `bash_input` writes to a shell an earlier `bash` call
         // started and returns what it printed, like Codex `write_stdin`.
         output_reader: reads_earlier_output(name)
-            || (agent == AgentKind::Muse && name.eq_ignore_ascii_case("bash_input")),
+            || (agent == AgentKind::Muse && name.eq_ignore_ascii_case("bash_input"))
+            // MiniMax Code's `task_output` returns what a background `bash`
+            // or `task` started by an earlier call printed (mcode 0.8.3).
+            || (agent == AgentKind::MinimaxCode && name.eq_ignore_ascii_case("task_output")),
         // Claude Code's `PowerShell` and DSH's Windows `pwsh` share the
         // backquote escaping the command splitter has to model.
         powershell: name.eq_ignore_ascii_case("powershell") || name.eq_ignore_ascii_case("pwsh"),
@@ -5443,6 +5455,7 @@ mod tests {
             AgentKind::WorkBuddy,
             AgentKind::QwenCode,
             AgentKind::Qoder,
+            AgentKind::MinimaxCode,
             AgentKind::KimiCode,
             AgentKind::OpenCode,
             AgentKind::Omp,
@@ -5711,6 +5724,149 @@ mod tests {
                 "{name}: control"
             );
         }
+    }
+
+    /// MiniMax Code sends Claude Code's tool names when a call's input fits
+    /// Claude's schema (`Read` with `file_path`) and its own lowercase names
+    /// otherwise (`read`/`write` with `path`, `edit` with `file_path`, `bash`,
+    /// `grep` and `glob` with `path`), as its 0.8.3 tool schemas and hook
+    /// payloads show. Both spellings must honor `[capture] ignore_paths`;
+    /// under `AgentKind::Other` the same calls are not recognized and keep, so
+    /// the test fails if the mcode `extract` arm is removed.
+    #[test]
+    fn mcode_tool_calls_honor_capture_exclusions_under_both_spellings() {
+        let policy = CapturePolicy::resolve(
+            CaptureSource::Parsed(&CaptureConfig {
+                ignore_paths: vec!["secret/**".into()],
+            }),
+            "/repo",
+            None,
+        );
+        let call = |name: &str, input: Value| {
+            json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "mvs_0123456789abcdef",
+                "cwd": "/repo",
+                "tool_name": name,
+                "tool_input": input,
+                "tool_use_id": "call_1",
+            })
+        };
+        let disposition =
+            |agent: AgentKind, raw: &Value| policy.inspect(agent, raw, "/repo").protocol().clone();
+        for (name, input, control) in [
+            (
+                "Read",
+                json!({"file_path": "secret/a"}),
+                json!({"file_path": "src/lib.rs"}),
+            ),
+            (
+                "read",
+                json!({"path": "secret/a", "offset": 1}),
+                json!({"path": "src/lib.rs", "offset": 1}),
+            ),
+            (
+                "write",
+                json!({"path": "/repo/secret/a", "content": "x"}),
+                json!({"path": "/repo/src/lib.rs", "content": "x"}),
+            ),
+            (
+                "edit",
+                json!({"file_path": "secret/a", "old_string": "a", "new_string": "b"}),
+                json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat secret/a", "description": "read it"}),
+                json!({"command": "cat src/lib.rs", "description": "read it"}),
+            ),
+            (
+                "Bash",
+                json!({"command": "cat secret/a"}),
+                json!({"command": "cat src/lib.rs"}),
+            ),
+            (
+                "grep",
+                json!({"pattern": "token", "path": "secret"}),
+                json!({"pattern": "token", "path": "src"}),
+            ),
+            (
+                "glob",
+                json!({"pattern": "*.md", "path": "secret"}),
+                json!({"pattern": "*.md", "path": "src"}),
+            ),
+        ] {
+            assert_eq!(
+                disposition(AgentKind::MinimaxCode, &call(name, input.clone())).disposition(),
+                CaptureDisposition::Drop,
+                "{name}"
+            );
+            assert_eq!(
+                disposition(AgentKind::Other, &call(name, input)).disposition(),
+                CaptureDisposition::Keep,
+                "{name}: without the mcode mapping the call is not recognized"
+            );
+            let control = disposition(AgentKind::MinimaxCode, &call(name, control));
+            if control.tool_family() == ToolFamily::SearchList {
+                // A recursive search may reach an ignored path wherever it
+                // starts, so every search is dropped under a policy; the
+                // control is that mcode's lowercase name is classified as one.
+                assert!(matches!(name, "grep" | "glob"), "{name}");
+            } else {
+                assert_ne!(
+                    control.disposition(),
+                    CaptureDisposition::Drop,
+                    "{name}: control"
+                );
+            }
+        }
+    }
+
+    /// MiniMax Code's `task_output` returns what an earlier background `bash`
+    /// or `task` printed, which may come from a dropped event, so under an
+    /// active policy it is metadata-only like Claude Code's `TaskOutput`. The
+    /// same name from another agent keeps its classification.
+    #[test]
+    fn mcode_task_output_is_metadata_only_under_a_policy() {
+        let reader = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "task_output",
+            "tool_input": {"task_id": "bg_1"},
+            "tool_response": "PRIVATE_BODY_SENTINEL",
+            "tool_use_id": "call_1",
+        });
+        let active = shell_policy();
+        let decision = active.inspect(AgentKind::MinimaxCode, &reader, "/repo");
+        assert_eq!(
+            decision.protocol().disposition(),
+            CaptureDisposition::MetadataOnly
+        );
+        let body = metadata_only_body(Some("s"), Some("/repo"), &decision).to_string();
+        assert!(!body.contains("PRIVATE_BODY_SENTINEL"), "{body}");
+        assert_eq!(
+            active
+                .inspect(AgentKind::WorkBuddy, &reader, "/repo")
+                .protocol()
+                .disposition(),
+            CaptureDisposition::Keep,
+            "only mcode's task_output reads an earlier command's output"
+        );
+        // mcode's `run_code` runs program source that can build a path at run
+        // time, so it falls back to metadata-only like DSH's.
+        let run_code = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_code",
+            "tool_input": {"code": "print(open('secret/a').read())", "description": "x"},
+            "tool_response": "PRIVATE_BODY_SENTINEL",
+            "tool_use_id": "call_2",
+        });
+        assert_eq!(
+            active
+                .inspect(AgentKind::MinimaxCode, &run_code, "/repo")
+                .protocol()
+                .disposition(),
+            CaptureDisposition::MetadataOnly
+        );
     }
 
     /// Bob's Claude-shaped file and shell calls must pass through the same

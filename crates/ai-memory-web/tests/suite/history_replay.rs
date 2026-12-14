@@ -129,6 +129,7 @@ impl Fixture {
                 cwd: None,
                 actor_user: owner.map(|name| IdentityKey::User(name.into()).storage_key()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

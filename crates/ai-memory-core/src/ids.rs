@@ -325,6 +325,14 @@ pub enum AgentKind {
     /// Qoder CLI and IDE. Lifecycle hooks use Claude Code-shaped payloads
     /// and inject `SessionStart` additional context.
     Qoder,
+    /// MiniMax Code (`mcode`). Its hooks come from a local plugin under
+    /// `$MINIMAX_DATA_DIR/plugins` (default `~/.minimax/plugins`) whose
+    /// `.claude-plugin` manifest makes mcode send Claude Code-shaped payloads
+    /// (`session_id`, `cwd`, `tool_name`, `tool_input`, `tool_use_id`), with
+    /// Claude Code's tool names where its input fits and mcode's own
+    /// lowercase names otherwise.
+    #[serde(rename = "mcode", alias = "minimax-code")]
+    MinimaxCode,
     /// Anything else (manual capture, future agents).
     Other,
 }
@@ -335,7 +343,7 @@ impl AgentKind {
     /// CHECK constraint accepts every kind (the Zero integration shipped
     /// with the enum variant but without the V26 migration and only a
     /// live test caught it). Extend together with the enum.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 33] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
@@ -367,6 +375,7 @@ impl AgentKind {
         Self::Cline,
         Self::QwenCode,
         Self::Qoder,
+        Self::MinimaxCode,
         Self::Other,
     ];
 
@@ -405,6 +414,7 @@ impl AgentKind {
             Self::Cline => "cline",
             Self::QwenCode => "qwen-code",
             Self::Qoder => "qoder",
+            Self::MinimaxCode => "mcode",
             Self::Other => "other",
         }
     }
@@ -446,6 +456,7 @@ impl AgentKind {
             "cline" | "cline-cli" => Self::Cline,
             "qwen-code" | "qwen" | "qwencode" => Self::QwenCode,
             "qoder" => Self::Qoder,
+            "mcode" | "minimax-code" | "minimaxcode" => Self::MinimaxCode,
             _ => Self::Other,
         }
     }
@@ -510,6 +521,11 @@ impl AgentKind {
     /// Qwen Code injects `hookSpecificOutput.additionalContext` from
     /// `SessionStart` stdout into the session (Qwen Code hooks reference:
     /// <https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>).
+    ///
+    /// MiniMax Code reads a Claude-format plugin's `SessionStart` stdout as
+    /// additional context, plain text or `hookSpecificOutput.additionalContext`
+    /// (mcode 0.8.3 bundle, `@minimax-ai/code` `chunks/chunk-THW4GV6G.js`;
+    /// a stdout canary reached the model request in `exec` and `acp` runs).
     #[must_use]
     pub fn session_start_injects_handoff(self) -> bool {
         !matches!(
@@ -572,6 +588,9 @@ impl AgentKind {
     /// as developer context (both hook references). Qwen Code sends it as a
     /// tagged text part
     /// (<https://qwenlm.github.io/qwen-code-docs/en/users/features/hooks/>).
+    /// MiniMax Code adds a Claude-format plugin's `UserPromptSubmit`
+    /// `hookSpecificOutput.additionalContext` to the turn (mcode 0.8.3; an
+    /// envelope canary reached the model request).
     /// The compaction recap uses this channel. Grok discards an allowing
     /// `UserPromptSubmit`'s output, and Kimi Code injects raw stdout rather
     /// than this envelope, so neither is listed.
@@ -579,7 +598,7 @@ impl AgentKind {
     pub fn user_prompt_injects_context(self) -> bool {
         matches!(
             self,
-            Self::ClaudeCode | Self::Codex | Self::QwenCode | Self::Qoder
+            Self::ClaudeCode | Self::Codex | Self::QwenCode | Self::Qoder | Self::MinimaxCode
         )
     }
 
@@ -953,6 +972,38 @@ mod tests {
     }
 
     #[test]
+    fn agent_kind_mcode_round_trips_and_injects_session_start_handoff() {
+        assert_eq!(AgentKind::MinimaxCode.as_str(), "mcode");
+        for alias in ["mcode", "minimax-code", "minimaxcode"] {
+            assert_eq!(
+                AgentKind::from_wire(alias),
+                AgentKind::MinimaxCode,
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&AgentKind::MinimaxCode).unwrap(),
+            "\"mcode\""
+        );
+        for wire in ["\"mcode\"", "\"minimax-code\""] {
+            assert_eq!(
+                serde_json::from_str::<AgentKind>(wire).unwrap(),
+                AgentKind::MinimaxCode,
+                "{wire}"
+            );
+        }
+        // `minimax` alone names the LLM provider, not the coding agent.
+        assert_eq!(AgentKind::from_wire("minimax"), AgentKind::Other);
+        assert_eq!(AgentKind::from_wire("mcode-2"), AgentKind::Other);
+        // mcode reads a Claude-format plugin's SessionStart stdout as context,
+        // so the built-in SessionStart fetch is the delivery path.
+        assert!(AgentKind::MinimaxCode.session_start_injects_handoff());
+        assert!(!AgentKind::MinimaxCode.user_prompt_injects_handoff());
+        assert!(!AgentKind::MinimaxCode.post_tool_injects_handoff());
+        assert!(!AgentKind::MinimaxCode.reuses_session_id_after_end());
+    }
+
+    #[test]
     fn agent_kind_ibm_bob_round_trips_and_injects_session_start_handoff() {
         assert_eq!(AgentKind::IbmBob.as_str(), "ibm-bob");
         for alias in ["ibm-bob", "bob"] {
@@ -1132,6 +1183,7 @@ mod tests {
                         | AgentKind::Codex
                         | AgentKind::QwenCode
                         | AgentKind::Qoder
+                        | AgentKind::MinimaxCode
                 ),
                 "{}",
                 agent.as_str()

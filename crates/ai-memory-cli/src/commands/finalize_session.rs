@@ -459,6 +459,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -515,6 +516,7 @@ mod tests {
                     cwd: Some(std::path::PathBuf::from("/tmp/target")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -591,6 +593,7 @@ mod tests {
 
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

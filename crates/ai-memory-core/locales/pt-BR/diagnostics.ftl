@@ -152,6 +152,7 @@ diag-could-not-locate-for-codebuddy-settings-json = não foi possível localizar
 diag-could-not-locate-for-workbuddy-settings-json = não foi possível localizar $HOME para ~/.workbuddy/settings.json
 diag-could-not-locate-for-bob-settings-settings = não foi possível localizar $HOME para ~/.bob/settings/settings.json
 diag-could-not-locate-for-qwen-settings-json = não foi possível localizar $HOME para ~/.qwen/settings.json
+diag-could-not-locate-for-minimax = não foi possível localizar $HOME para ~/.minimax
 diag-could-not-locate-for-qoder-settings-json = não foi possível localizar $HOME para ~/.qoder/settings.json
 diag-could-not-locate-for-config-zero-hooks = não foi possível localizar $HOME para ~/.config/zero/hooks.json
 diag-could-not-locate-for-zcode-cli-config = não foi possível localizar $HOME para ~/.zcode/cli/config.json
@@ -243,6 +244,10 @@ diag-hooks-is-present-in-ibm-bob-settings = `hooks` está presente em IBM Bob se
 diag-serializing-ibm-bob-hook-config = serializando a configuração de hooks de IBM Bob
 diag-hooks-is-present-in-the-qwen-code = `hooks` está presente em Qwen Code settings.json, mas não é um objeto
 diag-serializing-qwen-code-hook-config = serializando a configuração de hooks de qwen-code
+diag-hooks-is-present-in-the-minimax-code-hooks-json = `hooks` está presente no hooks.json do MiniMax Code, mas não é um objeto
+diag-minimax-code-hooks-json-has-no-plugin-dir = o caminho do hooks.json do MiniMax Code não tem um diretório de plugin acima dele
+diag-serializing-mcode-plugin-manifest = serializando o manifesto do plugin do mcode
+diag-serializing-mcode-hook-config = serializando a configuração de hooks do mcode
 diag-hooks-is-present-in-the-muse-settings = `hooks` está presente em Muse settings.json, mas não é um objeto
 diag-serializing-muse-hook-config = serializando a configuração de hooks de Muse
 diag-serializing-devin-hook-config = serializando a configuração de hooks de devin
@@ -609,6 +614,7 @@ diag-scheduled-forget-sweep-had-scope-errors = a limpeza agendada de esqueciment
 diag-scheduled-rule-based-lint-had-scope-errors = o lint agendado baseado em regras teve { $value0 } erro(s) de escopo
 diag-scheduled-llm-lint-had-scope-errors = o lint agendado com LLM teve { $value0 } erro(s) de escopo
 diag-building-embedder-from-config = criando o embedder a partir da configuração
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs está definido, mas embedding_provider não está, então o padrão local sem chave rodaria e ignoraria essas chaves; defina embedding_provider como o provedor dessas chaves ou remova embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm exige AI_MEMORY_LLM_PROVIDER: o reranker avalia candidatos com o provedor LLM configurado. Defina um provedor ou remova AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = montando a cadeia de provedores LLM a partir da configuração
 diag-llm-provider-configured-but-chain-construction-returned = há um provedor LLM configurado, mas a montagem da cadeia não retornou nenhum
@@ -1026,6 +1032,11 @@ diag-profile-api-key-unsupported = provedor não configurado: api_key_env não �
 diag-building-llm-provider-chains = criando cadeias de provedores LLM a partir da configuração
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requer AI_MEMORY_LLM_PROVIDER ou um provedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requer OPENAI_API_KEY e llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requer GEMINI_API_KEY ou GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api precisa de uma rerank_endpoint.url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requer [rerank_endpoint] com url e model (e api_key_env para uma url que não seja de loopback); nenhum endpoint ou chave é inferido
 diag-jail-encoding-choices = codificando as escolhas do jail
 diag-jail-checklist-header = 🔒 ai-jail: o que o agente pode acessar
 diag-jail-checklist-enter-keeps = (Enter mantém as marcas)
@@ -1100,3 +1111,9 @@ diag-about-to-migrate-the-database-schema-without-a = prestes a migrar o esquema
 diag-restore-skipped-pre-migration-non-data = ai-memory: { $value0 } entrada(s) que não são de dados do pacote de pré-migração foram ignoradas
 diag-loading-local-cross-encoder-reranker = carregando reranker cross-encoder local (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = caminho de página inválido: { $value0 }
+
+diag-profile-disconnect-incomplete = o desligamento do perfil não foi concluído
+
+diag-profile-hook-unsupported = o hook do perfil não é um comando gerado compatível
+
+diag-profile-instruction-quoted = o marcador de propriedade das instruções do perfil está em uma citação

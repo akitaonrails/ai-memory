@@ -310,6 +310,44 @@ impl std::fmt::Debug for FallbackProfile {
     }
 }
 
+/// `[rerank_endpoint]`: explicit destination for the direct HTTP rerankers.
+///
+/// Env form: `AI_MEMORY_RERANK_ENDPOINT__URL`, `..__MODEL`, `..__API_KEY_ENV`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerankEndpointSettings {
+    /// Full endpoint URL, path included: `https`, or `http` to a loopback IP.
+    pub url: Option<String>,
+    /// Model (or gateway alias) sent with every request.
+    pub model: Option<String>,
+    /// Name of the environment variable holding the credential (sent as
+    /// `Authorization: Bearer` for `rerank-api` and `decisions-choice`, or
+    /// `x-goog-api-key` for `gemini-decisions`), never the credential itself.
+    /// Required for a non-loopback URL.
+    pub api_key_env: Option<String>,
+}
+
+impl RerankEndpointSettings {
+    /// Whether any field is set (blank values count as unset).
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        [&self.url, &self.model, &self.api_key_env]
+            .into_iter()
+            .any(|field| non_empty(field.as_deref()).is_some())
+    }
+}
+
+/// `[rerank_endpoint]` after validation, with its credential resolved.
+#[derive(Debug, Clone)]
+pub struct ResolvedRerankEndpoint {
+    /// Endpoint URL as configured; the reranker validates its destination.
+    pub url: String,
+    /// Model sent with every request.
+    pub model: String,
+    /// The explicitly named credential, if any.
+    pub auth: ProviderAuth,
+}
+
 /// Provider and exclusive fallback chain for one LLM workload.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -526,7 +564,8 @@ pub struct Config {
     /// `max`, `ultra`, `persistent`. Each provider maps this to its
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`).
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
@@ -700,12 +739,23 @@ pub struct Config {
     pub gemini_safe_schemas: bool,
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
-    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model; `local`
-    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
-    /// cross-encoder in process with no API key or data egress.
+    /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
+    /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
+    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
+    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
+    /// `local` (alias `hs-rerank-1`) runs the pinned
+    /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
+    /// data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
+    /// `[rerank_endpoint]`: the explicit destination, model and credential
+    /// for `reranker = "rerank-api"`, and the opt-in gateway for
+    /// `reranker = "decisions-choice"` and `reranker = "gemini-decisions"`.
+    /// Unset by default; no field is ever inferred from another provider's
+    /// settings.
+    pub rerank_endpoint: RerankEndpointSettings,
     /// Wall-clock budget, in seconds, for one rerank call before the search
     /// answers from the pre-rerank order. Defaults to
     /// `ai_memory_llm::reranker::RERANK_TIMEOUT` (20s). Raise it when the
@@ -763,6 +813,20 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
+    /// `embedding_fallback_api_key_envs`: names of environment variables
+    /// holding reserve API keys for the configured embedding provider, tried
+    /// in order after its own key when that key reports exhausted credit or
+    /// quota, or a rate limit. A rejected credential (`401`) or any other
+    /// failure never fails over: another key cannot fix it, and failing over
+    /// would hide a key the operator has to replace. Every key embeds with
+    /// the same provider, model and dimension, so stored vectors stay valid.
+    /// Each name is read once from the environment snapshot `Config::load`
+    /// takes; a missing or empty one stops `serve`, and so does a non-empty
+    /// list for a keyless provider (`local`, `copilot`, or the unset-provider
+    /// local default). Empty (the default) keeps the single-key embedder.
+    /// TOML only, no `AI_MEMORY_*` equivalent. See
+    /// `docs/llm-provider-fallback.md#embedding-api-key-fallback`.
+    pub embedding_fallback_api_key_envs: Vec<String>,
     /// M8 retention-sweep parameters. The defaults give an ~80-day
     /// "survival floor" for unused episodic content (above the cold
     /// threshold), followed by ~180 days of tombstone grace before permanent
@@ -1236,6 +1300,29 @@ impl RuntimeEnv {
             openai_api_key: Some(SecretString::from(api_key.into())),
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_openai_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.openai_api_key = Some(SecretString::from(api_key.into()));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gemini_api_key_for_tests(api_key: impl Into<String>) -> Self {
+        Self {
+            gemini_api_key: Some(SecretString::from(api_key.into())),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_gemini_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.gemini_api_key = Some(SecretString::from(api_key.into()));
+        self
     }
 
     #[cfg(test)]
@@ -1828,6 +1915,7 @@ impl Default for Config {
             embedding_base_url: None,
             embedding_query_prefix: None,
             embedding_document_prefix: None,
+            embedding_fallback_api_key_envs: Vec::new(),
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
             sessions: SessionsSettings::default(),
@@ -1856,6 +1944,7 @@ impl Default for Config {
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             cors_allow_origins: Vec::new(),
             admission_webhooks: Vec::new(),
+            rerank_endpoint: RerankEndpointSettings::default(),
             runtime_env: RuntimeEnv::default(),
         }
     }
@@ -2917,6 +3006,10 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    GeminiDecisions,
+    /// Score candidates with one request to the `[rerank_endpoint]` API.
+    RerankApi,
     /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
     Local,
 }
@@ -3900,13 +3993,20 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
+    /// `decisions-choice`, `gemini-decisions`, `rerank-api`, `local` /
+    /// `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
             Some(value) if value.eq_ignore_ascii_case("llm") => Ok(Some(RerankerBackend::Llm)),
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
+            }
+            Some(value) if value.eq_ignore_ascii_case("gemini-decisions") => {
+                Ok(Some(RerankerBackend::GeminiDecisions))
+            }
+            Some(value) if value.eq_ignore_ascii_case("rerank-api") => {
+                Ok(Some(RerankerBackend::RerankApi))
             }
             Some(value)
                 if value.eq_ignore_ascii_case("local")
@@ -3917,10 +4017,58 @@ impl Config {
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, or `local`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`)"
                 )))
             }
         }
+    }
+
+    /// Resolve `[rerank_endpoint]`: `None` when no field is set, otherwise an
+    /// explicit URL, model and (when `api_key_env` names one) credential read
+    /// from the environment captured at load. Nothing is inherited from
+    /// another provider's settings or key.
+    ///
+    /// # Errors
+    /// Returns [`LlmError::NotConfigured`] naming the missing `url` or
+    /// `model`, or an `api_key_env` whose variable is missing or empty.
+    pub fn rerank_endpoint(&self) -> LlmResult<Option<ResolvedRerankEndpoint>> {
+        let settings = &self.rerank_endpoint;
+        if !settings.is_set() {
+            return Ok(None);
+        }
+        let url = non_empty(settings.url.as_deref());
+        let model = non_empty(settings.model.as_deref());
+        let key_env = non_empty(settings.api_key_env.as_deref());
+        let missing = |field: &str| {
+            LlmError::NotConfigured(format!(
+                "[rerank_endpoint] is set but rerank_endpoint.{field} is missing \
+                 (AI_MEMORY_RERANK_ENDPOINT__{})",
+                field.to_ascii_uppercase()
+            ))
+        };
+        let url = url.ok_or_else(|| missing("url"))?.to_string();
+        let model = model.ok_or_else(|| missing("model"))?.to_string();
+        let key = match key_env {
+            None => None,
+            Some(name) => {
+                let value = self
+                    .runtime_env
+                    .var_os(name)
+                    .and_then(|value| value.into_string().ok());
+                let value = non_empty(value.as_deref()).ok_or_else(|| {
+                    LlmError::NotConfigured(format!(
+                        "rerank_endpoint.api_key_env={name} is set but the environment \
+                         variable is missing or empty"
+                    ))
+                })?;
+                Some(SecretString::from(value.to_string()))
+            }
+        };
+        Ok(Some(ResolvedRerankEndpoint {
+            url,
+            model,
+            auth: ProviderAuth::optional_api_key_from_env("rerank_endpoint.api_key_env", key),
+        }))
     }
 
     /// The configured `embedding_model` that the unset-provider default
@@ -4077,6 +4225,64 @@ impl Config {
             query_prefix,
             document_prefix,
         }))
+    }
+
+    /// Build the embedder `cfg` describes, with the reserve keys named by
+    /// `embedding_fallback_api_key_envs` behind its own key. A reserve key
+    /// reporting exhausted credit stays out for `llm_quota_cooldown_secs`,
+    /// the same window the LLM chains use.
+    ///
+    /// # Errors
+    /// Names a listed variable that is missing or empty, refuses reserve keys
+    /// for a provider that takes no API key, and propagates construction
+    /// errors from `build_embedder`.
+    pub fn build_embedder_with_fallback_keys(
+        &self,
+        cfg: EmbedderConfig,
+    ) -> LlmResult<Arc<dyn ai_memory_llm::Embedder>> {
+        let fallback_api_keys = self.embedding_fallback_api_keys(cfg.provider)?;
+        ai_memory_llm::build_embedder_with_key_fallbacks(
+            cfg,
+            fallback_api_keys,
+            self.llm_quota_cooldown(),
+        )
+    }
+
+    fn embedding_fallback_api_keys(
+        &self,
+        provider: EmbedderChoice,
+    ) -> LlmResult<Vec<SecretString>> {
+        if self.embedding_fallback_api_key_envs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if matches!(provider, EmbedderChoice::Local | EmbedderChoice::Copilot) {
+            return Err(LlmError::NotConfigured(format!(
+                "embedding_fallback_api_key_envs is set, but embedding provider {} takes no API key",
+                provider.name()
+            )));
+        }
+        self.embedding_fallback_api_key_envs
+            .iter()
+            .map(|name| self.resolve_embedding_fallback_key(name))
+            .collect()
+    }
+
+    /// Read once from the environment snapshot taken by `Config::load`, like
+    /// `[[llm_fallbacks]].api_key_env`; a listed name that resolves to
+    /// nothing fails startup instead of silently shortening the chain.
+    fn resolve_embedding_fallback_key(&self, name: &str) -> LlmResult<SecretString> {
+        let value = self
+            .runtime_env
+            .var_os(name)
+            .and_then(|v| v.into_string().ok());
+        non_empty(value.as_deref())
+            .map(|value| SecretString::from(value.to_string()))
+            .ok_or_else(|| {
+                LlmError::NotConfigured(format!(
+                    "embedding_fallback_api_key_envs names {name}, but that environment \
+                     variable is missing or empty"
+                ))
+            })
     }
 
     /// Resolve an API key for an explicit `llm-test` provider choice.
@@ -8208,16 +8414,137 @@ input_token_safety_margin = {margin}
             };
             assert_eq!(cfg.reranker_choice().unwrap(), Some(RerankerBackend::Local));
         }
-        let cfg = Config {
-            reranker: Some("cross-encoder".into()),
-            ..Config::default()
+        for value in ["rerank-api", "RERANK-API", " Rerank-Api "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::RerankApi)
+            );
+        }
+        for value in ["gemini-decisions", "GEMINI-DECISIONS", " Gemini-Decisions "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::GeminiDecisions)
+            );
+        }
+        for value in [
+            "cross-encoder",
+            "rerank_api",
+            "cohere",
+            "rerank",
+            "gemini_decisions",
+        ] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            let err = cfg.reranker_choice().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("AI_MEMORY_RERANKER={value}")),
+                "{err}"
+            );
+            assert!(
+                err.to_string().contains(
+                    "only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`"
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    fn rerank_endpoint_config(toml: &str, env: &[(&str, &str)]) -> Config {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let env = RuntimeEnv {
+            process_env: CapturedProcessEnv(
+                env.iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into()))
+                    .collect(),
+            ),
+            openai_api_key: Some(SecretString::from("native-openai-key")),
+            ..RuntimeEnv::default()
         };
-        let err = cfg.reranker_choice().unwrap_err();
-        assert!(err.to_string().contains("AI_MEMORY_RERANKER=cross-encoder"));
+        Config::load_with_runtime_env(Some(&path), Some(tmp.path().to_path_buf()), env).unwrap()
+    }
+
+    #[test]
+    fn rerank_endpoint_resolves_only_explicit_fields() {
+        let cfg = rerank_endpoint_config("reranker = 'rerank-api'\n", &[]);
+        assert!(cfg.rerank_endpoint().unwrap().is_none());
+
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'https://api.cohere.com/v2/rerank'\n\
+             model = 'rerank-v3.5'\napi_key_env = 'COHERE_KEY'\n",
+            &[("COHERE_KEY", "cohere-key")],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
+        assert_eq!(endpoint.url, "https://api.cohere.com/v2/rerank");
+        assert_eq!(endpoint.model, "rerank-v3.5");
+        assert_eq!(
+            endpoint.auth.optional_api_key().unwrap().expose_secret(),
+            "cohere-key"
+        );
+        assert!(!format!("{cfg:?}").contains("cohere-key"));
+
+        // A loopback endpoint may omit the credential.
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'http://127.0.0.1:8000/v1/rerank'\nmodel = 'bge'\n",
+            &[],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
+        assert!(endpoint.auth.optional_api_key().is_none());
+    }
+
+    /// Adversarial: no piece of `[rerank_endpoint]` is ever inferred. A
+    /// missing url/model, or a named variable that is absent, refuses
+    /// startup; the ambient OPENAI_API_KEY is never substituted.
+    #[test]
+    fn rerank_endpoint_missing_pieces_refuse_and_never_inherit_openai_key() {
+        for (toml, needle) in [
+            (
+                "[rerank_endpoint]\nmodel = 'm'\napi_key_env = 'K'\n",
+                "rerank_endpoint.url is missing",
+            ),
+            (
+                "[rerank_endpoint]\nurl = 'https://x.example/rerank'\napi_key_env = 'K'\n",
+                "rerank_endpoint.model is missing",
+            ),
+            (
+                "[rerank_endpoint]\napi_key_env = 'K'\n",
+                "rerank_endpoint.url is missing",
+            ),
+            (
+                "[rerank_endpoint]\nurl = 'https://x.example/rerank'\nmodel = 'm'\n\
+                 api_key_env = 'ABSENT_RERANK_KEY'\n",
+                "api_key_env=ABSENT_RERANK_KEY is set but the environment variable is missing",
+            ),
+        ] {
+            let cfg = rerank_endpoint_config(toml, &[("K", "k")]);
+            let err = cfg.rerank_endpoint().unwrap_err().to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+        let cfg = rerank_endpoint_config(
+            "[rerank_endpoint]\nurl = 'https://x.example/rerank'\nmodel = 'm'\n",
+            &[],
+        );
+        let endpoint = cfg.rerank_endpoint().unwrap().unwrap();
         assert!(
-            err.to_string()
-                .contains("only `llm`, `decisions-choice`, or `local`"),
-            "{err}"
+            endpoint.auth.optional_api_key().is_none(),
+            "OPENAI_API_KEY must never stand in for an unnamed credential"
+        );
+        assert!(
+            load_with_toml("[rerank_endpoint]\nurl = 'https://x.example'\napi_key = 'inline'\n")
+                .is_err(),
+            "an inline credential field is rejected, not ignored"
         );
     }
 
@@ -8640,6 +8967,112 @@ input_token_safety_margin = {margin}
         };
         let embedder = cfg.embedder_config().unwrap().unwrap();
         assert_eq!(embedder.api_key.expose_secret(), "sk-embed-key");
+    }
+
+    fn google_embedding_config_with_reserves(
+        envs: &[&str],
+        process_env: &[(&str, &str)],
+    ) -> Config {
+        Config {
+            embedding_provider: Some("google".into()),
+            embedding_fallback_api_key_envs: envs.iter().map(|name| (*name).to_string()).collect(),
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("primary-key")),
+                ..RuntimeEnv::with_process_env_for_tests(process_env)
+            },
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_resolve_in_declared_order() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_B", "RESERVE_A"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_B", "key-b")],
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-b", "key-a"]);
+
+        let embedder = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .unwrap();
+        assert_eq!(embedder.provider(), "google");
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_env_that_is_unset_names_the_variable() {
+        let cfg = google_embedding_config_with_reserves(
+            &["RESERVE_A", "RESERVE_MISSING"],
+            &[("RESERVE_A", "key-a"), ("RESERVE_EMPTY", " ")],
+        );
+        let err = cfg
+            .build_embedder_with_fallback_keys(cfg.embedder_config().unwrap().unwrap())
+            .err()
+            .expect("an unset reserve key must stop startup");
+        assert!(err.to_string().contains("RESERVE_MISSING"), "{err}");
+
+        let empty =
+            google_embedding_config_with_reserves(&["RESERVE_EMPTY"], &[("RESERVE_EMPTY", " ")]);
+        assert!(
+            empty
+                .embedding_fallback_api_keys(EmbedderChoice::Google)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_parse_from_toml_in_order() {
+        let tmp = TempDir::new().unwrap();
+        let dd = tmp.path().join("data");
+        std::fs::create_dir_all(&dd).unwrap();
+        let config_path = dd.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "embedding_provider = \"google\"\n\
+             embedding_fallback_api_key_envs = [\"GEMINI_KEY_C\", \"GEMINI_KEY_B\"]\n",
+        )
+        .unwrap();
+        let runtime_env = RuntimeEnv {
+            gemini_api_key: Some(SecretString::from("primary-key")),
+            ..RuntimeEnv::with_process_env_for_tests(&[
+                ("GEMINI_KEY_B", "key-b"),
+                ("GEMINI_KEY_C", "key-c"),
+            ])
+        };
+        let cfg = Config::load_with_runtime_env(Some(&config_path), Some(dd), runtime_env).unwrap();
+        assert_eq!(
+            cfg.embedding_fallback_api_key_envs,
+            ["GEMINI_KEY_C", "GEMINI_KEY_B"]
+        );
+        let keys: Vec<String> = cfg
+            .embedding_fallback_api_keys(EmbedderChoice::Google)
+            .unwrap()
+            .iter()
+            .map(|key| key.expose_secret().to_string())
+            .collect();
+        assert_eq!(keys, ["key-c", "key-b"]);
+
+        let unset = Config::load_with_runtime_env(
+            None,
+            Some(tmp.path().join("other")),
+            RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert!(unset.embedding_fallback_api_key_envs.is_empty());
+    }
+
+    #[test]
+    fn embedding_fallback_api_key_envs_are_refused_for_keyless_providers() {
+        let cfg = google_embedding_config_with_reserves(&["RESERVE_A"], &[("RESERVE_A", "key-a")]);
+        for provider in [EmbedderChoice::Local, EmbedderChoice::Copilot] {
+            let err = cfg.embedding_fallback_api_keys(provider).unwrap_err();
+            assert!(err.to_string().contains(provider.name()), "{err}");
+        }
     }
 
     #[test]
@@ -9300,6 +9733,29 @@ input_token_safety_margin = {margin}
             data_dir: tmp.path().to_path_buf(),
             llm_provider: Some("openai-oauth".into()),
             llm_reasoning_effort: effort,
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.reasoning_effort, effort);
+    }
+
+    #[rstest]
+    #[case::gemini_low("gemini", Some(ReasoningEffort::Low))]
+    #[case::vertex_xhigh("vertex", Some(ReasoningEffort::XHigh))]
+    #[case::gemini_unset("gemini", None)]
+    fn gemini_and_vertex_provider_config_forward_reasoning_effort(
+        #[case] provider_name: &str,
+        #[case] effort: Option<ReasoningEffort>,
+    ) {
+        let cfg = Config {
+            llm_provider: Some(provider_name.into()),
+            llm_model: Some("gemini-4-hydrogen".into()),
+            llm_reasoning_effort: effort,
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("synthetic-key")),
+                ..RuntimeEnv::default()
+            },
             ..Config::default()
         };
 

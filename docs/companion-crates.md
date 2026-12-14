@@ -129,7 +129,8 @@ Initial source support is intentionally narrow:
 
 - oh-my-claudecode / OMC flat markdown wiki directories.
 - generic external-conversation JSON envelopes (`project`, `source`,
-  `session_id`, and bounded `role`/`content` messages), replayed through the
+  `session_id`, and bounded `role`/`content` messages with an optional
+  display-only `author`), replayed through the
   public ordered hook-batch surface. Product-specific export adapters remain
   outside this repository.
 - agentmemory exports: its Obsidian vault (`agentmemory-vault`) and its
@@ -528,6 +529,34 @@ server built in the `test` job, so a change to an MCP tool schema fails until
 the SDK's `schema/tools.json` is updated. The design, test plan and decisions
 are in [design-client-sdk.md](design-client-sdk.md); usage is in the package
 [README](../companions/ai-memory-ts/README.md).
+
+## `ai-memory-hermes`: Hermes memory-provider plugin
+
+A first-party memory provider for [Hermes](https://github.com/NousResearch/hermes-agent)
+(issue #2183), at [`companions/ai-memory-hermes`](../companions/ai-memory-hermes).
+Hermes runs the plugin; ai-memory runs anywhere the plugin can reach over the
+network, so a containerized Hermes needs no co-located binary. It is Python with
+one dependency (`httpx`), talks to ai-memory only through the public surfaces,
+and adds no core surface: recall and the session brief over the read-only
+`/api/v1` API, turn and lifecycle capture over `POST /hook`. A community plugin
+by MrLuciano showed the integration first; this is an independent, clean-room
+implementation against the documented HTTP contracts.
+
+It is not part of the server distribution and nothing in the core workspace
+depends on it. Build and test it separately (`.github/workflows/hermes.yml`
+runs `ruff check .` and the unit `pytest` suite on pull requests touching
+`companions/ai-memory-hermes`):
+
+```bash
+cd companions/ai-memory-hermes
+pip install -e '.[dev]'
+ruff check . && pytest                                 # unit (stub transport)
+AI_MEMORY_BIN=../../target/debug/ai-memory pytest -m integration
+```
+
+The design, hook-to-endpoint mapping and version-skew contract are in
+[design-hermes-memory-provider-plugin.md](design-hermes-memory-provider-plugin.md);
+usage is in the package [README](../companions/ai-memory-hermes/README.md).
 
 ## `ai-memory-web-editor`: browser chat/editor companion
 
