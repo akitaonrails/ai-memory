@@ -145,6 +145,12 @@ without `type` (`README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SKILL.md`, §3.2)
 ship untouched without false conformance errors, and dot-prefixed entries are
 ignored (§3.2).
 
+OKF paths are case-sensitive (§6), and only a name ending in `.md` is a
+concept (§3.2). ai-memory accepts a page path such as `notes/UPPER.MD`, so
+the export refuses a page whose extension is `.MD`, `.Md` or `.mD` and names
+it, rather than returning a bundle without it. Rename the page to end in
+`.md` and export again.
+
 Export excludes the project's root `_pending/` proposal staging directory.
 An identically named directory below a concept family, such as
 `notes/_pending/`, contains ordinary concept pages and is included.
