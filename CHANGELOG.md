@@ -17,7 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
   `memory_lint` run reported the report itself as a broken link and each run
-  returned one more finding than the last. (#2886)
+  returned one more finding than the last. The finding kind, severity and
+  page list an LLM returns are escaped the same way. (#2886)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
