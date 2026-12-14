@@ -299,6 +299,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Changed
 
+- Published BuildKit SLSA provenance attestations (`mode=min`) for the amd64
+  and arm64 container images, so each image digest records the workflow,
+  repository and commit that built it. The attestations are unsigned and sit
+  in the image index as an extra `unknown/unknown` entry; `docker pull` of the
+  version and `latest` tags works as before. (#2860)
+
 - `llm_reasoning_effort` now also applies to `gemini` and `vertex`, including
   when they serve as a fallback or per-task provider. Before #2835 they
   ignored it. An install that sets `high` for another provider now has Gemini
