@@ -21,7 +21,10 @@ the files ai-memory already stores its memory in.
 Local wikilinks become ordinary Markdown links in an exported bundle,
 including links that explicitly name the bundle's workspace and project.
 Labels with brackets or backslashes remain valid link text. Reindexing
-the extracted concept files preserves their link targets.
+the extracted concept files preserves their link targets. On a nested page,
+a link to a page in the same directory or below starts with `./` and any
+other climbs with `../`, so it names the same page whether a reader resolves
+it from the concept's directory or from the bundle root.
 
 Backup and OKF export downloads replace their output only after the whole
 response arrives and its first bytes match the gzip signature. An interrupted
@@ -85,7 +88,11 @@ what conformance and validation cover:
 
 Ordinary Markdown links use URL path encoding: `notes/my%20note.md` points
 to `notes/my note.md`. Import and the web UI decode that path once before
-resolving it. A literal percent sequence in a filename uses `%25` in a
+resolving it, and both resolve it the same way. A path starting with `./` or
+`../` is read from the linking page's directory. A bare path such as `b.md`
+or `concepts/b.md` on a nested page names the bundle-root page when it
+exists, else the page in the linking page's directory when that exists, and
+otherwise the bundle-root page (#2839). A literal percent sequence in a filename uses `%25` in a
 Markdown URL, while `[[wikilinks]]` continue to name literal page paths.
 Exported wikilink destinations also encode `&` as `%26`, so a filename such
 as `notes/a&copy;.md` keeps its literal spelling when a Markdown reader
