@@ -8346,7 +8346,7 @@ pub fn adopt_project_identity(
             || {
                 format!(
                     "{from_name}-split-{}",
-                    jiff::Zoned::now().strftime("%Y%m%d")
+                    jiff::ZonedDateTime::now().strftime("%Y%m%d")
                 )
             },
             |name| name.trim().to_owned(),

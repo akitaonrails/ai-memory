@@ -92,7 +92,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"]
 tracing-appender = "0.2"
 
 # Time & IDs.
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.1", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 
 # Config & CLI.

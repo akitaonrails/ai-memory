@@ -520,7 +520,7 @@ fn observation_kind_label(obs: &Observation) -> String {
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
-    ts.to_zoned(TimeZone::UTC)
+    ts.to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
@@ -1808,7 +1808,7 @@ async fn compacted_and_resumed_sessions_time_from_earliest_session_start() {
     let expected_started_at = format!(
         "- **started_at:** {}",
         t0_ts
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .strftime("%Y-%m-%dT%H:%M:%SZ")
     );
 

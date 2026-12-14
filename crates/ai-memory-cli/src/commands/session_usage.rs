@@ -650,7 +650,7 @@ pub fn locate_codex_rollout(codex_home: &Path, session_id: &str) -> Option<PathB
         }
         if let Ok(time) = jiff::Timestamp::from_millisecond(ms) {
             let day = root.join(
-                time.to_zoned(jiff::tz::TimeZone::UTC)
+                time.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .strftime("%Y/%m/%d")
                     .to_string(),
             );

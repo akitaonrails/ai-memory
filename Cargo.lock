@@ -59,7 +59,7 @@ dependencies = [
  "fs2",
  "git2",
  "http",
- "jiff 0.2.46",
+ "jiff",
  "jsonc-parser",
  "libc",
  "parking_lot 0.13.0",
@@ -111,7 +111,7 @@ dependencies = [
  "async-trait",
  "git2",
  "icu_normalizer",
- "jiff 0.2.46",
+ "jiff",
  "regex",
  "rusqlite",
  "schemars",
@@ -132,7 +132,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "icu_normalizer",
- "jiff 0.2.46",
+ "jiff",
  "regex",
  "schemars",
  "serde",
@@ -160,7 +160,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "clap",
- "jiff 0.2.46",
+ "jiff",
  "reqwest 0.12.28",
  "schemars",
  "secrecy",
@@ -191,7 +191,7 @@ dependencies = [
  "base64 0.23.1",
  "git2",
  "icu_normalizer",
- "jiff 0.2.46",
+ "jiff",
  "libc",
  "rusqlite",
  "serde",
@@ -216,7 +216,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
- "jiff 0.2.46",
+ "jiff",
  "regex",
  "reqwest 0.12.28",
  "ring",
@@ -254,7 +254,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.4",
  "http",
- "jiff 0.2.46",
+ "jiff",
  "rmcp",
  "rusqlite",
  "schemars",
@@ -284,7 +284,7 @@ dependencies = [
  "fs2",
  "getrandom 0.4.4",
  "icu_normalizer",
- "jiff 0.2.46",
+ "jiff",
  "parking_lot 0.13.0",
  "refinery",
  "rusqlite",
@@ -321,7 +321,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "jiff 0.2.46",
+ "jiff",
  "pulldown-cmark",
  "rusqlite",
  "serde",
@@ -350,7 +350,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "git2",
- "jiff 0.2.46",
+ "jiff",
  "notify",
  "reqwest 0.12.28",
  "rusqlite",
@@ -373,7 +373,7 @@ version = "3.7.5"
 dependencies = [
  "ai-memory-core",
  "anyhow",
- "jiff 0.2.46",
+ "jiff",
  "libc",
  "rusqlite",
  "ruzstd",
@@ -2255,41 +2255,18 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
-version = "0.2.46"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
- "jiff-core 0.1.8",
- "jiff-static 0.2.46",
+ "jiff-core",
+ "jiff-static",
  "jiff-tzdb-platform",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "jiff"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
-dependencies = [
- "jiff-core 1.1.1",
- "jiff-static 1.1.1",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-core"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
-dependencies = [
- "log",
 ]
 
 [[package]]
@@ -2303,23 +2280,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "0.2.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
-dependencies = [
- "jiff-core 0.1.8",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "jiff-static"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
- "jiff-core 1.1.1",
+ "jiff-core",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2327,15 +2292,15 @@ dependencies = [
 
 [[package]]
 name = "jiff-tzdb"
-version = "0.1.10"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "jiff-tzdb-platform"
-version = "0.1.3"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "875a5a69ac2bab1a891711cf5eccbec1ce0341ea805560dcd90b7a2e925132e8"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
 dependencies = [
  "jiff-tzdb",
 ]
@@ -3521,7 +3486,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "indexmap",
- "jiff 1.1.1",
+ "jiff",
  "libc",
  "pastey",
  "percent-encoding",
