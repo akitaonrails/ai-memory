@@ -320,6 +320,7 @@ diag-channel-inbox-needs-a-session-aware-claude = --channel inbox exige uma pont
 diag-fetching = buscando { $value0 }
 diag-fetching-returned-http = busca de { $value0 } retornou HTTP { $value1 }
 diag-pushing-the-inbox-channel-notification = enviando a notificação do canal da caixa de entrada
+diag-list-projects-empty-workspace = O valor de --workspace está vazio. Informe um nome de espaço de trabalho ou omita --workspace para listar todos os espaços de trabalho.
 diag-was-passed-empty-provide-a-non-empty = { $flag } foi informado vazio; informe um valor não vazio ou omita a flag de escopo opcional para usar o projeto que este diretório resolve
 diag-openclaw-plugin-installed-from = Plugin do OpenClaw instalado a partir de { $value0 }.
 diag-if-your-openclaw-gateway-did-not-auto = Se o gateway do OpenClaw não reiniciou sozinho, execute `openclaw gateway restart`.
