@@ -2428,3 +2428,50 @@ async fn another_projects_session_cannot_list_or_claim_a_broadcast() {
             .is_some()
     );
 }
+
+/// A held message counts toward the inbox cap (#2884) only while it can still
+/// be delivered: once its expiry (#2857) passes it frees the slot like any
+/// expired mail, while an unexpired held message keeps holding it.
+#[tokio::test]
+async fn an_expired_held_message_frees_its_inbox_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+
+    let mut expiring = message(a, b, "held, then expired");
+    expiring.expires_at = in_an_hour();
+    let held = store.writer.insert_message(expiring).await.unwrap();
+    for i in 1..MAX_PENDING_INBOX_MESSAGES {
+        store
+            .writer
+            .insert_message(message(a, b, &format!("msg {i}")))
+            .await
+            .unwrap();
+    }
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, held)
+        .await
+        .unwrap()
+        .expect("a pending message can be held");
+    let err = store
+        .writer
+        .insert_message(message(a, b, "too early"))
+        .await
+        .expect_err("an unexpired held message keeps its slot");
+    assert!(err.to_string().contains("full"), "{err}");
+
+    expire_now(&store, held);
+    store
+        .writer
+        .insert_message(message(a, b, "into the freed slot"))
+        .await
+        .expect("an expired held message no longer counts toward the cap");
+    let err = store
+        .writer
+        .insert_message(message(a, b, "one more"))
+        .await
+        .expect_err("the freed slot is taken again");
+    assert!(err.to_string().contains("full"), "{err}");
+}
