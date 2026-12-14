@@ -34,6 +34,7 @@ fn hook_session(id: SessionId, ws: WorkspaceId, proj: ProjectId) -> NewSession {
         cwd: Some("/repo/app".into()),
         actor_user: None,
         origin: None,
+        lineage: None,
     }
 }
 
@@ -116,6 +117,7 @@ async fn a_replayed_recovery_session_end_stays_complete_after_its_session_moves(
         HookSessionAdmission::EndOpen {
             session,
             ingest: IngestObservationOutcome::Inserted(_),
+            ..
         } => session,
         other => panic!("the first recovery SessionEnd must be admitted: {other:?}"),
     };

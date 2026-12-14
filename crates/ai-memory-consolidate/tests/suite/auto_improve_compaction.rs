@@ -83,6 +83,7 @@ async fn begin_session(store: &Store, ws: WorkspaceId, proj: ProjectId) -> Sessi
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

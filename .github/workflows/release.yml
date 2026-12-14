@@ -116,6 +116,13 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p ai-memory-cli
 
+      # The importer must match the server version, so ship it as a release
+      # asset next to the server archive — a cron/timer host no longer needs a
+      # Rust toolchain just to follow upgrades (#2671). Its own workspace lives
+      # under companions/ and builds into its own target directory.
+      - name: Build importer binary
+        run: cargo build --locked --release --manifest-path companions/ai-memory-importer/Cargo.toml
+
       - name: Create release tarball
         env:
           RELEASE_ARTIFACT: ${{ matrix.artifact }}
@@ -138,12 +145,28 @@ jobs:
           COPYFILE_DISABLE=1 tar -C "dist/$artifact" -czf "$artifact.tar.gz" .
           sha256sum "$artifact.tar.gz" > "$artifact.tar.gz.sha256"
 
+      - name: Create importer tarball
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          importer="ai-memory-importer-linux-${RELEASE_ARCH}"
+          mkdir -p "dist/$importer"
+          cp companions/ai-memory-importer/target/release/ai-memory-importer \
+            "dist/$importer/ai-memory-importer"
+          cp LICENSE "dist/$importer/LICENSE"
+          cp companions/ai-memory-importer/README.md "dist/$importer/README.md"
+          COPYFILE_DISABLE=1 tar -C "dist/$importer" -czf "$importer.tar.gz" .
+          sha256sum "$importer.tar.gz" > "$importer.tar.gz.sha256"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+            ai-memory-importer-linux-${{ matrix.arch }}.tar.gz
+            ai-memory-importer-linux-${{ matrix.arch }}.tar.gz.sha256
 
   macos:
     name: macos ${{ matrix.arch }} binary
@@ -173,6 +196,11 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release -p ai-memory-cli
 
+      # Prebuilt importer asset next to the macOS server archive, matching the
+      # server version so a timer host needs no Rust toolchain (#2671).
+      - name: Build importer binary
+        run: cargo build --locked --release --manifest-path companions/ai-memory-importer/Cargo.toml
+
       # Mirrors the Linux tarball, swapping the Linux-only service assets
       # (packaging/systemd|sysusers|tmpfiles|env) for the macOS-only
       # packaging/launchd agent. macOS users get the binary, hooks bundle,
@@ -199,9 +227,24 @@ jobs:
           COPYFILE_DISABLE=1 tar -C "dist/$artifact" -czf "$artifact.tar.gz" .
           shasum -a 256 "$artifact.tar.gz" > "$artifact.tar.gz.sha256"
 
+      - name: Create importer tarball
+        env:
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          importer="ai-memory-importer-macos-${RELEASE_ARCH}"
+          mkdir -p "dist/$importer"
+          cp companions/ai-memory-importer/target/release/ai-memory-importer \
+            "dist/$importer/ai-memory-importer"
+          cp LICENSE "dist/$importer/LICENSE"
+          cp companions/ai-memory-importer/README.md "dist/$importer/README.md"
+          COPYFILE_DISABLE=1 tar -C "dist/$importer" -czf "$importer.tar.gz" .
+          shasum -a 256 "$importer.tar.gz" > "$importer.tar.gz.sha256"
+
       - name: Smoke test release tarball
         env:
           RELEASE_ARTIFACT: ${{ matrix.artifact }}
+          RELEASE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           artifact="$RELEASE_ARTIFACT"
@@ -221,6 +264,12 @@ jobs:
             test -e "$smoke/$path" || { echo "macOS release tarball missing $path" >&2; exit 1; }
           done
           grep -Eq "^[0-9a-f]{64}  $artifact\.tar\.gz$" "$artifact.tar.gz.sha256"
+          importer="ai-memory-importer-macos-${RELEASE_ARCH}"
+          smoke_importer="dist/smoke-$importer"
+          mkdir -p "$smoke_importer"
+          tar -xzf "$importer.tar.gz" -C "$smoke_importer"
+          "$smoke_importer/ai-memory-importer" --version
+          grep -Eq "^[0-9a-f]{64}  $importer\.tar\.gz$" "$importer.tar.gz.sha256"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -228,6 +277,8 @@ jobs:
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+            ai-memory-importer-macos-${{ matrix.arch }}.tar.gz
+            ai-memory-importer-macos-${{ matrix.arch }}.tar.gz.sha256
 
   windows:
     name: windows x86_64 binary

@@ -83,10 +83,12 @@ pub mod cursor_agent;
 pub mod decisions;
 pub mod embedding;
 pub mod embedding_capacity;
+pub mod embedding_key_fallback;
 pub mod error;
 pub mod factory;
 pub mod fallback;
 pub mod gemini;
+pub mod gemini_decisions;
 pub mod google;
 pub mod google_auth;
 pub mod health;
@@ -100,6 +102,7 @@ pub mod openai_compat;
 pub mod openai_oauth;
 pub mod opencode;
 pub mod provider;
+pub mod rerank_api;
 pub mod reranker;
 pub mod routes;
 pub mod scheduler;
@@ -135,13 +138,18 @@ pub use embedding::{
     cosine, embed_search_query,
 };
 pub use embedding_capacity::{EmbeddingCapacity, local_capacity};
+pub use embedding_key_fallback::EmbeddingKeyFallback;
 pub use error::{FailoverClass, LlmError, LlmResult};
 pub use factory::{
-    EmbedderChoice, EmbedderConfig, ProviderChoice, ProviderConfig, build_embedder, build_provider,
-    default_embedding_dim, try_default_embedding_dim,
+    EmbedderChoice, EmbedderConfig, ProviderChoice, ProviderConfig, build_embedder,
+    build_embedder_with_key_fallbacks, build_provider, default_embedding_dim,
+    try_default_embedding_dim,
 };
 pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, FallbackLlmProvider};
 pub use gemini::{GeminiProvider, vertex_base_url};
+pub use gemini_decisions::{
+    DEFAULT_MODEL as GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker,
+};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
     CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
@@ -179,6 +187,7 @@ pub use opencode::{
     OPENCODE_DEFAULT_MODEL, OPENCODE_GO_BASE_URL, OPENCODE_SESSION_HEADER, OpenCodeProvider,
 };
 pub use provider::{LlmProvider, complete_structured, complete_structured_with_operation_id};
+pub use rerank_api::RerankApiReranker;
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;

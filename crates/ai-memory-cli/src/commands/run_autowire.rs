@@ -49,6 +49,7 @@ pub(crate) fn agent_choice_for_harness(harness: ManagedHarness) -> Option<AgentC
         ManagedHarness::Antigravity => AgentChoice::AntigravityCli,
         ManagedHarness::Copilot => AgentChoice::CopilotCli,
         ManagedHarness::Gemini => AgentChoice::GeminiCli,
+        ManagedHarness::Qwen => AgentChoice::QwenCode,
         // No AgentChoice / installer support.
         ManagedHarness::Crush => return None,
     })
@@ -720,6 +721,7 @@ mod tests {
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
         ] {
             assert!(
                 agent_choice_for_harness(harness).is_some(),
@@ -1087,6 +1089,13 @@ mod tests {
                 ".gemini/settings.json",
                 Some(".gemini/settings.json"),
             ),
+            // `QWEN_HOME` is the whole `~/.qwen`; nothing is appended.
+            (
+                ManagedHarness::Qwen,
+                "QWEN_HOME",
+                "settings.json",
+                Some("settings.json"),
+            ),
         ] {
             let installs = planned_installs(&config, harness, &env_pair(var, &root));
             assert_eq!(installs.hooks.len(), 1, "{harness:?}");
@@ -1231,6 +1240,7 @@ mod tests {
             (ManagedHarness::Grok, &["GROK_HOME"][..]),
             (ManagedHarness::Copilot, &["COPILOT_HOME"][..]),
             (ManagedHarness::Gemini, &["GEMINI_CLI_HOME"][..]),
+            (ManagedHarness::Qwen, &["QWEN_HOME"][..]),
         ] {
             let run_env: Vec<_> = vars
                 .iter()
@@ -1631,6 +1641,10 @@ mod tests {
                 AgentChoice::GeminiCli,
                 install_hooks::gemini_settings_path(),
             ),
+            (
+                AgentChoice::QwenCode,
+                install_hooks::qwen_code_settings_path(),
+            ),
         ] {
             assert_eq!(
                 install_hooks::hook_config_target_with(agent, &process_env).ok(),
@@ -1653,6 +1667,7 @@ mod tests {
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
         ] {
             let agent = agent_choice_for_harness(harness).unwrap();
             assert!(

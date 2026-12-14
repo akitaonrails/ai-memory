@@ -16,7 +16,7 @@ use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
     Handoff, HandoffContent, HandoffId, HandoffLifecycle, HandoffOrigin, HandoffScope,
     HandoffState, IdentityKey, ManagedRunId, MessageBox, MessageId, Observation, ObservationId,
-    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId,
+    ObservationKind, OwnerFilter, PageId, PagePath, ProjectId, SessionId, SessionLineage,
     TOOL_BODY_HEADER_MAX_CHARS, TOOL_BODY_SEPARATOR, TrustClass, User, UserId, WorkspaceId,
     WorkstreamEvent, WorkstreamId,
 };
@@ -1306,6 +1306,11 @@ pub struct HybridSearchOutcome {
     /// (which have no similarity floor) or their graph neighbours, so the
     /// compiled wiki holds nothing that matches the query's own terms.
     pub lexical_match: bool,
+    /// Owning `(workspace_id, project_id)` of each returned hit by `PageId`,
+    /// populated without an extra database query so multi-scope searches and
+    /// `[recall] extra_scopes` queries can attach `workspace`/`project`
+    /// provenance to every hit (#2696).
+    pub hit_scopes: std::collections::HashMap<PageId, (WorkspaceId, ProjectId)>,
 }
 
 /// Per-query wall time of each retrieval stream, in milliseconds, for an
@@ -6058,6 +6063,109 @@ impl ReaderPool {
         .await
     }
 
+    /// Explicit harness session label (`sessions.display_name`, #1948/#2805)
+    /// owned by `(workspace_id, project_id)`, collapsed to a single line.
+    ///
+    /// Bound to `(workspace_id, project_id)` per security boundary Row 4d2: a
+    /// session owned by another project returns `None`.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn session_display_name_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+    ) -> StoreResult<Option<String>> {
+        self.with_conn(move |conn| {
+            query_session_display_name(
+                conn,
+                session_id.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            )
+        })
+        .await
+    }
+
+    /// Read the recorded [`ai_memory_core::PageEvidence`] and `page_sources`
+    /// rows for `page_id` inside `(workspace_id, project_id)` so a metadata-only
+    /// retitle of an already-consolidated session page preserves its citations.
+    ///
+    /// Joins `pages` on `(id, workspace_id, project_id)` so a foreign project's
+    /// `page_id` is refused and returns an empty vector.
+    ///
+    /// # Errors
+    /// Propagates any pool or SQL error.
+    pub async fn page_evidence_by_id(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        page_id: PageId,
+    ) -> StoreResult<Vec<ai_memory_core::PageEvidence>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT pe.source_kind, pe.source_id \
+                 FROM page_evidence pe \
+                 JOIN pages p ON p.id = pe.page_id \
+                 WHERE pe.page_id = ?1 AND p.workspace_id = ?2 AND p.project_id = ?3 \
+                 ORDER BY pe.created_at ASC, pe.source_kind ASC, pe.source_id ASC",
+            )?;
+            let raw_rows: Vec<(String, String)> = stmt
+                .query_map(
+                    params![
+                        page_id.as_bytes(),
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            if raw_rows.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut src_stmt = conn.prepare_cached(
+                "SELECT observation_id FROM page_sources \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND page_id = ?3 \
+                 ORDER BY created_at ASC, observation_id ASC",
+            )?;
+            let raw_obs: Vec<Vec<u8>> = src_stmt
+                .query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        page_id.as_bytes(),
+                    ],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut source_obs = Vec::with_capacity(raw_obs.len());
+            for blob in raw_obs {
+                source_obs.push(ObservationId::from_slice(&blob)?);
+            }
+            let mut out = Vec::with_capacity(raw_rows.len());
+            for (kind_str, source_id) in raw_rows {
+                let Ok(kind) = kind_str.parse::<ai_memory_core::PageEvidenceKind>() else {
+                    continue;
+                };
+                let observations = if kind == ai_memory_core::PageEvidenceKind::Session
+                    && !source_obs.is_empty()
+                {
+                    ai_memory_core::SourceObservations::Listed(source_obs.clone())
+                } else {
+                    ai_memory_core::SourceObservations::Unrecorded
+                };
+                out.push(ai_memory_core::PageEvidence {
+                    kind,
+                    source_id,
+                    observations,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Page through one session's raw observations as seen from one scope.
     ///
     /// Only the rows that landed in `(workspace_id, project_id)` are returned:
@@ -6709,10 +6817,54 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         receiving_session_id: Option<SessionId>,
     ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::latest_interrupted_session_candidate`] confined to the
+    /// receiving session's conversation lineage (#2702), so the session-start
+    /// recovery packet never carries a concurrent conversation's transcript.
+    /// `None` matches only sessions without a lineage.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_interrupted_session_candidate_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
+        self.interrupted_session_candidate_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            receiving_session_id,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn interrupted_session_candidate_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        receiving_session_id: Option<SessionId>,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Option<InterruptedSessionCandidate>> {
         self.with_conn(move |conn| {
             let sql = latest_interrupted_session_candidate_sql(
                 &owner_filter,
                 receiving_session_id.is_some(),
+                lineage.is_some(),
             );
             let ws_bytes = workspace_id.as_bytes();
             let proj_bytes = project_id.as_bytes();
@@ -6726,6 +6878,9 @@ impl ReaderPool {
             }
             if let Some(receiver) = &receiver_bytes {
                 named.push((":receiver", receiver));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let row = conn
                 .query_row(&sql, named.as_slice(), |row| {
@@ -6968,11 +7123,63 @@ impl ReaderPool {
         since: jiff::Timestamp,
         limit: usize,
     ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::recent_session_activity`] confined to one conversation lineage
+    /// (#2702), for the session-start cut-off notice: a concurrent
+    /// conversation in the same folder is not "the newest work" of this one.
+    /// `None` matches only sessions without a lineage, as `IS NULL`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_session_activity_in_lineage(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<SessionLineage>,
+    ) -> StoreResult<Vec<SessionActivity>> {
+        self.recent_session_activity_filtered(
+            workspace_id,
+            project_id,
+            owner_filter,
+            since,
+            limit,
+            Some(lineage.map(String::from)),
+        )
+        .await
+    }
+
+    async fn recent_session_activity_filtered(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        since: jiff::Timestamp,
+        limit: usize,
+        lineage: Option<Option<String>>,
+    ) -> StoreResult<Vec<SessionActivity>> {
         self.with_conn(move |conn| {
             let owner_clause = match &owner_filter {
                 OwnerFilter::Any => "",
                 OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
                 OwnerFilter::Unattributed => " AND s.actor_user IS NULL",
+            };
+            let lineage_clause = if lineage.is_some() {
+                " AND s.lineage IS :lineage"
+            } else {
+                ""
             };
             // The project/time index bounds the scan to the window; the
             // grouping is per session, so the row count is the number of
@@ -6989,7 +7196,7 @@ impl ReaderPool {
                        JOIN sessions s ON s.id = o.session_id \
                        WHERE o.workspace_id = :ws AND o.project_id = :proj \
                          AND o.created_at >= :since \
-                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause} \
+                         AND o.kind NOT IN ('session-start', 'session-end'){owner_clause}{lineage_clause} \
                        GROUP BY o.session_id \
                        ORDER BY last_us DESC, o.session_id DESC \
                        LIMIT :limit) w \
@@ -7008,6 +7215,9 @@ impl ReaderPool {
             ];
             if let OwnerFilter::User(user) = &owner_filter {
                 named.push((":actor", user));
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                named.push((":lineage", lineage));
             }
             let rows = stmt.query_map(named.as_slice(), |row| {
                 Ok((
@@ -9725,6 +9935,7 @@ impl ReaderPool {
         let mut timings: Option<StreamTimings> = None;
         let mut lexical_match = false;
         let mut per_scope = Vec::with_capacity(scopes.len());
+        let mut hit_scopes = std::collections::HashMap::new();
         for &(workspace_id, project_id) in scopes {
             let (hits, scope_timings, scope_lexical_match) = self
                 .hybrid_search_inner(
@@ -9749,6 +9960,9 @@ impl ReaderPool {
                     .accumulate(&scope_timings);
             }
             lexical_match |= scope_lexical_match;
+            for (hit, _) in &hits {
+                hit_scopes.insert(hit.id, (workspace_id, project_id));
+            }
             per_scope.push(hits);
         }
         let hits = if per_scope.len() == 1 {
@@ -9793,6 +10007,7 @@ impl ReaderPool {
             hits,
             timings,
             lexical_match,
+            hit_scopes,
         })
     }
 
@@ -10592,8 +10807,15 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
     ) -> StoreResult<Option<Handoff>> {
-        self.open_handoff_for(workspace_id, project_id, cwd_filter, owner_filter, None)
-            .await
+        self.open_handoff_for(
+            workspace_id,
+            project_id,
+            cwd_filter,
+            owner_filter,
+            None,
+            None,
+        )
+        .await
     }
 
     /// [`Self::latest_open_handoff`] for automatic delivery to a starting
@@ -10608,6 +10830,11 @@ impl ReaderPool {
     /// `busy_since`, its baton is deliverable again; ended sessions and
     /// manual handoffs are unaffected.
     ///
+    /// `lineage` is the starting session's conversation lineage (#2702): only
+    /// automatic batons of the same lineage (NULL matching NULL) are
+    /// candidates, so a concurrent conversation in the same folder never
+    /// receives another's baton. Manual handoffs stay project-wide.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn startup_handoff(
@@ -10617,6 +10844,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Timestamp,
+        lineage: Option<SessionLineage>,
     ) -> StoreResult<Option<Handoff>> {
         self.open_handoff_for(
             workspace_id,
@@ -10624,6 +10852,7 @@ impl ReaderPool {
             cwd_filter,
             owner_filter,
             Some(busy_since.as_microsecond()),
+            Some(lineage.map(String::from)),
         )
         .await
     }
@@ -10635,6 +10864,7 @@ impl ReaderPool {
         cwd_filter: Option<String>,
         owner_filter: OwnerFilter,
         busy_since: Option<i64>,
+        lineage: Option<Option<String>>,
     ) -> StoreResult<Option<Handoff>> {
         self.with_conn(move |conn| {
             // Ownership belongs in the query, not just in
@@ -10642,6 +10872,16 @@ impl ReaderPool {
             // operator must never be loaded or deserialized for this caller.
             let (owner_clause, owner_param) = handoff_owner_sql(&owner_filter, 3);
             let busy_index = if owner_param.is_some() { 4 } else { 3 };
+            // A session start receives only its own conversation's automatic
+            // baton (#2702): `IS` makes NULL match NULL, so a receiver without
+            // a lineage sees exactly the batons it saw before lineages
+            // existed. Manual handoffs stay project-wide.
+            let lineage_index = busy_index + usize::from(busy_since.is_some());
+            let lineage_clause = if lineage.is_some() {
+                format!(" AND (manual = 1 OR lineage IS ?{lineage_index})")
+            } else {
+                String::new()
+            };
             let busy_clause = if busy_since.is_some() {
                 format!(
                     " AND (manual = 1 OR NOT EXISTS (SELECT 1 FROM sessions s \
@@ -10658,7 +10898,7 @@ impl ReaderPool {
                         created_at, accepted_by, accepted_at, accepted_by_session, \
                         owner_user, accepted_by_user, manual \
                  FROM handoffs \
-                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause} \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND state = 'open'{owner_clause}{busy_clause}{lineage_clause} \
                  ORDER BY created_at DESC"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10669,6 +10909,9 @@ impl ReaderPool {
             }
             if let Some(since) = busy_since.as_ref() {
                 binds.push(since);
+            }
+            if let Some(lineage) = lineage.as_ref() {
+                binds.push(lineage);
             }
             let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
             let mut selected: Option<Handoff> = None;
@@ -10915,6 +11158,68 @@ impl ReaderPool {
         .await
     }
 
+    /// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+    ///
+    /// Ownership, state, accepting-session, and keyset cursor predicates all run
+    /// in SQL before `LIMIT`, so a bounded page cannot skip visible matches due
+    /// to unrelated rows ahead of the limit.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_handoffs_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        state: Option<HandoffState>,
+        owner_filter: OwnerFilter,
+        accepted_by_session: Option<SessionId>,
+        after: Option<(i64, HandoffId)>,
+        limit: usize,
+    ) -> StoreResult<HandoffListPage> {
+        let limit = limit.clamp(1, 500);
+        let fetch_limit = limit.saturating_add(1);
+        let state = state.map(|s| s.as_str().to_string());
+        self.with_conn(move |conn| {
+            let (sql, owner_param) = handoff_listing_sql(
+                state.is_some(),
+                &owner_filter,
+                accepted_by_session.is_some(),
+                after.is_some(),
+                fetch_limit,
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> =
+                vec![workspace_id.as_bytes(), project_id.as_bytes()];
+            if let Some(state) = state.as_ref() {
+                binds.push(state);
+            }
+            if let Some(owner) = owner_param.as_ref() {
+                binds.push(owner);
+            }
+            let session_bytes = accepted_by_session.map(|s| *s.as_bytes());
+            if let Some(session) = session_bytes.as_ref() {
+                binds.push(session);
+            }
+            let after_params = after.map(|(ts, id)| (ts, *id.as_bytes()));
+            if let Some((ts, id)) = after_params.as_ref() {
+                binds.push(ts);
+                binds.push(id);
+            }
+            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
+            let mut handoffs = Vec::new();
+            for row in rows {
+                handoffs.push(row??);
+            }
+            let has_more = handoffs.len() > limit;
+            if has_more {
+                handoffs.truncate(limit);
+            }
+            Ok(HandoffListPage { handoffs, has_more })
+        })
+        .await
+    }
+
     /// List a project's handoffs, newest first.
     ///
     /// The system had no handoff listing at all: every reader fetched "the
@@ -10933,31 +11238,17 @@ impl ReaderPool {
         owner_filter: OwnerFilter,
         limit: usize,
     ) -> StoreResult<Vec<Handoff>> {
-        let state = state.map(|s| s.as_str().to_string());
-        self.with_conn(move |conn| {
-            // Push the owner predicate and the limit into SQL rather than
-            // filtering a fully materialised result set in Rust: without them
-            // this reads (and sorts) every handoff the project has ever
-            // accumulated, and the caller's limit provides no protection
-            // because it is applied after the rows are already loaded.
-            let (sql, owner_param) = handoff_listing_sql(state.is_some(), &owner_filter, limit);
-            let mut stmt = conn.prepare(&sql)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> =
-                vec![workspace_id.as_bytes(), project_id.as_bytes()];
-            if let Some(state) = state.as_ref() {
-                binds.push(state);
-            }
-            if let Some(owner) = owner_param.as_ref() {
-                binds.push(owner);
-            }
-            let rows = stmt.query_map(binds.as_slice(), row_to_handoff)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row??);
-            }
-            Ok(out)
-        })
+        self.list_handoffs_page(
+            workspace_id,
+            project_id,
+            state,
+            owner_filter,
+            None,
+            None,
+            limit,
+        )
         .await
+        .map(|page| page.handoffs)
     }
 
     /// Look up a handoff by id.
@@ -11538,6 +11829,75 @@ impl ReaderPool {
             recent_pages_limit,
             ai_memory_core::SlotVisibility::All,
         )
+        .await
+    }
+
+    /// Fetch pinned and `_rules/*` core pages for an opted-in `[briefing]
+    /// include_extra_scopes` extra project (#2696), strictly excluding `_slots/*`
+    /// and recent pages.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn extra_scope_brief_pages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        core_pages_limit: usize,
+    ) -> StoreResult<Vec<BriefPageBody>> {
+        let core_limit = core_pages_limit.clamp(1, 100) as i64;
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT path, title, body, pinned, updated_at, frontmatter_json \
+                 FROM pages \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{not_expired} \
+                   AND path NOT GLOB '_slots/*' \
+                   AND (path GLOB '_rules/*' OR pinned = 1) \
+                 ORDER BY pinned DESC, path ASC \
+                 LIMIT ?3",
+                not_expired = not_expired("pages", "?4"),
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        workspace_id.as_bytes(),
+                        project_id.as_bytes(),
+                        core_limit,
+                        now_us(),
+                    ],
+                    |row| {
+                        let updated_us: i64 = row.get(4)?;
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)? != 0,
+                            updated_us,
+                            row.get::<_, String>(5)?,
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(path, title, body, pinned, updated_us, frontmatter)| {
+                    jiff::Timestamp::from_microsecond(updated_us)
+                        .map(|ts| BriefPageBody {
+                            path,
+                            title,
+                            body,
+                            pinned,
+                            updated_at: ts.to_string(),
+                            frontmatter_json: serde_json::from_str(&frontmatter)
+                                .unwrap_or_else(|_| serde_json::json!({})),
+                        })
+                        .map_err(|e| {
+                            StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(
+                                format!("bad updated_at: {e}"),
+                            ))
+                        })
+                })
+                .collect::<StoreResult<Vec<_>>>()
+        })
         .await
     }
 
@@ -16257,6 +16617,22 @@ impl ReaderPool {
         .await
     }
 
+    /// The `[recall] extra_scopes` list stored on a project (empty when unset
+    /// or cleared, #2696).
+    ///
+    /// # Errors
+    /// Propagates SQL or pool errors.
+    pub async fn project_extra_scopes(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+    ) -> StoreResult<Vec<crate::ScopeName>> {
+        self.with_conn(move |conn| {
+            crate::retrieval_criteria::project_extra_scopes(conn, workspace_id, project_id)
+        })
+        .await
+    }
+
     /// One page of a session's opt-in retrieval history (#2038), newest first,
     /// strictly scoped to `(workspace_id, project_id, session_id)`. The caller
     /// must have already passed the session-visibility (owner) gate the session
@@ -16635,7 +17011,13 @@ fn session_counts_by_agent_sql(has_since: bool, owner_filter: &OwnerFilter) -> S
 fn latest_interrupted_session_candidate_sql(
     owner_filter: &OwnerFilter,
     has_receiver: bool,
+    has_lineage: bool,
 ) -> String {
+    let lineage_clause = if has_lineage {
+        " AND s.lineage IS :lineage"
+    } else {
+        ""
+    };
     let owner_clause = match owner_filter {
         OwnerFilter::Any => "",
         OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
@@ -16659,7 +17041,7 @@ fn latest_interrupted_session_candidate_sql(
                      AND work.workspace_id = :ws AND work.project_id = :proj \
                      AND work.kind IN ('user-prompt','pre-tool-use','post-tool-use')) AS last_work \
            FROM sessions s \
-           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause} \
+           WHERE s.workspace_id = :ws AND s.project_id = :proj{owner_clause}{receiver_clause}{lineage_clause} \
          ), covered AS ( \
            SELECT from_session_id, MAX(created_at) AS last_handoff \
            FROM handoffs \
@@ -16769,41 +17151,71 @@ fn sessions_for_scope_sql(
 fn handoff_listing_sql(
     has_state: bool,
     owner_filter: &OwnerFilter,
-    limit: usize,
+    has_accepted_session: bool,
+    has_after: bool,
+    sql_limit: usize,
 ) -> (String, Option<String>) {
     const SELECT: &str = "SELECT id, workspace_id, project_id, from_session_id, from_agent, to_agent, \
                 cwd, summary, open_questions, next_steps, files_touched, state, \
                 created_at, accepted_by, accepted_at, accepted_by_session, \
                 owner_user, accepted_by_user, manual \
          FROM handoffs";
-    let state_clause = if has_state { " AND state = ?3" } else { "" };
-    let owner_index = if has_state { 4 } else { 3 };
-    let sql_limit = limit.clamp(1, 500);
-    match owner_filter {
-        OwnerFilter::User(owner) => (
+    let mut next_idx = 3usize;
+    let state_clause = if has_state {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND state = ?{idx}")
+    } else {
+        String::new()
+    };
+    let (owner_idx, owner_param) = match owner_filter {
+        OwnerFilter::User(owner) => {
+            let idx = next_idx;
+            next_idx += 1;
+            (Some(idx), Some(owner.clone()))
+        }
+        OwnerFilter::Unattributed | OwnerFilter::Any => (None, None),
+    };
+    let session_clause = if has_accepted_session {
+        let idx = next_idx;
+        next_idx += 1;
+        format!(" AND accepted_by_session = ?{idx}")
+    } else {
+        String::new()
+    };
+    let after_clause = if has_after {
+        let ts_idx = next_idx;
+        let id_idx = next_idx + 1;
+        format!(" AND (created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND id < ?{id_idx}))")
+    } else {
+        String::new()
+    };
+    let sql_limit = sql_limit.clamp(1, 501);
+    match owner_idx {
+        Some(owner_idx) => (
             format!(
                 "{SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user IS NULL \
+                   AND owner_user IS NULL{session_clause}{after_clause} \
                  UNION ALL \
                  {SELECT} \
                  WHERE workspace_id = ?1 AND project_id = ?2{state_clause} \
-                   AND owner_user = ?{owner_index} \
-                 ORDER BY created_at DESC \
+                   AND owner_user = ?{owner_idx}{session_clause}{after_clause} \
+                 ORDER BY created_at DESC, id DESC \
                  LIMIT {sql_limit}"
             ),
-            Some(owner.clone()),
+            owner_param,
         ),
-        _ => {
-            let (owner_clause, owner_param) = handoff_owner_sql(owner_filter, owner_index);
+        None => {
+            let (owner_clause, _) = handoff_owner_sql(owner_filter, 0);
             (
                 format!(
                     "{SELECT} \
-                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause} \
-                     ORDER BY created_at DESC \
+                     WHERE workspace_id = ?1 AND project_id = ?2{state_clause}{owner_clause}{session_clause}{after_clause} \
+                     ORDER BY created_at DESC, id DESC \
                      LIMIT {sql_limit}"
                 ),
-                owner_param,
+                None,
             )
         }
     }
@@ -17177,6 +17589,22 @@ impl SessionObservationSnapshot<'_> {
             params![self.session_id],
             |row| row.get(0),
         )?)
+    }
+
+    /// The harness-reported session name (#1948/#2805), collapsed to a single
+    /// line for `# {title}` Markdown headings, only when the session row belongs
+    /// to this snapshot's scope: a visiting scope never reads another project's
+    /// label, matching security boundary Row 4d2.
+    ///
+    /// # Errors
+    /// Propagates any SQL error.
+    pub fn display_name(&self) -> StoreResult<Option<String>> {
+        query_session_display_name(
+            self.conn,
+            &self.session_id,
+            &self.workspace_id,
+            &self.project_id,
+        )
     }
 
     /// Row count and the session's first and last `created_at` in one
@@ -18131,6 +18559,15 @@ fn slot_exclusion_sql(
     }
 }
 
+/// One deterministically ordered page of handoffs (`created_at DESC, id DESC`).
+#[derive(Debug, Clone)]
+pub struct HandoffListPage {
+    /// Matching handoffs on this page (at most `limit`).
+    pub handoffs: Vec<Handoff>,
+    /// True when at least one older matching row exists past this page.
+    pub has_more: bool,
+}
+
 /// SQL fragment restricting a handoff query to what `filter` can actually see,
 /// plus the owner key it expects bound at `?{param_index}` — the first free
 /// positional parameter of the statement it is spliced into.
@@ -18855,6 +19292,7 @@ mod tests {
         let sql = crate::reader::latest_interrupted_session_candidate_sql(
             &ai_memory_core::OwnerFilter::Any,
             false,
+            false,
         );
         let plan: (Vec<String>, Vec<String>) = store
             .reader
@@ -19364,7 +19802,13 @@ mod tests {
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         let ws = WorkspaceId::new();
         let proj = ProjectId::new();
-        let (sql, owner) = handoff_listing_sql(false, &OwnerFilter::User("user:alice".into()), 50);
+        let (sql, owner) = handoff_listing_sql(
+            false,
+            &OwnerFilter::User("user:alice".into()),
+            false,
+            false,
+            51,
+        );
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let details = stmt
             .query_map(
@@ -19494,7 +19938,8 @@ mod tests {
             OwnerFilter::Unattributed,
         ];
         for owner in &owners {
-            for has_receiver in [false, true] {
+            for (has_receiver, has_lineage) in [(false, false), (true, false), (true, true)] {
+                let lineage = "conversation-a".to_owned();
                 let mut named: Vec<(&str, &dyn rusqlite::ToSql)> =
                     vec![(":ws", &ws_bytes), (":proj", &proj_bytes)];
                 if matches!(owner, OwnerFilter::User(_)) {
@@ -19503,7 +19948,14 @@ mod tests {
                 if has_receiver {
                     named.push((":receiver", &receiver_bytes));
                 }
-                let sql = super::latest_interrupted_session_candidate_sql(owner, has_receiver);
+                if has_lineage {
+                    named.push((":lineage", &lineage));
+                }
+                let sql = super::latest_interrupted_session_candidate_sql(
+                    owner,
+                    has_receiver,
+                    has_lineage,
+                );
                 let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 // (id, parent, detail) so a step's enclosing subqueries are known.
                 let plan = stmt
@@ -19517,7 +19969,8 @@ mod tests {
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
-                let label = format!("owner={owner:?} receiver={has_receiver}");
+                let label =
+                    format!("owner={owner:?} receiver={has_receiver} lineage={has_lineage}");
                 let observation_reads: Vec<&str> = plan
                     .iter()
                     .map(|(_, _, detail)| detail.as_str())
@@ -19978,6 +20431,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -20516,6 +20970,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -20531,6 +20986,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -20570,4 +21026,243 @@ mod tests {
             "a page with no session evidence must be absent, not defaulted"
         );
     }
+
+    #[tokio::test]
+    async fn session_display_name_normalizes_whitespace_and_stays_bound_to_owning_scope() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::OpenCode,
+            cwd: Some("/repo/alpha".into()),
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        let obs = ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                occurred_at: None,
+                session_id: sid,
+                workspace_id: ws,
+                project_id: proj_a,
+                kind: ai_memory_core::ObservationKind::UserPrompt,
+                title: "prompt".into(),
+                body: "body".into(),
+                file_path: None,
+                extension: None,
+                source_event: None,
+                importance: 5,
+                trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        );
+        store
+            .writer
+            .admit_hook_session_event_with_name(
+                session,
+                obs,
+                OwnerFilter::Any,
+                Some("k1".into()),
+                None,
+                Some(ai_memory_core::SessionDisplayName {
+                    name: "  Inspect\nthe\truntime\r\n  API  ".into(),
+                    updated_ns: 100,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let in_a = store
+            .reader
+            .read_session_observations(ws, proj_a, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_a.as_deref(), Some("Inspect the runtime API"));
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_a, sid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Inspect the runtime API")
+        );
+        assert_eq!(
+            super::normalize_session_display_name_title(" \n\t\r "),
+            None
+        );
+
+        // Adversarial scope isolation (Row 4d2): even when the same `SessionId`
+        // holds a visiting observation in project B, project B's snapshot and
+        // scoped lookup must never read project A's `display_name`.
+        store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_b,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "visiting".into(),
+                    body: "visiting".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        let in_b = store
+            .reader
+            .read_session_observations_in_scope(ws, proj_b, sid, |snap| snap.display_name())
+            .await
+            .unwrap();
+        assert_eq!(in_b, None);
+        assert_eq!(
+            store
+                .reader
+                .session_display_name_in_scope(ws, proj_b, sid)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn page_evidence_by_id_refuses_foreign_scope_page_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj_a = store
+            .writer
+            .get_or_create_project(ws, "alpha", None)
+            .await
+            .unwrap();
+        let proj_b = store
+            .writer
+            .get_or_create_project(ws, "beta", None)
+            .await
+            .unwrap();
+        let other_ws = store.writer.get_or_create_workspace("other").await.unwrap();
+        let sid = SessionId::new();
+        let session = NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj_a,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        };
+        store.writer.begin_session(session).await.unwrap();
+        let obs_id = store
+            .writer
+            .insert_observation(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewObservation {
+                    occurred_at: None,
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj_a,
+                    kind: ai_memory_core::ObservationKind::UserPrompt,
+                    title: "prompt".into(),
+                    body: "body".into(),
+                    file_path: None,
+                    extension: None,
+                    source_event: None,
+                    importance: 5,
+                    trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+
+        let mut page = evidence_test_page(ws, proj_a, "sessions/alpha.md");
+        page.evidence = vec![PageEvidence {
+            kind: PageEvidenceKind::Session,
+            source_id: sid.to_string(),
+            observations: ai_memory_core::SourceObservations::Listed(vec![obs_id]),
+        }];
+        let page_id = store.writer.upsert_page(page).await.unwrap();
+
+        // Control: owning `(ws, proj_a)` reads the evidence and listed observations.
+        let owned = store
+            .reader
+            .page_evidence_by_id(ws, proj_a, page_id)
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].kind, PageEvidenceKind::Session);
+        assert_eq!(owned[0].source_id, sid.to_string());
+        assert_eq!(
+            owned[0].observations,
+            ai_memory_core::SourceObservations::Listed(vec![obs_id])
+        );
+
+        // Violation: sibling project or foreign workspace supplying `page_id` gets no rows.
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(ws, proj_b, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign project must not read another project's page_evidence"
+        );
+        assert!(
+            store
+                .reader
+                .page_evidence_by_id(other_ws, proj_a, page_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "foreign workspace must not read another workspace's page_evidence"
+        );
+    }
+}
+
+fn normalize_session_display_name_title(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn query_session_display_name(
+    conn: &Connection,
+    session_id: &[u8],
+    workspace_id: &[u8],
+    project_id: &[u8],
+) -> StoreResult<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT display_name FROM sessions \
+             WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
+            params![session_id, workspace_id, project_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .and_then(normalize_session_display_name_title))
 }

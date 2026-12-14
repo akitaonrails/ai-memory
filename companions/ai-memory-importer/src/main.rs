@@ -55,6 +55,73 @@ pub fn cleartext_bearer_risk(server_url: &str) -> bool {
     }
 }
 
+/// The CLI records its root bearer at `<data_dir>/auth-tokens/default`
+/// (`[auth].bearer_token_file`). The importer mirrors that file location so an
+/// operator who already ran `ai-memory init`/`auth enable` does not have to
+/// copy the token into `AI_MEMORY_AUTH_TOKEN` by hand (#2671).
+const ROOT_TOKEN_RELATIVE: &str = "auth-tokens/default";
+
+/// Where the bearer token may come from, shared by every import subcommand.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct AuthArgs {
+    /// Read the bearer token from this file instead of `AI_MEMORY_AUTH_TOKEN`.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) auth_token_file: Option<PathBuf>,
+    /// ai-memory data directory. When no token is given another way, its
+    /// `auth-tokens/default` file (the CLI's stored root credential) is used.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) data_dir: Option<PathBuf>,
+}
+
+/// Resolve the bearer token, mirroring the CLI's stored-credential convention
+/// without pulling in the server config stack (#2671).
+///
+/// Precedence, first non-empty wins:
+///   1. `AI_MEMORY_AUTH_TOKEN` (explicit, back-compatible)
+///   2. `--auth-token-file <PATH>` (an explicit file)
+///   3. `<--data-dir>/auth-tokens/default` (the CLI's root-token location)
+///
+/// A path given explicitly (`--auth-token-file`) that cannot be read, or that
+/// is empty, is an error. The default data-dir token file simply being absent
+/// falls through to "no token" so a dry run or an anonymous server still works.
+fn resolve_auth_token(
+    env_token: Option<String>,
+    auth_token_file: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> Result<Option<String>> {
+    if let Some(token) = env_token
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+    {
+        return Ok(Some(token));
+    }
+    if let Some(path) = auth_token_file {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading --auth-token-file {}", path.display()))?;
+        let token = raw.trim().to_owned();
+        if token.is_empty() {
+            bail!("--auth-token-file {} is empty", path.display());
+        }
+        return Ok(Some(token));
+    }
+    if let Some(dir) = data_dir {
+        let path = dir.join(ROOT_TOKEN_RELATIVE);
+        match fs::read_to_string(&path) {
+            Ok(raw) => {
+                let token = raw.trim().to_owned();
+                if !token.is_empty() {
+                    return Ok(Some(token));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
 const EXTERNAL_IMPORT_EXTENSION: &str = "ai-memory-importer";
 const MAX_CONVERSATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -64,6 +131,7 @@ const MAX_RFC3339_TIMESTAMP_BYTES: usize = 64;
 const MAX_USER_MESSAGE_BYTES: usize = 16 * 1024;
 const MAX_EXTENSION_MESSAGE_BYTES: usize = 2_000;
 const MAX_CONVERSATION_TOTAL_BYTES: usize = 1024 * 1024;
+const MAX_MESSAGE_AUTHOR_BYTES: usize = 128;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Optional ai-memory import companion")]
@@ -98,6 +166,8 @@ struct OmcArgs {
     project: Option<String>,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     server_url: String,
+    #[command(flatten)]
+    auth: AuthArgs,
     #[arg(long)]
     apply: bool,
     #[arg(long)]
@@ -124,6 +194,8 @@ struct ConversationArgs {
     workspace: Option<String>,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     server_url: String,
+    #[command(flatten)]
+    auth: AuthArgs,
     /// Perform the replay. Without this flag the command only prints a plan.
     #[arg(long)]
     apply: bool,
@@ -139,6 +211,12 @@ struct ConversationArgs {
     /// Skip automatic SessionEnd handoff creation (`auto_handoff=0`).
     #[arg(long)]
     no_handoff: bool,
+    /// Skip LLM consolidation for this import (`consolidate=0`). Use on a
+    /// timer that re-imports a growing conversation so it does not requeue
+    /// consolidation of the whole session on every run; run once without the
+    /// flag to consolidate the final transcript (#2672).
+    #[arg(long)]
+    no_consolidate: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -161,6 +239,10 @@ struct ConversationMessage {
     content: String,
     #[serde(default)]
     occurred_at: Option<String>,
+    /// Display-only speaker label (#2681). It is untrusted text rendered into
+    /// the message, never an auth principal or `pages.author_id`.
+    #[serde(default)]
+    author: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -414,6 +496,7 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
         &workspace,
         &args.server_url,
         args.no_handoff,
+        args.no_consolidate,
         stdin,
     )?;
     let mut manifest = conversation_manifest(&plan);
@@ -452,7 +535,11 @@ async fn run_conversation_with_stdin<R: io::Read>(args: ConversationArgs, stdin:
 
     let manifest_path = args.manifest_out.as_ref().unwrap();
     write_conversation_manifest(manifest_path, &manifest)?;
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     if let Err(error) = client
         .preflight_project(&plan.workspace, &plan.project, args.create_destination)
         .await
@@ -586,7 +673,11 @@ async fn run_omc(args: OmcArgs) -> Result<()> {
     let manifest_path = args.manifest_out.as_ref().unwrap();
     write_manifest(manifest_path, &entries)?;
 
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     let destination_exists = client
         .preflight_project(&workspace, &project, args.create_destination)
         .await?;
@@ -651,7 +742,7 @@ fn plan_external_conversation(
     workspace: &str,
     server_url: &str,
 ) -> Result<ConversationPlan> {
-    plan_external_conversation_with_options(file, workspace, server_url, false, io::empty())
+    plan_external_conversation_with_options(file, workspace, server_url, false, false, io::empty())
 }
 
 fn plan_external_conversation_with_options<R: io::Read>(
@@ -659,6 +750,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
     workspace: &str,
     server_url: &str,
     no_handoff: bool,
+    no_consolidate: bool,
     stdin: R,
 ) -> Result<ConversationPlan> {
     validate_label(workspace, "workspace", 128)?;
@@ -744,6 +836,18 @@ fn plan_external_conversation_with_options<R: io::Read>(
             );
         }
         message.content = sanitize_external_text(&message.content);
+        // Checked before the author prefix too, so a label never stands in
+        // for missing content.
+        if message.content.trim().is_empty() {
+            bail!("message {index} is empty after sanitization");
+        }
+        // The server keeps only an observation's title and body, so the author
+        // travels in the message text. Without one the text, its ingest key and
+        // the transcript fingerprint stay byte-identical to earlier imports.
+        if let Some(author) = message.author.as_deref() {
+            let author = validate_message_author(author, index)?;
+            message.content = format!("{author}: {}", message.content);
+        }
         let per_event_cap = if message.role == ConversationRole::User {
             MAX_USER_MESSAGE_BYTES
         } else {
@@ -792,6 +896,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
         None,
         start_body,
         no_handoff,
+        no_consolidate,
     )?);
 
     for (message_index, message) in envelope.messages.iter().enumerate() {
@@ -841,6 +946,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
             source_event.as_deref(),
             body,
             no_handoff,
+            no_consolidate,
         )?);
     }
 
@@ -865,6 +971,7 @@ fn plan_external_conversation_with_options<R: io::Read>(
         None,
         end_body,
         no_handoff,
+        no_consolidate,
     )?);
 
     Ok(ConversationPlan {
@@ -904,6 +1011,7 @@ fn planned_hook_event(
         source_event,
         body,
         false,
+        false,
     )
 }
 
@@ -919,6 +1027,7 @@ fn planned_hook_event_with_options(
     source_event: Option<&str>,
     mut body: serde_json::Value,
     no_handoff: bool,
+    no_consolidate: bool,
 ) -> Result<PlannedHookEvent> {
     ai_memory_client::reject_sensitive(
         &serde_json::json!({"session_id": stable_session_id, "event": event, "source_event": source_event}),
@@ -950,6 +1059,7 @@ fn planned_hook_event_with_options(
         &ingest_key,
         source_event,
         no_handoff,
+        no_consolidate,
     )?;
     ai_memory_client::reject_sensitive(&serde_json::json!(url))?;
     Ok(PlannedHookEvent {
@@ -972,6 +1082,7 @@ fn build_hook_url(
     ingest_key: &str,
     source_event: Option<&str>,
     no_handoff: bool,
+    no_consolidate: bool,
 ) -> Result<String> {
     let mut url = Url::parse(server_url).context("invalid --server-url")?;
     let base = url.path().trim_end_matches('/');
@@ -996,6 +1107,15 @@ fn build_hook_url(
         if no_handoff {
             query.append_pair("auto_handoff", "0");
         }
+        if no_consolidate {
+            query.append_pair("consolidate", "0");
+        }
+        // External conversations are a deterministic corpus replayed by a
+        // timer. Ask the server to retain these ingest keys for the session's
+        // lifetime so a periodic re-import stays idempotent instead of
+        // re-writing every message once the ordinary 30-day key TTL sweeps
+        // them (#2626).
+        query.append_pair("ingest_retain", "1");
     }
     Ok(url.into())
 }
@@ -1095,6 +1215,36 @@ fn validate_label<'a>(value: &'a str, name: &str, max_bytes: usize) -> Result<&'
         bail!("{name} contains a control character or path separator");
     }
     Ok(trimmed)
+}
+
+/// Validate an importer-supplied message author and pass it through the
+/// local sanitizer (#2681). It is a single bounded line because it is rendered
+/// as a `<author>: ` prefix on the message text.
+fn validate_message_author(value: &str, index: usize) -> Result<String> {
+    let name = format!("messages[{index}].author");
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("{name} must not be empty");
+    }
+    if trimmed.len() > MAX_MESSAGE_AUTHOR_BYTES {
+        bail!(
+            "{name} is {} bytes; maximum is {MAX_MESSAGE_AUTHOR_BYTES}",
+            trimmed.len()
+        );
+    }
+    // U+2028/U+2029 are not `is_control` but still break the line, and the
+    // scrub keeps them, so they would split the `<author>: ` prefix.
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        bail!("{name} must be a single line without control characters");
+    }
+    let sanitized = sanitize_external_text(trimmed);
+    if sanitized.trim().is_empty() {
+        bail!("{name} is empty after sanitization");
+    }
+    Ok(sanitized)
 }
 
 fn validate_source_name(value: &str) -> Result<&str> {
@@ -1600,9 +1750,26 @@ struct ImportClient {
 }
 
 impl ImportClient {
+    /// Env-only construction shortcut for tests. Production paths call
+    /// `connect` so `--auth-token-file` / `--data-dir` are honored.
+    #[cfg(test)]
     fn new(server_url: &str) -> Result<Self> {
-        let (client, warning) =
-            Self::build_with_token(server_url, std::env::var("AI_MEMORY_AUTH_TOKEN").ok())?;
+        Self::connect(server_url, None, None)
+    }
+
+    /// Construct the client, resolving the bearer from the environment, an
+    /// explicit `--auth-token-file`, or the CLI's stored `<data_dir>/auth-tokens/default` (#2671).
+    fn connect(
+        server_url: &str,
+        auth_token_file: Option<&Path>,
+        data_dir: Option<&Path>,
+    ) -> Result<Self> {
+        let token = resolve_auth_token(
+            std::env::var("AI_MEMORY_AUTH_TOKEN").ok(),
+            auth_token_file,
+            data_dir,
+        )?;
+        let (client, warning) = Self::build_with_token(server_url, token)?;
         if let Some(warning) = warning {
             eprintln!("{warning}");
         }
@@ -1643,7 +1810,7 @@ impl ImportClient {
         let sanitized_url = format!("{origin}{base_path}");
         let warning = (token.is_some() && cleartext_bearer_risk(&sanitized_url)).then(|| {
             format!(
-                "ai-memory-importer: warning: sending AI_MEMORY_AUTH_TOKEN over plain http to {sanitized_url}; use https or a loopback address"
+                "ai-memory-importer: warning: sending the bearer token over plain http to {sanitized_url}; use https or a loopback address"
             )
         });
         Ok((
@@ -1920,11 +2087,13 @@ mod tests {
             file: file.clone(),
             workspace: Some("w".into()),
             server_url: DEFAULT_SERVER_URL.into(),
+            auth: Default::default(),
             apply: false,
             manifest_out: Some(file.clone()),
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap_err();
@@ -1945,6 +2114,7 @@ mod tests {
             workspace: Some("w".into()),
             project: Some("p".into()),
             server_url: "http://127.0.0.1:0".into(),
+            auth: Default::default(),
             apply,
             overwrite: false,
             create_destination: false,
@@ -2291,6 +2461,7 @@ mod tests {
             workspace: Some("w".into()),
             project: Some("p".into()),
             server_url: DEFAULT_SERVER_URL.into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(PathBuf::from("m.json")),
             create_destination: false,
@@ -2324,6 +2495,15 @@ mod tests {
             );
             assert_ne!(query.get("agent").map(String::as_str), Some("codex"));
             assert_ne!(query.get("agent").map(String::as_str), Some("claude-code"));
+            // Every external-conversation event opts its ingest key into
+            // server-side retention so periodic re-imports stay idempotent
+            // past the ordinary-key TTL (#2626).
+            assert_eq!(
+                query.get("ingest_retain").map(String::as_str),
+                Some("1"),
+                "{} event must request ingest-key retention",
+                event.event
+            );
         }
         let assistant_query: HashMap<_, _> = Url::parse(&plan.events[3].url)
             .unwrap()
@@ -2338,6 +2518,139 @@ mod tests {
             assistant_query.get("source_event").map(String::as_str),
             Some("assistant-message")
         );
+    }
+
+    #[test]
+    fn message_author_is_kept_in_the_imported_text_for_every_role() {
+        // #2681: a per-message author must survive into what the server
+        // stores (title and body), not collapse to the importing identity.
+        let td = tempdir().unwrap();
+        let mut source = sample_conversation();
+        for (message, author) in source["messages"].as_array_mut().unwrap().iter_mut().zip([
+            "moderator",
+            "Ana Souza",
+            "research-bot",
+        ]) {
+            message["author"] = author.into();
+        }
+        let file = write_conversation(td.path(), source);
+        let plan = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+
+        assert_eq!(
+            plan.events[1].body["message"],
+            "moderator: Answer concisely."
+        );
+        assert_eq!(
+            plan.events[2].body["prompt"],
+            "Ana Souza: Why is the queue bounded?"
+        );
+        assert_eq!(
+            plan.events[3].body["message"],
+            "research-bot: To make backpressure explicit."
+        );
+        assert_eq!(
+            plan.events[3].body["title"],
+            "research-bot: To make backpressure explicit."
+        );
+        for event in &plan.events {
+            ai_memory_client::check_body(&event.body).unwrap();
+            assert!(event.body.get("author").is_none());
+            assert!(event.body.get("author_id").is_none());
+        }
+
+        let plain = write_conversation(td.path(), sample_conversation());
+        let unattributed =
+            plan_external_conversation(&plain, "default", DEFAULT_SERVER_URL).unwrap();
+        assert_ne!(plan.transcript_sha256, unattributed.transcript_sha256);
+        assert_ne!(plan.events[2].ingest_key, unattributed.events[2].ingest_key);
+    }
+
+    #[test]
+    fn absent_or_null_author_keeps_existing_import_identities() {
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        let omitted = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+        let mut source = sample_conversation();
+        for message in source["messages"].as_array_mut().unwrap() {
+            message["author"] = serde_json::Value::Null;
+        }
+        let file = write_conversation(td.path(), source);
+        let null = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+
+        assert_eq!(
+            omitted.events[2].body["prompt"],
+            "Why is the queue bounded?"
+        );
+        // Identities an importer without author support produced for this
+        // envelope. A timer re-import after upgrading must reuse them, or the
+        // server would store the whole transcript a second time.
+        assert_eq!(
+            omitted.transcript_sha256,
+            "d1c1b99e01a8b95c4c63bffc9b474f200951a79f828be223a1c4c61b95980459"
+        );
+        let keys: Vec<_> = omitted
+            .events
+            .iter()
+            .map(|e| e.ingest_key.as_str())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "7788e334f61026b03320571eab63422f774da19aaeefd03430b887900fbe1a5b",
+                "7585c7bd6fed70d481b186af4ffe5e022a389dcc0629a924e666fd91aa677a35",
+                "fe3937c16fad50eab4df3437d3fe1d755a2d43df64da545208c3bd5132efaa11",
+                "ccfd85b64f72159d94ff4e442d702f3adbae6d44261b40537a40adc526c2d0f5",
+                "fbf58839831b380771d86ada8d2557af697dc58d4f41e7f8d479d2a99a5dfa0a",
+            ]
+        );
+        assert_eq!(omitted.transcript_sha256, null.transcript_sha256);
+        for (a, b) in omitted.events.iter().zip(&null.events) {
+            assert_eq!(a.ingest_key, b.ingest_key);
+            assert_eq!(a.body, b.body);
+        }
+    }
+
+    #[test]
+    fn message_author_is_bounded_single_line_and_sanitized() {
+        let td = tempdir().unwrap();
+        let plan_with_author = |author: &str| {
+            let mut source = sample_conversation();
+            source["messages"][1]["author"] = author.into();
+            let file = write_conversation(td.path(), source);
+            plan_external_conversation(&file, "default", DEFAULT_SERVER_URL)
+        };
+        for bad in [
+            "   ",
+            "Ana\nSouza",
+            "Ana\u{1b}[31m",
+            "Ana\u{2028}Souza",
+            "Ana\u{2029}Souza",
+            &"a".repeat(MAX_MESSAGE_AUTHOR_BYTES + 1),
+        ] {
+            let error = plan_with_author(bad).unwrap_err().to_string();
+            assert!(error.contains("messages[1].author"), "{bad:?}: {error}");
+        }
+        assert!(plan_with_author(&"a".repeat(MAX_MESSAGE_AUTHOR_BYTES)).is_ok());
+
+        let plan = plan_with_author("  token=abcdefghijklmnop \u{202e}Ana  ").unwrap();
+        let prompt = plan.events[2].body["prompt"].as_str().unwrap();
+        assert!(!prompt.contains("abcdefghijklmnop"), "{prompt}");
+        assert!(!prompt.contains('\u{202e}'), "{prompt}");
+        assert!(
+            prompt.ends_with("Ana: Why is the queue bounded?"),
+            "{prompt}"
+        );
+
+        // The prefix counts toward the per-event cap, never past it.
+        let mut source = sample_conversation();
+        source["messages"][2]["author"] = "research-bot".into();
+        source["messages"][2]["content"] = "x".repeat(MAX_EXTENSION_MESSAGE_BYTES).into();
+        let file = write_conversation(td.path(), source);
+        let plan = plan_external_conversation(&file, "default", DEFAULT_SERVER_URL).unwrap();
+        let message = plan.events[3].body["message"].as_str().unwrap();
+        assert!(message.starts_with("research-bot: "));
+        assert_eq!(message.len(), MAX_EXTENSION_MESSAGE_BYTES);
+        assert_eq!(plan.truncated_messages, 1);
     }
 
     #[test]
@@ -2419,11 +2732,13 @@ mod tests {
             workspace: Some("w".into()),
             // If planning accidentally reaches HTTP setup, this URL is invalid.
             server_url: "not a url".into(),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap_err();
@@ -2491,11 +2806,13 @@ mod tests {
             file,
             workspace: Some("default".into()),
             server_url: format!("http://{address}"),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2539,11 +2856,13 @@ mod tests {
             file,
             workspace: Some("default".into()),
             server_url: format!("http://{address}"),
+            auth: Default::default(),
             apply: true,
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: false,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2821,11 +3140,13 @@ mod tests {
                 file,
                 workspace: Some("w".into()),
                 server_url: base.clone(),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(manifest.clone()),
                 create_destination: false,
                 show_body: true,
                 no_handoff: false,
+                no_consolidate: false,
             })
             .await;
             assert!(error.is_err(), "sensitive source identity must be refused");
@@ -2852,11 +3173,13 @@ mod tests {
             file,
             workspace: Some("w".into()),
             server_url: base,
+            auth: Default::default(),
             apply: false,
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: true,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -2887,11 +3210,13 @@ mod tests {
             file,
             workspace: Some("w".into()),
             server_url: DEFAULT_SERVER_URL.into(),
+            auth: Default::default(),
             apply: false,
             manifest_out: Some(manifest.clone()),
             create_destination: false,
             show_body: true,
             no_handoff: false,
+            no_consolidate: false,
         })
         .await
         .unwrap();
@@ -3012,6 +3337,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resolve_auth_token_precedence_env_then_file_then_data_dir() {
+        let dir = tempdir().unwrap();
+        // A populated data-dir token file (the CLI's stored credential).
+        let data_dir = dir.path().join("data");
+        let token_path = data_dir.join("auth-tokens").join("default");
+        fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        fs::write(&token_path, "data-dir-token\n").unwrap();
+        // An explicit --auth-token-file.
+        let file_path = dir.path().join("token.txt");
+        fs::write(&file_path, "  file-token\n").unwrap();
+
+        // 1. Env wins over everything, trimmed.
+        let token = resolve_auth_token(
+            Some("  env-token \n".into()),
+            Some(&file_path),
+            Some(&data_dir),
+        )
+        .unwrap();
+        assert_eq!(token.as_deref(), Some("env-token"));
+
+        // 2. An empty env falls through; the explicit file wins over data-dir.
+        let token =
+            resolve_auth_token(Some("   ".into()), Some(&file_path), Some(&data_dir)).unwrap();
+        assert_eq!(token.as_deref(), Some("file-token"));
+
+        // 3. No env, no file: the CLI's <data_dir>/auth-tokens/default is read.
+        let token = resolve_auth_token(None, None, Some(&data_dir)).unwrap();
+        assert_eq!(token.as_deref(), Some("data-dir-token"));
+
+        // 4. Nothing configured: no token (anonymous server / dry run).
+        assert!(resolve_auth_token(None, None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn resolve_auth_token_absent_default_file_is_not_an_error_but_explicit_file_is() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("empty-data");
+        fs::create_dir_all(&data_dir).unwrap();
+        // A data dir with no auth-tokens/default falls through to None.
+        assert!(
+            resolve_auth_token(None, None, Some(&data_dir))
+                .unwrap()
+                .is_none()
+        );
+
+        // An explicit --auth-token-file that does not exist is a hard error:
+        // the operator asked for it by name.
+        let missing = dir.path().join("nope.txt");
+        let err = resolve_auth_token(None, Some(&missing), None).unwrap_err();
+        assert!(format!("{err:#}").contains("nope.txt"), "{err:#}");
+
+        // An explicit --auth-token-file that is empty is also an error, rather
+        // than silently sending no credential.
+        let blank = dir.path().join("blank.txt");
+        fs::write(&blank, "  \n\t").unwrap();
+        let err = resolve_auth_token(None, Some(&blank), None).unwrap_err();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+    }
+
     #[tokio::test]
     async fn stdin_file_dash_matches_file_plan_enforces_cap_and_requires_manifest_on_apply() {
         let cli = Cli::try_parse_from([
@@ -3041,6 +3426,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(raw_bytes.clone()),
         )
         .unwrap();
@@ -3060,11 +3446,13 @@ mod tests {
                 file: PathBuf::from("-"),
                 workspace: Some("default".into()),
                 server_url: DEFAULT_SERVER_URL.into(),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: None,
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(raw_bytes.clone()),
         )
@@ -3103,11 +3491,13 @@ mod tests {
                 file: PathBuf::from("-"),
                 workspace: Some("default".into()),
                 server_url: format!("http://{address}"),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(manifest.clone()),
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(raw_bytes),
         )
@@ -3127,6 +3517,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             &mut cursor,
         )
@@ -3156,6 +3547,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&base_conv).unwrap()),
         )
         .unwrap();
@@ -3164,6 +3556,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
         )
         .unwrap();
@@ -3171,6 +3564,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&stamped_v2).unwrap()),
         )
@@ -3229,11 +3623,13 @@ mod tests {
                 file: PathBuf::from("-"),
                 workspace: Some("default".into()),
                 server_url: format!("http://{address}"),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(manifest),
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&stamped_v1).unwrap()),
         )
@@ -3276,11 +3672,13 @@ mod tests {
                         file: PathBuf::from("-"),
                         workspace: Some("default".into()),
                         server_url: guard_url.clone(),
+                        auth: Default::default(),
                         apply: true,
                         manifest_out: Some(rejected_manifest.clone()),
                         create_destination: false,
                         show_body: false,
                         no_handoff: false,
+                        no_consolidate: false,
                     },
                     io::Cursor::new(serde_json::to_vec(&invalid).unwrap()),
                 )
@@ -3329,11 +3727,13 @@ mod tests {
                     file: PathBuf::from("-"),
                     workspace: Some("default".into()),
                     server_url: format!("http://{address}"),
+                    auth: Default::default(),
                     apply: true,
                     manifest_out: Some(manifest),
                     create_destination: false,
                     show_body: false,
                     no_handoff,
+                    no_consolidate: false,
                 },
                 io::Cursor::new(payload.clone()),
             )
@@ -3341,6 +3741,44 @@ mod tests {
             .unwrap();
         }
         server.join().unwrap();
+    }
+
+    #[test]
+    fn no_consolidate_flag_sets_consolidate_zero_and_default_omits_it() {
+        let td = tempdir().unwrap();
+        let file = write_conversation(td.path(), sample_conversation());
+        for no_consolidate in [false, true] {
+            let plan = plan_external_conversation_with_options(
+                &file,
+                "default",
+                DEFAULT_SERVER_URL,
+                false,
+                no_consolidate,
+                io::empty(),
+            )
+            .unwrap();
+            for event in &plan.events {
+                let query: HashMap<_, _> = Url::parse(&event.url)
+                    .unwrap()
+                    .query_pairs()
+                    .into_owned()
+                    .collect();
+                if no_consolidate {
+                    assert_eq!(
+                        query.get("consolidate").map(String::as_str),
+                        Some("0"),
+                        "{} event must carry consolidate=0 under --no-consolidate",
+                        event.event
+                    );
+                } else {
+                    assert!(
+                        !query.contains_key("consolidate"),
+                        "{} event must omit consolidate by default",
+                        event.event
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3373,6 +3811,7 @@ mod tests {
             "default",
             DEFAULT_SERVER_URL,
             false,
+            false,
             io::Cursor::new(serde_json::to_vec(&max_chat).unwrap()),
         )
         .unwrap();
@@ -3384,6 +3823,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )
@@ -3455,11 +3895,13 @@ mod tests {
                 file: PathBuf::from("-"),
                 workspace: Some("default".into()),
                 server_url: format!("http://{address}"),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(manifest.clone()),
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )
@@ -3481,6 +3923,7 @@ mod tests {
             Path::new("-"),
             "default",
             DEFAULT_SERVER_URL,
+            false,
             false,
             io::Cursor::new(serde_json::to_vec(&chat_320).unwrap()),
         )
@@ -3526,11 +3969,13 @@ mod tests {
                 file: PathBuf::from("-"),
                 workspace: Some("default".into()),
                 server_url: format!("http://{fail_address}"),
+                auth: Default::default(),
                 apply: true,
                 manifest_out: Some(fail_manifest.clone()),
                 create_destination: false,
                 show_body: false,
                 no_handoff: false,
+                no_consolidate: false,
             },
             io::Cursor::new(serde_json::to_vec(&chat_300).unwrap()),
         )

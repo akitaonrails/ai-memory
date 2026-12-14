@@ -644,6 +644,7 @@ const fn run_harness_choice(harness: ManagedHarness) -> RunHarnessChoice {
         ManagedHarness::Antigravity => RunHarnessChoice::Antigravity,
         ManagedHarness::Copilot => RunHarnessChoice::Copilot,
         ManagedHarness::Gemini => RunHarnessChoice::Gemini,
+        ManagedHarness::Qwen => RunHarnessChoice::Qwen,
     }
 }
 
@@ -3589,8 +3590,9 @@ fn read_jail_checklist(
 }
 
 /// The one-line account of what the jailed re-run enables, grouped the way
-/// the risk differs: credentials the agent can use, host capabilities, the
-/// user's own `no-X` entries, and — for an explicit selection — the visible
+/// the risk differs: credentials the agent can use, host capabilities,
+/// restrictions switched on, the user's own `no-X` entries, and — for an
+/// explicit selection — the visible
 /// rows it left out (forced off, summarized rather than spelled out) — and
 /// whether the project `.ai-jail` supplies the rest.
 fn jail_summary(
@@ -3611,6 +3613,7 @@ fn jail_summary(
     for (heading, kind) in [
         ("credentials", JailToggleKind::Credential),
         ("capabilities", JailToggleKind::Capability),
+        ("restrictions", JailToggleKind::Restriction),
     ] {
         let names = labels(kind);
         if !names.is_empty() {
@@ -5719,6 +5722,7 @@ fn previous_harness_candidates(agent: AgentKind) -> &'static [ManagedHarness] {
         AgentKind::AntigravityCli => &[ManagedHarness::Antigravity],
         AgentKind::CopilotCli => &[ManagedHarness::Copilot],
         AgentKind::GeminiCli => &[ManagedHarness::Gemini],
+        AgentKind::QwenCode => &[ManagedHarness::Qwen],
         _ => &[],
     }
 }
@@ -7157,6 +7161,7 @@ const fn managed_harness(choice: RunHarnessChoice) -> ManagedHarness {
         RunHarnessChoice::Antigravity => ManagedHarness::Antigravity,
         RunHarnessChoice::Copilot => ManagedHarness::Copilot,
         RunHarnessChoice::Gemini => ManagedHarness::Gemini,
+        RunHarnessChoice::Qwen => ManagedHarness::Qwen,
     }
 }
 
@@ -7183,6 +7188,7 @@ const fn managed_harness_from_agent(agent: AgentKind) -> Option<ManagedHarness> 
         AgentKind::AntigravityCli => Some(ManagedHarness::Antigravity),
         AgentKind::CopilotCli => Some(ManagedHarness::Copilot),
         AgentKind::GeminiCli => Some(ManagedHarness::Gemini),
+        AgentKind::QwenCode => Some(ManagedHarness::Qwen),
         _ => None,
     }
 }
@@ -7208,6 +7214,7 @@ pub(crate) fn harness_from_journal_name(name: &str) -> Option<ManagedHarness> {
         "antigravity" => Some(ManagedHarness::Antigravity),
         "copilot" => Some(ManagedHarness::Copilot),
         "gemini" => Some(ManagedHarness::Gemini),
+        "qwen" => Some(ManagedHarness::Qwen),
         _ => None,
     }
 }
@@ -7267,6 +7274,7 @@ mod tests {
         ManagedHarness::Antigravity,
         ManagedHarness::Copilot,
         ManagedHarness::Gemini,
+        ManagedHarness::Qwen,
     ];
 
     /// The exact spelling `append_journal_entry` records for each harness,
@@ -7291,6 +7299,7 @@ mod tests {
             ManagedHarness::Antigravity => "antigravity",
             ManagedHarness::Copilot => "copilot",
             ManagedHarness::Gemini => "gemini",
+            ManagedHarness::Qwen => "qwen",
         }
     }
 
@@ -8380,6 +8389,15 @@ mod tests {
             jail_summary(&[implied_off("docker")], false, &[]),
             "ai-memory: re-running inside ai-jail (everything else in the checklist off)"
         );
+        assert_eq!(
+            jail_summary(
+                &[choice("gpu", true), choice("protect-git-metadata", true)],
+                false,
+                &[]
+            ),
+            "ai-memory: re-running inside ai-jail (capabilities: GPU devices; \
+             restrictions: Git metadata protection)"
+        );
     }
 
     #[test]
@@ -8559,7 +8577,7 @@ mod tests {
         let name = "re\u{1b}]52;c;cHduZWQ=\u{7}search\u{1b}[2J\u{202e}";
         let id = "new\u{1b}[31mest";
         let has_control = |text: &str| text.contains(['\u{1b}', '\u{7}', '\u{202e}']);
-        for language in [Language::English, Language::PortugueseBrazil] {
+        for &language in Language::ALL {
             let i18n = Localizer::new(language);
             let mut output = Vec::new();
             choose_after_run(
@@ -10528,6 +10546,39 @@ mod tests {
     }
 
     #[test]
+    fn qwen_aliases_select_the_managed_adapter() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            let cli = Cli::try_parse_from([
+                OsStr::new("ai-memory"),
+                OsStr::new("run"),
+                OsStr::new(name),
+                OsStr::new("-m"),
+                OsStr::new("qwen3"),
+            ])
+            .unwrap();
+            let CliCommand::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let choice = args.harness.expect("explicit harness");
+            assert_eq!(choice, crate::cli::RunHarnessChoice::Qwen, "{name}");
+            assert_eq!(managed_harness(choice), ManagedHarness::Qwen);
+            assert_eq!(run_harness_choice(ManagedHarness::Qwen), choice);
+            assert_eq!(
+                args.native_args,
+                ["-m", "qwen3"].map(OsString::from).to_vec()
+            );
+        }
+        assert_eq!(
+            managed_harness_from_agent(AgentKind::QwenCode),
+            Some(ManagedHarness::Qwen)
+        );
+        assert_eq!(
+            previous_harness_candidates(AgentKind::QwenCode),
+            [ManagedHarness::Qwen]
+        );
+    }
+
+    #[test]
     fn command_code_aliases_select_the_managed_adapter() {
         for name in ["command-code", "commandcode", "cmdc", "cmd"] {
             let cli = Cli::try_parse_from([
@@ -11810,10 +11861,7 @@ mod tests {
             captured_args.display().to_string(),
         )];
 
-        for (index, language) in [Language::English, Language::PortugueseBrazil]
-            .into_iter()
-            .enumerate()
-        {
+        for (index, &language) in Language::ALL.iter().enumerate() {
             config.language = language;
             config.i18n = Localizer::new(language);
             let error =
@@ -11840,10 +11888,12 @@ mod tests {
                 let report = crate::localization::failure_report(
                     &crate::localization::localize_failure(error, language),
                 );
-                assert!(
-                    report.contains("Outro serviço pode estar usando"),
-                    "{report}"
-                );
+                let localized = match language {
+                    Language::PortugueseBrazil => "Outro serviço pode estar usando",
+                    Language::SpanishArgentina => "Puede que otro servicio esté usando",
+                    Language::English => unreachable!("English is checked above"),
+                };
+                assert!(report.contains(localized), "{report}");
                 assert!(report.contains("405 Method Not Allowed"), "{report}");
                 assert!(!report.contains("Another service may"), "{report}");
                 assert!(!report.contains("<html>foreign</html>"), "{report}");

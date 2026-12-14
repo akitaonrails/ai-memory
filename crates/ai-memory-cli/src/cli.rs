@@ -129,7 +129,7 @@ fn run_value_flags() -> Vec<String> {
 #[derive(Debug, Parser)]
 #[command(name = "ai-memory", version, about, long_about = None)]
 pub struct Cli {
-    /// Language for human output (en or pt-BR).
+    /// Language for human output (en, pt-BR or es-AR).
     #[arg(long, global = true)]
     pub language: Option<ai_memory_core::i18n::Language>,
     /// Override the data directory.
@@ -197,8 +197,9 @@ pub enum Command {
     Resume(ResumeArgs),
     /// List open cross-agent handoffs so a stale one can be cancelled by id.
     Handoffs(HandoffsArgs),
-    /// Send, list, pop, or cancel cross-project agent messages (a directed,
-    /// claim-once mailbox between two projects — see `docs/agent-messaging.md`).
+    /// Send, list, pop, cancel, or purge cross-project agent messages (a
+    /// directed, claim-once mailbox between two projects — see
+    /// `docs/agent-messaging.md`).
     Message(MessageArgs),
     /// List recent managed workstreams selectable from the current checkout.
     Workstreams(WorkstreamsArgs),
@@ -411,6 +412,8 @@ pub enum Command {
     /// Remove ai-memory's wiring (hooks, MCP, instructions, and default-root
     /// managed skills) from all detected agents. Dry-run unless `--apply`.
     Uninstall(UninstallArgs),
+    /// Disconnect standalone wiring in one exclusive relocated Claude profile.
+    DisconnectProfile(DisconnectProfileArgs),
     /// Upgrade a GitHub-release native install: download the matching
     /// release asset, verify its `.sha256`, atomically replace this
     /// binary (and sibling `hooks/` when present), then re-stage hooks
@@ -641,6 +644,9 @@ pub enum RunHarnessChoice {
     /// Google Gemini CLI (`gemini`).
     #[value(name = "gemini", alias = "gemini-cli")]
     Gemini,
+    /// Qwen Code (`qwen`).
+    #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
+    Qwen,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -857,6 +863,8 @@ pub enum MessageCommand {
     Pop(MessagePopArgs),
     /// Retract still-pending messages this project has sent.
     Cancel(MessageCancelArgs),
+    /// Delete claimed and cancelled messages older than a number of days (a preview unless `--confirm`).
+    Purge(MessagePurgeArgs),
 }
 
 /// Arguments for `message send`.
@@ -877,6 +885,9 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// Only this session of the recipient project may collect the message.
+    #[arg(long)]
+    pub to_session: Option<String>,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -925,6 +936,9 @@ pub struct MessagePopArgs {
     /// Pop this specific message instead of the oldest pending one.
     #[arg(long)]
     pub id: Option<String>,
+    /// Receive mail addressed to this session (your own session id).
+    #[arg(long)]
+    pub session: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,
@@ -947,6 +961,26 @@ pub struct MessageCancelArgs {
     #[arg(long, conflicts_with = "id")]
     pub all: bool,
     /// Emit JSON instead of a human confirmation.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `message purge`.
+#[derive(Debug, Args)]
+pub struct MessagePurgeArgs {
+    /// Purge messages claimed or cancelled at least this many days ago.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub older_than_days: u32,
+    /// Only purge messages sent from or to this workspace (default: every workspace).
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// With `--workspace`, only purge messages sent from or to this project.
+    #[arg(long, requires = "workspace")]
+    pub project: Option<String>,
+    /// Delete the messages. Without it the command only reports what it would delete.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Emit JSON instead of the human report.
     #[arg(long)]
     pub json: bool,
 }
@@ -2847,6 +2881,18 @@ pub enum AgentChoice {
     /// `~/.qoder/settings.json`. Qoder sends Claude Code-shaped JSON on stdin
     /// and consumes `SessionStart` additional context.
     Qoder,
+    /// MiniMax Code (`mcode`) — mcode reads hooks only from plugins, so
+    /// `--apply` writes a local `ai-memory` plugin under
+    /// `$MINIMAX_DATA_DIR/plugins` (default `~/.minimax/plugins/ai-memory`):
+    /// a `.claude-plugin/plugin.json` manifest and a Claude Code-shaped
+    /// `hooks/hooks.json`. mcode discovers and enables it on its own and
+    /// sends Claude Code-shaped payloads on stdin with a cleared
+    /// environment, so each entry runs ai-memory's native `hook` command
+    /// with the server, data dir and agent baked in; there is no script
+    /// bundle. SessionStart stdout carries the handoff, in the TUI, `exec`
+    /// and `mcode acp` alike.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
 }
 
 impl AgentChoice {
@@ -2887,6 +2933,7 @@ impl AgentChoice {
             Self::Cline => AgentKind::Cline,
             Self::QwenCode => AgentKind::QwenCode,
             Self::Qoder => AgentKind::Qoder,
+            Self::Mcode => AgentKind::MinimaxCode,
         }
     }
 
@@ -2913,7 +2960,7 @@ impl AgentChoice {
             | Self::IbmBob
             | Self::Cline
             | Self::QwenCode => None,
-            Self::Qoder => None,
+            Self::Qoder | Self::Mcode => None,
             _ => Some(self.kind().as_str()),
         }
     }
@@ -3159,6 +3206,13 @@ pub enum McpClient {
     /// with `install-hooks --agent workbuddy` for lifecycle capture.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// MiniMax Code (`mcode`) — `$MINIMAX_DATA_DIR/mcp.json` (default
+    /// `~/.minimax/mcp.json`), servers under the root `mcpServers` map with
+    /// `type: "http"` + `url` and an optional `headers` bearer, the shape
+    /// Claude Code uses. The TUI, `mcode exec` and `mcode acp` share the
+    /// file. Pair with `install-hooks --agent mcode` for lifecycle capture.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
     /// GitHub Copilot CLI — `$COPILOT_HOME/mcp-config.json` (default
     /// `~/.copilot/mcp-config.json`), servers under the root `mcpServers` map
     /// with `type: "http"` + `url` + optional `headers` (#1040). Pair with
@@ -4074,6 +4128,11 @@ pub struct WritePageArgs {
     /// `pre-push hook`), which keeps it out of the session-start digest.
     #[arg(long = "enforced-by")]
     pub enforced_by: Option<String>,
+    /// Repeatable: reviewed text to keep from redaction in this write only.
+    /// Works like a `[sanitize].allowlist` entry; a value that keeps no
+    /// redaction fails the write.
+    #[arg(long = "allow-text")]
+    pub allow_text: Vec<String>,
     /// Workspace name (auto-created if absent).
     #[arg(long)]
     pub workspace: Option<String>,
@@ -5664,6 +5723,27 @@ mod tests {
     }
 
     #[test]
+    fn mcode_install_hooks_and_mcp_parse_with_both_aliases() {
+        for alias in ["mcode", "minimax-code"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Mcode);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::MinimaxCode);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Mcode);
+        }
+    }
+
+    #[test]
     fn qoder_install_hooks_and_mcp_parse() {
         let hooks =
             Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", "qoder"]).unwrap();
@@ -6456,4 +6536,30 @@ mod tests {
             );
         }
     }
+}
+
+/// Arguments for a scoped, offline profile disconnect.
+#[derive(Debug, Args)]
+pub struct DisconnectProfileArgs {
+    /// Agent whose relocated profile is selected.
+    #[arg(long, value_parser = ["claude-code"])]
+    pub agent: String,
+    /// Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback.
+    #[arg(long)]
+    pub config_dir: std::path::PathBuf,
+    /// MCP endpoint installed in this profile.
+    #[arg(long, default_value = "http://127.0.0.1:49374/mcp")]
+    pub mcp_url: String,
+    /// Emit the versioned machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply the confirmed preview; otherwise inspect without writing.
+    #[arg(long, requires_all = ["yes", "expected_plan_digest"])]
+    pub apply: bool,
+    /// Confirm removal of persisted wiring for future sessions.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Digest returned by the preview; changed profiles are refused.
+    #[arg(long, requires = "apply")]
+    pub expected_plan_digest: Option<String>,
 }

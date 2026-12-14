@@ -75,6 +75,7 @@ async fn session(
             cwd: None,
             actor_user: owner.map(str::to_owned),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

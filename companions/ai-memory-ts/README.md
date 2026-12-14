@@ -146,6 +146,7 @@ scope. Arguments are the server's wire names in camelCase
 | `status` | `memory_status` |
 | `handoffs.begin` | `memory_handoff_begin` |
 | `handoffs.list` | `memory_handoff_list` |
+| `handoffs.history` | `memory_handoff_list` |
 | `handoffs.accept` | `memory_handoff_accept` |
 | `handoffs.cancel` | `memory_handoff_cancel` |
 | `recent` | `memory_recent` |

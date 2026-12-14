@@ -33,7 +33,7 @@ takes two commands, and neither needs root or administrator rights.
    `<self>` is one of `claude-code`, `codex`, `opencode`, `gemini-cli`,
    `cursor`, `kimi-code`, `kiro-cli`, `kiro-cli-v3`, `grok`, `copilot-cli`,
    `antigravity-cli`, `command-code`, `devin`, `droid`, `muse`, `codebuddy`,
-   `workbuddy`, `ibm-bob`, `cline`, `qwen-code`, `qoder`, `omp`, `pi`,
+   `workbuddy`, `ibm-bob`, `cline`, `qwen-code`, `qoder`, `mcode`, `omp`, `pi`,
    `openclaw`, `zero`, `zcode`, `hermes`, `pool`, `dsh`
    (`ai-memory setup --help` lists every value). Repeat `--agent` to wire
    several harnesses. Without `--agent`, `setup` wires every harness it finds

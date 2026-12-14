@@ -41,6 +41,8 @@ pub(crate) struct MessageRow {
     pub from: String,
     pub to: String,
     pub agent: String,
+    /// The one session that may collect the message, or empty when any may.
+    pub session: String,
     pub state: String,
     pub state_label: String,
     pub when: String,
