@@ -494,17 +494,11 @@ async fn build_plan(
 
     for path in all {
         let disk = sync::read_disk(dest_root, &path)?;
-        if disk
-            .as_ref()
-            .is_some_and(|disk| disk.len() > MAX_BODY_BYTES)
-        {
-            plan.refused.push(Refusal {
-                path,
-                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
-            });
-            continue;
-        }
         let base = old_state.pages.get(&path);
+        let matching_base = base.filter(|base| {
+            disk.as_ref()
+                .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
+        });
         let mut current: Option<ApiPage> = None;
         let mut etag = None;
         let mut rendered = None;
@@ -512,12 +506,7 @@ async fn build_plan(
             // An edited file needs metadata and a version id from the same
             // read we classify. Following a 304 with a full read could pick
             // up a concurrent edit and import over it without a conflict.
-            let hint = base
-                .filter(|base| {
-                    disk.as_ref()
-                        .is_some_and(|disk| state::sha256_hex(disk) == base.hash)
-                })
-                .and_then(|base| base.etag.as_deref());
+            let hint = matching_base.and_then(|base| base.etag.as_deref());
             let read = api
                 .read_page(&run_args.workspace, &run_args.project, &path, hint)
                 .await?;
@@ -526,6 +515,20 @@ async fn build_plan(
                 rendered = Some(sync::render_page(&page)?);
                 current = Some(page);
             }
+        }
+        // Export adds frontmatter after checking the body limit. Recognize
+        // those exact bytes from the last sync or, on a fresh checkout,
+        // from the server. Keep the file limit for new or edited input.
+        if let Some(bytes) = disk.as_deref()
+            && bytes.len() > MAX_BODY_BYTES
+            && matching_base.is_none()
+            && rendered.as_deref().map(str::as_bytes) != Some(bytes)
+        {
+            plan.refused.push(Refusal {
+                path,
+                reason: format!("file is larger than {MAX_BODY_BYTES} bytes"),
+            });
+            continue;
         }
         let server = match (&rendered, on_server.contains(&path)) {
             (Some(bytes), _) => ServerSide::Rendered(
