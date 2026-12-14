@@ -158,10 +158,10 @@ The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
 secret scrubbing.
 
-`ai-memory message list` shows up to 200 pending messages. To read the
-next page from the shell, use `ai-memory call` with the same workspace
-and project. Replace `<last-id>` with the last row's `id` from the first
-command.
+`ai-memory message list` shows 50 pending messages by default and up to
+200 with `--limit`. To read the next page from the shell, use
+`ai-memory call` with the same workspace and project. Replace `<last-id>`
+with the last row's `id` from the first command.
 
 ```sh
 ai-memory message list --workspace default --project project-b --limit 200 --json
