@@ -36,6 +36,14 @@ version in [`docs/changelog/`](docs/changelog/):
   it, and `export-okf` writes a link to a page in the same directory or below
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
+- Kept public tool results when a paged transcript import ends between a tool
+  call and its result. A hook-attached `Stop` reads one page, so a page that
+  ended on a call left the result to the next `Stop` or `SessionEnd`, which
+  could not pair it with its call and, under `[capture] ignore_paths`,
+  silently dropped it. Hook-attached and managed-run imports now read up to
+  two more pages to finish an open tool turn. If the window still ends inside
+  one, a `SessionEnd` or managed-run import records a loss note, so the drop
+  is no longer silent. (#2880)
 
 ## [3.7.5] - 2026-12-12
 

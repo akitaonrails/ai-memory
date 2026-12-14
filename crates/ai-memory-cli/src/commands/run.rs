@@ -41,7 +41,9 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{RunArgs, RunHarnessChoice};
-use crate::commands::transcript_capture::{TranscriptCapture, TranscriptCaptureState};
+use crate::commands::transcript_capture::{
+    PageWindow, SPLIT_TOOL_TURN_LOSS, TranscriptCapture, TranscriptCaptureState,
+};
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
@@ -6318,8 +6320,9 @@ async fn import_managed_run_transcripts(
             .then(|| prepared_source_cursor.map(str::to_owned))
             .flatten();
         let mut session_state = capture.session_state();
+        let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
         let mut pages = 0_usize;
-        while pages < MAX_EXPORT_PAGES_PER_RUN {
+        while window.allows(pages) {
             pages += 1;
             match export_transcript_page(
                 harness,
@@ -6341,7 +6344,8 @@ async fn import_managed_run_transcripts(
                             ),
                         );
                     }
-                    if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                    let is_last = window.is_last(pages, page.has_more, &page.transcript.events);
+                    if page.has_more && is_last {
                         push_unique_loss(
                             &mut losses,
                             format!(
@@ -6389,7 +6393,7 @@ async fn import_managed_run_transcripts(
                         }
                     }
                     cursor = next_cursor;
-                    if !has_more || cursor.is_none() {
+                    if is_last || !has_more || cursor.is_none() {
                         break;
                     }
                 }
@@ -6477,6 +6481,7 @@ async fn import_managed_run_transcripts(
     flush_transcript_best_effort(i18n, harness, home, cwd, session_dir, followed_id).await;
 
     let mut capture_state = capture.session_state();
+    let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
     let mut last_advanced_cursor = recovery_start_cursor.map(str::to_owned);
     let mut pages = 0_usize;
     loop {
@@ -6536,12 +6541,15 @@ async fn import_managed_run_transcripts(
                 for loss in page.transcript.losses {
                     push_unique_loss(&mut losses, loss);
                 }
-                let is_final_page = !page.has_more || pages >= MAX_EXPORT_PAGES_PER_RUN;
-                if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
+                if page.has_more && is_final_page {
                     push_unique_loss(
                         &mut losses,
                         "native transcript import reached the per-run window limit; cursor advanced and remaining events will import on the next run".to_owned(),
                     );
+                    if window.split_tool_turn() {
+                        push_unique_loss(&mut losses, SPLIT_TOOL_TURN_LOSS.to_owned());
+                    }
                 }
                 let filtered_events = capture
                     .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
