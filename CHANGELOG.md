@@ -25,6 +25,15 @@ version in [`docs/changelog/`](docs/changelog/):
   (behind `ai-memory read-page`) did the same on both its disk and fallback
   branches. Both now skip a blank title for the H1, then the path stem.
   (#2889)
+- Routed Antigravity hook events by `workspacePaths[0]` instead of `cwd`.
+  Antigravity documents `cwd` as the agent's default command directory, and a
+  tool call on a file outside the repository (a schema directory, a
+  `.system_generated/steps/<N>` output) moved it there, so those events created
+  projects named after that directory (`10`, `102`, ...) or, when that name
+  matched more than one project, failed and sat in the hook spool. The server,
+  the native hook, and the shell and PowerShell bundles now prefer the first
+  non-empty `workspacePaths` entry and fall back to `cwd` only when there is
+  none. (#2888)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no

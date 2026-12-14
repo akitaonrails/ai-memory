@@ -881,16 +881,20 @@ fn hook_payload_context_with_cursor(
         )
     });
     let cwd = if prefer_cursor_workspace_roots {
-        extract_first_string_array_item(raw, &["workspace_roots"])
+        extract_first_string_array_item(raw, &["workspace_roots", "workspacePaths"])
             .or_else(|| extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]))
-            .or_else(|| extract_first_string_array_item(raw, &["workspacePaths", "workspaceRoots"]))
+            .or_else(|| extract_first_string_array_item(raw, &["workspaceRoots"]))
     } else {
-        extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]).or_else(|| {
-            extract_first_string_array_item(
-                raw,
-                &["workspacePaths", "workspace_roots", "workspaceRoots"],
-            )
-        })
+        // Antigravity documents `cwd` as "the agent's default working
+        // directory for commands" and `workspacePaths` as the mounted
+        // workspaces (<https://antigravity.google/docs/hooks>). A tool call on
+        // a file outside the repository moves `cwd` there, so the workspace
+        // wins and `cwd` is the fallback, as for Cursor (#2888).
+        extract_first_string_array_item(raw, &["workspacePaths"])
+            .or_else(|| extract_string(raw, &["cwd", "current_dir", "working_dir", "directory"]))
+            .or_else(|| {
+                extract_first_string_array_item(raw, &["workspace_roots", "workspaceRoots"])
+            })
     }
     .or_else(|| {
         extract_string_path(
@@ -1718,7 +1722,7 @@ fn extract_first_string_array_item(value: &serde_json::Value, keys: &[&str]) -> 
             if let Some(items) = candidate.get(*key).and_then(serde_json::Value::as_array) {
                 for item in items {
                     if let Some(s) = item.as_str()
-                        && !s.is_empty()
+                        && !s.trim().is_empty()
                     {
                         return Some(s.to_string());
                     }
@@ -4087,6 +4091,69 @@ mod tests {
         );
         assert_eq!(env_non_cursor.agent, AgentKind::ClaudeCode);
         assert_eq!(env_non_cursor.cwd.as_deref(), Some("/home/u/.config/foo"));
+    }
+
+    /// Antigravity documents `cwd` as the agent's default command directory
+    /// and `workspacePaths` as the mounted workspaces
+    /// (<https://antigravity.google/docs/hooks>). A `read_file` on a file
+    /// outside the repository arrives with `cwd` moved to that file's
+    /// directory; the event must stay on `workspacePaths[0]`, falling back to
+    /// `cwd` only when no workspace entry is usable (#2888).
+    #[test]
+    fn envelope_prefers_antigravity_workspace_paths_over_tool_cwd() {
+        let outside = "/home/u/.gemini/antigravity-cli/brain/c/.system_generated/steps/102";
+        for event in ["pre-tool-use", "post-tool-use", "session-start", "stop"] {
+            let raw = serde_json::json!({
+                "conversationId": "c",
+                "cwd": outside,
+                "workspacePaths": ["/checkouts/repo-a"],
+                "toolCall": {"name": "read_file", "args": {"Path": format!("{outside}/output.txt")}}
+            });
+            assert_eq!(
+                hook_payload_context(&raw).cwd.as_deref(),
+                Some("/checkouts/repo-a"),
+                "{event}"
+            );
+            let env = HookEnvelope::from_query_and_body(
+                HookQuery {
+                    event: event.into(),
+                    agent: Some("antigravity-cli".into()),
+                    ..Default::default()
+                },
+                raw,
+            );
+            assert_eq!(env.agent, AgentKind::AntigravityCli);
+            assert_eq!(env.cwd.as_deref(), Some("/checkouts/repo-a"), "{event}");
+        }
+
+        // No usable workspace entry: an empty array, a blank entry, or only
+        // non-string entries fall back to `cwd`; a later string entry is used.
+        for (paths, expected) in [
+            (serde_json::json!([]), "/home/u/agy"),
+            (serde_json::json!([""]), "/home/u/agy"),
+            (serde_json::json!(["   "]), "/home/u/agy"),
+            (serde_json::json!([7, null]), "/home/u/agy"),
+            (serde_json::json!(null), "/home/u/agy"),
+            (
+                serde_json::json!([7, "/checkouts/second"]),
+                "/checkouts/second",
+            ),
+        ] {
+            let raw = serde_json::json!({
+                "conversationId": "c",
+                "cwd": "/home/u/agy",
+                "workspacePaths": paths
+            });
+            assert_eq!(
+                hook_payload_context(&raw).cwd.as_deref(),
+                Some(expected),
+                "{paths}"
+            );
+        }
+
+        // A conversation with no workspace (documented `cwd: ""`) has no cwd.
+        let raw = serde_json::json!({"conversationId": "c", "cwd": "", "workspacePaths": []});
+        assert_eq!(hook_payload_context(&raw).cwd, None);
     }
 
     /// The Cursor CLI also runs the hook commands declared in Claude Code's

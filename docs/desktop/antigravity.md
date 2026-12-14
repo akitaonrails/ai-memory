@@ -81,8 +81,9 @@ in the conversation transcript is sanitized and attached to that checkpoint
 `transcriptPath` (`USER_INPUT` steps
 keyed by `step_index`, preserving `operator_authored` `[profile]` provenance and
 per-step deduplication rather than reading `lastUserInput`), older builds
-without `SessionStart` (the first turn's `PreInvocation` stands in), and `cwd`
-comes as `workspacePaths[]` rather than a single `cwd`. Needs a live
+without `SessionStart` (the first turn's `PreInvocation` stands in), and the
+project comes from `workspacePaths[0]`, not from `cwd`, which is the agent's
+command directory and follows a tool call out of the repository (#2888). Needs a live
 verification pass on the IDE. Implemented in 3.2
 ([#1415](https://github.com/akitaonrails/ai-memory/issues/1415),
 [#1416](https://github.com/akitaonrails/ai-memory/pull/1416)); see
