@@ -148,6 +148,8 @@ export const messageRow = {
   from_owner_user: null,
   to_agent: null,
   to_session: null,
+  expires_at: null,
+  broadcast: false,
   subject: "hi",
   body: "please do X",
   nature: "reported",

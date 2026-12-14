@@ -9246,6 +9246,8 @@ pub(crate) mod tests {
                     body: format!("please do task {i}"),
                     nature: ai_memory_core::MessageNature::Unknown,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -9724,6 +9726,8 @@ pub(crate) mod tests {
                 body: "for session a".into(),
                 nature: ai_memory_core::MessageNature::Unknown,
                 evidence: None,
+                expires_at: None,
+                broadcast: false,
             })
             .await
             .unwrap();

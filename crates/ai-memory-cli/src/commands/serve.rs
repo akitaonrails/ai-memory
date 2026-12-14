@@ -2650,6 +2650,7 @@ async fn start_maintenance_scheduler(
                             compacted = outcome.compacted,
                             expired = outcome.expired,
                             hard_deleted = outcome.hard_deleted,
+                            expired_messages = outcome.expired_messages,
                             observations_pruned = outcome.observations_pruned,
                             token_call_tools_pruned = outcome.token_call_tools_pruned,
                             abandoned_sessions_closed = outcome.abandoned_sessions_closed,
@@ -3306,6 +3307,7 @@ struct ScheduledSweepTickOutcome {
     compacted: usize,
     expired: usize,
     hard_deleted: usize,
+    expired_messages: usize,
     observations_pruned: usize,
     token_call_tools_pruned: usize,
     ledgers_pruned: usize,
@@ -3415,6 +3417,7 @@ async fn run_scheduled_sweep_tick_with_cancel(
                     .count();
                 outcome.expired += report.expired.len();
                 outcome.hard_deleted += report.hard_deleted;
+                outcome.expired_messages += report.expired_messages;
                 outcome.observations_pruned += report.observations_pruned;
                 outcome.token_call_tools_pruned += report.token_call_tools_pruned;
                 outcome.ledgers_pruned += report.ledgers_pruned;

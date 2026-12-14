@@ -55,8 +55,8 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez. O mesmo projeto é um destinatário válido. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
@@ -112,6 +112,94 @@ Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicada
 exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
+
+### Listando só o que você pode reivindicar
+
+`memory_message_list` mostra a caixa de entrada inteira, incluindo mensagens
+endereçadas a outros harnesses e sessões. Quando várias sessões dividem a
+caixa de entrada de um projeto, passe `claimable_only: true` (CLI `message list
+--claimable-only`, `claimable_only=true` em `GET /messages`) para ver só o que
+a sessão chamadora pode retirar: mensagens compartilhadas, as do seu harness e
+as da sua sessão, sem as expiradas.
+
+O servidor decide com o mesmo reivindicador e a mesma regra de reivindicação
+do `memory_message_pop`, então a lista filtrada nunca oferece uma mensagem que
+o pop recusaria. Um cliente com sessão é filtrado como a própria sessão. Um
+cliente estático passa `agent` e `session_id` como faria num pop (CLI
+`--agent`, `--session`); um `session_id` que nomeia outra sessão de um chamador
+com sessão, ou uma sessão que o chamador não vê, é recusado do mesmo jeito que
+o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
+`claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
+isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
+
+### Mensagens que expiram
+
+Muitas mensagens são avisos de status que ficam velhos em poucas horas ("a
+main agora é `<sha>`", "a revisão terminou"). Defina `expires_at` em
+`memory_message_send` (CLI `--expires-at`, `expires_at` em `/messages/send`)
+para encerrar a entrega num instante. Aceita os mesmos valores do
+`expires_at` de uma página: um instante RFC 3339, ou uma data `AAAA-MM-DD`,
+que significa o fim desse dia em UTC. O valor precisa estar no futuro; um
+valor passado ou ilegível é recusado e nada entra na fila.
+
+A partir desse instante a mensagem:
+
+- some de `memory_message_list` (inbox e outbox), da listagem da CLI, dos
+  cartões de projeto e da vista de pendentes do `/web`, do
+  `pending_message_count` do `memory_briefing` e dos avisos de caixa de
+  entrada no início e no meio da sessão;
+- é pulada pelo pop da fila, e um pop por `message_id` é recusado com
+  `message_expired` (HTTP 409 em `/messages/pop`). Esse motivo só é dado a
+  quem poderia reivindicar a mensagem, então não revela nada sobre mensagens
+  endereçadas a outro harness ou sessão;
+- deixa de contar no limite de 256 mensagens da caixa de entrada;
+- é apagada pela próxima varredura de esquecimento do projeto destinatário,
+  cujo relatório a conta em `expired_messages`. Um dry run conta sem apagar.
+  Mensagens reivindicadas e canceladas ficam para o `message purge`, qualquer
+  que seja a expiração.
+
+As listagens retornam o `expires_at` de cada mensagem (null quando não
+expira). Mensagens enviadas antes da 3.8 não têm expiração e esperam como
+antes.
+
+### Transmissões para todas as sessões
+
+Uma mensagem comum é reivindicada uma vez: a primeira sessão que a retira a
+tira de todas as outras. Alguns avisos valem para toda sessão que trabalha num
+projeto ("a API passou para a v2", "a main está congelada até o release
+sair"). Defina `broadcast: true` em `memory_message_send` (CLI `--broadcast`,
+`broadcast` em `/messages/send`) e cada sessão do projeto destinatário pode
+retirar a mensagem uma vez.
+
+- **Quem recebe.** Toda sessão do projeto destinatário, ou, com `to_agent`,
+  toda sessão daquele harness ali. `to_session` não combina com `broadcast` e
+  é recusado: mensagem para uma sessão só é mensagem endereçada comum.
+- **Como se reivindica.** Um pop registra um recibo para a sessão que
+  reivindica em vez de tirar a mensagem da fila. A mesma sessão nunca a
+  recebe duas vezes, pela fila ou por `message_id`, nem quando dois pops dela
+  correm juntos. Um pop que não nomeia sessão (um cliente estático que não
+  passa `session_id`) não reivindica uma transmissão, porque não há sessão
+  para registrar o recibo.
+- **Quanto dura.** Uma transmissão fica pendente até expirar ou até o
+  remetente cancelá-la. Retirá-la não a encerra, então combine-a com
+  `expires_at`. O cancelamento ou a expiração a encerram para todas as
+  sessões de uma vez, inclusive as que nunca a retiraram. A varredura de
+  esquecimento a apaga depois de expirada, e o `message purge` depois de
+  cancelada; os recibos vão junto.
+- **O que as listagens mostram.** Cada mensagem traz `broadcast`. Quando quem
+  chama é uma sessão registrada no projeto, a transmissão traz também
+  `claimed_by_caller`, verdadeiro depois que essa sessão a retirou.
+  `claimable_only`, os avisos de caixa de entrada e o pop da fila da CLI
+  deixam de fora uma transmissão que a sessão já retirou. O `/web` e a CLI
+  marcam as transmissões.
+
+Um recibo pertence a uma mensagem e a uma sessão e sai com qualquer uma
+delas, então o purge de projeto, o de sessão e o de mensagens encerradas não
+deixam órfãos. Mesclar um projeto em outro leva junto as transmissões e os
+recibos, então uma sessão que retirou uma antes da mesclagem não a recebe de
+novo. O resultado do envio repete `broadcast: true`; a CLI confere isso e,
+quando um servidor antigo ignorou a opção e enfileirou uma mensagem comum,
+mostra a mensagem enfileirada e o comando `message cancel` para retirá-la.
 
 **No Claude (projeto B), recebendo:**
 
@@ -181,11 +269,16 @@ echo "…request…" | ai-memory message send --to-workspace default --to-projec
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <id-da-sua-sessao>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Congelem as promoções até o release sair."
+ai-memory message send --to-workspace default --to-project project-b \
+    --broadcast --expires-at 2026-12-31 "A API passou para a v2."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 

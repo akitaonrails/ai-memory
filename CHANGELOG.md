@@ -18,6 +18,44 @@ version in [`docs/changelog/`](docs/changelog/):
   the profile's `config.yaml` with a backup. Hermes still handles hook
   approval. (#2827, #2853)
 
+- Inbox mail can be broadcast to every session of the recipient project.
+  `memory_message_send` takes `broadcast: true` (CLI `message send
+  --broadcast`, `/messages/send` `broadcast`), optionally with `to_agent` to
+  reach only that harness's sessions; `to_session` is refused with it. Each
+  session pops a broadcast once, and the message stays pending for the others
+  until it expires or its sender cancels it, so pairing it with `expires_at` is
+  recommended. A pop that names no session cannot claim it. Listings mark it
+  `broadcast: true`, and a session recorded in the project also sees
+  `claimed_by_caller`. `claimable_only` and the inbox notice drop a broadcast
+  the session already popped, and `/web` and the CLI label it. The send result
+  echoes `broadcast`, and the CLI names the queued message and the cancel
+  command when an older server ignored the flag. V125 adds the column and a
+  per-session receipt table whose rows leave with their message or session.
+  (#2855)
+
+- `memory_message_list` takes `claimable_only: true` (CLI `message list
+  --claimable-only`, `GET /messages?claimable_only=true`) to list only the
+  inbox mail the calling session could pop: shared mail, mail for its harness
+  and mail for its session. The server filters with the pop's own claimant and
+  claim rule, so the list and the pop cannot disagree. Static clients pass
+  `agent` and `session_id` (CLI `--agent`, `--session`) as on a pop, and a
+  session they cannot claim as is refused the same way. The response echoes
+  `claimable_only: true`, and the CLI refuses an older server's unfiltered
+  answer. (#2856)
+
+- Inbox messages can expire. `memory_message_send` takes an optional
+  `expires_at` (CLI `message send --expires-at`, `/messages/send`
+  `expires_at`), an RFC 3339 instant or a `YYYY-MM-DD` date meaning the end of
+  that day in UTC, as for pages. A past or unparseable value is refused and
+  nothing is queued. From that instant the message is left out of
+  `memory_message_list`, the CLI listing, `/web`, `memory_briefing`'s pending
+  count and the inbox notices, no longer counts against the 256-message inbox
+  bound, and is skipped by a queue pop; a pop by id is refused with
+  `message_expired` (HTTP 409). The next forget sweep of the recipient project
+  deletes it and reports it as `expired_messages`. Listings show each
+  message's `expires_at`. V124 adds the nullable column, so existing mail never
+  expires. (#2857)
+
 - Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
   `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
   Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model

@@ -7438,6 +7438,17 @@ pub(crate) fn row_to_agent_message(
                         "bad claimed_at: {e}"
                     )))
                 })?,
+            expires_at: row
+                .get::<_, Option<i64>>(16)?
+                .map(jiff::Timestamp::from_microsecond)
+                .transpose()
+                .map_err(|e| {
+                    StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
+                        "bad expires_at: {e}"
+                    )))
+                })?,
+            broadcast: row.get::<_, i64>(17)? != 0,
+            claimed_by_caller: None,
         })
     })())
 }
@@ -7445,7 +7456,41 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent, to_session_id";
+     nature, evidence, to_agent, to_session_id, expires_at, broadcast";
+
+/// How many columns [`MESSAGE_COLUMNS`] selects: the index of a column
+/// appended after it.
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
+
+/// The mail a claimant may claim, as a `WHERE` fragment over an unaliased
+/// `agent_messages`. It binds `:agent` (the claiming harness), `:session` (the
+/// claiming session, or NULL) and `:now` (microseconds).
+///
+/// This is the one definition of "claimable": the three pop guards, the inbox
+/// notice count and `memory_message_list`'s claimable view all read it, so a
+/// listing can never offer a message the pop would refuse. Session-addressed
+/// mail (#2745) needs that session, which NULL never equals, so a claim
+/// without a session sees unaddressed mail only. Expired mail (#2857) is
+/// claimable by nobody. Broadcast mail (#2855) needs a session too, and only
+/// one that has no receipt for it yet.
+pub(crate) const CLAIMABLE_MESSAGE_PREDICATE: &str = "state = 'pending' \
+     AND (expires_at IS NULL OR expires_at > :now) \
+     AND (to_agent IS NULL OR to_agent = :agent) \
+     AND (to_session_id IS NULL OR to_session_id = :session) \
+     AND (broadcast = 0 OR (:session IS NOT NULL AND NOT EXISTS ( \
+          SELECT 1 FROM agent_message_receipts r \
+          WHERE r.message_id = agent_messages.id AND r.session_id = :session)))";
+
+/// For a listing read on behalf of `:viewer`: whether that session already
+/// claimed a broadcast message (#2855), NULL for claim-once mail or without a
+/// viewer. Appended after [`MESSAGE_COLUMNS`].
+pub(crate) const CLAIMED_BY_VIEWER_COLUMN: &str = "CASE WHEN broadcast = 1 AND :viewer IS NOT NULL \
+     THEN EXISTS (SELECT 1 FROM agent_message_receipts r \
+                  WHERE r.message_id = agent_messages.id AND r.session_id = :viewer) END";
+
+/// Pending mail that has not expired, as a `WHERE` fragment binding `:now`.
+/// Listings and counts that are not about one claimant use it (#2857).
+pub(crate) const UNEXPIRED_MESSAGE_PREDICATE: &str = "(expires_at IS NULL OR expires_at > :now)";
 
 /// Send a message into a recipient project's inbox.
 ///
@@ -7463,13 +7508,35 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             "evidence_required: measured messages require non-empty evidence".into(),
         ));
     }
+    if m.broadcast && m.to_session.is_some() {
+        return Err(StoreError::InvalidState(
+            "broadcast mail cannot be addressed to one session".into(),
+        ));
+    }
+    let now = Timestamp::now().as_microsecond();
+    // Defense in depth: the MCP, HTTP and CLI callers already refuse a past
+    // expiry, which would queue mail nobody could ever receive (#2857).
+    let expires_at = m.expires_at.map(Timestamp::as_microsecond);
+    if expires_at.is_some_and(|at| at <= now) {
+        return Err(StoreError::InvalidState(
+            "expires_at must be in the future".into(),
+        ));
+    }
     let tx = conn.transaction()?;
     // Backpressure: bound the recipient's pending depth. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.
+    // Expired mail no longer counts: it is waiting only for the sweep.
     let pending: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM agent_messages \
-         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
-        params![m.to_workspace_id.as_bytes(), m.to_project_id.as_bytes()],
+        &format!(
+            "SELECT COUNT(*) FROM agent_messages \
+             WHERE to_workspace_id = :ws AND to_project_id = :proj AND state = 'pending' \
+               AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":ws": m.to_workspace_id.as_bytes(),
+            ":proj": m.to_project_id.as_bytes(),
+            ":now": now,
+        },
         |row| row.get(0),
     )?;
     if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
@@ -7479,7 +7546,6 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         )));
     }
     let id = MessageId::new();
-    let now = Timestamp::now().as_microsecond();
     // Store-boundary bound (defense in depth): MCP callers already scrub and cap,
     // but the store is the last gate before durable persistence.
     let subject = m.subject.as_deref().map(bound_message_field);
@@ -7490,8 +7556,9 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent, to_session_id \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15)",
+             nature, evidence, to_agent, to_session_id, expires_at, broadcast \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, \
+                   ?16, ?17)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7508,6 +7575,8 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             evidence,
             m.to_agent.map(|a| a.as_str()),
             m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
+            expires_at,
+            i64::from(m.broadcast),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7547,26 +7616,28 @@ pub(crate) fn pop_message_in_transaction(
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     validate_identity_storage_key(claim.claiming_user.as_deref(), "message recipient")?;
-    // Session-addressed mail (#2745) is claimable only by its session. A claim
-    // without a session binds NULL, which never equals a stored session, so it
-    // sees unaddressed mail only. Every guard below repeats this predicate.
+    // Every guard below reads `CLAIMABLE_MESSAGE_PREDICATE` with the same
+    // claimant binds, so the queue selection, the metadata guard and the
+    // atomic claim cannot disagree about who may take a message.
     let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
+    let now = Timestamp::now().as_microsecond();
+    let ws = claim.workspace_id.as_bytes();
+    let proj = claim.project_id.as_bytes();
+    let agent = claim.claiming_agent.as_str();
     // Choose the target: an explicit id, or the oldest pending in this inbox.
     let target: Option<MessageId> = match specific_id {
         Some(id) => Some(id),
         None => tx
             .query_row(
-                "SELECT id FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
-                   AND (to_agent IS NULL OR to_agent = ?3) \
-                   AND (to_session_id IS NULL OR to_session_id = ?4) \
-                 ORDER BY created_at ASC LIMIT 1",
-                params![
-                    claim.workspace_id.as_bytes(),
-                    claim.project_id.as_bytes(),
-                    claim.claiming_agent.as_str(),
-                    session,
-                ],
+                &format!(
+                    "SELECT id FROM agent_messages \
+                     WHERE to_workspace_id = :ws AND to_project_id = :proj \
+                       AND {CLAIMABLE_MESSAGE_PREDICATE} \
+                     ORDER BY created_at ASC LIMIT 1"
+                ),
+                rusqlite::named_params! {
+                    ":ws": ws, ":proj": proj, ":agent": agent, ":session": session, ":now": now,
+                },
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?
@@ -7578,45 +7649,94 @@ pub(crate) fn pop_message_in_transaction(
     };
     // Guard 1: metadata lookup, scoped to the recipient coordinate. A message
     // addressed to another project (or already popped/cancelled) is invisible.
-    let exists: bool = tx
+    let broadcast: Option<bool> = tx
         .query_row(
-            "SELECT 1 FROM agent_messages \
-             WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = 'pending' \
-               AND (to_agent IS NULL OR to_agent = ?4) \
-               AND (to_session_id IS NULL OR to_session_id = ?5)",
-            params![
-                target.as_bytes(),
-                claim.workspace_id.as_bytes(),
-                claim.project_id.as_bytes(),
-                claim.claiming_agent.as_str(),
-                session,
-            ],
-            |_| Ok(true),
+            &format!(
+                "SELECT broadcast FROM agent_messages \
+                 WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                   AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
+                ":session": session, ":now": now,
+            },
+            |row| Ok(row.get::<_, i64>(0)? != 0),
         )
-        .optional()?
-        .is_some();
-    if !exists {
+        .optional()?;
+    let Some(broadcast) = broadcast else {
+        // A pop by id of mail this claimant could have taken before it
+        // expired gets a reason instead of an empty result (#2857). The
+        // lookup is the claim predicate with expiry switched off, so it says
+        // nothing about mail addressed to another harness or session.
+        if specific_id.is_some() {
+            let expired = tx
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM agent_messages \
+                         WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                           AND expires_at <= :cutoff AND {CLAIMABLE_MESSAGE_PREDICATE}"
+                    ),
+                    rusqlite::named_params! {
+                        ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
+                        ":session": session, ":now": i64::MIN, ":cutoff": now,
+                    },
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if expired {
+                return Err(StoreError::InvalidState(format!(
+                    "message_expired: message {target} expired and can no longer be popped"
+                )));
+            }
+        }
         return Ok(None);
-    }
-    // Guard 2: atomic compare-and-set. Only one racing session flips
-    // 'pending' -> 'claimed'; a loser changes 0 rows and gets nothing.
-    let now = Timestamp::now().as_microsecond();
-    let changed = tx.execute(
-        "UPDATE agent_messages SET state = 'claimed', claimed_at = ?1, \
-             claimed_by_session = ?2, claimed_by_agent = ?3, claimed_by_user = ?4 \
-         WHERE id = ?5 AND to_workspace_id = ?6 AND to_project_id = ?7 AND state = 'pending' \
-           AND (to_agent IS NULL OR to_agent = ?3) \
-           AND (to_session_id IS NULL OR to_session_id = ?2)",
-        params![
-            now,
-            session,
-            claim.claiming_agent.as_str(),
-            claim.claiming_user.as_deref(),
-            target.as_bytes(),
-            claim.workspace_id.as_bytes(),
-            claim.project_id.as_bytes(),
-        ],
-    )?;
+    };
+    // Guard 2: atomic compare-and-set. For claim-once mail only one racing
+    // session flips 'pending' -> 'claimed'; a loser changes 0 rows and gets
+    // nothing. Broadcast mail (#2855) stays pending: the claim is this
+    // session's receipt, inserted only while the predicate still holds, and
+    // the (message, session) primary key turns a second claim by the same
+    // session into a no-op, so a session claims it at most once.
+    let changed = if broadcast {
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO agent_message_receipts \
+                     (message_id, session_id, claimed_at, claimed_by_agent, claimed_by_user) \
+                 SELECT id, :session, :now, :agent, :user FROM agent_messages \
+                 WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                   AND broadcast = 1 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    } else {
+        tx.execute(
+            &format!(
+                "UPDATE agent_messages SET state = 'claimed', claimed_at = :now, \
+                 claimed_by_session = :session, claimed_by_agent = :agent, \
+                 claimed_by_user = :user \
+             WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+               AND broadcast = 0 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    };
     if changed == 0 {
         return Ok(None);
     }
@@ -7644,7 +7764,13 @@ pub(crate) fn pop_message_in_transaction(
             row_to_agent_message,
         )
         .optional()?
-        .transpose()?;
+        .transpose()?
+        .map(|mut message| {
+            if message.broadcast {
+                message.claimed_by_caller = Some(true);
+            }
+            message
+        });
     Ok(message)
 }
 
@@ -7836,6 +7962,61 @@ pub fn purge_finished_messages(
     };
     tx.commit()?;
     Ok(MessagePurgeSummary { removed, projects })
+}
+
+/// Delete pending mail in `(workspace_id, project_id)`'s inbox whose
+/// `expires_at` is at or before `now_us` (#2857), or with
+/// [`PurgeMode::Preview`] only count it. The forget sweep calls this for each
+/// project it sweeps. Claimed, cancelled and held (`editing`) messages are
+/// left alone: claimed and cancelled mail is audit history that `message
+/// purge` owns, and a held message returns to `pending` (and is then swept)
+/// once its edit ends.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn purge_expired_messages(
+    conn: &mut Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    now_us: i64,
+    mode: PurgeMode,
+) -> StoreResult<u64> {
+    let filter = "to_workspace_id = :ws AND to_project_id = :proj AND state = 'pending' \
+                  AND expires_at IS NOT NULL AND expires_at <= :now";
+    let params = rusqlite::named_params! {
+        ":ws": workspace_id.as_bytes(),
+        ":proj": project_id.as_bytes(),
+        ":now": now_us,
+    };
+    let tx = conn.transaction()?;
+    let removed = match mode {
+        PurgeMode::Preview => tx.query_row(
+            &format!("SELECT COUNT(*) FROM agent_messages WHERE {filter}"),
+            params,
+            |row| row.get::<_, u64>(0),
+        )?,
+        PurgeMode::Commit => {
+            let removed = tx.execute(
+                &format!("DELETE FROM agent_messages WHERE {filter}"),
+                params,
+            )? as u64;
+            if removed > 0 {
+                audit_with_detail(
+                    &tx,
+                    "expire_messages",
+                    Some(workspace_id.as_bytes()),
+                    Some(project_id.as_bytes()),
+                    None,
+                    None,
+                    Timestamp::now().as_microsecond(),
+                    &format!("removed={removed}"),
+                )?;
+            }
+            removed
+        }
+    };
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// Take a pending message out of its recipient's queue so it can be edited.
@@ -21384,6 +21565,8 @@ pub(crate) mod tests {
                         evidence: None,
                         to_agent: None,
                         to_session: None,
+                        expires_at: None,
+                        broadcast: false,
                     },
                 )
                 .unwrap();

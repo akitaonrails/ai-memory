@@ -10965,54 +10965,134 @@ impl ReaderPool {
         limit: usize,
         after: Option<MessageId>,
     ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(workspace_id, project_id, mailbox, limit, after, None, None)
+            .await
+    }
+
+    /// [`Self::list_messages_after`] for the inbox, read on behalf of
+    /// `viewer`: each broadcast message (#2855) carries `claimed_by_caller`,
+    /// whether that session already claimed it. The caller has already
+    /// checked that `viewer` is a session it may act as.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_inbox_as(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        limit: usize,
+        after: Option<MessageId>,
+        viewer: SessionId,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            workspace_id,
+            project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            None,
+            Some(viewer),
+        )
+        .await
+    }
+
+    /// Page the inbox mail one claimant could pop (#2856): exactly the rows
+    /// `memory_message_pop` would accept from `claim.claiming_agent` and
+    /// `claim.claiming_session`, because the filter is the pop's own
+    /// [`crate::ops::CLAIMABLE_MESSAGE_PREDICATE`]. Ordering and the `after`
+    /// cursor behave as in [`Self::list_messages_after`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_claimable_messages(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        limit: usize,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            claim.workspace_id,
+            claim.project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            Some((claim.claiming_agent, claim.claiming_session)),
+            claim.claiming_session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn message_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mailbox: MessageBox,
+        limit: usize,
+        after: Option<MessageId>,
+        claimant: Option<(AgentKind, Option<SessionId>)>,
+        viewer: Option<SessionId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
             // Scope by the coordinate that owns this side of the mailbox: a
             // project only ever sees mail TO it (inbox) or FROM it (outbox).
             let predicate = match mailbox {
-                MessageBox::Inbox => "to_workspace_id = ?1 AND to_project_id = ?2",
-                MessageBox::Outbox => "from_workspace_id = ?1 AND from_project_id = ?2",
+                MessageBox::Inbox => "to_workspace_id = :ws AND to_project_id = :proj",
+                MessageBox::Outbox => "from_workspace_id = :ws AND from_project_id = :proj",
             };
+            // Expired mail is no longer deliverable on either side (#2857). A
+            // claimant's view is the pop predicate itself, which implies
+            // `state = 'pending'` and the expiry check.
+            let unexpired = if claimant.is_some() {
+                crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+            } else {
+                crate::ops::UNEXPIRED_MESSAGE_PREDICATE
+            };
+            let cursor = if after.is_some() {
+                format!(
+                    " AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
+                       WHERE id = :after AND {predicate})"
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT {cols}, {claimed} FROM agent_messages \
+                 WHERE {predicate} AND state = 'pending' AND {unexpired}{cursor} \
+                 ORDER BY created_at ASC, id ASC LIMIT {limit}",
+                cols = crate::ops::MESSAGE_COLUMNS,
+                claimed = crate::ops::CLAIMED_BY_VIEWER_COLUMN,
+            );
+            let now = jiff::Timestamp::now().as_microsecond();
+            let after = after.map(|id| *id.as_bytes());
+            let viewer = viewer.map(|s| *s.as_bytes());
+            let mut binds: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                (":ws", workspace_id.as_bytes() as &dyn rusqlite::ToSql),
+                (":proj", project_id.as_bytes()),
+                (":now", &now),
+                (":viewer", &viewer),
+            ];
+            if let Some(after) = after.as_ref() {
+                binds.push((":after", after));
+            }
+            let agent = claimant.map(|(agent, _)| agent.as_str());
+            let session = claimant.and_then(|(_, session)| session.map(|s| *s.as_bytes()));
+            if claimant.is_some() {
+                binds.push((":agent", &agent));
+                binds.push((":session", &session));
+            }
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(binds.as_slice(), |row| {
+                let claimed: Option<bool> = row.get(crate::ops::MESSAGE_COLUMN_COUNT)?;
+                Ok(crate::ops::row_to_agent_message(row)?.map(|mut message| {
+                    message.claimed_by_caller = claimed;
+                    message
+                }))
+            })?;
             let mut out = Vec::new();
-            match after {
-                Some(after) => {
-                    let sql = format!(
-                        "SELECT {cols} FROM agent_messages \
-                         WHERE {predicate} AND state = 'pending' \
-                           AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
-                               WHERE id = ?3 AND {predicate}) \
-                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
-                        cols = crate::ops::MESSAGE_COLUMNS,
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(
-                        params![
-                            workspace_id.as_bytes(),
-                            project_id.as_bytes(),
-                            &after.as_bytes()[..]
-                        ],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    for row in rows {
-                        out.push(row??);
-                    }
-                }
-                None => {
-                    let sql = format!(
-                        "SELECT {cols} FROM agent_messages \
-                         WHERE {predicate} AND state = 'pending' \
-                         ORDER BY created_at ASC, id ASC LIMIT {limit}",
-                        cols = crate::ops::MESSAGE_COLUMNS,
-                    );
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map(
-                        params![workspace_id.as_bytes(), project_id.as_bytes()],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    for row in rows {
-                        out.push(row??);
-                    }
-                }
+            for row in rows {
+                out.push(row??);
             }
             Ok(out)
         })
@@ -11040,10 +11120,12 @@ impl ReaderPool {
                  FROM agent_messages m \
                  JOIN projects p ON p.id = m.to_project_id AND p.workspace_id = m.to_workspace_id \
                  JOIN workspaces w ON w.id = p.workspace_id \
-                 WHERE m.state = 'pending'{visible} \
+                 WHERE m.state = 'pending' \
+                   AND (m.expires_at IS NULL OR m.expires_at > ?1){visible} \
                  GROUP BY p.id"
             ))?;
-            let rows = stmt.query_map([], |row| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            let rows = stmt.query_map([now], |row| {
                 let pending: i64 = row.get(2)?;
                 Ok(InboxCount {
                     workspace_name: row.get(0)?,
@@ -11088,6 +11170,7 @@ impl ReaderPool {
                 "SELECT m.*, sw.name, sp.name \
                  FROM (SELECT {columns} FROM agent_messages \
                        WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                         AND (expires_at IS NULL OR expires_at > ?3) \
                        ORDER BY created_at ASC LIMIT {limit}) m \
                  LEFT JOIN projects sp ON sp.id = m.from_project_id \
                                       AND sp.workspace_id = m.from_workspace_id{sender_visible} \
@@ -11095,7 +11178,11 @@ impl ReaderPool {
                  ORDER BY m.created_at ASC"
             ))?;
             let rows = stmt.query_map(
-                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    jiff::Timestamp::now().as_microsecond()
+                ],
                 |row| {
                     let message = crate::ops::row_to_agent_message(row)?;
                     let workspace: Option<String> = row.get(sender_at)?;
@@ -11148,11 +11235,13 @@ impl ReaderPool {
         project_id: ProjectId,
     ) -> StoreResult<u64> {
         self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
             count_bound(
                 conn,
                 "SELECT COUNT(*) FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
-                &[workspace_id.as_bytes(), project_id.as_bytes()],
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                   AND (expires_at IS NULL OR expires_at > ?3)",
+                &[workspace_id.as_bytes(), project_id.as_bytes(), &now],
             )
         })
         .await
@@ -11665,8 +11754,9 @@ impl ReaderPool {
             let pending_message_count = count_bound(
                 conn,
                 "SELECT COUNT(*) FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
-                &[workspace_id.as_bytes(), project_id.as_bytes()],
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                   AND (expires_at IS NULL OR expires_at > ?3)",
+                &[workspace_id.as_bytes(), project_id.as_bytes(), &now_us],
             )?;
 
             let mut rules_stmt = conn.prepare_cached(&format!(

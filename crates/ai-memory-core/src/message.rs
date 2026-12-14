@@ -169,6 +169,41 @@ pub struct NewAgentMessage {
     pub nature: MessageNature,
     /// Bounded supporting evidence. Required for [`MessageNature::Measured`].
     pub evidence: Option<String>,
+    /// Optional instant after which the message is no longer delivered
+    /// (#2857): hidden from listings and notices, refused by pop, and deleted
+    /// by the forget sweep. `None` keeps it pending until popped or
+    /// cancelled. Callers parse it with [`parse_message_expires_at`].
+    #[serde(default)]
+    pub expires_at: Option<Timestamp>,
+    /// Broadcast mail (#2855): every session of the recipient project (of
+    /// `to_agent`, when set) may claim it once, and a claim leaves it pending
+    /// for the others until it expires or its sender cancels it. Cannot be
+    /// combined with `to_session`.
+    #[serde(default)]
+    pub broadcast: bool,
+}
+
+/// Parse a message's `expires_at` the way a page's is parsed (an RFC 3339
+/// instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC) and
+/// require it to lie after `now`: an expiry already past would queue a message
+/// nobody could ever receive (#2857). Blank input means no expiry.
+///
+/// # Errors
+/// A human-readable reason when the value is unparseable or not in the future.
+pub fn parse_message_expires_at(raw: &str, now: Timestamp) -> Result<Option<Timestamp>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let Some(at) = crate::parse_expires_at_instant(raw) else {
+        return Err(format!(
+            "invalid expires_at (want RFC3339 or YYYY-MM-DD): {raw}"
+        ));
+    };
+    if at <= now {
+        return Err(format!("expires_at must be in the future: {raw}"));
+    }
+    Ok(Some(at))
 }
 
 /// Scope, identity, and receiver metadata for an atomic message pop.
@@ -236,4 +271,49 @@ pub struct AgentMessage {
     pub created_at: Timestamp,
     /// When it was popped, if it has been.
     pub claimed_at: Option<Timestamp>,
+    /// When the message stops being delivered, or `None` for no expiry
+    /// (#2857).
+    pub expires_at: Option<Timestamp>,
+    /// Whether every session may claim it once (#2855) instead of exactly one
+    /// session claiming it.
+    pub broadcast: bool,
+    /// For broadcast mail read on behalf of a known session: whether that
+    /// session already claimed it. `None` for claim-once mail, or when the
+    /// reader named no session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed_by_caller: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message expiry parses like a page's and must lie in the future
+    /// (#2857): a past instant, a date already over and garbage are refused,
+    /// blank means none.
+    #[test]
+    fn message_expiry_parses_like_pages_and_must_be_in_the_future() {
+        let now: Timestamp = "2026-12-14T12:00:00Z".parse().unwrap();
+        assert_eq!(parse_message_expires_at("  ", now), Ok(None));
+        assert_eq!(
+            parse_message_expires_at("2026-12-14T13:00:00Z", now),
+            Ok(Some("2026-12-14T13:00:00Z".parse().unwrap()))
+        );
+        // A bare date is the end of that day in UTC, so today still counts.
+        assert!(matches!(
+            parse_message_expires_at("2026-12-14", now),
+            Ok(Some(_))
+        ));
+        for refused in [
+            "2026-12-14T12:00:00Z",
+            "2026-12-14T11:59:59Z",
+            "2026-12-13",
+            "tomorrow",
+        ] {
+            assert!(
+                parse_message_expires_at(refused, now).is_err(),
+                "{refused} must be refused"
+            );
+        }
+    }
 }

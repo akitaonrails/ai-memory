@@ -18,6 +18,7 @@ import {
   array,
   bool,
   briefing,
+  flag,
   handoff,
   handoffMetadata,
   list,
@@ -787,6 +788,10 @@ export class MessagesNamespace {
     const to = validateScope(a.to, `${where} to`);
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
+    if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
+    if (a.broadcast === true && a.toSession !== undefined) {
+      throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_send",
       wire({
@@ -794,6 +799,8 @@ export class MessagesNamespace {
         to_project: to.project,
         to_agent: a.toAgent,
         to_session: a.toSession,
+        expires_at: a.expiresAt,
+        broadcast: a.broadcast === true ? true : undefined,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -808,6 +815,8 @@ export class MessagesNamespace {
     const o = record(decoded, "memory_message_send");
     return {
       messageId: str(o, "message_id", "memory_message_send"),
+      expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
+      broadcast: flag(o, "broadcast"),
       ...truncation(o),
       raw: o,
     };
@@ -822,9 +831,25 @@ export class MessagesNamespace {
       throw new ArgumentError(`${where}: box must be "inbox" or "outbox"`);
     }
     if (a.afterId !== undefined) requireText(a.afterId, "afterId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.claimableOnly !== true && (a.agent !== undefined || a.sessionId !== undefined)) {
+      throw new ArgumentError(`${where}: agent and sessionId need claimableOnly`);
+    }
+    if (a.claimableOnly === true && a.box === "outbox") {
+      throw new ArgumentError(`${where}: claimableOnly applies to the inbox only`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_list",
-      wire({ ...scopeWire(scope), box: a.box, limit: a.limit, after_id: a.afterId }),
+      wire({
+        ...scopeWire(scope),
+        box: a.box,
+        limit: a.limit,
+        after_id: a.afterId,
+        claimable_only: a.claimableOnly === true ? true : undefined,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
       false,
       options,
     );

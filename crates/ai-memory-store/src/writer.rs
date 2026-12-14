@@ -480,6 +480,14 @@ pub(crate) enum WriteCmd {
         mode: crate::ops::PurgeMode,
         reply: oneshot::Sender<StoreResult<crate::ops::MessagePurgeSummary>>,
     },
+    /// Delete (or count) a project's expired pending inbox mail (#2857).
+    PurgeExpiredMessages {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        now_us: i64,
+        mode: crate::ops::PurgeMode,
+        reply: oneshot::Sender<StoreResult<u64>>,
+    },
     /// Retro-fit sessions + observations to per-cwd projects and graveyard
     /// mash-up pages. Executed in one transaction for atomicity.
     Reorg {
@@ -2611,6 +2619,31 @@ impl WriterHandle {
         self.send(WriteCmd::PurgeFinishedMessages {
             scope,
             cutoff_us,
+            mode,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete the pending mail in a project's inbox that expired at or before
+    /// `now_us`, or with [`crate::ops::PurgeMode::Preview`] only count it
+    /// (#2857). Returns how many messages matched.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn purge_expired_messages(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        now_us: i64,
+        mode: crate::ops::PurgeMode,
+    ) -> StoreResult<u64> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeExpiredMessages {
+            workspace_id,
+            project_id,
+            now_us,
             mode,
             reply: tx,
         })
@@ -5624,6 +5657,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = ops::purge_finished_messages(&mut conn, scope, cutoff_us, mode);
                 send_or_warn(reply, result, "purge_finished_messages");
+            }
+            WriteCmd::PurgeExpiredMessages {
+                workspace_id,
+                project_id,
+                now_us,
+                mode,
+                reply,
+            } => {
+                let result = ops::purge_expired_messages(
+                    &mut conn,
+                    &workspace_id,
+                    &project_id,
+                    now_us,
+                    mode,
+                );
+                send_or_warn(reply, result, "purge_expired_messages");
             }
             WriteCmd::Reorg {
                 workspace_id,

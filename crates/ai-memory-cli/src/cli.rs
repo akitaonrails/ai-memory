@@ -888,6 +888,12 @@ pub struct MessageSendArgs {
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,
+    /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
+    #[arg(long)]
+    pub expires_at: Option<String>,
+    /// Let every session of the recipient project collect the message once.
+    #[arg(long, conflicts_with = "to_session")]
+    pub broadcast: bool,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -916,6 +922,15 @@ pub struct MessageListArgs {
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+    /// List only the inbox mail this harness and session could pop.
+    #[arg(long, conflicts_with = "outbox")]
+    pub claimable_only: bool,
+    /// With `--claimable-only`: the receiving harness (for example codex).
+    #[arg(long, requires = "claimable_only")]
+    pub agent: Option<String>,
+    /// With `--claimable-only`: your own session id.
+    #[arg(long, requires = "claimable_only")]
+    pub session: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,
