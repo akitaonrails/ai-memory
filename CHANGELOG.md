@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Prevented `ai-memory-wikisync sync` from dropping server tags when
+  importing a repository edit. Pages with a scalar tag or a list containing
+  non-string values still export, but sync now reports `tags` and refuses
+  the write before replacing the page.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
