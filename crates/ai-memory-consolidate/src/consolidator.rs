@@ -673,7 +673,7 @@ impl Consolidator {
             &current_body,
             instructions.as_deref(),
             self.budgets,
-            &existing_titles,
+            &existing_titles.prompt,
         );
         let cfg = single_projection_cfg(plan.observation_chars, self.verbatim_residue);
         let projected = self
@@ -787,7 +787,7 @@ impl Consolidator {
             agent_kind,
             path,
             page,
-            &existing_titles,
+            &existing_titles.raw,
             None,
             projected.source_ids.clone(),
         )
@@ -1156,16 +1156,15 @@ impl Consolidator {
         }
     }
 
-    /// See [`existing_session_page_titles`].
+    /// See [`session_page_title_context`].
     async fn existing_page_titles(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         actor: &ai_memory_core::ActorContext,
         session_id: SessionId,
-    ) -> Vec<String> {
-        existing_session_page_titles(&self.reader, workspace_id, project_id, actor, session_id)
-            .await
+    ) -> ExistingPageTitles {
+        session_page_title_context(&self.reader, workspace_id, project_id, actor, session_id).await
     }
 
     async fn slot_snapshots(
@@ -1320,7 +1319,7 @@ impl Consolidator {
             &slots,
             instructions.as_deref(),
             self.budgets,
-            &existing_titles,
+            &existing_titles.prompt,
         );
         let cfg = batch_projection_cfg(plan.observation_chars, self.verbatim_residue);
         let projected_and_trust = self
@@ -1420,7 +1419,7 @@ impl Consolidator {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
-                disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles, session_id);
+                disambiguate_anchor_title(&mut req, &mut outcome, &existing_titles.raw, session_id);
             }
             // Every page of the batch came out of the one prompt, so each
             // names the observations that prompt carried (#2164).
@@ -2451,7 +2450,7 @@ impl Consolidator {
         observations: Vec<Observation>,
         current_body: &str,
         instructions: Option<&str>,
-        existing_titles: &[String],
+        existing_titles: &ExistingPageTitles,
         operation_id: LlmOperationId,
     ) -> ConsolidatorResult<ChunkedOutcome> {
         let run = ChunkedRun {
@@ -2497,7 +2496,7 @@ impl Consolidator {
                 extractions,
                 current_body,
                 instructions,
-                existing_titles,
+                &existing_titles.prompt,
             )
             .await?;
         let page = self
@@ -2506,7 +2505,7 @@ impl Consolidator {
                 &extractions,
                 current_body,
                 instructions,
-                existing_titles,
+                &existing_titles.prompt,
             )
             .await?;
         self.prepare_completed_single_page(
@@ -2516,7 +2515,7 @@ impl Consolidator {
             agent_kind,
             path,
             page,
-            existing_titles,
+            &existing_titles.raw,
             Some(&marker),
             chunked_source_ids(&run, &extractions),
         )
@@ -4756,7 +4755,8 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
          Do not reuse any of these for a page title — a case-insensitive \
          match counts as a reuse. The title must distinguish THIS session \
          (goal, outcome, or target); a generic phrase that other runs of \
-         the same harness would also produce is not a title.\n";
+         the same harness would also produce is not a title.\n\
+         Use the listed path when linking to one of these pages.\n";
     let mut used = count_chars(HEADER).saturating_add(1);
     let mut lines = String::new();
     for title in titles.iter().take(EXISTING_TITLES_PROMPT_LIMIT) {
@@ -4774,6 +4774,14 @@ fn render_title_uniqueness_section(titles: &[String], max_chars: usize) -> Strin
     format!("{HEADER}{lines}\n")
 }
 
+/// The collision check needs plain titles from the whole query. Only the
+/// bounded prompt list needs paths so the model can form local wikilinks.
+#[derive(Default)]
+struct ExistingPageTitles {
+    raw: Vec<String>,
+    prompt: Vec<String>,
+}
+
 /// Latest page titles for duplicate-title avoidance on the session
 /// page, seen through the same owner visibility as the slot
 /// snapshots. The session's OWN page is excluded: re-consolidation
@@ -4788,6 +4796,18 @@ pub async fn existing_session_page_titles(
     actor: &ai_memory_core::ActorContext,
     session_id: SessionId,
 ) -> Vec<String> {
+    session_page_title_context(reader, workspace_id, project_id, actor, session_id)
+        .await
+        .raw
+}
+
+async fn session_page_title_context(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    actor: &ai_memory_core::ActorContext,
+    session_id: SessionId,
+) -> ExistingPageTitles {
     let own_path = format!("sessions/{session_id}.md");
     match reader
         .briefing_for_project(
@@ -4800,27 +4820,32 @@ pub async fn existing_session_page_titles(
         .await
     {
         Ok(brief) => {
-            let from_briefing = brief
+            let pages = brief
                 .recent_pages
-                .iter()
-                .chain(brief.pinned.iter())
-                .chain(brief.rules.iter())
-                .chain(brief.slots.iter())
-                .filter(|p| p.path != own_path)
-                .map(|p| p.title.clone());
-            let from_settled = brief
-                .settled
-                .iter()
-                .filter(|p| p.path != own_path)
-                .map(|p| p.title.clone());
-            from_briefing.chain(from_settled).collect()
+                .into_iter()
+                .chain(brief.pinned)
+                .chain(brief.rules)
+                .chain(brief.slots)
+                .map(|p| (p.title, p.path))
+                .chain(brief.settled.into_iter().map(|p| (p.title, p.path)));
+            let mut titles = ExistingPageTitles::default();
+            for (title, path) in pages {
+                if path == own_path {
+                    continue;
+                }
+                if titles.prompt.len() < EXISTING_TITLES_PROMPT_LIMIT {
+                    titles.prompt.push(format!("{title} (path: {path})"));
+                }
+                titles.raw.push(title);
+            }
+            titles
         }
         Err(err) => {
             warn!(
                 error = %err,
                 "existing-title query failed; skipping duplicate-title context"
             );
-            Vec::new()
+            ExistingPageTitles::default()
         }
     }
 }
@@ -5091,6 +5116,7 @@ mod tests {
         assert!(section.contains("Title 0\n") && section.contains("Title 14\n"));
         assert!(!section.contains("Title 15\n"), "prompt list is bounded");
         assert!(section.contains("case-insensitive"));
+        assert!(section.contains("Use the listed path"));
 
         // A brand-new project omits the block entirely: the durable rule
         // lives in the system prompt, and fixed prompt text must not eat

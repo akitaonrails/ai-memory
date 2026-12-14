@@ -11,6 +11,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Fixed
+
+- Included project-relative paths alongside existing titles in consolidation
+  prompts so the model can link to a known page even when its title
+  differs from the filename. (#2869)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
