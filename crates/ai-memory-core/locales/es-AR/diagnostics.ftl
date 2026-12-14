@@ -765,6 +765,7 @@ diag-run-profile-environment-value-for-is-invalid = el valor de entorno de { $ke
 diag-run-profile-repeats-environment-key-with-different = el perfil de ejecución { $name } repite la clave de entorno { $key } con distintas mayúsculas y minúsculas ASCII
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT tiene que ser true o false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens tiene que ser al menos 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens tiene que ser al menos 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent tiene que ser al menos 1 (se recibió 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT cuenta ejecuciones simultáneas
 diag-sessions-idle-end-after-hours-must-be = sessions.idle_end_after_hours tiene que ser 0 (desactivado) o como máximo 8760 horas (un año); se recibió { $value0 }
 diag-decay-breadth-weight-must-be-a-finite = decay.breadth_weight tiene que ser un número finito mayor o igual a cero

@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Made the auto-improve session review output limit configurable with
+  `[auto_improve] max_output_tokens` on the server. It still defaults
+  to 16,000 tokens for manual and scheduled reviews. (#2872)
+
 - Mapped `llm_reasoning_effort` (`AI_MEMORY_LLM_REASONING_EFFORT`) onto
   `generationConfig.thinkingConfig` for the `gemini` and `vertex` providers.
   Gemini 3 and 4 models get a `thinkingLevel` clamped to the levels each model

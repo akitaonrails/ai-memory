@@ -3765,6 +3765,7 @@ fn auto_improve_review_config_from_settings(
         min_session_duration_secs: settings.min_session_duration_secs,
         min_confidence: settings.min_confidence,
         max_input_tokens: settings.max_input_tokens,
+        max_output_tokens: settings.max_output_tokens,
         max_proposals_per_run: settings.max_proposals_per_run,
         include_raw_fallback: settings.include_raw_fallback,
         include_global_titles: settings.include_global_titles,

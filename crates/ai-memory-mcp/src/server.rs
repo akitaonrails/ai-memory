@@ -59,6 +59,7 @@ fn default_auto_improve_review_config() -> AutoImproveReviewConfig {
             ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
         min_confidence: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
         max_input_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+        max_output_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
         max_proposals_per_run: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
         include_raw_fallback: false,
         include_global_titles: false,
@@ -5687,6 +5688,7 @@ impl AiMemoryServer {
                 .unwrap_or(defaults.min_session_duration_secs),
             min_confidence: args.min_confidence.unwrap_or(defaults.min_confidence),
             max_input_tokens: args.max_input_tokens.unwrap_or(defaults.max_input_tokens),
+            max_output_tokens: defaults.max_output_tokens,
             max_proposals_per_run: args.max_proposals.unwrap_or(defaults.max_proposals_per_run),
             include_raw_fallback: args
                 .include_raw_fallback

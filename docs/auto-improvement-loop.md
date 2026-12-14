@@ -52,6 +52,14 @@ the audit trail and advances past the session instead of retrying the same
 infeasible configuration. After raising the input budget, rerun with an
 explicit session ID to review that session again.
 
+If the provider ends a review with `finish_reason=length`, check the
+output limit. Some models spend part of it on reasoning before producing
+the proposal JSON. Set `[auto_improve] max_output_tokens` on the server
+and restart it to change the limit for scheduled, CLI and MCP session
+reviews. The default is 16,000 tokens. Choose a positive value that fits
+the model's context window alongside the input. A higher limit can
+increase latency and cost, and a model that loops may still truncate.
+
 The rest of this page is the original design research plus
 implementation notes, kept for depth.
 
@@ -419,6 +427,7 @@ min_observations = 8
 min_session_duration_secs = 120
 min_confidence = 0.75
 max_input_tokens = 24000
+max_output_tokens = 16000
 max_proposals_per_run = 5
 max_patchable_pages = 8
 patchable_page_prefixes = ["_rules/", "procedures/"]
