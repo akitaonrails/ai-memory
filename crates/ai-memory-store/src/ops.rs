@@ -7352,8 +7352,9 @@ pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id
 /// Send a message into a recipient project's inbox.
 ///
 /// Fails closed with [`StoreError::InvalidState`] when the recipient inbox is
-/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending — the caller surfaces this
-/// as a full-inbox rejection rather than flooding the recipient.
+/// already at [`MAX_PENDING_INBOX_MESSAGES`] pending or held messages — the
+/// caller surfaces this as a full-inbox rejection rather than flooding the
+/// recipient.
 pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
@@ -7370,7 +7371,7 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     // transaction (single-writer actor) makes the check-then-insert atomic.
     let pending: i64 = tx.query_row(
         "SELECT COUNT(*) FROM agent_messages \
-         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending'",
+         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state IN ('pending', 'editing')",
         params![m.to_workspace_id.as_bytes(), m.to_project_id.as_bytes()],
         |row| row.get(0),
     )?;

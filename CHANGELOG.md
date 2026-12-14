@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Counted messages held for editing toward the 256-message inbox limit. A
+  held message left the pending count, so a sender could fill the freed slot,
+  and saving or discarding the edit then put the inbox over the limit, with no
+  bound when repeated. (#2884)
 - Documented how to point a memory page at a project ledger kept outside Git
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the

@@ -555,6 +555,60 @@ async fn a_full_inbox_rejects_further_sends() {
         .expect("a send succeeds once the inbox drops below the cap");
 }
 
+#[tokio::test]
+async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+
+    let mut ids = Vec::new();
+    for i in 0..MAX_PENDING_INBOX_MESSAGES {
+        ids.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("msg {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, ids[0])
+        .await
+        .unwrap()
+        .expect("the first message can be held");
+    store
+        .writer
+        .insert_message(message(a, b, "sent while one is held"))
+        .await
+        .expect_err("holding a message must not free a slot in a full inbox");
+
+    assert!(
+        store
+            .writer
+            .finish_message_edit(b.0, b.1, ids[0], None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+        MAX_PENDING_INBOX_MESSAGES
+    );
+
+    store
+        .writer
+        .pop_message(claim(b), None)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .writer
+        .insert_message(message(a, b, "now there is room"))
+        .await
+        .expect("a pop still frees a slot");
+}
+
 /// A message being edited leaves the queue: it cannot be popped, counted or held
 /// twice, and only its own recipient project can hold, save or release it.
 #[tokio::test]
