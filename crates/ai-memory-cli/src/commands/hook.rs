@@ -759,18 +759,18 @@ async fn sync_attached_claude_transcript(
     } else {
         ai_memory_core::WorkstreamCheckpoint::default()
     };
-    let max_pages = if complete {
+    let mut window = super::transcript_capture::PageWindow::new(if complete {
         MAX_ATTACH_PAGES_PER_SESSION_END
     } else {
         MAX_ATTACH_PAGES_PER_STOP
-    };
+    });
     let capture = super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
     let mut capture_state = capture.session_state();
     let mut last_advanced_cursor = poll.source_cursor;
     let mut losses = Vec::new();
     let mut pages = 0_usize;
 
-    while pages < max_pages {
+    while window.allows(pages) {
         pages += 1;
         let exported = match last_advanced_cursor.as_deref() {
             Some(cursor) => {
@@ -809,11 +809,15 @@ async fn sync_attached_claude_transcript(
                         losses.push(loss);
                     }
                 }
-                let is_final_page = !page.has_more || pages >= max_pages;
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
                 if complete && is_final_page && page.has_more {
                     let note = "native transcript import reached the per-hook window limit; cursor advanced and remaining events remain in the native transcript".to_string();
                     if !losses.contains(&note) {
                         losses.push(note);
+                    }
+                    let split = super::transcript_capture::SPLIT_TOOL_TURN_LOSS.to_string();
+                    if window.split_tool_turn() && !losses.contains(&split) {
+                        losses.push(split);
                     }
                 }
                 let events = capture
@@ -16086,9 +16090,73 @@ mod tests {
         );
         let tail_hits = store
             .reader
-            .search_workstream_events(ws_id, "\"end-turn-4999\"".to_string(), 10, sanitizer)
+            .search_workstream_events(
+                ws_id,
+                "\"end-turn-4999\"".to_string(),
+                10,
+                sanitizer.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(tail_hits.len(), 1);
+
+        // Part C (#2880): the same split, but an ordinary one-page `Stop` runs
+        // first. Its window ends between the calls and their results, so it
+        // reads on to the results instead of leaving them to the
+        // `SessionEnd`, whose fresh capture state could not pair them.
+        let sid_split = "94e41265-4001-431c-828e-1c54953e59cc";
+        let path_split = transcript_dir.join(format!("{sid_split}.jsonl"));
+        let split_payload = serde_json::json!({
+            "session_id": sid_split,
+            "cwd": repo,
+            "transcript_path": path_split,
+        })
+        .to_string();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            split_payload.clone(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let raw_split = raw_end
+            .replace(sid_end, sid_split)
+            .replace("SESSION_END_SECRET_CANARY", "STOP_SPLIT_SECRET_CANARY")
+            .replace("SESSION_END_PUBLIC_CANARY", "STOP_SPLIT_PUBLIC_CANARY");
+        fs::write(&path_split, &raw_split).unwrap();
+        for event in ["stop", "session-end"] {
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                claude_args(event),
+                split_payload.clone(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home.clone()),
+                env.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let split_hits = |needle: &str| {
+            store
+                .reader
+                .search_workstream_events(ws_id, needle.to_string(), 10, sanitizer.clone())
+        };
+        assert_eq!(
+            split_hits("STOP_SPLIT_PUBLIC_CANARY").await.unwrap().len(),
+            1,
+            "a Stop window that splits a tool turn must keep the public ToolResult"
+        );
+        assert!(
+            split_hits("STOP_SPLIT_SECRET_CANARY")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the excluded ToolResult stays dropped"
+        );
     }
 }
