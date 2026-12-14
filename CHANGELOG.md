@@ -346,6 +346,27 @@ version in [`docs/changelog/`](docs/changelog/):
   later unchanged replay is still deduplicated. Keys written by an earlier
   importer are upgraded to retained in place the first time the new importer
   re-imports, so existing installs see no duplication on upgrade. (#2626)
+- Escaped link syntax in finding text written to `_lint/report.md`. A
+  feedback reason or LLM finding that quoted a `[[project:path]]` or
+  `[label](path)` link was indexed as a link from the report, so the next
+  `memory_lint` run reported the report itself as a broken link and each run
+  returned one more finding than the last. The finding kind, severity and
+  page list an LLM returns are escaped the same way. (#2886)
+- Titled a page read from the database fallback the way the disk read does.
+  When the page file was missing, `memory_read_page` returned a blank
+  frontmatter `title` as `""` instead of the body's H1, and `/admin/read-page`
+  (behind `ai-memory read-page`) did the same on both its disk and fallback
+  branches. Both now skip a blank title for the H1, then the path stem.
+  (#2889)
+- Routed Antigravity hook events by `workspacePaths[0]` instead of `cwd`.
+  Antigravity documents `cwd` as the agent's default command directory, and a
+  tool call on a file outside the repository (a schema directory, a
+  `.system_generated/steps/<N>` output) moved it there, so those events created
+  projects named after that directory (`10`, `102`, ...) or, when that name
+  matched more than one project, failed and sat in the hook spool. The server,
+  the native hook, and the shell and PowerShell bundles now prefer the first
+  non-empty `workspacePaths` entry and fall back to `cwd` only when there is
+  none. (#2888)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no

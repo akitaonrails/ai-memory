@@ -1560,6 +1560,12 @@ antigravity-cli` configura cinco de seus
   `Stop`, para que o checkpoint os inclua. Um loop cancelado, com falha ou
   com limite de orçamento atingido não é um checkpoint.
 
+Todo evento é registrado no projeto da primeira entrada não vazia de
+`workspacePaths`. O `cwd` do payload é o diretório padrão de comandos do
+agente, e uma chamada de ferramenta sobre um arquivo fora do repositório o move
+para o diretório desse arquivo, então o `cwd` só é usado quando
+`workspacePaths` não indica nenhum diretório (#2888).
+
 Instalações globais da CLI também configuram o observador de tokens `statusLine` em
 `~/.gemini/antigravity-cli/settings.json`. O Antigravity inicia o observador por
 meio de `cmd.exe` no Windows e `sh` no macOS e Linux. O observador usa o mesmo

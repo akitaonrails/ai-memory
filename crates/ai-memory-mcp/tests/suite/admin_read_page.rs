@@ -492,3 +492,76 @@ async fn read_page_marks_an_expired_page() {
         );
     }
 }
+
+/// #2889: `/admin/read-page` titles a page the way `memory_read_page` does.
+/// A blank frontmatter `title` (#599's page shape) reads back as the H1 from
+/// both the disk copy and the database fallback, not as `""`.
+#[tokio::test]
+async fn read_page_derives_a_blank_title_from_the_heading_on_both_branches() {
+    let tmp = TempDir::new().unwrap();
+    let (state, store) = make_state(&tmp).await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default".to_string())
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch".to_string(), None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(NewPage {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/db-blank.md").unwrap(),
+            title: "Real Heading".to_string(),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            frontmatter_json: serde_json::json!({"title": ""}),
+            pinned: false,
+            links: Vec::new(),
+            author_id: None,
+            expires_at: None,
+            entities: Vec::new(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    state
+        .wiki
+        .write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/disk-blank.md").unwrap(),
+            frontmatter: serde_json::json!({"title": ""}),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+    for (path, served_from) in [
+        ("notes%2Fdb-blank.md", serde_json::json!("db-fallback")),
+        ("notes%2Fdisk-blank.md", serde_json::Value::Null),
+    ] {
+        let resp = get(
+            state.clone(),
+            &format!("/admin/read-page?workspace=default&project=scratch&path={path}"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let body = body_json(resp).await;
+        assert_eq!(body["served_from"], served_from, "{body}");
+        assert_eq!(body["title"], "Real Heading", "{body}");
+    }
+}

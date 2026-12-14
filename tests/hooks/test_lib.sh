@@ -233,6 +233,22 @@ PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp
 assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
+# Antigravity documents `cwd` as the agent's default command directory and
+# `workspacePaths` as the mounted workspaces; a tool call on a file outside
+# the repository moves `cwd` to that file's directory, so `workspacePaths[0]`
+# wins and `cwd` is only the fallback (#2888).
+PAYLOAD_AGY_OUTSIDE='{"conversationId":"x","cwd":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102","workspacePaths":["/home/u/agy"],"toolCall":{"name":"read_file","args":{"Path":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102/output.txt"}}}'
+assert_eq "extract cwd prefers antigravity workspacePaths over tool cwd" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_OUTSIDE")"
+PAYLOAD_AGY_EMPTY_PATHS='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths is empty" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_EMPTY_PATHS")"
+PAYLOAD_AGY_BLANK_PATH='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[""]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is blank" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_BLANK_PATH")"
+PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
+assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
@@ -1672,6 +1688,9 @@ if command -v pwsh >/dev/null 2>&1; then
     PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_grok_ps.ps1" "$PS_LIB" 2>&1) \
         && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
         || { FAIL=$((FAIL + 1)); printf '  FAIL grok ps behavioral probe\n%s\n' "$PS_OUT"; }
+    PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_cwd_ps.ps1" "$PS_LIB" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL cwd ps behavioral probe\n%s\n' "$PS_OUT"; }
 else
     printf '  skip grok ps behavioral probe (pwsh unavailable)\n'
 fi

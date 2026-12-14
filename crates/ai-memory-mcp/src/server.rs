@@ -7519,11 +7519,10 @@ impl AiMemoryServer {
                         let frontmatter: serde_json::Value =
                             serde_json::from_str(&stored.frontmatter_json)
                                 .unwrap_or(serde_json::Value::Null);
-                        let title = frontmatter
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .or(Some(stored.title));
+                        // Same rule as the disk branch above: a blank
+                        // frontmatter title falls back to the H1 (#2889).
+                        let title =
+                            ai_memory_wiki::derive_title(&frontmatter, &stored.body, &page_path);
                         let (sections, sections_truncated) =
                             crate::page_patch::section_hashes(&stored.body);
                         let total_chars = stored.body.chars().count();
@@ -19835,6 +19834,84 @@ mod tests {
             text.contains("db-fallback"),
             "expected fallback diagnostic; got {text}"
         );
+    }
+
+    /// #2889: the database fallback derives the title the way the disk read
+    /// does, so a blank frontmatter `title` (#599's page shape) reads back as
+    /// the body's H1, not `""`.
+    #[tokio::test]
+    async fn memory_read_page_db_fallback_derives_a_blank_title_from_the_heading() {
+        let (tmp, store, server, ws, proj) = setup_server().await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        store
+            .writer
+            .upsert_page(NewPage {
+                workspace_id: ws,
+                project_id: proj,
+                path: PagePath::new("notes/blank.md").unwrap(),
+                title: "Real Heading".into(),
+                body: "# Real Heading\n\nbody".into(),
+                tier: Tier::Semantic,
+                frontmatter_json: serde_json::json!({"title": ""}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+        wiki.write_page(WritePageRequest {
+            workspace_id: ws,
+            project_id: proj,
+            path: PagePath::new("notes/on-disk.md").unwrap(),
+            frontmatter: serde_json::json!({"title": ""}),
+            body: "# Real Heading\n\nbody".to_string(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+
+        let server = server.with_wiki(wiki);
+        let mut reads = Vec::new();
+        for path in ["notes/blank.md", "notes/on-disk.md"] {
+            let result = server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some(path.into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: None,
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+            let text = result.content[0].as_text().unwrap().text.clone();
+            reads.push(serde_json::from_str::<serde_json::Value>(&text).unwrap());
+        }
+        let [fallback, disk] = &reads[..] else {
+            unreachable!()
+        };
+        assert_eq!(fallback["served_from"], "db-fallback", "{fallback}");
+        assert_eq!(fallback["title"], "Real Heading", "{fallback}");
+        // Control: the disk branch already answered this way (#599).
+        assert!(disk.get("served_from").is_none(), "{disk}");
+        assert_eq!(disk["title"], fallback["title"], "{disk}");
     }
 
     /// A body under `max_chars` is returned whole, and `truncated`/
