@@ -2129,7 +2129,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
 /// that size can be written to the spool but never read back, so the front
 /// door refuses to allocate for it instead of reading it whole and failing
 /// later.
-const MAX_HOOK_STDIN_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_HOOK_STDIN_BYTES: u64 = super::hook_spool::MAX_SPOOL_ENTRY_BYTES;
 
 /// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
 fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
