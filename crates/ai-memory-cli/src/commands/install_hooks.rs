@@ -3927,7 +3927,9 @@ fn apply_to_antigravity_settings(
 /// pre-existing user `statusLine` command via `--chain-command-b64`.
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
-    let is_ours = command.contains("ai-memory")
+    // The rendered binary may be a Windows 8.3 short path for a spaced
+    // install directory (`AI-MEM~1.EXE`), which keeps only this prefix.
+    let is_ours = command.to_ascii_lowercase().contains("ai-mem")
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));
@@ -20235,6 +20237,22 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
                 rewrapped["statusLine"]["command"].as_str().unwrap()
             ),
             Some(Some(user_cmd.to_string()))
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_recognizes_a_short_path_binary() {
+        let short = concat!(
+            r"C:\PROGRA~1\AI-MEM~1\AI-MEM~1.EXE --data-dir C:\Users\JANEDO~1\AppData\Local\AI-MEM~1",
+            " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command(short),
+            Some(Some("echo ok".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command("my-status hook --event statusline"),
+            None
         );
     }
 

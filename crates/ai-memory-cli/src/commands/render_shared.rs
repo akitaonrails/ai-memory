@@ -2083,8 +2083,15 @@ pub(crate) fn build_antigravity_statusline_command(
     absolute_paths: bool,
     chain_command: Option<&str>,
 ) -> String {
-    let exe = if absolute_paths {
-        embedded_exe_from(std::env::current_exe().ok())
+    // Resolve the binary the way the native lifecycle hooks in the same
+    // refresh do (`hook_command`), whether or not absolute paths were asked
+    // for. `upgrade` re-renders with `absolute_paths: false`, and a bare name
+    // breaks the status line for a binary that is not on PATH while the hooks
+    // beside it keep working (#2870). Script platforms (the Docker wrappers
+    // force one) keep the bare name: the host resolves the wrapper from PATH,
+    // and this process's own path would be the one inside the container.
+    let exe = if absolute_paths || local_hook_policy_v1_supported() {
+        hook_embedded_exe_path()
     } else {
         PathBuf::from(FALLBACK_HOOK_EXE)
     };
@@ -6113,6 +6120,33 @@ if (inheritOnly) {
         assert_eq!(
             posix,
             "'/tmp/ai memory/bin/ai-memory' --data-dir '/tmp/memory data' hook --event statusline --agent antigravity-cli"
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_keeps_the_hook_binary_without_absolute_paths() {
+        // `upgrade` refreshes the status line with `absolute_paths: false`;
+        // it must name the same binary as the native lifecycle hooks, not a
+        // bare name that only resolves through PATH (#2870).
+        if !local_hook_policy_v1_supported() {
+            return;
+        }
+        let exe = hook_embedded_exe_path();
+        assert_ne!(exe, PathBuf::from(FALLBACK_HOOK_EXE));
+        let data_dir = Path::new("ai-memory-data");
+        let quote = if cfg!(windows) {
+            NativeQuote::WindowsBare
+        } else {
+            NativeQuote::Posix
+        };
+        let expected = antigravity_statusline_command_with_exe(&exe, data_dir, None, quote);
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, false, None),
+            expected
+        );
+        assert_eq!(
+            build_antigravity_statusline_command(data_dir, true, None),
+            expected
         );
     }
 
