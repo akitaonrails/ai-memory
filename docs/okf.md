@@ -125,8 +125,9 @@ One **project scope directory = one bundle**: the portable unit of
 knowledge is a project. Each project dir gets a generated `index.md`
 (frontmatter `okf_version: "0.3"` plus any preserved `title`, `description`,
 `license`, and `x-*` keys from an existing root `index.md` per §8.1; body =
-directory listing). The
-existing `_meta.md` scope manifest is unchanged: it is ai-memory's
+directory listing). The exported index links only to directories with
+at least one file in the archive, including files in subdirectories.
+The existing `_meta.md` scope manifest is unchanged: it is ai-memory's
 identity record, and `index.md` is the OKF-facing description.
 `log.md` is not adopted: git is the log.
 

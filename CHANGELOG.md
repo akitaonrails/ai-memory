@@ -46,6 +46,8 @@ version in [`docs/changelog/`](docs/changelog/):
   workspaces. (#1774, #2879)
 - Kept project dashboard filters, sort order, and pagination when switching
   tabs so the next refresh still shows the selected results. (#2864)
+- Stopped `export-okf` from linking to absent directories in the bundle
+  index after their last page was deleted. (#2866)
 
 ## [3.7.5] - 2026-12-12
 
