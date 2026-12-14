@@ -2792,10 +2792,9 @@ pub enum AgentChoice {
     /// including after resuming an old native session. When the community
     /// memory-provider plugin is installed under `$HERMES_HOME/plugins`, only
     /// the tool events are wired, since the plugin owns the rest.
-    /// That `config.yaml` is NOT written: it is YAML the installer would
-    /// have to splice, and Hermes gates user hooks behind its own acceptance
-    /// prompt (`hooks_auto_accept`), so `install-hooks --agent hermes` prints
-    /// the ready-to-paste block.
+    /// Prints a ready-to-paste block by default. Use `--apply` to add
+    /// missing hooks to the profile's `config.yaml` with a backup.
+    /// Hermes still prompts for hook approval.
     #[value(alias = "hermes-agent")]
     Hermes,
     /// GitHub Copilot CLI — JSON-config lifecycle hooks in
@@ -3280,8 +3279,8 @@ pub enum McpClient {
     #[value(alias = "deepseek-harness", alias = "deepseek_harness")]
     Dsh,
     /// Hermes Agent (Nous Research) — the `mcp_servers:` map of the Hermes
-    /// home's `config.yaml`. Print-only (--apply is refused): ai-memory has
-    /// no YAML editor for that file, which the operator also edits. The entry
+    /// home's `config.yaml`. Use `--apply` to add the missing entry with a
+    /// backup, or omit it to preview the YAML. The entry
     /// is a stdio `ai-memory mcp-bridge --no-session-id`, so it carries no
     /// token. Lifecycle capture is installed separately with `install-hooks
     /// --agent hermes`.

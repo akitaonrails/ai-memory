@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::commands::hermes_config::is_ai_memory_hermes_hook;
+
 const ALLOWLIST_FILENAME: &str = "shell-hooks-allowlist.json";
 
 /// What `doctor` found in one Hermes home.
@@ -266,13 +268,6 @@ fn close_quoted(text: &str, quote: char) -> Option<String> {
 /// (callers only strip plain text).
 fn strip_comment(text: &str) -> &str {
     text.find(" #").map_or(text, |at| &text[..at])
-}
-
-/// The commands `install-hooks --agent hermes` renders: the binary's `hook`
-/// subcommand with `--agent hermes`, wherever the binary lives.
-fn is_ai_memory_hermes_hook(command: &str) -> bool {
-    let argv: Vec<&str> = command.split_whitespace().collect();
-    argv.contains(&"hook") && argv.windows(2).any(|pair| pair == ["--agent", "hermes"])
 }
 
 /// Human lines for the Hermes homes; empty when Hermes is not installed.

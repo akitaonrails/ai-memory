@@ -1117,3 +1117,9 @@ diag-profile-disconnect-incomplete = o desligamento do perfil não foi concluíd
 diag-profile-hook-unsupported = o hook do perfil não é um comando gerado compatível
 
 diag-profile-instruction-quoted = o marcador de propriedade das instruções do perfil está em uma citação
+
+diag-hermes-config-home = não foi possível localizar o diretório do Hermes para config.yaml
+diag-hermes-config-merge = não é possível atualizar o config.yaml do Hermes sem alterar as configurações existentes. Execute sem --apply e mescle a prévia manualmente
+diag-hermes-plugin-lifecycle = Plugin do Hermes detectado. Revise o hook { $event } existente do ai-memory antes de aplicar os hooks de ferramentas
+diag-hermes-hook-store = Não foi possível salvar a credencial do hook. O config.yaml do Hermes permanece inalterado.
+diag-hermes-hook-approval = Aprove os hooks no Hermes e reinicie o gateway.
