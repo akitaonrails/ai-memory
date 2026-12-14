@@ -13,6 +13,29 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Bounded the hook's stdin read at the spool entry cap instead of reading the
+  whole event into memory before parsing it. A payload past 10 MiB could be
+  written to the spool but never read back out of it, so the front door now
+  refuses to allocate for it, on both the native payload path and the
+  Antigravity `statusline` path. (#2858)
+- Refused a symlinked or junctioned transcript on Windows. The opener now
+  opens the reparse point itself and rejects a symbolic link or junction,
+  which closes the check-to-open window the Unix device/inode comparison
+  already covered. Other reparse points, such as OneDrive placeholders, still
+  open normally. (#2859)
+- Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
+  rewrote commands containing non-ASCII paths with escapes and line breaks.
+  Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
+- Resolved ordinary Markdown links on a nested page the same way in the web
+  view and in the link index. A link starting with `./` or `../` resolves from
+  the page's directory. A bare link such as `b.md` or `concepts/b.md` opens the
+  project-root page when it exists, else the page beside the linking page when
+  that one exists, and otherwise the project-root page as before. An exported
+  OKF page such as `concepts/a.md` linking `../decisions/my%20note.md` now
+  opens `decisions/my note.md` under the web mount instead of a 404 outside
+  it, and `export-okf` writes a link to a page in the same directory or below
+  with a leading `./`. `[[wikilinks]]` still resolve from the project root.
+  (#2839)
 - Kept project dashboard filters, sort order, and pagination when switching
   tabs so the next refresh still shows the selected results. (#2864)
 
