@@ -1165,6 +1165,13 @@ pub fn derive_copilot_api_base_url_from_token(token: &str) -> Option<String> {
         format!("https://{proxy_ep}")
     };
     let url = reqwest::Url::parse(&url_text).ok()?;
+    // The derived endpoint receives the Copilot bearer, so a token that
+    // advertises a cleartext http:// proxy-ep must not downgrade it:
+    // refuse here and let the caller fall back to the https default, the
+    // same rule CredentialEndpoint applies to credential endpoints.
+    if url.scheme() != "https" {
+        return None;
+    }
     let host = url.host_str()?.to_ascii_lowercase();
     let host = host
         .strip_prefix("proxy.")
@@ -1346,6 +1353,25 @@ mod tests {
                 "tid=abc;proxy-ep=proxy.enterprise.example.com:443;exp=1:mac"
             ),
             Some("https://api.enterprise.example.com".into())
+        );
+    }
+
+    #[test]
+    fn derives_no_base_url_from_cleartext_proxy_ep() {
+        // The token-derived endpoint receives the Copilot bearer, so a
+        // token advertising http:// must not downgrade it to cleartext:
+        // derivation refuses and the caller falls back to the https default.
+        assert_eq!(
+            derive_copilot_api_base_url_from_token(
+                "tid=abc;proxy-ep=http://proxy.individual.githubcopilot.com;exp=1:mac"
+            ),
+            None
+        );
+        assert_eq!(
+            derive_copilot_api_base_url_from_token(
+                "tid=abc;proxy-ep=http://proxy.enterprise.example.com:8080;exp=1:mac"
+            ),
+            None
         );
     }
 
