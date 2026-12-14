@@ -1049,7 +1049,7 @@ fn observation_kind_label(line: &SessionLine) -> String {
 }
 
 fn human_ts(ts: &jiff::Timestamp) -> String {
-    ts.to_zoned(TimeZone::UTC)
+    ts.to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }

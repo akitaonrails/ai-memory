@@ -428,7 +428,7 @@ fn humanize_age(raw: &str) -> String {
     let Some(then) = timestamp(raw) else {
         return "unknown activity".to_owned();
     };
-    super::humanize_age_secs((jiff::Timestamp::now() - then).get_seconds())
+    super::humanize_age_secs((jiff::Timestamp::now() - then).as_secs())
 }
 
 fn scope_label(link: &ProjectLink) -> String {

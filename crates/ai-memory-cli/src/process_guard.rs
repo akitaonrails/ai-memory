@@ -47,7 +47,11 @@ pub fn sibling_processes() -> Vec<sysinfo::Pid> {
     if cfg!(test) || std::env::var_os("AI_MEMORY_TEST_NO_PROCESS_GUARD").is_some() {
         return Vec::new();
     }
-    let mut sys = System::new();
+    // sysinfo 0.40 returns Err on a platform it does not support, where 0.32
+    // returned an empty process table; keep reporting no siblings there.
+    let Ok(mut sys) = System::new() else {
+        return Vec::new();
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let me = sysinfo::Pid::from_u32(std::process::id());
     let bin_os: &OsStr = OsStr::new(BIN_NAME);

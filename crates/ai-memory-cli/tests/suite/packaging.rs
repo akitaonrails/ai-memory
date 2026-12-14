@@ -12,7 +12,7 @@ use std::process::Stdio;
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    ai_memory_core::lower_hex(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
 fn repo_root() -> PathBuf {

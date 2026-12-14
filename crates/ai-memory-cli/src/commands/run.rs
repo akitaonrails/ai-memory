@@ -2859,11 +2859,13 @@ impl ChildSignalListeners {
 fn send_signal_to_pid(pid: u32, signal: sysinfo::Signal) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
     system
         .process(pid)
@@ -7075,6 +7077,7 @@ fn nonempty_session(value: &str) -> Option<String> {
 
 fn lease_owner() -> String {
     let host = sysinfo::System::host_name()
+        .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|value| !value.trim().is_empty());
     lease_owner_label(host.as_deref(), std::process::id())

@@ -570,7 +570,7 @@ pub fn parse_expires_at_instant(raw: &str) -> Option<Timestamp> {
     }
     let date = raw.parse::<jiff::civil::Date>().ok()?;
     date.at(23, 59, 59, 999_999_000)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .ok()
         .map(|zoned| zoned.timestamp())
 }

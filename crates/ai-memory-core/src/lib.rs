@@ -14,6 +14,8 @@ pub mod error;
 pub mod excerpt;
 pub mod fix_lines;
 pub mod handoff;
+pub mod hex;
+pub use hex::lower_hex;
 pub mod ingest_metrics;
 pub use ingest_metrics::{FilePathOutcome, IngestMetrics, IngestMetricsSnapshot};
 pub mod i18n;

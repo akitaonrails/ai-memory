@@ -282,7 +282,7 @@ fn humanize_age(i18n: &ai_memory_core::i18n::Localizer, raw: &str) -> String {
     let Ok(then) = raw.parse::<jiff::Timestamp>() else {
         return "unknown activity".to_owned();
     };
-    i18n.age((jiff::Timestamp::now() - then).get_seconds())
+    i18n.age((jiff::Timestamp::now() - then).as_secs())
 }
 
 #[cfg(test)]

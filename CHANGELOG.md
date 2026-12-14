@@ -370,6 +370,13 @@ version in [`docs/changelog/`](docs/changelog/):
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
 
+- Wiki pages whose frontmatter continues a quoted value on a line indented
+  no further than its key, or behind a tab (`title: "first` then `second"`),
+  index again with the value `serde_yaml` gave them (`"first second"`).
+  serde-saphyr 1.x refused these pages; serde-saphyr 3 reads them as libyaml
+  did. Frontmatter written by ai-memory no longer leaves trailing spaces on
+  the blank lines of a multi-line value. (#2850)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed

@@ -483,7 +483,7 @@ impl Localizer {
     pub fn relative(&self, iso: &str) -> String {
         iso.parse::<jiff::Timestamp>().map_or_else(
             |_| iso.to_owned(),
-            |then| self.age((jiff::Timestamp::now() - then).get_seconds()),
+            |then| self.age((jiff::Timestamp::now() - then).as_secs()),
         )
     }
 

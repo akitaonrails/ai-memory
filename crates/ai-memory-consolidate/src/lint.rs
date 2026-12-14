@@ -999,7 +999,7 @@ async fn write_report_page(
     llm_pass: Option<&LlmPass>,
 ) -> Result<(), LintError> {
     let date = Timestamp::now()
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .strftime("%Y-%m-%d")
         .to_string();
     // One stable path per project: each run supersedes the previous

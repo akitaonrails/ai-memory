@@ -1642,11 +1642,11 @@ async fn interrupted_jail_and_nojail_runs_release_their_lease_immediately_preser
 
     let send_signal = |pid: u32, sig: Signal| {
         let pid = Pid::from_u32(pid);
-        let mut system = System::new();
+        let mut system = System::new().unwrap();
         system.refresh_processes_specifics(
             ProcessesToUpdate::Some(&[pid]),
             true,
-            ProcessRefreshKind::new(),
+            ProcessRefreshKind::nothing(),
         );
         assert!(
             system

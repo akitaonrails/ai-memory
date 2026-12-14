@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+use ai_memory_core::lower_hex;
 use ai_memory_workstream::{ManagedHarness, OpenCodeDialect};
 use sha2::{Digest as _, Sha256};
 
@@ -66,7 +67,7 @@ pub(crate) fn autowire_state_dir(data_dir: &Path) -> PathBuf {
 /// upgrade; the hashed hook and MCP config locations give each config home its
 /// own first launch.
 fn sentinel_path(data_dir: &Path, agent: AgentChoice, targets: &[String]) -> PathBuf {
-    let digest = format!("{:x}", Sha256::digest(targets.join("\n").as_bytes()));
+    let digest = lower_hex(Sha256::digest(targets.join("\n").as_bytes()));
     let name = format!(
         "{}-{}-{}",
         agent.kind().as_str(),

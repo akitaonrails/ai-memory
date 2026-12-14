@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
+use ai_memory_core::lower_hex;
 use sha2::{Digest as _, Sha256};
 
 const TARGET: &str = "linux-x86_64";
@@ -80,7 +81,7 @@ impl Release {
     /// Publish `archive` with a correct `.sha256` sidecar.
     fn publish(&self, archive: &[u8]) {
         std::fs::write(self.latest().join(ASSET), archive).unwrap();
-        let sum = format!("{:x}", Sha256::digest(archive));
+        let sum = lower_hex(Sha256::digest(archive));
         self.publish_sidecar(&format!("{sum}  {ASSET}\n"));
     }
 
@@ -240,7 +241,7 @@ fn a_pinned_version_downloads_that_tag() {
     std::fs::write(dir.join(ASSET), &archive).unwrap();
     std::fs::write(
         dir.join(format!("{ASSET}.sha256")),
-        format!("{:x}  {ASSET}\n", Sha256::digest(&archive)),
+        format!("{}  {ASSET}\n", lower_hex(Sha256::digest(&archive))),
     )
     .unwrap();
     let home = Home::new();
@@ -298,8 +299,8 @@ fn a_foreign_or_malformed_checksum_file_installs_nothing() {
     release.publish(&archive);
     for sidecar in [
         format!(
-            "{:x}  ai-memory-macos-aarch64.tar.gz\n",
-            Sha256::digest(&archive)
+            "{}  ai-memory-macos-aarch64.tar.gz\n",
+            lower_hex(Sha256::digest(&archive))
         ),
         "<html>not found</html>\n".to_owned(),
         String::new(),

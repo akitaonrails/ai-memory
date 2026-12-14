@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AgentAssetKind, AgentAssetScope, AgentBackupEntry, AgentBackupManifest, HostInfo,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
@@ -1195,7 +1196,7 @@ fn build_archive(
 
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = lower_hex(hasher.finalize());
 
         let mut header = Header::new_gnu();
         header.set_size(size);

@@ -1187,7 +1187,7 @@ async fn sweep_event_ledgers(
             return outcome;
         }
     };
-    let now_utc = now.to_zoned(jiff::tz::TimeZone::UTC);
+    let now_utc = now.to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let now_idx = month_index(i64::from(now_utc.year()), i64::from(now_utc.month()));
     for ledger in found {
         let Some(idx) = ledger_month_index(&ledger.file_name) else {
