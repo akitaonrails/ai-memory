@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   files at 1 MiB. They buffered the whole file with `fs::read`, so a
   misconfigured path (multi-GB file, FIFO, symlink target) allocated
   unbounded memory at first provider use; reads now fail with a size
-  error, mirroring the API key file reader.
+  error, mirroring the API key file reader. (#2907)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
