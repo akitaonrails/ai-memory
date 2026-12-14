@@ -199,6 +199,7 @@ git2 = { version = "0.21", default-features = false, features = ["vendored-libgi
 # store instead; the runtime image installs `ca-certificates`, so the server
 # path keeps a populated store.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "stream"] }
+    chrono = "0.6"
 # Local (in-process, pure-Rust) embeddings — 2.0 item 5.
 candle-core = "0.11.1"
 candle-nn = "0.11.1"
@@ -209,6 +210,8 @@ async-trait = "0.1"
 
 # Testing.
 tempfile = "3"
+rstest = "0.26"
+chrono = "0.6"
 rstest = "0.26"
 
 [workspace.lints.rust]
