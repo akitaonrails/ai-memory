@@ -133,7 +133,7 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc", "pass
 parking_lot = "0.13"
 
 # Filesystem watcher + process inspection.
-notify = "8"
+notify = "9"
 sysinfo = "0.32"
 fs2 = "0.4"
 libc = "0.2"
