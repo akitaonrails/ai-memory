@@ -5336,15 +5336,17 @@ fn open_no_follow(path: &Path) -> std::io::Result<File> {
 }
 
 /// Windows has no `O_NOFOLLOW`. `FILE_FLAG_OPEN_REPARSE_POINT` opens a reparse
-/// point itself instead of following it, and the attribute check then refuses
-/// it, which closes the check-to-open race the Unix `dev`/`ino` comparison
-/// covers. A run that is still a regular file opens exactly as before.
+/// point itself instead of following it, and a handle that is a symbolic link
+/// or junction is refused, which closes the check-to-open race the Unix
+/// `dev`/`ino` comparison covers. Other reparse points, such as OneDrive
+/// placeholders or deduplicated files, do not redirect the path but may not
+/// serve their data through a handle opened that way, so they are reopened
+/// normally. A regular file opens exactly as before.
 #[cfg(windows)]
 fn open_no_follow(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    // winnt.h: do not traverse the reparse point, and a handle whose
-    // attributes still name one is the symlink or junction being refused.
+    // winnt.h: do not traverse the reparse point.
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
@@ -5352,7 +5354,18 @@ fn open_no_follow(path: &Path) -> std::io::Result<File> {
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+    let metadata = file.metadata()?;
+    // std reads the reparse tag from the handle, and `is_symlink` is true for
+    // name-surrogate tags: symbolic links and junctions.
+    if metadata.file_type().is_symlink() {
+        return Err(not_a_regular_file(path));
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    drop(file);
+    let file = File::open(path)?;
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(not_a_regular_file(path));
     }
     Ok(file)
