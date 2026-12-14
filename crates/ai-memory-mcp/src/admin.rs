@@ -1283,6 +1283,24 @@ fn visit_okf_export_pages(
             if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e != "md" && e.eq_ignore_ascii_case("md"))
+            {
+                // A native page may end in `.MD` or `.Md`, but OKF v0.3
+                // paths are case-sensitive (§6) and only a name ending in
+                // `.md` is a concept (§3.2). Skipping it would return a
+                // bundle that silently lacks the page (#2863).
+                let rel_path = path
+                    .strip_prefix(bundle_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                anyhow::bail!(
+                    "page {rel_path} does not end in a lowercase `.md` extension, so \
+                     an OKF bundle cannot carry it as a concept (OKF v0.3 §3.2, §6 \
+                     paths are case-sensitive); rename it to end in `.md` before exporting"
+                );
+            } else if file_type.is_file()
                 && path.extension().is_some_and(|e| e == "md")
                 && !(dir == bundle_dir && name == "index.md")
             {
@@ -13057,6 +13075,80 @@ mod tests {
     /// native content. It now refuses with the path so the operator can
     /// rename it; a frontmatter-less ledger at the same name is still skipped,
     /// and a project without the collision still exports (#2233).
+    /// A native page path may end in `.MD` or `.Md`. The export walk matched
+    /// only a lowercase `.md`, so it returned 200 with those pages missing.
+    /// It now refuses and names the page, for legacy and v0.3 bundles alike,
+    /// and a project with only lowercase pages still exports (#2863).
+    #[tokio::test]
+    async fn export_okf_refuses_a_page_with_an_uppercase_md_extension() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/lower.md", "lower").await;
+        let project = scratch_project_dir(tmp.path());
+        let export = || async {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        };
+        for page in ["notes/UPPER.MD", "notes/mixed.Md"] {
+            post_write_page(&router, "default", "scratch", page, "native page").await;
+            assert!(project.join(page).is_file(), "{page} was not written");
+            for version in [None, Some("0.2"), Some("0.3")] {
+                match version {
+                    Some(v) => std::fs::write(
+                        project.join("index.md"),
+                        format!("---\nokf_version: \"{v}\"\n---\n"),
+                    )
+                    .unwrap(),
+                    None => {
+                        let _ = std::fs::remove_file(project.join("index.md"));
+                    }
+                }
+                let (status, body) = export().await;
+                let message = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{version:?}: {message}"
+                );
+                assert!(
+                    message.contains(page) && message.contains("lowercase `.md`"),
+                    "{version:?}: {message}"
+                );
+            }
+            std::fs::remove_file(project.join(page)).unwrap();
+        }
+
+        // Control: with only lowercase pages left the export succeeds.
+        let (status, bytes) = export().await;
+        assert_eq!(status, StatusCode::OK);
+        let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+        let names: Vec<String> = tar::Archive::new(dec)
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "notes/lower.md"), "{names:?}");
+    }
+
     #[tokio::test]
     async fn export_okf_refuses_a_concept_at_a_reserved_filename() {
         let (tmp, router) = read_page_test_router();

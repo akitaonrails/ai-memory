@@ -37,6 +37,11 @@ version in [`docs/changelog/`](docs/changelog/):
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
 
+- Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
+  instead of succeeding without it. OKF treats only a lowercase `.md` name as a
+  concept, so the export now names the page to rename, as it does for a concept
+  at a reserved filename. (#2863)
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed
