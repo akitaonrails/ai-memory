@@ -1464,6 +1464,20 @@ impl Wiki {
             .join(path.as_str())
     }
 
+    /// Whether the page at `path` exists on disk in the given project. The
+    /// link index and the web renderer consult this to resolve a bare
+    /// Markdown link on a nested page (`resolve_markdown_link_path`).
+    #[must_use]
+    pub fn page_file_exists(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+    ) -> bool {
+        self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)
+            .is_ok_and(|abs| abs.is_file())
+    }
+
     /// Read the page at `path` from disk for the given project.
     ///
     /// # Errors
@@ -1544,7 +1558,12 @@ impl Wiki {
             tier: metadata.tier,
             frontmatter_json: frontmatter,
             pinned: metadata.pinned,
-            links: crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, path),
+            links: crate::markdown::extract_all_links(
+                &markdown.frontmatter,
+                &markdown.body,
+                path,
+                &|link| self.page_file_exists(workspace_id, target_project, link),
+            ),
             author_id: None,
             expires_at: metadata.expires_at,
             entities: metadata.entities,
@@ -1822,7 +1841,10 @@ impl Wiki {
             );
             let raw = emit(&md)?;
             let title = derive_title(&md.frontmatter, &md.body, &path);
-            let links = crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path);
+            let links =
+                crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path, &|link| {
+                    self.page_file_exists(workspace_id, project_id, link)
+                });
             let meta = derive_index_metadata(&path, &md.frontmatter)?;
             let body = md.body.clone();
             let abstract_text = frontmatter_abstract(&md.frontmatter).map(str::to_owned);
@@ -2962,8 +2984,12 @@ impl Wiki {
             &mut markdown,
         );
         let title = self.sanitizer.scrub(&detail.summary.title);
-        let links =
-            crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, &path);
+        let links = crate::markdown::extract_all_links(
+            &markdown.frontmatter,
+            &markdown.body,
+            &path,
+            &|link| self.page_file_exists(workspace_id, project_id, link),
+        );
         let expires_at = parse_expires_at(&path, &markdown.frontmatter)?;
         let entities = parse_entities(&path, &markdown.frontmatter)?;
         let emitted = emit(&markdown)?;
@@ -3136,8 +3162,12 @@ impl Wiki {
             let raw = std::fs::read_to_string(&abs)?;
             let md = parse(&raw)?;
             let title = derive_title(&md.frontmatter, &md.body, &path_for_read);
-            let links =
-                crate::markdown::extract_all_links(&md.frontmatter, &md.body, &path_for_read);
+            let links = crate::markdown::extract_all_links(
+                &md.frontmatter,
+                &md.body,
+                &path_for_read,
+                &|link| wiki.page_file_exists(workspace_id, project_id, link),
+            );
             // Markdown is the source of truth: preserve explicit tier/pinned
             // metadata on reindex instead of forcing every page back to semantic.
             let meta = derive_index_metadata(&path_for_read, &md.frontmatter)?;
@@ -3892,6 +3922,7 @@ impl Wiki {
                 .map(|(req, _, _, _)| (req.workspace_id, req.project_id, req.path.clone()))
                 .collect();
             let _page_guards = self.lock_pages(&batch_keys).await;
+            let batch_pages: HashSet<&PageKey> = batch_keys.iter().collect();
             if let (Some(preconditions), Some(reader)) = (&preconditions, &self.store_reader) {
                 for (index, ((req, _, _, _), precondition)) in
                     staged.iter().zip(preconditions).enumerate()
@@ -3952,6 +3983,15 @@ impl Wiki {
                             &req.frontmatter,
                             &req.body,
                             &req.path,
+                            // A page written in this same batch counts as
+                            // existing, though its file is not renamed in yet.
+                            &|link| {
+                                batch_pages.contains(&(
+                                    req.workspace_id,
+                                    req.project_id,
+                                    link.clone(),
+                                )) || self.page_file_exists(req.workspace_id, req.project_id, link)
+                            },
                         ),
                         author_id: req.author_id,
                         expires_at: parse_expires_at(&req.path, &req.frontmatter)?,
@@ -4291,8 +4331,12 @@ impl Wiki {
         // still get the right title/links extracted.
         let title = explicit_title
             .unwrap_or_else(|| derive_title(&markdown.frontmatter, &markdown.body, &path));
-        let links =
-            crate::markdown::extract_all_links(&markdown.frontmatter, &markdown.body, &path);
+        let links = crate::markdown::extract_all_links(
+            &markdown.frontmatter,
+            &markdown.body,
+            &path,
+            &|link| self.page_file_exists(workspace_id, project_id, link),
+        );
         let expires_at = parse_expires_at(&path, &markdown.frontmatter)?;
         let entities = parse_entities(&path, &markdown.frontmatter)?;
         // Read before the destructuring move below: the embed step needs the
@@ -5551,6 +5595,75 @@ mod tests {
             .unwrap();
         let paths: Vec<&str> = dangling.iter().map(|d| d.path.as_str()).collect();
         assert_eq!(paths, vec!["notes/real.md"]);
+    }
+
+    /// #2839: a bare Markdown link on a nested page indexes the page beside
+    /// it only when no root page has that path, counting the pages on disk
+    /// and, for a batch, the pages the same batch writes. (`page_links`
+    /// lists only links to existing pages, so a dangling link is covered by
+    /// the extractor's unit test instead.)
+    #[tokio::test]
+    async fn bare_markdown_links_index_the_existing_page_root_first() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "p", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let links_of = |path: &'static str| {
+            let reader = store.reader.clone();
+            async move {
+                let mut paths: Vec<String> = reader
+                    .page_links(ws, proj, path.into(), None)
+                    .await
+                    .unwrap()
+                    .links
+                    .into_iter()
+                    .map(|link| link.path)
+                    .collect();
+                paths.sort_unstable();
+                paths
+            }
+        };
+        let body = "[beside](b.md) [root](r.md) [here](./r.md)\n";
+
+        for (path, body) in [
+            ("concepts/b.md", "beside"),
+            ("r.md", "root"),
+            ("concepts/r.md", "beside, shadowed"),
+            ("concepts/a.md", body),
+        ] {
+            wiki.write_page(req(ws, proj, path, body, serde_json::json!({})))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            links_of("concepts/a.md").await,
+            ["concepts/b.md", "concepts/r.md", "r.md"]
+        );
+
+        wiki.apply_batch(vec![
+            req(
+                ws,
+                proj,
+                "batch/a.md",
+                "[later](c.md) [root](r.md)",
+                serde_json::json!({}),
+            ),
+            req(
+                ws,
+                proj,
+                "batch/c.md",
+                "created in the same batch",
+                serde_json::json!({}),
+            ),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(links_of("batch/a.md").await, ["batch/c.md", "r.md"]);
     }
 
     /// OKF v0.3 (§5) reads a bare `YYYY-MM-DD` timestamp as the START of that
