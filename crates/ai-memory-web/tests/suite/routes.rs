@@ -8187,3 +8187,71 @@ async fn web_pages_refuse_browser_caching() {
         "a static asset keeps its own caching"
     );
 }
+
+#[tokio::test]
+async fn mermaid_page_keeps_untrusted_markup_inert() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let source = r#"# Preview
+
+```mermaid
+flowchart LR
+  A["</code><script>alert(42)</script>"] --> B
+```
+
+```mermaid
+flowchart LR
+  A --> B
+  click A "https://example.invalid"
+```
+
+```mermaid
+sequenceDiagram
+    A->>B: Olá
+```
+
+```mermaid
+invalid </code><img src=x onerror=alert(42)>
+```
+
+```rust
+let x = "<svg>";
+```
+"#;
+    wiki.write_page(wiki_req(ws, proj, "example.md", source))
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/example.md")
+        .header(header::ACCEPT_LANGUAGE, "pt-BR")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(store.reader.clone(), wiki)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(!page.contains("<script>alert(42)"));
+    assert!(!page.contains("<img src=x"));
+    assert!(!page.contains("<svg>"));
+    assert!(!page.contains("href=\"https://example.invalid"));
+    assert!(page.contains("&lt;script&gt;alert(42)"));
+    assert!(page.contains("invalid &lt;/code&gt;"));
+    assert!(page.contains("language-rust"));
+    assert!(page.contains("Ver código Mermaid"));
+    assert_eq!(page.matches("data:image/svg+xml;base64,").count(), 2);
+    assert_eq!(page.matches("language-mermaid").count(), 4);
+}

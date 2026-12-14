@@ -13,6 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added local rendering of Mermaid diagrams in wiki pages, with expandable
+  source and a code fallback for unsupported diagrams.
+
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to
   the profile's `config.yaml` with a backup. Hermes still handles hook

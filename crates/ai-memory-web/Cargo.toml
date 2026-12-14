@@ -35,6 +35,7 @@ tower-http.workspace = true
 # `askama.toml`, which this crate does not have, and pulls in the
 # unmaintained `basic-toml` (RUSTSEC-2026-0374).
 askama.workspace = true
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 pulldown-cmark = { workspace = true, features = ["html"] }
 
 [build-dependencies]

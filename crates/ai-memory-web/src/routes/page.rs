@@ -31,10 +31,12 @@ pub(crate) struct NamespaceQuery {
     page: Option<String>,
 }
 
+type PageState = (Arc<WebState>, Arc<tokio::sync::Semaphore>);
+
 /// Handler for `GET /w/:workspace/:project/p/*path`.
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
-    State(state): State<Arc<WebState>>,
+    State((state, diagram_slots)): State<PageState>,
     level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
@@ -76,17 +78,41 @@ pub(crate) async fn handler(
     // Drop a leading H1 that repeats the title — the template already
     // renders the title in its header, so leaving it in the body
     // duplicates it.
-    let rendered = markdown::render_document(
-        markdown::strip_leading_h1(&markdown_doc.body, &meta.title),
-        &workspace,
-        &project,
-        &page_path,
-        &|link| {
-            state
-                .wiki
-                .page_file_exists(meta.workspace_id, meta.project_id, link)
-        },
-    );
+    let body = markdown::strip_leading_h1(&markdown_doc.body, &meta.title);
+    let wiki = state.wiki.clone();
+    let render = move |body: &str,
+                       ws: &str,
+                       project: &str,
+                       diagrams: Option<&ai_memory_core::i18n::Localizer>| {
+        markdown::render_document(
+            body,
+            ws,
+            project,
+            &page_path,
+            &|link| wiki.page_file_exists(meta.workspace_id, meta.project_id, link),
+            diagrams,
+        )
+    };
+    let rendered = if body.contains("mermaid")
+        && let Ok(permit) = diagram_slots.try_acquire_owned()
+    {
+        // Hold the permit on the worker, even if the request is cancelled.
+        let body = body.to_owned();
+        let ws = workspace.clone();
+        let proj = project.clone();
+        let locale = i18n.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            render(&body, &ws, &proj, Some(&locale))
+        })
+        .await
+        {
+            Ok(document) => document,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        render(body, &workspace, &project, None)
+    };
 
     // The far end of each link is filtered by what the viewer may read, so a
     // backlink from a restricted project never reaches the sidebar.

@@ -6,6 +6,8 @@
 //! prompts, hooks, or LLM output), so raw HTML is escaped and unsafe
 //! link schemes are neutralised.
 
+mod mermaid;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
@@ -35,6 +37,7 @@ pub fn render_document(
     project: &str,
     page: &PagePath,
     page_exists: &dyn Fn(&PagePath) -> bool,
+    diagrams: Option<&ai_memory_core::i18n::Localizer>,
 ) -> Rendered {
     // Rewrite `[[wikilinks]]` into ordinary markdown links BEFORE parsing.
     // pulldown-cmark consumes `[...]` as reference-link syntax, so the brackets
@@ -49,7 +52,11 @@ pub fn render_document(
         .by_ref()
         .map(|event| sanitize_event(event, workspace, project, page, page_exists));
     let mut out = String::with_capacity(body.len() + body.len() / 4);
-    html::push_html(&mut out, sanitized);
+    if let Some(i18n) = diagrams {
+        html::push_html(&mut out, mermaid::diagrams(sanitized, i18n));
+    } else {
+        html::push_html(&mut out, sanitized);
+    }
     Rendered {
         html: out,
         outline: with_headings.outline,
@@ -60,7 +67,7 @@ pub fn render_document(
 #[cfg(test)]
 fn render(body: &str, workspace: &str, project: &str) -> String {
     let root_page = PagePath::new("index.md").expect("valid page path");
-    render_document(body, workspace, project, &root_page, &|_| false).html
+    render_document(body, workspace, project, &root_page, &|_| false, None).html
 }
 
 /// Render bundled product docs with repository-aware links, without wiki routing.
@@ -1581,7 +1588,7 @@ mod tests {
         ];
         for (page, body, existing, href) in cases {
             let exists = |path: &PagePath| existing.contains(&path.as_str());
-            let html = render_document(body, "default", "scratch", page, &exists).html;
+            let html = render_document(body, "default", "scratch", page, &exists, None).html;
             assert!(
                 html.contains(&format!(r#"href="w/default/scratch/{href}""#)),
                 "{page} {body} with {existing:?} should open {href}: {html}"
@@ -1598,6 +1605,7 @@ mod tests {
             "scratch",
             &page,
             &|_| true,
+            None,
         )
         .html;
         assert!(!html.contains("w/default/scratch/p/"), "{html}");
@@ -1721,6 +1729,7 @@ mod tests {
             "scratch",
             &PagePath::new("index.md").unwrap(),
             &|_| false,
+            None,
         );
         let ids: Vec<&str> = rendered.outline.iter().map(|h| h.id.as_str()).collect();
         assert_eq!(ids, ["intro", "intro-1", "intro-2", "code-more"]);
@@ -1771,6 +1780,7 @@ mod reference_document_tests {
             "scratch",
             &ai_memory_core::PagePath::new("index.md").unwrap(),
             &|_| false,
+            None,
         );
         assert!(wiki.html.contains(r##"href="#nix--nixos">GitHub</a>"##));
     }
