@@ -153,8 +153,16 @@ from hook paths.
    that summary into a richer durable page or fans out into a
    multi-page batch under `concepts/`, `decisions/`, `gotchas/`. Consolidation
    prompts preserve the source material's dominant natural language and ask
-   the model to connect related pages with path-based wikilinks. The default
-   single-page and batch prompts lead the user content with their stable
+   the model to connect related pages with path-based wikilinks. The existing
+   titles block pairs each title with its project-relative path. A title
+   and path that do not fit the block's budget are omitted together.
+   When the model still links a page by its title (`[[Rotate service logs]]`),
+   consolidation and auto-improve point the link at that page's path and keep
+   the title as its label. This happens only when the target is not already a
+   page path and exactly one page in the project, or one other page of the same
+   batch or review, carries that title. An unknown or ambiguous title stays a
+   pending link.
+   The default single-page and batch prompts lead the user content with their stable
    blocks (the fixed batch text, meaning header + field schema, and the
    project instructions), followed by the current body / slot and title state, and
    only then the session id and observation dump, so providers with prefix

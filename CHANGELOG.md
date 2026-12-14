@@ -59,6 +59,16 @@ version in [`docs/changelog/`](docs/changelog/):
   recognizes Antigravity hooks and the status line when Windows wrote their
   binary by its 8.3 short name (`AI-MEM~1.EXE`, used for a path with a space),
   instead of leaving them behind. (#2870)
+- Included project-relative paths alongside existing titles in consolidation
+  prompts so the model can link to a known page even when its title
+  differs from the filename. When the model still links a page by its title,
+  consolidation and auto-improve now point the link at that page's path and
+  keep the title as its label, so `[[Rotate service logs]]` becomes
+  `[[procedures/rotate-logs.md|Rotate service logs]]` instead of a link to a
+  page that never exists. A target that is already a page path is left alone,
+  and so is a title that no page or several pages carry. Other pages written in
+  the same batch or proposed in the same review count, so links between them
+  resolve too. (#2869)
 
 ## [3.7.5] - 2026-12-12
 

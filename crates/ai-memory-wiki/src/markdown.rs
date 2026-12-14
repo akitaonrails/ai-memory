@@ -704,6 +704,29 @@ pub fn rewrite_wikilink_targets(
     page_path: &PagePath,
     redirects: &BTreeMap<String, String>,
 ) -> String {
+    rewrite_wikilinks_with(body, page_path, redirects, false)
+}
+
+/// [`rewrite_wikilink_targets`] for a link written with a page *title* as
+/// its target: an unlabelled `[[Title]]` keeps `Title` as its label, so the
+/// prose reads the same after the target becomes the page's path
+/// (`[[procedures/rotate-logs.md|Rotate service logs]]`, #2869). A link that
+/// already has a label keeps it, as in [`rewrite_wikilink_targets`].
+#[must_use]
+pub fn retarget_title_wikilinks(
+    body: &str,
+    page_path: &PagePath,
+    redirects: &BTreeMap<String, String>,
+) -> String {
+    rewrite_wikilinks_with(body, page_path, redirects, true)
+}
+
+fn rewrite_wikilinks_with(
+    body: &str,
+    page_path: &PagePath,
+    redirects: &BTreeMap<String, String>,
+    label_from_target: bool,
+) -> String {
     if redirects.is_empty() {
         return body.to_string();
     }
@@ -725,12 +748,19 @@ pub fn rewrite_wikilink_targets(
                 &line[pos..span.start],
                 page_path,
                 redirects,
+                label_from_target,
                 &mut out,
             );
             out.push_str(&line[span.clone()]);
             pos = span.end;
         }
-        rewrite_wikilink_targets_in_segment(&line[pos..], page_path, redirects, &mut out);
+        rewrite_wikilink_targets_in_segment(
+            &line[pos..],
+            page_path,
+            redirects,
+            label_from_target,
+            &mut out,
+        );
         out.push_str(terminator);
     }
     out
@@ -740,6 +770,7 @@ fn rewrite_wikilink_targets_in_segment(
     seg: &str,
     page_path: &PagePath,
     redirects: &BTreeMap<String, String>,
+    label_from_target: bool,
     out: &mut String,
 ) {
     let mut rest = seg;
@@ -773,6 +804,9 @@ fn rewrite_wikilink_targets_in_segment(
             if let Some(label) = label {
                 out.push('|');
                 out.push_str(label);
+            } else if label_from_target {
+                out.push('|');
+                out.push_str(unlabelled);
             }
             out.push_str("]]");
         } else {
@@ -2228,6 +2262,25 @@ mod tests {
             let from = extract_links(body, &PagePath::new(source).unwrap());
             assert_eq!(from[0].path.as_str(), "_rules/acme.md");
         }
+    }
+
+    /// #2869: a title link moves to the page's path and keeps the title as
+    /// its label; an explicit label, code and unmatched links stay as written.
+    #[test]
+    fn retarget_title_wikilinks_keeps_the_title_as_label() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let redirects = BTreeMap::from([(
+            "Rotate service logs.md".to_owned(),
+            "procedures/rotate-logs.md".to_owned(),
+        )]);
+        let body = "See [[Rotate service logs]], [[ Rotate service logs |the runbook]] \
+                    and [[Other page]].\n```\n[[Rotate service logs]]\n```\n";
+        assert_eq!(
+            retarget_title_wikilinks(body, &page, &redirects),
+            "See [[procedures/rotate-logs.md|Rotate service logs]], \
+             [[procedures/rotate-logs.md|the runbook]] and [[Other page]].\n\
+             ```\n[[Rotate service logs]]\n```\n"
+        );
     }
 
     /// #1943: only same-project links whose normalised target is a key in
