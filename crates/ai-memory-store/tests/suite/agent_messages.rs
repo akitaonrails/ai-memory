@@ -609,6 +609,83 @@ async fn a_held_message_keeps_its_slot_in_a_full_inbox() {
         .expect("a pop still frees a slot");
 }
 
+/// Repeating hold, send, release cannot grow a full inbox past its cap, and
+/// counting held mail toward the cap never puts it back in the queue: while held
+/// it stays out of the pending count and cannot be popped, even by id (#2884).
+#[tokio::test]
+async fn hold_send_release_cycles_cannot_grow_a_full_inbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "default", "project-a").await;
+    let b = project(&store, "default", "project-b").await;
+    let other = project(&store, "default", "project-c").await;
+
+    let mut ids = Vec::new();
+    for i in 0..MAX_PENDING_INBOX_MESSAGES {
+        ids.push(
+            store
+                .writer
+                .insert_message(message(a, b, &format!("msg {i}")))
+                .await
+                .unwrap(),
+        );
+    }
+    for (round, &held) in ids.iter().take(3).enumerate() {
+        store
+            .writer
+            .begin_message_edit(b.0, b.1, held)
+            .await
+            .unwrap()
+            .expect("a pending message can be held");
+        assert_eq!(
+            store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+            MAX_PENDING_INBOX_MESSAGES - 1,
+            "the notice count still excludes the held message"
+        );
+        assert!(
+            store
+                .writer
+                .pop_message(claim(b), Some(held))
+                .await
+                .unwrap()
+                .is_none(),
+            "a held message stays unclaimable while it counts toward the cap"
+        );
+        let err = store
+            .writer
+            .insert_message(message(a, b, &format!("flood {round}")))
+            .await
+            .expect_err("a held message must not free a slot");
+        assert!(err.to_string().contains("full"), "{err}");
+        assert!(
+            store
+                .writer
+                .finish_message_edit(b.0, b.1, held, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.reader.pending_message_count(b.0, b.1).await.unwrap(),
+            MAX_PENDING_INBOX_MESSAGES,
+            "round {round}: releasing the edit leaves the inbox at its cap"
+        );
+    }
+
+    // Control: the cap is per recipient, so a held message in b's inbox does not
+    // block mail to another project.
+    store
+        .writer
+        .begin_message_edit(b.0, b.1, ids[0])
+        .await
+        .unwrap()
+        .expect("a pending message can be held");
+    store
+        .writer
+        .insert_message(message(a, other, "elsewhere"))
+        .await
+        .expect("another recipient's inbox is unaffected");
+}
+
 /// A message being edited leaves the queue: it cannot be popped, counted or held
 /// twice, and only its own recipient project can hold, save or release it.
 #[tokio::test]

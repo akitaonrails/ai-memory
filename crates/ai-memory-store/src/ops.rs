@@ -7367,8 +7367,12 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         ));
     }
     let tx = conn.transaction()?;
-    // Backpressure: bound the recipient's pending depth. Counting inside the
-    // transaction (single-writer actor) makes the check-then-insert atomic.
+    // Backpressure: bound the recipient's pending depth. A message held for
+    // editing counts too, because saving or discarding the edit always returns
+    // it to `pending`. Claim paths and notice counts keep selecting `pending`
+    // only, so counting it here never makes held mail claimable. Counting
+    // inside the transaction (single-writer actor) makes the check-then-insert
+    // atomic.
     let pending: i64 = tx.query_row(
         "SELECT COUNT(*) FROM agent_messages \
          WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state IN ('pending', 'editing')",
@@ -7377,8 +7381,8 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
     )?;
     if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
         return Err(StoreError::InvalidState(format!(
-            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending messages); \
-             the recipient must pop or the sender cancel before more can be sent"
+            "recipient inbox is full ({MAX_PENDING_INBOX_MESSAGES} pending or held messages); \
+             the recipient must pop or finish editing, or the sender cancel, before more can be sent"
         )));
     }
     let id = MessageId::new();
