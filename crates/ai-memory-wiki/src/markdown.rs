@@ -687,8 +687,8 @@ pub fn normalize_wikilink_path(raw: &str) -> Option<PagePath> {
 }
 
 /// Rewrite `body`'s same-project wikilinks whose normalised path is a key
-/// in `redirects`, replacing the target with the mapped path and keeping
-/// any `|label`. Scope-qualified links, fenced code blocks and inline
+/// in `redirects`, replacing only the path and keeping each link's query,
+/// fragment and `|label`. Scope-qualified links, fenced code blocks and inline
 /// code spans are copied byte-identically, exactly as [`delink_wikilinks`]
 /// treats them, and so is every link whose target is not in the map.
 ///
@@ -797,10 +797,21 @@ fn rewrite_wikilink_targets_in_segment(
         let redirected = (workspace.is_none() && project.is_none())
             .then(|| normalize_link_target(&path_part, page_path))
             .flatten()
-            .and_then(|path| redirects.get(&path).cloned());
+            .and_then(|path| redirects.get(&path))
+            // A literal '#' starts a fragment and ']]' ends the link.
+            // Leave it pending if the proposed path would link elsewhere.
+            .filter(|path| {
+                !path.contains("]]")
+                    && normalize_link_target(path, page_path).as_deref() == Some(path.as_str())
+            });
         if let Some(target) = redirected {
             out.push_str("[[");
-            out.push_str(&target);
+            out.push_str(target);
+            // Lookup uses the page path alone. Each occurrence may point
+            // at a different section of that page (#1089).
+            if let Some(index) = path_part.find(['#', '?']) {
+                out.push_str(&path_part[index..]);
+            }
             if let Some(label) = label {
                 out.push('|');
                 out.push_str(label);
@@ -2264,6 +2275,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wikilink_redirects_leave_unrepresentable_destinations_alone() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let body = "[[First edition|the runbook]]";
+        for path in [
+            "notes/runbook#1.md",
+            "notes/runbook]]1.md",
+            "notes/runbook.MD",
+        ] {
+            let redirects = BTreeMap::from([("First edition.md".to_owned(), path.to_owned())]);
+            assert_eq!(retarget_title_wikilinks(body, &page, &redirects), body);
+        }
+        let literal = BTreeMap::from([(
+            "First edition.md".to_owned(),
+            "notes/runbook%231.md".to_owned(),
+        )]);
+        assert_eq!(
+            retarget_title_wikilinks(body, &page, &literal),
+            "[[notes/runbook%231.md|the runbook]]"
+        );
+    }
+
     /// #2869: a title link moves to the page's path and keeps the title as
     /// its label; an explicit label, code and unmatched links stay as written.
     #[test]
@@ -2280,6 +2313,26 @@ mod tests {
             "See [[procedures/rotate-logs.md|Rotate service logs]], \
              [[procedures/rotate-logs.md|the runbook]] and [[Other page]].\n\
              ```\n[[Rotate service logs]]\n```\n"
+        );
+    }
+
+    #[test]
+    fn wikilink_redirects_keep_the_query_and_fragment_on_each_occurrence() {
+        let page = PagePath::new("sessions/a.md").unwrap();
+        let redirects = BTreeMap::from([("Runbook.md".to_owned(), "ops/rotate.md".to_owned())]);
+        let body = "[[Runbook#restart]] and [[Runbook?lang=pt#revisão|review]]";
+        let by_title = retarget_title_wikilinks(body, &page, &redirects);
+        assert_eq!(
+            by_title,
+            "[[ops/rotate.md#restart|Runbook#restart]] and [[ops/rotate.md?lang=pt#revisão|review]]"
+        );
+        assert_eq!(
+            rewrite_local_wikilinks(&by_title, &page, ("default", "proj")),
+            "[Runbook#restart](../ops/rotate.md#restart) and [review](../ops/rotate.md?lang=pt#revisão)"
+        );
+        assert_eq!(
+            rewrite_wikilink_targets("[[Runbook.md?v=2]]", &page, &redirects),
+            "[[ops/rotate.md?v=2]]"
         );
     }
 
