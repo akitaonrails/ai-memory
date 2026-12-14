@@ -153,7 +153,12 @@ fn ai_memory_hooks(config: &str) -> Vec<(String, String)> {
         hooks: serde_json::Map<String, serde_json::Value>,
     }
 
-    let Ok(config) = serde_saphyr::from_str::<HookConfig>(config) else {
+    // PyYAML, which Hermes loads the file with, keeps the last of duplicate
+    // keys; serde-saphyr refuses them by default.
+    let options = serde_saphyr::options! {
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::LastWins,
+    };
+    let Ok(config) = serde_saphyr::from_str_with_options::<HookConfig>(config, options) else {
         return Vec::new();
     };
     let mut hooks = Vec::new();
@@ -384,6 +389,27 @@ hooks:
     - command: [ignored]
     - metadata:
         command: {END}
+    - command: {HOOK}
+"
+        );
+        assert_eq!(
+            ai_memory_hooks(&yaml),
+            [("pre_tool_call".into(), HOOK.into())]
+        );
+    }
+
+    /// Hermes loads the file with PyYAML, which keeps the last of duplicate
+    /// keys, so a repeated key elsewhere or a repeated event must not hide
+    /// the hooks.
+    #[test]
+    fn duplicate_keys_keep_the_last_value_as_pyyaml_does() {
+        let yaml = format!(
+            "model: a
+model: b
+hooks:
+  pre_tool_call:
+    - command: /usr/bin/other
+  pre_tool_call:
     - command: {HOOK}
 "
         );
