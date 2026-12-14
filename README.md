@@ -58,6 +58,12 @@ ai-memory removes those limits.
   shared per project; personal handoffs stay personal. Multi-user auth,
   per-person attribution, and an audit log are built in and are not a paid tier.
 
+- **It can share repository facts with other agent services.** An optional
+  GitHub-backed MCP store keeps cited, versioned Markdown entries in an
+  allowlisted repository, so agents outside the local ai-memory installation
+  can share context too. See
+  [`docs/repo-level-memory.md`](docs/repo-level-memory.md).
+
 - **Your memory is plain markdown.** The source of truth is a git-backed
   wiki of ordinary `.md` files: `grep` it, open it in Obsidian, edit it by
   hand, `rsync` it. The database is a derived index that can always be

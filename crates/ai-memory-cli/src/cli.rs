@@ -3038,7 +3038,7 @@ impl SchemaFlavor {
     }
 }
 
-/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 12 daily tools).
+/// Exposed MCP tool surface profile (`full` = all 31 tools, `core` = 12 daily tools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ToolProfileArg {
     /// Default 27-tool MCP surface.
@@ -3830,7 +3830,7 @@ pub struct InstallMcpArgs {
     /// wants `gemini`. Kimi Code and Kiro already get theirs; this overrides.
     #[arg(long, value_enum)]
     pub flavor: Option<SchemaFlavor>,
-    /// Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
+    /// Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 31 tools).
     #[arg(long = "tool-profile", value_enum)]
     pub tool_profile: Option<ToolProfileArg>,
     /// Reference the token by the `AI_MEMORY_AUTH_TOKEN` variable name
@@ -3883,7 +3883,7 @@ pub struct McpBridgeArgs {
     /// is explicit.
     #[arg(long, value_enum)]
     pub channel: Option<BridgeChannel>,
-    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools).
+    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 31 tools).
     #[arg(long = "profile", alias = "tool-profile", value_enum)]
     pub profile: Option<ToolProfileArg>,
 }

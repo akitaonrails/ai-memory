@@ -11,6 +11,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ## [Unreleased]
 
+### Added
+
+- Added allowlisted, GitHub-backed repository memory MCP tools for listing,
+  reading, writing and deleting shared Markdown entries, with citations,
+  versioning and expiry metadata. Expired entries are hidden from reads and
+  marked for audit rather than removed from Git history.
+
 ## [3.7.5] - 2026-12-12
 
 ### Fixed

@@ -1,1 +1,0 @@
-head -7 crates/ai-memory-cli/src/main.rs > main.rs.part1

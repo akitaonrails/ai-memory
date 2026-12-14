@@ -1,69 +1,95 @@
-# Repo‑Level Memory
+# Repository-level memory
 
-`ai-memory` now supports a **repo‑level memory store** that lives inside the target GitHub repository.  This gives agents a persistent, versioned, and auditable place to store decisions, notes, and context that can be shared across sessions and across different agents.
+Repository-level memory lets agents share Markdown notes across sessions by
+storing them in an allowlisted GitHub repository. Each entry records its source
+path, writer-supplied agent ID, timestamp, version, optional citation, and
+optional expiration.
 
-## How it works
+## Configure access
 
-* **Storage location** – a directory called `.ai-memory/repo-memory/<owner>/<repo>/` inside the repository.  
-* **File format** – each entry is a Markdown file (`.md`) that contains a JSON‑encoded `RepoMemoryEntry` struct (see the source for the exact schema).  
-* **Versioning** – every write creates a new commit on the repository’s default branch (`main`).  The commit message is generated automatically (`Update repo memory: <path>`).  
-* **Expiration** – each entry may specify an `expires_at` timestamp.  A background job runs hourly and either deletes the file or marks it as expired (currently it just logs the intention).
+Set `AI_MEMORY_GITHUB_TOKEN` through the service's secret manager. Use a
+fine-grained token with **Contents: read and write** permission, limited to
+the repositories that the service needs to access. Do not put the token in
+`config.toml` or commit it to a repository.
 
-## API (MCP)
-
-| Tool | Description |
-|------|-------------|
-| `list-repo-memory <owner/repo> [path]` | Returns a JSON array of all memory entries (optionally filtered by `path`). |
-| `get-repo-memory <owner/repo> <file_path>` | Returns the full entry for the given file path. |
-| `set-repo-memory <owner/repo> <file_path> <json_payload>` | Creates or updates the entry. The payload must be a JSON object that conforms to `RepoMemoryEntry`. |
-| `delete-repo-memory <owner/repo> <file_path>` | Removes the file from the repository (and thus from the memory store). |
-
-## Configuration
-
-The feature is enabled via the existing `ai-memory` configuration file (`AI_MEMORY_CONF` environment variable or `config.toml`).  Example entry:
+Add the same repositories to the allowlist:
 
 ```toml
 [repo_memory]
-dir = ".ai-memory/repo-memory"   # where the files are staged locally
-token = "ghp_XXXXXXXXXXXXXXXXXXXX" # GitHub token with repo scope
+allowed_repositories = ["org/repo"]
 ```
 
-## Usage example (pseudo‑code)
+An empty allowlist leaves the integration disabled, so repository-memory tool
+calls return a not-configured error. If the allowlist is configured but the
+token is missing, the server reports a configuration error at startup.
+Requests for repositories outside the allowlist are rejected before any
+GitHub API call.
 
-```rust
-let repo = "myorg/my-project".to_string();
-let store = RepoMemoryStore::new(
-    "ghp_...".into(),
-    repo,
-    std::path::PathBuf::from(".ai-memory/repo-memory"),
-).await?;
+The GitHub token is one server-side service credential, not a per-agent OAuth
+token. Every caller authorized to use this MCP server shares access to every
+allowlisted repository; configure only repositories intended for that trust
+group, and protect any non-loopback MCP listener with the server's normal
+authentication and allowed-host controls. This integration does not use
+`agent_id` as an authorization identity.
 
-// Create a new entry
-let entry = RepoMemoryEntry::new(
-    repo.clone(),
-    "docs/README.md".into(),
-    "## Decision log\n- 2026‑08‑24: switched to Git‑backed memory".into(),
-    "claudie-codex".into(),
-    None, // no expiry
-);
-store.add_entry(entry).await?;
+## MCP tools
 
-// List all entries for the repo
-let entries = store.list_entries().await?;
-println!("{} entries found", entries.len());
+The server exposes these tools:
+
+| Tool | Purpose |
+| --- | --- |
+| `repo_memory_list` | List active, unexpired entries for an allowlisted repository. |
+| `repo_memory_get` | Read the active entry associated with a source path. |
+| `repo_memory_set` | Create or update an entry, incrementing its version. |
+| `repo_memory_delete` | Delete an entry in a new Git commit; prior revisions remain in Git history. |
+
+All repository-memory tools are available in the `full` profile. The compact
+`core` profile intentionally omits them.
+
+Each entry is stored as Markdown with YAML front matter under
+`.ai-memory/repo-memory/`. The physical filename is a SHA-256 hash of the
+source path; the front matter carries the repository and source path. Writes
+use GitHub's Contents API and the repository's default branch. Updates include
+the current file SHA; if another writer changed the file first, the MCP tool
+returns a conflict and the caller must read and retry.
+
+Expired entries are hidden from list/get results. The service checks configured
+repositories hourly and marks expired entries with `status: expired`, retaining
+their contents and history for audit.
+
+## Examples
+
+A Claude Code agent can use the configured MCP server to retrieve context
+before editing a file:
+
+```javascript
+const result = await mcp.callTool("repo_memory_get", {
+  repo: "org/repo",
+  path: "docs/README.md"
+});
 ```
 
-## Benefits
+After a successful pull request merge, a custom agent can record a decision
+with a provenance link:
 
-* **Cross‑agent context** – any agent (Claude, Codex, custom agents) can read the same repo‑scoped memory.  
-* **Auditability** – Git history gives a clear record of who wrote what and when.  
-* **Expiration** – stale entries can be automatically removed, preventing memory bloat.  
-* **Zero extra runtime cost** – the heavy lifting is done by the existing GitHub API; no extra database is required.
+```javascript
+await mcp.callTool("repo_memory_set", {
+  repo: "org/repo",
+  path: "docs/README.md",
+  agent_id: "custom-agent",
+  citation: "https://github.com/org/repo/pull/42",
+  expires_at: null,
+  content: "## Decision\n\nThe merged change establishes the new API contract."
+});
+```
 
-## Migration
+Use an RFC 3339 timestamp for `expires_at` when an entry should expire. The
+writer-supplied `agent_id` is provenance metadata, not an authenticated
+identity claim.
 
-If you already have an `ai-memory` installation, just add the `[repo_memory]` section to your config and restart the service.  Existing agents will continue to work unchanged; the new tools become available instantly.
+## Validation
 
---- 
-
-*For more details, see the source code in `src/repo_memory/`.*
+The repository-memory tests use a local mock GitHub API. They cover Markdown
+front matter, create/update versioning, allowlist enforcement, conflict
+handling, expiry filtering and marking, and deletion. They do not require a
+personal GitHub token or a live test repository.

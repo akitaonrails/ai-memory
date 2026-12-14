@@ -839,6 +839,10 @@ pub struct Config {
     /// `AI_MEMORY_AUTH_TOKEN` env var or `[auth].bearer_token` in
     /// config.toml.
     pub auth: AuthSettings,
+    /// Optional GitHub-backed repository memory. Repository access is
+    /// allowlisted here; the write-capable token is accepted only from
+    /// `AI_MEMORY_GITHUB_TOKEN`, never from the config file.
+    pub repo_memory: RepoMemorySettings,
     /// `[auto_scope]` — isolation of the hook-published "current project"
     /// pointer used by MCP tools that omit `workspace`/`project`. The default
     /// `per_actor` mode keys it by whatever coordinate the caller has;
@@ -941,6 +945,7 @@ pub struct RuntimeEnv {
     process_cwd: Option<PathBuf>,
     server_url: Option<String>,
     auth_token: Option<String>,
+    pub(crate) repo_memory_github_token: Option<SecretString>,
     host_cwd: Option<String>,
     scope_cwd: Option<String>,
     ignore_marker: bool,
@@ -991,6 +996,7 @@ impl RuntimeEnv {
             process_cwd: std::env::current_dir().ok(),
             server_url: env_string("AI_MEMORY_SERVER_URL"),
             auth_token: env_string("AI_MEMORY_AUTH_TOKEN"),
+            repo_memory_github_token: env_secret("AI_MEMORY_GITHUB_TOKEN"),
             host_cwd: env_string("AI_MEMORY_HOST_CWD"),
             scope_cwd: env_string("AI_MEMORY_SCOPE_CWD"),
             // One-invocation escape hatch: run a command against the fallback
@@ -1839,6 +1845,7 @@ impl Default for Config {
             profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
             auth: AuthSettings::default(),
+            repo_memory: RepoMemorySettings::default(),
             auto_scope: AutoScopeSettings::default(),
             routing: RoutingSettings::default(),
             hook_spool: HookSpoolSettings::default(),
@@ -1852,6 +1859,15 @@ impl Default for Config {
             runtime_env: RuntimeEnv::default(),
         }
     }
+}
+
+/// `[repo_memory]` settings for GitHub-backed cross-agent context.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RepoMemorySettings {
+    /// Repositories the MCP tools may access, in `owner/repository` form.
+    /// An empty list disables repo-memory access.
+    pub allowed_repositories: Vec<String>,
 }
 
 /// `[run]` settings for the managed harness launcher.
@@ -5175,6 +5191,40 @@ mod tests {
     use rstest::rstest;
     use secrecy::{ExposeSecret, SecretString};
     use tempfile::TempDir;
+
+    #[test]
+    fn repo_memory_repositories_load_from_config_and_token_stays_runtime_only() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[repo_memory]\nallowed_repositories = [\"org/repo\"]\n",
+        )
+        .unwrap();
+        let token = SecretString::from("synthetic-github-token");
+        let runtime_env = RuntimeEnv {
+            repo_memory_github_token: Some(token),
+            ..RuntimeEnv::default()
+        };
+
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(tmp.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+
+        assert_eq!(config.repo_memory.allowed_repositories, ["org/repo"]);
+        assert_eq!(
+            config
+                .runtime_env
+                .repo_memory_github_token
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            Some("synthetic-github-token")
+        );
+        assert!(!format!("{config:?}").contains("synthetic-github-token"));
+    }
 
     #[test]
     fn auth_settings_debug_redacts_secrets_in_auth_and_config() {

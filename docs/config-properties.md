@@ -386,6 +386,15 @@ Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns alw
 | `session_ttl_secs` | `3600` (`DEFAULT_PER_KEY_TTL`) | `AI_MEMORY_AUTO_SCOPE__SESSION_TTL_SECS` | Lifetime of a per-key entry in the `per_session` and `per_actor` modes. 0 uses the default. |
 | `max_entries` | `4096` (`DEFAULT_MAX_ENTRIES`) | `AI_MEMORY_AUTO_SCOPE__MAX_ENTRIES` | Cap on the per-key map, evicting the oldest insertions first. |
 
+## `[repo_memory]`
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `allowed_repositories` | `[]` | — (TOML only) | GitHub repositories the MCP tools may access, in `owner/repository` form. An empty list disables the integration. |
+
+The GitHub token is environment-only: set `AI_MEMORY_GITHUB_TOKEN` through a
+secret manager. It is not accepted from `config.toml` or persisted by ai-memory.
+
 ## `[auth]`
 
 Keys that `ai-memory init` writes or generates are marked in the Purpose column. Prefer the environment variables for secrets.

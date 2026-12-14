@@ -19,6 +19,7 @@ pub mod launch_scope;
 pub mod messages;
 pub mod metrics;
 mod page_patch;
+pub mod repo_memory;
 pub mod self_service_keys;
 mod server;
 pub mod session_management;

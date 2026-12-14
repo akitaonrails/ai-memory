@@ -1,6 +1,6 @@
 ---
 name: ai-memory-durable-pages
-description: "Use this skill for any explicit wiki mutation in ai-memory: saving durable or time-bounded project knowledge, recording a rule or annotation, updating a note, or deleting a memory page. Trigger by semantic intent rather than exact wording; routine session capture is not a durable-page request."
+description: "Use this skill for any explicit durable-memory mutation in ai-memory: saving durable or time-bounded project knowledge, recording a rule or annotation, updating a wiki note, or creating, updating, or deleting shared repository memory. Trigger by semantic intent rather than exact wording; routine session capture is not a durable-page request."
 ---
 <!-- ai-memory-managed: routing-skill -->
 
@@ -23,6 +23,21 @@ Use this skill only for deliberate durable wiki mutations. Routine session captu
 - `memory_restore_page` lists a page's checkpoints (no `rev`) or writes an
   earlier version back (with `rev`), including a deleted page. It is admin
   only on a multi-user server and does not reach `scope: "profile"` pages.
+- `repo_memory_set` creates or updates a Markdown entry in an operator-allowlisted
+  GitHub repository; it increments the entry version and rejects concurrent
+  updates. `repo_memory_delete` removes one entry while preserving its Git history.
+  Both require the `full` MCP profile and an explicit user request; the agent ID is
+  writer-supplied metadata, not authenticated identity.
+
+## Shared repository memory
+
+Use the Git-backed `repo_memory_*` tools only when the user asks to read or change
+context shared across agents. The server operator must configure the repository
+allowlist and GitHub token; the token is server-side and must never be requested as
+a tool argument or exposed. Include a citation such as a merged pull request when
+useful, set `expires_at` only for time-bounded facts, and retry a reported write
+conflict only after reading the current entry. Delete only the entry the user
+explicitly asked to remove.
 
 ## Writing durable memory
 

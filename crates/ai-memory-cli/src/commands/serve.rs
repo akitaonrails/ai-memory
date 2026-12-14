@@ -1644,6 +1644,24 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         "active-project isolation mode"
     );
     let decay_params = config.decay.decay_params();
+    let repo_memory = if config.repo_memory.allowed_repositories.is_empty() {
+        None
+    } else {
+        let token = config
+            .runtime_env
+            .repo_memory_github_token
+            .clone()
+            .ok_or_else(|| {
+                anyhow::anyhow!("repo_memory.allowed_repositories requires AI_MEMORY_GITHUB_TOKEN")
+            })?;
+        Some(Arc::new(
+            ai_memory_mcp::repo_memory::RepoMemoryService::new(
+                token,
+                config.repo_memory.allowed_repositories.clone(),
+            )
+            .context("configuring GitHub-backed repository memory")?,
+        ))
+    };
     let mut server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
         .with_wiki(wiki.clone())
         .with_decay_params(decay_params)
@@ -1679,8 +1697,28 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             args.mcp_tool_profile
                 .map_or(ai_memory_mcp::McpToolProfile::Full, Into::into),
         );
+    if let Some(service) = repo_memory.clone() {
+        server = server.with_repo_memory(service);
+    }
     if let Some(e) = embedder.clone() {
         server = server.with_embedder(e);
+    }
+    if let Some(service) = repo_memory {
+        let expiry_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = expiry_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(error) = service.expire_all().await {
+                            tracing::error!(error = %error, "repo-memory expiry pass failed");
+                        }
+                    }
+                }
+            }
+        });
     }
     let consolidator_setup =
         configure_consolidator(config, server, &store, &wiki, ws, proj, &provider_health)?;

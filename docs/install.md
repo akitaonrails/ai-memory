@@ -2681,7 +2681,7 @@ either way. Gemini CLI and Antigravity CLI normalize schemas client-side and
 need neither.
 
 **For tight context budgets, select the compact 12-tool `core` MCP profile.**
-Default `/mcp` exposes all 27 tools. Pass `--tool-profile core` to
+Default `/mcp` exposes all 31 tools. Pass `--tool-profile core` to
 `ai-memory install-mcp` (which appends `?profile=core` on HTTP URLs, composes
 with `?flavor=`, and passes `--profile core` on `mcp-bridge` entries), run
 `ai-memory mcp-bridge --profile core`, or set a server-wide floor with

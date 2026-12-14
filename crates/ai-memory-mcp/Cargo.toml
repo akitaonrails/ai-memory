@@ -49,6 +49,9 @@ getrandom.workspace = true
 # timestamps + delta against now). The rest of the crate doesn't
 # need a clock dep.
 jiff.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+serde-saphyr.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

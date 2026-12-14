@@ -2062,12 +2062,12 @@ curl -s 'http://127.0.0.1:49374/mcp?flavor=gemini' \
 
 Clients that load every MCP tool schema into the prompt up front (without
 deferred tool search) can opt into a 12-tool daily coding surface while leaving
-default `/mcp` at all 27 tools:
+default `/mcp` at all 31 tools:
 
 - **Per client at install time:** `ai-memory install-mcp --client <client> --tool-profile core --apply` (appends `?profile=core` on HTTP URLs, composes after `?flavor=`, and passes `--profile core` on `mcp-bridge` entries; `ai-memory uninstall` removes every combination).
 - **Direct HTTP query marker:** `/mcp?profile=core` (or `/mcp?flavor=gemini&profile=core`).
 - **Stdio bridge:** `ai-memory mcp-bridge --profile core` (alias `--tool-profile core`), which sends `profile=core` upstream and enforces the same allowlist locally.
-- **Server-wide floor:** `ai-memory serve --mcp-tool-profile core`, which restricts stdio and `/mcp` so `?profile=full` cannot widen the server back to 27 tools.
+- **Server-wide floor:** `ai-memory serve --mcp-tool-profile core`, which restricts stdio and `/mcp` so `?profile=full` cannot widen the server back to 31 tools.
 
 `core` enables `memory_query`, `memory_read_page`, `memory_recent`,
 `memory_write_page`, `memory_patch_page`, `memory_handoff_list`,

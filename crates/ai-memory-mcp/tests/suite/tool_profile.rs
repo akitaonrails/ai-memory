@@ -1,12 +1,13 @@
 //! Adversarial HTTP MCP integration tests for [`McpToolProfile`] (`docs/security-boundaries.md` row 39).
 //!
 //! Verifies over real Axum `/mcp` Streamable HTTP requests that:
-//! 1. Default `/mcp` keeps all 27 tools untouched, while `/mcp?profile=core`
+//! 1. Default `/mcp` keeps all 31 tools untouched, while `/mcp?profile=core`
 //!    (and `/mcp?flavor=gemini&profile=core`) serves strictly the 12 core daily
 //!    tools (with schema dialect transforms composed cleanly).
-//! 2. Calling all 15 non-core tools (including `memory_delete_page`,
+//! 2. Calling all 19 non-core tools (including `memory_delete_page`,
 //!    `memory_write_pages_batch`, `memory_forget_sweep`, and
-//!    `memory_handoff_begin`) on `/mcp?profile=core` is refused at the
+//!    `memory_handoff_begin` and all repository-memory tools)
+//!    on `/mcp?profile=core` is refused at the
 //!    `ServerHandler::call_tool` choke point with JSON-RPC `invalid_params`
 //!    (`-32602`) and mutates zero state, while core tools (`memory_write_page`,
 //!    `memory_query`, `memory_handoff_list`, and the full
@@ -111,7 +112,7 @@ fn call_tool_request(name: &str, arguments: Value) -> Value {
 }
 
 #[tokio::test]
-async fn tools_list_serves_all_27_by_default_and_strictly_12_core_tools_under_profile_core() {
+async fn tools_list_serves_all_31_by_default_and_strictly_12_core_tools_under_profile_core() {
     let tmp = TempDir::new().unwrap();
     let (router, _store, _ws, _api, _web) = make_router(&tmp, McpToolProfile::Full).await;
 
@@ -121,8 +122,8 @@ async fn tools_list_serves_all_27_by_default_and_strictly_12_core_tools_under_pr
         .expect("default tools/list result");
     assert_eq!(
         default_tools.len(),
-        27,
-        "default /mcp must expose all 27 tools"
+        31,
+        "default /mcp must expose all 31 tools"
     );
     let default_names: BTreeSet<&str> = default_tools
         .iter()
@@ -150,8 +151,8 @@ async fn tools_list_serves_all_27_by_default_and_strictly_12_core_tools_under_pr
     }
     assert_eq!(
         default_names.difference(&core_names).count(),
-        15,
-        "exactly 15 tools must remain excluded from core"
+        19,
+        "exactly 19 tools must remain excluded from core"
     );
 
     // Combining ?flavor=gemini&profile=core filters to the 12 core tools AND
@@ -244,7 +245,7 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
         "expected written page in query hits: {query_text}"
     );
 
-    // Adversarial bypass attempts on /mcp?profile=core: all 15 non-core tools must
+    // Adversarial bypass attempts on /mcp?profile=core: all 19 non-core tools must
     // fail closed at ServerHandler::call_tool with JSON-RPC -32602 (invalid_params)
     // and zero side effects.
     let full_list = post_jsonrpc(&router, "/mcp", list_tools_request()).await;
@@ -369,6 +370,30 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
                 "project": "acme-api",
             }),
         ),
+        (
+            "repo_memory_set",
+            json!({
+                "repo": "example/project",
+                "path": "docs/README.md",
+                "content": "not written",
+                "agent_id": "test",
+            }),
+        ),
+        (
+            "repo_memory_delete",
+            json!({
+                "repo": "example/project",
+                "path": "docs/README.md",
+            }),
+        ),
+        ("repo_memory_list", json!({"repo": "example/project"})),
+        (
+            "repo_memory_get",
+            json!({
+                "repo": "example/project",
+                "path": "docs/README.md",
+            }),
+        ),
     ];
     let tested_non_core: BTreeSet<String> = non_core_calls
         .iter()
@@ -381,8 +406,8 @@ async fn adversarial_tools_call_refuses_hidden_tools_on_profile_core_without_sid
         .collect();
     assert_eq!(
         tested_non_core.len(),
-        15,
-        "core profile must leave strictly 15 non-core tools"
+        19,
+        "core profile must leave strictly 19 non-core tools"
     );
     assert_eq!(
         tested_non_core, expected_non_core,
