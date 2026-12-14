@@ -10445,7 +10445,16 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
         assert!(!w1.project_root(ws, proj).join("notes/b.md").exists());
-        assert!(!w1.project_root(ws, proj).join("notes/_meta.md").exists());
+        // Compare exact names: on a case-insensitive filesystem (Windows, macOS)
+        // `notes/_meta.md` would resolve to the `notes/_Meta.md` page written above.
+        let nested: Vec<String> = std::fs::read_dir(w1.project_root(ws, proj).join("notes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !nested.iter().any(|name| name == "_meta.md"),
+            "a nested _meta.md was written: {nested:?}"
+        );
         drop(s1);
 
         let dst = TempDir::new().unwrap();
