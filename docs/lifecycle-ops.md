@@ -20,7 +20,7 @@ on a homelab box where mistakes are harder to undo.
 | `move-session <id> --to --confirm` | ✅ yes | no | yes (move it back) | Re-stamps one session (or every session touching `--from-project`) into another project: `sessions`, `observations`, its `handoffs`, consolidation jobs and map-reduce checkpoints, auto-improve runs/claims, profile prompt candidates, ingest keys, its `retrieval_history` rows and its `sessions/<id>.md` page (along with its page feedback, query signals, entity links, and resolved page links under `--pages move`), one transaction per session; the page file moves with it (`--pages move`, default) or is retired for regeneration. Without `--confirm` it is a real dry run (rolled back). Refuses with `409` an open session or a pending consolidation job unless `--force`. |
 | `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ yes | writes rule-based `sessions/<id>.md` pages, their session summary pointers and observation watermarks | no (a later consolidation or end replaces the pointer; raw capture stays until the forget sweep) | Preview by default: a bounded, read-only selection. Only `--confirm` writes, one per-session CAS; sessions whose capture, page or eligibility changed after selection are skipped. Root-only in multi-user mode. |
 | `repair-backfill-timestamps --project --confirm` | ✅ yes | no | yes, if the operator kept the audit row or the CLI's before/after report (nothing else) | Corrects `sessions.started_at`/`ended_at` for sessions an older `backfill` imported before it carried the transcript's own event time. The CLI reads the operator's local transcripts read-only and posts candidate `(session_id, started_at, ended_at)` tuples to `POST /admin/repair-session-times`, which validates each one against `(workspace, project)` (a candidate outside that scope is `not_found` and untouched), only rewrites a row whose `started_at` postdates the candidate's own end (`not_flattened` otherwise, so a correctly hook-captured session or a re-run is a no-op), refuses negative/inverted/future-dated times, and never assigns an end time to a session still open. Without `--confirm` the server validates and reports inside a rolled-back transaction, so it is a real dry run; a confirmed run writes one `audit_log` row per request with the before/after times. Touches only the two timestamp columns of rows already in scope; `observations` and pages (including the session's own page frontmatter) are untouched. |
-| `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball from the server's online `sqlite3 .backup` plus the wiki tree. Safe alongside the live writer. |
+| `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball of the SQLite snapshot and wiki tree. The database stays writable, but hooks can wait for ledger appends during staging. |
 | [`forget-sweep` raw observation pass](#backfill-session-summaries) | ✅ yes | old observations from sessions with a live summary in this project | only from a prior backup | Off by default. `--dry-run` reports `observations_prunable`. |
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
@@ -1395,8 +1395,10 @@ What happens on the server:
    A blocking worker then holds the git adapter lock to pause ledger appends
    and checkpoints, takes a SQLite online-backup snapshot, and stages it with
    the wiki tree (including git history) in a private uncompressed tar file.
-   Page mutations stay paused until staging finishes; DB-only capture can
-   continue through the writer actor.
+   The copy reads one SQLite snapshot, so commits by the live writer do
+   not restart it. Later commits stay out of the backup. The WAL can grow
+   until the database copy finishes and releases its read transaction.
+   Page mutations stay paused until staging finishes.
 2. The locks are released before compression. The server gzips the staged tar
    off the async runtime. `<data_dir>/config.toml` is included when present.
 3. Response body IS the gzipped tarball
@@ -1408,7 +1410,11 @@ and git commands during a backup: they do not participate in those locks.
 Config edits and hook ledger appends are not atomic transactions with DB
 capture; the backup does not turn them into one. Staging needs temporary disk
 space for the database and an uncompressed archive, plus the compressed output.
-A cancelled request keeps the locks until its staging worker really finishes.
+Allow time for staging when scheduling a large backup. There is no fixed
+time limit. Hook processing can wait on the ledger lock, and events may
+accumulate in the client spool. Prefer a quiet period for large stores.
+Cancelling the request leaves the locks in place until the staging worker
+finishes.
 
 The CLI replaces `--to` after receiving the full response and checking its gzip
 signature. An interrupted download or a body without that signature keeps the

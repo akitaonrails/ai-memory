@@ -26,6 +26,9 @@ version in [`docs/changelog/`](docs/changelog/):
   branches. Both now skip a blank title: the database fallback uses the
   indexed title, then the H1, then the path stem, and the admin route uses the
   H1, then the path stem. (#2889, #2891)
+- Kept online backups on one SQLite snapshot so concurrent writes no longer
+  restart the database copy. Repeated restarts could keep hook events
+  waiting for the ledger lock until the store went quiet. (#2900)
 - Routed Antigravity hook events by `workspacePaths[0]` instead of `cwd`.
   Antigravity documents `cwd` as the agent's default command directory, and a
   tool call on a file outside the repository (a schema directory, a

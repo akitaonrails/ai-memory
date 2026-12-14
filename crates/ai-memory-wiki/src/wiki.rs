@@ -684,8 +684,7 @@ impl Wiki {
                     wiki.inspect_wiki_tree()?;
                     let staging = tempfile::tempdir()?;
                     let database = staging.path().join("memory.sqlite");
-                    conn.backup(c"main", &database, None::<fn(_)>)
-                        .map_err(ai_memory_store::StoreError::from)?;
+                    ReaderPool::snapshot_connection_to(conn, &database)?;
                     after_database();
                     let mut file = tempfile::tempfile()?;
                     let mut archive = tar::Builder::new(&mut file);

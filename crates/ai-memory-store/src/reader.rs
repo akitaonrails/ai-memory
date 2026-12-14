@@ -11076,11 +11076,17 @@ impl ReaderPool {
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn snapshot_to(&self, dest_path: PathBuf) -> StoreResult<()> {
-        self.with_conn(move |conn| {
-            conn.backup(rusqlite::MAIN_DB, &dest_path, rusqlite::backup::NO_PROGRESS)
-                .map_err(StoreError::from)
-        })
-        .await
+        self.with_conn(move |conn| Self::snapshot_connection_to(conn, &dest_path))
+            .await
+    }
+
+    /// Copy from an already checked-out reader, for callers holding the
+    /// wiki and ledger locks inside [`Self::with_conn`].
+    ///
+    /// # Errors
+    /// Propagates errors reading the source or writing the snapshot.
+    pub fn snapshot_connection_to(conn: &Connection, dest_path: &Path) -> StoreResult<()> {
+        snapshot_database(conn, dest_path, rusqlite::backup::NO_PROGRESS)
     }
 
     /// Assemble a [`BriefingSnapshot`] — pure SQL aggregation across
@@ -18798,6 +18804,20 @@ fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     }
 }
 
+fn snapshot_database(
+    conn: &Connection,
+    dest_path: &Path,
+    progress: Option<impl Fn(rusqlite::backup::Progress)>,
+) -> StoreResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    // BEGIN is deferred. Read the source before the first backup step so
+    // subsequent WAL commits cannot restart the copy between steps (#2900).
+    tx.query_row("PRAGMA main.schema_version", [], |_| Ok(()))?;
+    tx.backup(rusqlite::MAIN_DB, dest_path, progress)?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn open_read_only(path: &Path) -> StoreResult<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -18809,6 +18829,47 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn online_snapshot_keeps_its_first_read_across_wal_commits() {
+        use rusqlite::{Connection, backup::Progress};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let dest = tmp.path().join("backup.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        // Force multiple 100-page backup steps, regardless of page size.
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(value INTEGER, padding BLOB);
+                 INSERT INTO probe SELECT 0, zeroblob(200 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let wrote = std::cell::Cell::new(false);
+        super::snapshot_database(
+            &reader,
+            &dest,
+            Some(|step: Progress| {
+                if step.remaining > 0 && !wrote.replace(true) {
+                    writer.execute("UPDATE probe SET value = 1", []).unwrap();
+                }
+            }),
+        )
+        .unwrap();
+        assert!(wrote.get());
+        let value = |conn: &Connection| {
+            conn.query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert!(reader.is_autocommit());
+        assert_eq!(value(&reader), 1);
+        assert_eq!(value(&Connection::open(&dest).unwrap()), 0);
+        // A failed copy must also return the reader to the pool unpinned.
+        assert!(super::ReaderPool::snapshot_connection_to(&reader, tmp.path()).is_err());
+        assert!(reader.is_autocommit());
+    }
 
     #[tokio::test]
     async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
