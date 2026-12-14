@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.list` accepts `claimableOnly` (sent as `claimable_only`), with
+  optional `agent` and `sessionId`, to list only the inbox mail this session
+  could claim with `messages.pop`. (#2856)
 - `messages.send` accepts `expiresAt` (sent as `expires_at`), an RFC 3339
   instant or a `YYYY-MM-DD` date after which the server stops delivering the
   message, and returns the stored `expiresAt`. Listed and popped messages

@@ -56,7 +56,7 @@ de 12 ferramentas):
 | Ferramenta | Papel |
 |---|---|
 | `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. |
 | `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
@@ -112,6 +112,25 @@ Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicada
 exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
 apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
 ela nunca vira mensagem compartilhada.
+
+### Listando só o que você pode reivindicar
+
+`memory_message_list` mostra a caixa de entrada inteira, incluindo mensagens
+endereçadas a outros harnesses e sessões. Quando várias sessões dividem a
+caixa de entrada de um projeto, passe `claimable_only: true` (CLI `message list
+--claimable-only`, `claimable_only=true` em `GET /messages`) para ver só o que
+a sessão chamadora pode retirar: mensagens compartilhadas, as do seu harness e
+as da sua sessão, sem as expiradas.
+
+O servidor decide com o mesmo reivindicador e a mesma regra de reivindicação
+do `memory_message_pop`, então a lista filtrada nunca oferece uma mensagem que
+o pop recusaria. Um cliente com sessão é filtrado como a própria sessão. Um
+cliente estático passa `agent` e `session_id` como faria num pop (CLI
+`--agent`, `--session`); um `session_id` que nomeia outra sessão de um chamador
+com sessão, ou uma sessão que o chamador não vê, é recusado do mesmo jeito que
+o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
+`claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
+isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
 
 ### Mensagens que expiram
 
@@ -211,6 +230,7 @@ echo "…request…" | ai-memory message send --to-workspace default --to-projec
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <id-da-sua-sessao>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \

@@ -86,6 +86,7 @@ cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Pendin
 cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }only session { $value0 } can pop it
 cli-message-expires-at = { "    " }expires { $value0 }
+cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No pending messages in { $value0 }/{ $value1 }'s inbox.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requires exactly one of --id <MESSAGE_ID> or --all
 cli-message-cancelled-message-in-workspace-project = Cancelled { $value0 } { $value1 ->

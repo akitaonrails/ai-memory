@@ -825,9 +825,25 @@ export class MessagesNamespace {
       throw new ArgumentError(`${where}: box must be "inbox" or "outbox"`);
     }
     if (a.afterId !== undefined) requireText(a.afterId, "afterId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.claimableOnly !== true && (a.agent !== undefined || a.sessionId !== undefined)) {
+      throw new ArgumentError(`${where}: agent and sessionId need claimableOnly`);
+    }
+    if (a.claimableOnly === true && a.box === "outbox") {
+      throw new ArgumentError(`${where}: claimableOnly applies to the inbox only`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_list",
-      wire({ ...scopeWire(scope), box: a.box, limit: a.limit, after_id: a.afterId }),
+      wire({
+        ...scopeWire(scope),
+        box: a.box,
+        limit: a.limit,
+        after_id: a.afterId,
+        claimable_only: a.claimableOnly === true ? true : undefined,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
       false,
       options,
     );

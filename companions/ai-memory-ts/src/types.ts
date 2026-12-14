@@ -1145,6 +1145,16 @@ export interface ListMessagesArgs extends ScopedArgs {
    * omit it for the first page. An unknown or foreign id yields an empty page.
    */
   afterId?: string;
+  /**
+   * Inbox only: return just the messages this session could claim with
+   * {@link MessagesNamespace.pop} (shared mail, mail for its harness, mail
+   * for its session). The server applies the pop's own rule.
+   */
+  claimableOnly?: boolean;
+  /** With `claimableOnly`: the receiving harness, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** With `claimableOnly`: your own session id, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
 }
 
 /** Result of {@link MessagesNamespace.list}. */

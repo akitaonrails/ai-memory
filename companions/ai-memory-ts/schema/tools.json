@@ -498,10 +498,22 @@
           "string"
         ]
       },
+      "agent": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
       "box": {
         "type": [
           "null",
           "string"
+        ]
+      },
+      "claimable_only": {
+        "type": [
+          "boolean",
+          "null"
         ]
       },
       "limit": {
@@ -511,6 +523,12 @@
         ]
       },
       "project": {
+        "type": [
+          "null",
+          "string"
+        ]
+      },
+      "session_id": {
         "type": [
           "null",
           "string"

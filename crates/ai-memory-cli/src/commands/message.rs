@@ -56,6 +56,10 @@ struct AgentMessage {
 #[derive(Debug, Deserialize)]
 struct ListMessagesResponse {
     messages: Vec<AgentMessage>,
+    /// Echoed by a server that applied `claimable_only` (#2856). An older
+    /// server ignores the parameter and returns the whole inbox.
+    #[serde(default)]
+    claimable_only: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -218,17 +222,32 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let mailbox = if args.outbox { "outbox" } else { "inbox" };
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
 
-    let response: ListMessagesResponse = get_message_list(
-        &endpoint,
-        &[
-            ("workspace", workspace.as_str()),
-            ("project", project.as_str()),
-            ("box", mailbox),
-            ("limit", &args.limit.to_string()),
-        ],
-    )
-    .await?;
+    let limit = args.limit.to_string();
+    let mut query = vec![
+        ("workspace", workspace.as_str()),
+        ("project", project.as_str()),
+        ("box", mailbox),
+        ("limit", limit.as_str()),
+    ];
+    if args.claimable_only {
+        query.push(("claimable_only", "true"));
+        if let Some(agent) = args.agent.as_deref() {
+            query.push(("agent", agent));
+        }
+        if let Some(session) = args.session.as_deref() {
+            query.push(("session_id", session));
+        }
+    }
+    let response: ListMessagesResponse = get_message_list(&endpoint, &query).await?;
+    if args.claimable_only && !response.claimable_only {
+        anyhow::bail!(
+            "{}",
+            i18n.text("cli-message-server-does-not-filter-claimable-mail")
+        );
+    }
 
     if args.json {
         outln!("{}", serde_json::to_string_pretty(&response.messages)?)?;

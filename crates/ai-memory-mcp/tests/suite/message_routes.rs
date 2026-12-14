@@ -542,3 +542,58 @@ async fn message_expiry_is_validated_listed_and_refused_over_http() {
         "{error}"
     );
 }
+
+/// `GET /messages?claimable_only=true` (#2856) filters with the pop's own
+/// claimant: without a session only unaddressed mail is listed, a visible
+/// `session_id` adds its mail, a hidden one is refused, and the response says
+/// the filter ran so an older server's unfiltered answer is detectable.
+#[tokio::test]
+async fn claimable_only_lists_per_visible_session_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    for (native, owner) in [("s-alice", "user:alice"), ("s-bob", "user:bob")] {
+        f.store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::from_native(native),
+                workspace_id: f.ws,
+                project_id: f.open_b,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some(owner.into()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    f.seed(f.open_a, f.open_b).await;
+    let mut addressed = send_body("open-a", "open-b");
+    addressed["to_session"] = json!("s-alice");
+    let (status, sent) = f.post(alice, "/messages/send", addressed).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+
+    let get = |query: &str| {
+        let req = Request::builder()
+            .uri(format!("/messages?workspace=w&project=open-b&{query}"))
+            .header("authorization", format!("Bearer {}", f.alice))
+            .body(Body::empty())
+            .unwrap();
+        reply(f.app.clone(), req)
+    };
+    let (status, plain) = get("box=inbox").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 2);
+    assert!(plain.get("claimable_only").is_none());
+
+    let (_, shared_only) = get("claimable_only=true").await;
+    assert_eq!(shared_only["claimable_only"], true);
+    assert_eq!(shared_only["messages"].as_array().unwrap().len(), 1);
+    let (_, own) = get("claimable_only=true&session_id=s-alice").await;
+    assert_eq!(own["messages"].as_array().unwrap().len(), 2);
+    let (status, hidden) = get("claimable_only=true&session_id=s-bob").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{hidden}");
+    let (status, _) = get("session_id=s-alice").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

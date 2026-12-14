@@ -216,6 +216,9 @@ Methods: `messages.list`
 | `box` | `box` |
 | `limit` | `limit` |
 | `after_id` | `afterId` |
+| `claimable_only` | `claimableOnly` |
+| `agent` | `agent` |
+| `session_id` | `sessionId` |
 
 ## `memory_message_pop`
 

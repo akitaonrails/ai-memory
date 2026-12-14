@@ -1666,3 +1666,139 @@ async fn purge_expired_messages_deletes_only_this_inboxs_expired_pending_mail() 
         assert_eq!(n == 1, kept, "{id}");
     }
 }
+
+/// One project's inbox with mail for every kind of address: shared, each of
+/// two harnesses, each of two Codex sessions, and an expired shared notice.
+/// Returns the store, the recipient and the sessions `(codex a, codex b,
+/// claude)`.
+async fn addressed_inbox() -> (
+    tempfile::TempDir,
+    Store,
+    (WorkspaceId, ProjectId),
+    [SessionId; 3],
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let codex_a = session(&store, b, AgentKind::Codex).await;
+    let codex_b = session(&store, b, AgentKind::Codex).await;
+    let claude = session(&store, b, AgentKind::ClaudeCode).await;
+    let addresses: [(Option<AgentKind>, Option<SessionId>, bool); 6] = [
+        (None, None, false),
+        (Some(AgentKind::Codex), None, false),
+        (Some(AgentKind::ClaudeCode), None, false),
+        (Some(AgentKind::Codex), Some(codex_a), false),
+        (None, Some(codex_b), false),
+        (None, None, true),
+    ];
+    for (i, (to_agent, to_session, expired)) in addresses.into_iter().enumerate() {
+        let mut m = message(a, b, &format!("mail {i}"));
+        m.to_agent = to_agent;
+        m.to_session = to_session;
+        m.expires_at = Some(jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1));
+        let id = store.writer.insert_message(m).await.unwrap();
+        if expired {
+            expire_now(&store, id);
+        }
+    }
+    (tmp, store, b, [codex_a, codex_b, claude])
+}
+
+/// `list_claimable_messages` returns exactly the mail the pop accepts from
+/// the same claimant (#2856), for every combination of harness and session
+/// several sessions of one project can present (invariant #16). Each
+/// claimant gets a fresh inbox: its claimable listing must equal the set of
+/// ids a pop by id hands it, in queue order, and be a subset of the plain
+/// listing.
+#[tokio::test]
+async fn the_claimable_listing_is_exactly_what_pop_accepts() {
+    for claimant in 0..6 {
+        let (_tmp, store, b, [codex_a, codex_b, claude]) = addressed_inbox().await;
+        let (agent, session) = [
+            (AgentKind::Codex, Some(codex_a)),
+            (AgentKind::Codex, Some(codex_b)),
+            (AgentKind::Codex, None),
+            (AgentKind::ClaudeCode, Some(claude)),
+            (AgentKind::ClaudeCode, None),
+            (AgentKind::Other, None),
+        ][claimant];
+        let mut c = claim(b);
+        c.claiming_agent = agent;
+        c.claiming_session = session;
+        let listed: Vec<_> = store
+            .reader
+            .list_claimable_messages(c.clone(), 50, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let all: Vec<_> = store
+            .reader
+            .list_messages(b.0, b.1, MessageBox::Inbox, 50)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(listed.iter().all(|id| all.contains(id)), "{claimant}");
+        let mut accepted = Vec::new();
+        for id in &all {
+            if let Ok(Some(m)) = store.writer.pop_message(c.clone(), Some(*id)).await {
+                accepted.push(m.id);
+            }
+        }
+        // The expired notice is not in `all`; pop refuses it by id as well.
+        assert_eq!(
+            listed, accepted,
+            "claimant {claimant}: {agent:?} {session:?}"
+        );
+        assert!(
+            !listed.is_empty(),
+            "every claimant can take the shared mail"
+        );
+    }
+}
+
+/// The claimable view of each sibling session leaves out mail addressed to
+/// the other one and to the other harness, and honours the `after` cursor.
+#[tokio::test]
+async fn sibling_sessions_see_only_their_own_claimable_mail() {
+    let (_tmp, store, b, [codex_a, codex_b, _claude]) = addressed_inbox().await;
+    let view = |session| {
+        let mut c = claim(b);
+        c.claiming_agent = AgentKind::Codex;
+        c.claiming_session = Some(session);
+        let store = &store;
+        async move {
+            store
+                .reader
+                .list_claimable_messages(c, 50, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|m| m.body)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(view(codex_a).await, ["mail 0", "mail 1", "mail 3"]);
+    assert_eq!(view(codex_b).await, ["mail 0", "mail 1", "mail 4"]);
+    let mut c = claim(b);
+    c.claiming_agent = AgentKind::Codex;
+    c.claiming_session = Some(codex_a);
+    let first = store
+        .reader
+        .list_claimable_messages(c.clone(), 1, None)
+        .await
+        .unwrap();
+    let rest: Vec<_> = store
+        .reader
+        .list_claimable_messages(c, 50, Some(first[0].id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.body)
+        .collect();
+    assert_eq!(rest, ["mail 1", "mail 3"]);
+}

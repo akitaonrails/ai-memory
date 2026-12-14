@@ -13,6 +13,16 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- `memory_message_list` takes `claimable_only: true` (CLI `message list
+  --claimable-only`, `GET /messages?claimable_only=true`) to list only the
+  inbox mail the calling session could pop: shared mail, mail for its harness
+  and mail for its session. The server filters with the pop's own claimant and
+  claim rule, so the list and the pop cannot disagree. Static clients pass
+  `agent` and `session_id` (CLI `--agent`, `--session`) as on a pop, and a
+  session they cannot claim as is refused the same way. The response echoes
+  `claimable_only: true`, and the CLI refuses an older server's unfiltered
+  answer. (#2856)
+
 - Inbox messages can expire. `memory_message_send` takes an optional
   `expires_at` (CLI `message send --expires-at`, `/messages/send`
   `expires_at`), an RFC 3339 instant or a `YYYY-MM-DD` date meaning the end of

@@ -830,6 +830,19 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
+    await memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "codex-session-a" });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      claimable_only: true,
+      agent: "codex",
+      session_id: "codex-session-a",
+    });
+    await assert.rejects(memory.messages.list({ agent: "codex" }), ArgumentError);
+    await assert.rejects(
+      memory.messages.list({ claimableOnly: true, box: "outbox" }),
+      ArgumentError,
+    );
     const popped = await memory.messages.pop({
       messageId: payloads.MESSAGE_ID,
       agent: "codex",
@@ -1228,6 +1241,7 @@ describe("wire names", () => {
         evidence: "test:1",
       }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
+      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
       memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];

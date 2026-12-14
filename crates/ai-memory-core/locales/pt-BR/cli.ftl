@@ -86,6 +86,7 @@ cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Mensag
 cli-message-id = { "    " }id: { $value0 }
 cli-message-for-session = { "    " }só a sessão { $value0 } pode coletá-la
 cli-message-expires-at = { "    " }expira em { $value0 }
+cli-message-server-does-not-filter-claimable-mail = este servidor não aceita --claimable-only; atualize-o ou liste sem a opção
 cli-message-no-pending-messages-in-workspace-project-s-inbox = Nenhuma mensagem pendente na caixa de entrada de { $value0 }/{ $value1 }.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel exige exatamente um de --id <MESSAGE_ID> ou --all
 cli-message-cancelled-message-in-workspace-project = { $value0 } { $value1 ->

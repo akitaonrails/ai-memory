@@ -919,6 +919,15 @@ pub struct MessageListArgs {
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+    /// List only the inbox mail this harness and session could pop.
+    #[arg(long, conflicts_with = "outbox")]
+    pub claimable_only: bool,
+    /// With `--claimable-only`: the receiving harness (for example codex).
+    #[arg(long, requires = "claimable_only")]
+    pub agent: Option<String>,
+    /// With `--claimable-only`: your own session id.
+    #[arg(long, requires = "claimable_only")]
+    pub session: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,

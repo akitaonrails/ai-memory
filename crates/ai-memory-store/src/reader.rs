@@ -10965,6 +10965,44 @@ impl ReaderPool {
         limit: usize,
         after: Option<MessageId>,
     ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(workspace_id, project_id, mailbox, limit, after, None)
+            .await
+    }
+
+    /// Page the inbox mail one claimant could pop (#2856): exactly the rows
+    /// `memory_message_pop` would accept from `claim.claiming_agent` and
+    /// `claim.claiming_session`, because the filter is the pop's own
+    /// [`crate::ops::CLAIMABLE_MESSAGE_PREDICATE`]. Ordering and the `after`
+    /// cursor behave as in [`Self::list_messages_after`].
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_claimable_messages(
+        &self,
+        claim: ai_memory_core::MessageClaim,
+        limit: usize,
+        after: Option<MessageId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.message_page(
+            claim.workspace_id,
+            claim.project_id,
+            MessageBox::Inbox,
+            limit,
+            after,
+            Some((claim.claiming_agent, claim.claiming_session)),
+        )
+        .await
+    }
+
+    async fn message_page(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        mailbox: MessageBox,
+        limit: usize,
+        after: Option<MessageId>,
+        claimant: Option<(AgentKind, Option<SessionId>)>,
+    ) -> StoreResult<Vec<AgentMessage>> {
         let limit = limit.clamp(1, 200);
         self.with_conn(move |conn| {
             // Scope by the coordinate that owns this side of the mailbox: a
@@ -10973,8 +11011,14 @@ impl ReaderPool {
                 MessageBox::Inbox => "to_workspace_id = :ws AND to_project_id = :proj",
                 MessageBox::Outbox => "from_workspace_id = :ws AND from_project_id = :proj",
             };
-            // Expired mail is no longer deliverable on either side (#2857).
-            let unexpired = crate::ops::UNEXPIRED_MESSAGE_PREDICATE;
+            // Expired mail is no longer deliverable on either side (#2857). A
+            // claimant's view is the pop predicate itself, which implies
+            // `state = 'pending'` and the expiry check.
+            let unexpired = if claimant.is_some() {
+                crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+            } else {
+                crate::ops::UNEXPIRED_MESSAGE_PREDICATE
+            };
             let cursor = if after.is_some() {
                 format!(
                     " AND (created_at, id) > (SELECT created_at, id FROM agent_messages \
@@ -10998,6 +11042,12 @@ impl ReaderPool {
             ];
             if let Some(after) = after.as_ref() {
                 binds.push((":after", after));
+            }
+            let agent = claimant.map(|(agent, _)| agent.as_str());
+            let session = claimant.and_then(|(_, session)| session.map(|s| *s.as_bytes()));
+            if claimant.is_some() {
+                binds.push((":agent", &agent));
+                binds.push((":session", &session));
             }
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(binds.as_slice(), crate::ops::row_to_agent_message)?;

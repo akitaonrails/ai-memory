@@ -148,6 +148,15 @@ pub(crate) struct ListQuery {
     mailbox: String,
     #[serde(default = "default_limit")]
     limit: usize,
+    /// Inbox only: list just the mail this claimant could pop (#2856).
+    #[serde(default)]
+    claimable_only: bool,
+    /// The receiving harness, with `claimable_only`, as on `/messages/pop`.
+    #[serde(default)]
+    agent: Option<String>,
+    /// The caller's own session, with `claimable_only`, as on `/messages/pop`.
+    #[serde(default)]
+    session_id: Option<String>,
 }
 
 fn default_box() -> String {
@@ -162,6 +171,7 @@ const fn default_limit() -> usize {
 pub(crate) async fn list(
     State(state): State<MessageState>,
     viewer: Viewer,
+    actor: Actor,
     level: Option<Extension<AuthLevel>>,
     Query(query): Query<ListQuery>,
 ) -> Result<Reply, Reply> {
@@ -186,12 +196,94 @@ pub(crate) async fn list(
             ));
         }
     };
+    let limit = query.limit.clamp(1, 200);
+    if !query.claimable_only {
+        if query.agent.is_some() || query.session_id.is_some() {
+            return Err(bad_request(
+                "agent and session_id only apply with claimable_only=true",
+            ));
+        }
+        let messages = state
+            .reader
+            .list_messages(ws, proj, mailbox, limit)
+            .await
+            .map_err(|e| internal_err(e.to_string()))?;
+        return Ok((StatusCode::OK, Json(json!({ "messages": messages }))));
+    }
+    if mailbox != ai_memory_core::MessageBox::Inbox {
+        return Err(bad_request("claimable_only applies to the inbox only"));
+    }
+    // The claimant the pop route would use, so the filtered list and the pop
+    // read one rule (#2856).
+    let actor = actor.map(|Extension(actor)| actor);
+    let (claiming_agent, claiming_session) = claimant(
+        &state,
+        ws,
+        proj,
+        query.agent.as_deref(),
+        query.session_id.as_deref(),
+        actor.as_ref(),
+    )
+    .await?;
     let messages = state
         .reader
-        .list_messages(ws, proj, mailbox, query.limit.clamp(1, 200))
+        .list_claimable_messages(
+            ai_memory_core::MessageClaim {
+                workspace_id: ws,
+                project_id: proj,
+                claiming_agent,
+                claiming_session,
+                claiming_user: None,
+            },
+            limit,
+            None,
+        )
         .await
         .map_err(|e| internal_err(e.to_string()))?;
-    Ok((StatusCode::OK, Json(json!({ "messages": messages }))))
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "messages": messages, "claimable_only": true })),
+    ))
+}
+
+fn bad_request(error: &str) -> Reply {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
+}
+
+/// The harness and session a message route claims as: a declared `agent`,
+/// else the declared session's harness, else the actor's, else `other`; the
+/// session must be visible to the caller in `(ws, proj)`. Shared by
+/// `/messages/pop` and the `claimable_only` listing.
+async fn claimant(
+    state: &MessageState,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    agent: Option<&str>,
+    session_id: Option<&str>,
+    actor: Option<&ActorContext>,
+) -> Result<(AgentKind, Option<SessionId>), Reply> {
+    let declared_agent = agent
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            let agent = AgentKind::from_wire(raw);
+            if agent == AgentKind::Other && raw != "other" {
+                Err(bad_request("unknown receiving agent"))
+            } else {
+                Ok(agent)
+            }
+        })
+        .transpose()?;
+    let session = visible_session(state, ws, proj, session_id, actor, "session_id").await?;
+    let claiming_agent = declared_agent
+        .or(session.map(|(_, agent)| agent))
+        .or_else(|| {
+            actor
+                .and_then(|actor| actor.agent.as_deref())
+                .map(AgentKind::from_wire)
+        })
+        .unwrap_or(AgentKind::Other);
+    Ok((claiming_agent, session.map(|(session, _)| session)))
 }
 
 #[derive(Debug, Deserialize)]
@@ -410,44 +502,17 @@ pub(crate) async fn pop(
     )
     .await?;
     let specific_id = parse_message_id(req.message_id.as_deref())?;
-    let declared_agent = req
-        .agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| {
-            let agent = AgentKind::from_wire(raw);
-            if agent == AgentKind::Other && raw != "other" {
-                Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "unknown receiving agent" })),
-                ))
-            } else {
-                Ok(agent)
-            }
-        })
-        .transpose()?;
-
     let actor = actor.map(|Extension(actor)| actor);
-    let session = visible_session(
+    let (claiming_agent, claiming_session) = claimant(
         &state,
         ws,
         proj,
+        req.agent.as_deref(),
         req.session_id.as_deref(),
         actor.as_ref(),
-        "session_id",
     )
     .await?;
     let claiming_user = owner_stamp(&state, actor.as_ref()).await?;
-    let claiming_agent = declared_agent
-        .or(session.map(|(_, agent)| agent))
-        .or_else(|| {
-            actor
-                .as_ref()
-                .and_then(|actor| actor.agent.as_deref())
-                .map(AgentKind::from_wire)
-        })
-        .unwrap_or(AgentKind::Other);
     let admission = state
         .wiki
         .authorize_operation(
@@ -464,7 +529,7 @@ pub(crate) async fn pop(
         workspace_id: ws,
         project_id: proj,
         claiming_agent,
-        claiming_session: session.map(|(session, _)| session),
+        claiming_session,
         claiming_user,
     };
     match state.writer.pop_message(claim, specific_id).await {

@@ -56,7 +56,7 @@ profile):
 | Tool | Role |
 |---|---|
 | `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
@@ -112,6 +112,24 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+### Listing only the mail you can claim
+
+`memory_message_list` shows the whole inbox, including mail addressed to other
+harnesses and sessions. When several sessions share one project inbox, pass
+`claimable_only: true` (CLI `message list --claimable-only`, `GET /messages`
+`claimable_only=true`) to see only what the calling session could pop: shared
+mail, mail for its harness and mail for its session, without expired mail.
+
+The server decides with the same claimant and the same claim rule as
+`memory_message_pop`, so the filtered list never offers a message the pop would
+refuse. A session-aware client is filtered as its own session. A static client
+passes `agent` and `session_id` as it would on a pop (CLI `--agent`,
+`--session`); a `session_id` naming another session of a session-aware caller,
+or a session the caller cannot see, is refused the same way the pop refuses it.
+The filter applies to the inbox only. The response carries `claimable_only:
+true` when the filter ran; the CLI refuses an answer without it, which is what
+an older server that ignores the parameter returns.
 
 ### Expiring mail
 
@@ -209,6 +227,7 @@ echo "…request…" | ai-memory message send --to-workspace default --to-projec
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <your-session-id>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \

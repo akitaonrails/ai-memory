@@ -462,3 +462,144 @@ async fn expires_at_is_validated_listed_and_ends_delivery() {
     let popped = h.pop(STATIC, json!({})).await.expect("queue pop runs");
     assert!(popped["message"].is_null(), "{popped}");
 }
+
+impl Harness {
+    /// `memory_message_list` on project-b's inbox with both coordinates.
+    async fn list_b(&self, caller: Caller, extra: Value) -> Result<Value, String> {
+        let mut args = json!({ "workspace": WS, "project": RECIPIENT });
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        self.call(caller, "memory_message_list", args).await
+    }
+}
+
+fn bodies(listed: &Value) -> Vec<String> {
+    listed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["body"].as_str().expect("body").to_owned())
+        .collect()
+}
+
+/// `claimable_only` (#2856): two Codex sessions and a Claude Code session
+/// share project-b (invariant #16). Each session-aware caller sees shared
+/// mail, its harness's mail and its own session's mail, and nothing addressed
+/// to a sibling; a static caller names its harness and session like a pop.
+/// The plain listing still shows everything, and the filtered one is echoed.
+#[tokio::test]
+async fn claimable_only_lists_what_each_session_can_pop() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session_of(h.b, "claude-session", None, AgentKind::ClaudeCode)
+        .await;
+    for (body, extra) in [
+        ("shared", json!({})),
+        ("codex", json!({ "to_agent": "codex" })),
+        ("claude", json!({ "to_agent": "claude-code" })),
+        ("for a", json!({ "to_session": SESSION_A })),
+        ("for b", json!({ "to_session": SESSION_B })),
+    ] {
+        let mut extra = extra;
+        extra["body"] = json!(body);
+        h.send(STATIC, extra).await.expect("send");
+    }
+    let all = h.list_b(STATIC, json!({})).await.expect("list");
+    assert_eq!(bodies(&all).len(), 5);
+    assert!(all.get("claimable_only").is_none());
+
+    for (caller, extra, expected) in [
+        (
+            as_session(SESSION_A),
+            json!({}),
+            vec!["shared", "codex", "for a"],
+        ),
+        (
+            as_session(SESSION_B),
+            json!({}),
+            vec!["shared", "codex", "for b"],
+        ),
+        (
+            as_session("claude-session"),
+            json!({}),
+            vec!["shared", "claude"],
+        ),
+        (STATIC, json!({}), vec!["shared"]),
+        (STATIC, json!({ "agent": "codex" }), vec!["shared", "codex"]),
+        (
+            STATIC,
+            json!({ "session_id": SESSION_B }),
+            vec!["shared", "codex", "for b"],
+        ),
+    ] {
+        let mut args = extra.clone();
+        args["claimable_only"] = json!(true);
+        let listed = h.list_b(caller, args).await.expect("claimable list");
+        assert_eq!(listed["claimable_only"], true);
+        assert_eq!(bodies(&listed), expected, "{:?} {extra}", caller.session);
+    }
+}
+
+/// `claimable_only` cannot be turned into a way to read another session's
+/// view: a session-aware caller naming a sibling's `session_id` is refused,
+/// as is another operator's session, exactly as the pop refuses them; and the
+/// filter is inbox-only. Controls: the owner's own view works.
+#[tokio::test]
+async fn claimable_only_refuses_another_sessions_view() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session(h.b, "alice-session", Some("alice")).await;
+    h.send(STATIC, json!({ "to_session": SESSION_A }))
+        .await
+        .expect("send");
+    let bob = Caller {
+        session: None,
+        user: Some("bob"),
+    };
+    let alice = Caller {
+        session: None,
+        user: Some("alice"),
+    };
+    for (caller, extra, reason) in [
+        (
+            as_session(SESSION_B),
+            json!({ "session_id": SESSION_A }),
+            "names a different session",
+        ),
+        (
+            bob,
+            json!({ "session_id": "alice-session" }),
+            "not a session you can see",
+        ),
+        (STATIC, json!({ "box": "outbox" }), "inbox only"),
+    ] {
+        let mut args = extra.clone();
+        args["claimable_only"] = json!(true);
+        let err = h
+            .list_b(caller, args)
+            .await
+            .expect_err("refused like a pop");
+        assert!(err.contains(reason), "{extra}: {err}");
+    }
+    let err = h
+        .list_b(STATIC, json!({ "session_id": SESSION_A }))
+        .await
+        .expect_err("session_id without claimable_only");
+    assert!(err.contains("claimable_only"), "{err}");
+    let own = h
+        .list_b(
+            alice,
+            json!({ "claimable_only": true, "session_id": "alice-session" }),
+        )
+        .await
+        .expect("alice's own view");
+    assert_eq!(own["messages"], json!([]));
+    let a_view = h
+        .list_b(as_session(SESSION_A), json!({ "claimable_only": true }))
+        .await
+        .expect("session A's own view");
+    assert_eq!(bodies(&a_view), ["work on your branch"]);
+}
