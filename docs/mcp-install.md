@@ -150,9 +150,10 @@ ai-memory's canonical events when possible:
 ### Hermes Agent
 
 ai-memory ships a first-party Hermes integration: lifecycle hooks and an MCP
-entry, both printed for you to merge into the Hermes home's `config.yaml`
+entry. Both commands preview changes to the Hermes home's `config.yaml`
 (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes`
-elsewhere), which ai-memory never writes.
+elsewhere). Add `--apply` to either installer to back up the file and add
+missing entries. Use `--config-file` to target a specific profile.
 
 ```bash
 ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
@@ -167,19 +168,20 @@ wires the tool events and the session lifecycle: `on_session_start`,
 the next primary-session turn, including after a native resume),
 `on_session_end` (a turn boundary, because Hermes fires
 it after every turn) and `on_session_finalize` (the session end). Hermes gates
-user hooks behind its own acceptance prompt (`hooks_auto_accept`), so paste the
-block and let Hermes accept it. [install.md](install.md#hermes-agent-nous-research)
+user hooks behind its own acceptance prompt (`hooks_auto_accept`). Approve
+the hooks in Hermes after installing them. [install.md](install.md#hermes-agent-nous-research)
 has the event table, the `TERMINAL_CWD` routing, the per-profile marker for a
-multiplexing gateway's bots and the
-`finalize-session --agent hermes` step for idle gateway sessions.
+multiplexing gateway's bots and both ways to close idle gateway sessions
+(`finalize-session` or the server-wide idle sweep).
 
 `install-mcp --client hermes` (alias `hermes-agent`) prints an entry for the
 `mcp_servers:` map that runs `ai-memory mcp-bridge --no-session-id` over stdio
 with the install's `--data-dir`. The file gets no token: the bridge sends the
 install's own, which matters because Hermes passes MCP servers a filtered
 environment without `AI_MEMORY_AUTH_TOKEN`. Hermes is a static client, so the
-model passes `workspace` and `project` on project-scoped calls. `--apply` is
-refused. Hermes does not read MCP server instructions, so the routing rules
+model passes `workspace` and `project` on project-scoped calls. If that server
+name already has a different entry, `--apply` leaves it alone and asks you
+to merge it by hand. Hermes does not read MCP server instructions, so the routing rules
 reach the model only through the skills in the Hermes home's `skills/` and the
 handoff in the next primary-session turn.
 
@@ -763,6 +765,12 @@ dsh plugin --profile <profile> add \
 it to the same DSH version or `@next`.) Then reload or restart the profile.
 Without `--apply`, `install-hooks --agent dsh` prints the same `hooks.json` and
 patch fragment for a manual merge.
+
+If the binary runs only in a container, use `setup-agent --agent dsh` with
+`--to` set to the mounted hooks directory and `--host-prefix` set to its path
+on the host. Save the printed JSON as `<host-prefix>/dsh/hooks.json` and
+merge the printed Cordis patch. The commands use the staged scripts by
+default. A local `install-hooks` still uses the native binary by default.
 
 Two bridge constraints shape DSH capture:
 

@@ -264,7 +264,7 @@ Every project's data lives under an isolated, UUID-keyed root on disk:
 │       ├── gotchas/
 │       ├── sessions/
 │       ├── _rules/
-│       ├── _meta.md             # project name, path, optional identity keys
+│       ├── _meta.md             # project name, path, optional identity keys (reserved: not a page path)
 │       ├── log-YYYY-MM.md      # rolling event log, one file per month
 │       └── bootstrap.md
 └── <other_workspace_id>/
@@ -1059,6 +1059,22 @@ in the selected workspace and project, in bounded batches using
 (`session_usage`) remain intact. A dry run (`--dry-run` / `dry_run=true`)
 reports matching tool references in `token_call_tools_prunable` without deleting
 anything.
+
+### Expired inbox mail (`forget-sweep`)
+
+An inbox message sent with `expires_at` (#2857) stops being delivered at that
+instant. The forget sweep of the recipient project then deletes it while it is
+still pending, and reports how many in `expired_messages`; a dry run counts them
+without deleting. Claimed, cancelled and held messages are not touched: claimed
+and cancelled mail stays until `ai-memory message purge` removes it. This pass
+is always on, and changes nothing for mail sent without an expiry.
+
+Broadcast mail (#2855) stays pending after sessions claim it, so the sweep
+deletes it once it has expired however many sessions popped it, and its
+per-session receipts (`agent_message_receipts`) go with it. A receipt also
+leaves with its session (`purge-session`) and with its message under
+`message purge` and `purge-project`; `merge-project` carries receipts along
+with their messages.
 
 ### `backfill-session-summaries`
 

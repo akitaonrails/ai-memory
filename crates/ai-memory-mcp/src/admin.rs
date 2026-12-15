@@ -63,6 +63,7 @@ use std::sync::Arc;
 
 use std::future::Future;
 use std::io::Seek;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
@@ -1113,19 +1114,7 @@ async fn build_okf_bundle_file(
         existing_root_index_fm = Some(parsed.frontmatter);
     }
 
-    let mut families: Vec<String> = root_entries
-        .iter()
-        .filter_map(|(path, file_type)| {
-            if !file_type.is_dir() {
-                return None;
-            }
-            let name = path.file_name()?.to_string_lossy().into_owned();
-            // OKF v0.3 §3.2 rule 4: dot-prefixed entries are not part of the bundle.
-            (name != "_pending" && !name.starts_with('.')).then_some(name)
-        })
-        .collect();
-    families.sort();
-
+    let reserved = |name: &str| matches!(name, "index.md" | "log.md");
     let mut legacy_entries = Vec::new();
     let legacy_members =
         if declared_bundle_version.as_deref() != Some(ai_memory_core::okf::OKF_VERSION) {
@@ -1134,16 +1123,49 @@ async fn build_okf_bundle_file(
             // entries so fallback resolution and archive membership agree.
             visit_okf_export_pages(&bundle_dir, &root_entries, |path, name, rel_path| {
                 legacy_entries.push((path.to_path_buf(), name.to_string(), rel_path.to_string()));
-                Ok(())
+                Ok(ControlFlow::Continue(()))
             })?;
             std::iter::once("index.md")
                 .chain(legacy_entries.iter().filter_map(|(_, name, rel_path)| {
-                    (!matches!(name.as_str(), "index.md" | "log.md")).then_some(rel_path.as_str())
+                    (!reserved(name)).then_some(rel_path.as_str())
                 }))
                 .collect()
         } else {
             std::collections::HashSet::new()
         };
+
+    // The archive omits directory entries. Linking a directory left empty
+    // by delete-page would leave a dangling link in the extracted bundle.
+    let mut families = Vec::new();
+    if legacy_members.is_empty() {
+        // Keep v0.3 streaming and index.md first. Stop at the first member
+        // in each directory to keep memory usage bounded.
+        for entry in root_entries.iter().filter(|(_, kind)| kind.is_dir()) {
+            visit_okf_export_pages(
+                &bundle_dir,
+                std::slice::from_ref(entry),
+                |_, name, rel_path| {
+                    if !reserved(name)
+                        && let Some((family, _)) = rel_path.split_once('/')
+                    {
+                        families.push(family.to_owned());
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    Ok(ControlFlow::Continue(()))
+                },
+            )?;
+        }
+        families.sort();
+    } else {
+        // Legacy path resolution already has the exact archive membership.
+        families = legacy_members
+            .iter()
+            .filter_map(|path| path.split_once('/').map(|(family, _)| family))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+    }
 
     let mut tar_file = tempfile::tempfile()?;
     let encoder = GzEncoder::new(&mut tar_file, Compression::default());
@@ -1168,7 +1190,7 @@ async fn build_okf_bundle_file(
     // Read, validate and archive each page before loading the next one.
     // The completed temporary file is returned only after every page passes.
     let mut append_page = |path: &Path, name: &str, rel_str: &str| -> anyhow::Result<()> {
-        if name == "index.md" || name == "log.md" {
+        if reserved(name) {
             // The bundle's own `index.md` is generated above and `log.md`
             // is the raw event ledger (git is the log), so neither is
             // adopted as a concept. A concept page with `type` frontmatter
@@ -1237,7 +1259,9 @@ async fn build_okf_bundle_file(
         Ok(())
     };
     if legacy_members.is_empty() {
-        visit_okf_export_pages(&bundle_dir, &root_entries, append_page)?;
+        visit_okf_export_pages(&bundle_dir, &root_entries, |path, name, rel| {
+            append_page(path, name, rel).map(ControlFlow::Continue)
+        })?;
     } else {
         for (path, name, rel_path) in &legacy_entries {
             append_page(path, name, rel_path)?;
@@ -1260,7 +1284,7 @@ fn okf_export_entry(
 fn visit_okf_export_pages(
     bundle_dir: &Path,
     root_entries: &[(PathBuf, std::fs::FileType)],
-    mut visit: impl FnMut(&Path, &str, &str) -> anyhow::Result<()>,
+    mut visit: impl FnMut(&Path, &str, &str) -> anyhow::Result<ControlFlow<()>>,
 ) -> anyhow::Result<()> {
     let mut root_entries = root_entries.iter().cloned();
     let mut stack = vec![bundle_dir.to_path_buf()];
@@ -1286,6 +1310,24 @@ fn visit_okf_export_pages(
             if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e != "md" && e.eq_ignore_ascii_case("md"))
+            {
+                // A native page may end in `.MD` or `.Md`, but OKF v0.3
+                // paths are case-sensitive (§6) and only a name ending in
+                // `.md` is a concept (§3.2). Skipping it would return a
+                // bundle that silently lacks the page (#2863).
+                let rel_path = path
+                    .strip_prefix(bundle_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                anyhow::bail!(
+                    "page {rel_path} does not end in a lowercase `.md` extension, so \
+                     an OKF bundle cannot carry it as a concept (OKF v0.3 §3.2, §6 \
+                     paths are case-sensitive); rename it to end in `.md` before exporting"
+                );
+            } else if file_type.is_file()
                 && path.extension().is_some_and(|e| e == "md")
                 && !(dir == bundle_dir && name == "index.md")
             {
@@ -1298,7 +1340,9 @@ fn visit_okf_export_pages(
                     .strip_prefix(bundle_dir)?
                     .to_string_lossy()
                     .replace('\\', "/");
-                visit(&path, &name, &rel_path)?;
+                if visit(&path, &name, &rel_path)?.is_break() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -2485,11 +2529,13 @@ async fn handle_read_page(
 
     match state.wiki.read_page_async(ws, proj, &page_path).await {
         Ok(md) => {
-            let title = md
-                .frontmatter
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            // `memory_read_page`'s rule, so a blank or absent frontmatter
+            // title falls back to the H1, then the path stem (#599, #2889).
+            let title = Some(ai_memory_wiki::derive_title(
+                &md.frontmatter,
+                &md.body,
+                &page_path,
+            ));
             let resp = ReadPageResponse {
                 path: page_path.to_string(),
                 workspace: query.workspace,
@@ -2515,11 +2561,11 @@ async fn handle_read_page(
             Ok(Some(stored)) => {
                 let frontmatter: serde_json::Value = serde_json::from_str(&stored.frontmatter_json)
                     .unwrap_or(serde_json::Value::Null);
-                let title = frontmatter
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or(Some(stored.title));
+                let title = Some(ai_memory_wiki::derive_title(
+                    &frontmatter,
+                    &stored.body,
+                    &page_path,
+                ));
                 let resp = ReadPageResponse {
                     path: page_path.to_string(),
                     workspace: query.workspace,
@@ -3004,6 +3050,7 @@ async fn handle_auto_improve(
         min_session_duration_secs: req.min_session_duration_secs,
         min_confidence: req.min_confidence,
         max_input_tokens: req.max_input_tokens,
+        max_output_tokens: state.auto_improve_review_config.max_output_tokens,
         max_proposals_per_run: req.max_proposals_per_run,
         include_raw_fallback: req.include_raw_fallback,
         // Server-owned like the eval policy: the admin body cannot widen what
@@ -11252,6 +11299,8 @@ mod tests {
                     body: "fixture".into(),
                     nature: ai_memory_core::MessageNature::Unknown,
                     evidence: None,
+                    expires_at: None,
+                    broadcast: false,
                 })
                 .await
                 .unwrap();
@@ -12594,6 +12643,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_okf_omits_directory_links_after_last_page_deletion() {
+        use std::io::Read as _;
+
+        let (tmp, router) = read_page_test_router();
+        let gone = "former/sub/only.md";
+        post_write_page(&router, "default", "scratch", gone, "gone").await;
+        post_write_page(&router, "default", "scratch", "notes/sub/live.md", "live").await;
+        let (status, deleted) = post_delete_page(&router, "default", "scratch", gone).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deleted["deleted"], true);
+        let project = scratch_project_dir(tmp.path());
+        assert!(project.join("former").is_dir());
+        // A directory with only a reserved navigation file also has
+        // no entries in the archive.
+        std::fs::create_dir(project.join("nav")).unwrap();
+        std::fs::write(project.join("nav/index.md"), "# Local index\n").unwrap();
+
+        for version in ["0.2", "0.3"] {
+            let source = format!("---\nokf_version: \"{version}\"\n---\n");
+            std::fs::write(project.join("index.md"), source).unwrap();
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_ref()));
+            let mut members = archive.entries().unwrap();
+            let mut index = members.next().unwrap().unwrap();
+            assert_eq!(index.path().unwrap().as_ref(), Path::new("index.md"));
+            let mut body = String::new();
+            index.read_to_string(&mut body).unwrap();
+            assert!(body.contains("[notes/](notes/)"), "{version}: {body}");
+            assert!(!body.contains("former/"), "{version}: {body}");
+            assert!(!body.contains("nav/"), "{version}: {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn export_okf_preserves_legacy_path_targets() {
         let (tmp, router) = read_page_test_router();
         post_write_page(&router, "default", "scratch", "notes/source.md", "seed").await;
@@ -13275,6 +13370,80 @@ mod tests {
     /// native content. It now refuses with the path so the operator can
     /// rename it; a frontmatter-less ledger at the same name is still skipped,
     /// and a project without the collision still exports (#2233).
+    /// A native page path may end in `.MD` or `.Md`. The export walk matched
+    /// only a lowercase `.md`, so it returned 200 with those pages missing.
+    /// It now refuses and names the page, for legacy and v0.3 bundles alike,
+    /// and a project with only lowercase pages still exports (#2863).
+    #[tokio::test]
+    async fn export_okf_refuses_a_page_with_an_uppercase_md_extension() {
+        let (tmp, router) = read_page_test_router();
+        post_write_page(&router, "default", "scratch", "notes/lower.md", "lower").await;
+        let project = scratch_project_dir(tmp.path());
+        let export = || async {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/export-okf?workspace=default&project=scratch")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, body)
+        };
+        for page in ["notes/UPPER.MD", "notes/mixed.Md"] {
+            post_write_page(&router, "default", "scratch", page, "native page").await;
+            assert!(project.join(page).is_file(), "{page} was not written");
+            for version in [None, Some("0.2"), Some("0.3")] {
+                match version {
+                    Some(v) => std::fs::write(
+                        project.join("index.md"),
+                        format!("---\nokf_version: \"{v}\"\n---\n"),
+                    )
+                    .unwrap(),
+                    None => {
+                        let _ = std::fs::remove_file(project.join("index.md"));
+                    }
+                }
+                let (status, body) = export().await;
+                let message = String::from_utf8_lossy(&body);
+                assert_eq!(
+                    status,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{version:?}: {message}"
+                );
+                assert!(
+                    message.contains(page) && message.contains("lowercase `.md`"),
+                    "{version:?}: {message}"
+                );
+            }
+            std::fs::remove_file(project.join(page)).unwrap();
+        }
+
+        // Control: with only lowercase pages left the export succeeds.
+        let (status, bytes) = export().await;
+        assert_eq!(status, StatusCode::OK);
+        let dec = flate2::read::GzDecoder::new(std::io::Cursor::new(bytes.to_vec()));
+        let names: Vec<String> = tar::Archive::new(dec)
+            .entries()
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "notes/lower.md"), "{names:?}");
+    }
+
     #[tokio::test]
     async fn export_okf_refuses_a_concept_at_a_reserved_filename() {
         let (tmp, router) = read_page_test_router();

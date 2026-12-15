@@ -14,6 +14,8 @@ pub mod error;
 pub mod excerpt;
 pub mod fix_lines;
 pub mod handoff;
+pub mod hex;
+pub use hex::lower_hex;
 pub mod ingest_metrics;
 pub use ingest_metrics::{FilePathOutcome, IngestMetrics, IngestMetricsSnapshot};
 pub mod i18n;
@@ -87,7 +89,7 @@ pub use ids::{
 };
 pub use message::{
     AgentMessage, MessageBox, MessageClaim, MessageNature, MessageOrigin, MessageState,
-    NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE,
+    NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,

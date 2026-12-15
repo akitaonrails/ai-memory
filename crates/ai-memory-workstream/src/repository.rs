@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ai_memory_core::WorkstreamCheckpoint;
+use ai_memory_core::{WorkstreamCheckpoint, lower_hex};
 use anyhow::{Context as _, Result};
 use sha2::{Digest as _, Sha256};
 
@@ -174,7 +174,7 @@ fn checkpoint(cwd: &Path) -> WorkstreamCheckpoint {
         }),
         dirty_hash: status
             .as_deref()
-            .and_then(|bytes| (!bytes.is_empty()).then(|| format!("{:x}", Sha256::digest(bytes)))),
+            .and_then(|bytes| (!bytes.is_empty()).then(|| lower_hex(Sha256::digest(bytes)))),
         changed_paths,
     }
 }
@@ -238,12 +238,22 @@ fn parse_status_paths(status: &[u8]) -> Vec<String> {
 }
 
 fn sha256(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
+    lower_hex(Sha256::digest(value.as_bytes()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Persisted fingerprints (dirty hashes, path digests) are lowercase
+    /// SHA-256 hex; pin the encoding against a known vector.
+    #[test]
+    fn sha256_hex_matches_known_vector() {
+        assert_eq!(
+            sha256("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn non_git_directory_has_stable_distinct_fingerprints() {

@@ -401,3 +401,331 @@ async fn a_declared_session_id_is_honoured_only_for_a_session_the_caller_can_see
         .expect("pop");
     assert_eq!(own["message"]["id"], id);
 }
+
+/// `memory_message_send`'s `expires_at` (#2857) is validated like a page's
+/// and must be in the future: a bad value is refused and queues nothing. A
+/// valid one is echoed and listed; once it passes, the message leaves the
+/// listing and a pop by id is refused with `message_expired`.
+#[tokio::test]
+async fn expires_at_is_validated_listed_and_ends_delivery() {
+    let h = Harness::new().await;
+    for (raw, reason) in [
+        ("someday", "invalid expires_at"),
+        ("2020-01-01T00:00:00Z", "must be in the future"),
+    ] {
+        let error = h
+            .send(STATIC, json!({ "expires_at": raw }))
+            .await
+            .expect_err("a bad expiry is refused");
+        assert!(error.contains(reason), "{raw}: {error}");
+    }
+    assert_eq!(h.pending_in_b().await, 0);
+
+    let sent = h
+        .send(STATIC, json!({ "expires_at": "2999-06-30" }))
+        .await
+        .expect("a future date is accepted");
+    assert_eq!(sent["expires_at"], "2999-06-30T23:59:59.999999Z");
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+    let listed = h
+        .call(
+            STATIC,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": RECIPIENT }),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["messages"][0]["expires_at"], sent["expires_at"]);
+
+    rusqlite::Connection::open(h.store.db_path())
+        .expect("db")
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1",
+            [jiff::Timestamp::now().as_microsecond() - 1],
+        )
+        .expect("expire");
+    let listed = h
+        .call(
+            STATIC,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": RECIPIENT }),
+        )
+        .await
+        .expect("list");
+    assert_eq!(listed["messages"], json!([]));
+    assert_eq!(h.pending_in_b().await, 0);
+    let error = h
+        .pop(STATIC, json!({ "message_id": id }))
+        .await
+        .expect_err("an expired message is refused by id");
+    assert!(error.contains("message_expired"), "{error}");
+    let popped = h.pop(STATIC, json!({})).await.expect("queue pop runs");
+    assert!(popped["message"].is_null(), "{popped}");
+}
+
+impl Harness {
+    /// `memory_message_list` on project-b's inbox with both coordinates.
+    async fn list_b(&self, caller: Caller, extra: Value) -> Result<Value, String> {
+        let mut args = json!({ "workspace": WS, "project": RECIPIENT });
+        if let (Some(args), Some(extra)) = (args.as_object_mut(), extra.as_object()) {
+            args.extend(extra.clone());
+        }
+        self.call(caller, "memory_message_list", args).await
+    }
+}
+
+fn bodies(listed: &Value) -> Vec<String> {
+    listed["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .map(|m| m["body"].as_str().expect("body").to_owned())
+        .collect()
+}
+
+/// `claimable_only` (#2856): two Codex sessions and a Claude Code session
+/// share project-b (invariant #16). Each session-aware caller sees shared
+/// mail, its harness's mail and its own session's mail, and nothing addressed
+/// to a sibling; a static caller names its harness and session like a pop.
+/// The plain listing still shows everything, and the filtered one is echoed.
+#[tokio::test]
+async fn claimable_only_lists_what_each_session_can_pop() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session_of(h.b, "claude-session", None, AgentKind::ClaudeCode)
+        .await;
+    for (body, extra) in [
+        ("shared", json!({})),
+        ("codex", json!({ "to_agent": "codex" })),
+        ("claude", json!({ "to_agent": "claude-code" })),
+        ("for a", json!({ "to_session": SESSION_A })),
+        ("for b", json!({ "to_session": SESSION_B })),
+    ] {
+        let mut extra = extra;
+        extra["body"] = json!(body);
+        h.send(STATIC, extra).await.expect("send");
+    }
+    let all = h.list_b(STATIC, json!({})).await.expect("list");
+    assert_eq!(bodies(&all).len(), 5);
+    assert!(all.get("claimable_only").is_none());
+
+    for (caller, extra, expected) in [
+        (
+            as_session(SESSION_A),
+            json!({}),
+            vec!["shared", "codex", "for a"],
+        ),
+        (
+            as_session(SESSION_B),
+            json!({}),
+            vec!["shared", "codex", "for b"],
+        ),
+        (
+            as_session("claude-session"),
+            json!({}),
+            vec!["shared", "claude"],
+        ),
+        (STATIC, json!({}), vec!["shared"]),
+        (STATIC, json!({ "agent": "codex" }), vec!["shared", "codex"]),
+        (
+            STATIC,
+            json!({ "session_id": SESSION_B }),
+            vec!["shared", "codex", "for b"],
+        ),
+    ] {
+        let mut args = extra.clone();
+        args["claimable_only"] = json!(true);
+        let listed = h.list_b(caller, args).await.expect("claimable list");
+        assert_eq!(listed["claimable_only"], true);
+        assert_eq!(bodies(&listed), expected, "{:?} {extra}", caller.session);
+    }
+}
+
+/// `claimable_only` cannot be turned into a way to read another session's
+/// view: a session-aware caller naming a sibling's `session_id` is refused,
+/// as is another operator's session, exactly as the pop refuses them; and the
+/// filter is inbox-only. Controls: the owner's own view works.
+#[tokio::test]
+async fn claimable_only_refuses_another_sessions_view() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session(h.b, "alice-session", Some("alice")).await;
+    h.send(STATIC, json!({ "to_session": SESSION_A }))
+        .await
+        .expect("send");
+    let bob = Caller {
+        session: None,
+        user: Some("bob"),
+    };
+    let alice = Caller {
+        session: None,
+        user: Some("alice"),
+    };
+    for (caller, extra, reason) in [
+        (
+            as_session(SESSION_B),
+            json!({ "session_id": SESSION_A }),
+            "names a different session",
+        ),
+        (
+            bob,
+            json!({ "session_id": "alice-session" }),
+            "not a session you can see",
+        ),
+        (STATIC, json!({ "box": "outbox" }), "inbox only"),
+    ] {
+        let mut args = extra.clone();
+        args["claimable_only"] = json!(true);
+        let err = h
+            .list_b(caller, args)
+            .await
+            .expect_err("refused like a pop");
+        assert!(err.contains(reason), "{extra}: {err}");
+    }
+    let err = h
+        .list_b(STATIC, json!({ "session_id": SESSION_A }))
+        .await
+        .expect_err("session_id without claimable_only");
+    assert!(err.contains("claimable_only"), "{err}");
+    let own = h
+        .list_b(
+            alice,
+            json!({ "claimable_only": true, "session_id": "alice-session" }),
+        )
+        .await
+        .expect("alice's own view");
+    assert_eq!(own["messages"], json!([]));
+    let a_view = h
+        .list_b(as_session(SESSION_A), json!({ "claimable_only": true }))
+        .await
+        .expect("session A's own view");
+    assert_eq!(bodies(&a_view), ["work on your branch"]);
+}
+
+/// Broadcast mail (#2855) over the MCP transport: two Codex sessions and a
+/// Claude Code session share project-b (invariant #16). Each pops the
+/// broadcast once, by queue, and a second pop by queue or by id returns
+/// nothing; the listing says which sessions already claimed it, and
+/// `claimable_only` drops it for them. A caller without a session cannot
+/// claim it, a static caller naming a session that already claimed it gets
+/// nothing, and `to_session` cannot be combined with it.
+#[tokio::test]
+async fn broadcast_reaches_each_session_once_over_mcp() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.b, SESSION_B, None).await;
+    h.session_of(h.b, "claude-session", None, AgentKind::ClaudeCode)
+        .await;
+    let err = h
+        .send(
+            STATIC,
+            json!({ "broadcast": true, "to_session": SESSION_A }),
+        )
+        .await
+        .expect_err("a broadcast for one session is refused");
+    assert!(err.contains("drop to_session or broadcast"), "{err}");
+    let sent = h
+        .send(STATIC, json!({ "broadcast": true }))
+        .await
+        .expect("send broadcast");
+    assert_eq!(sent["broadcast"], true);
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+
+    let none = h.pop(STATIC, json!({})).await.expect("pop runs");
+    assert!(none["message"].is_null(), "a claim needs a session: {none}");
+    for session in [SESSION_A, SESSION_B, "claude-session"] {
+        let me = as_session(session);
+        let listed = h.list_b(me, json!({})).await.expect("list");
+        assert_eq!(listed["messages"][0]["broadcast"], true, "{listed}");
+        assert_eq!(listed["messages"][0]["claimed_by_caller"], false);
+        let popped = h.pop(me, json!({})).await.expect("pop");
+        assert_eq!(popped["message"]["id"], id.as_str(), "{session}: {popped}");
+        assert_eq!(popped["message"]["claimed_by_caller"], true);
+        let again = h.pop(me, json!({})).await.expect("pop runs");
+        assert!(again["message"].is_null(), "{session}: {again}");
+        let by_id = h
+            .pop(me, json!({ "message_id": id }))
+            .await
+            .expect("pop runs");
+        assert!(by_id["message"].is_null(), "{session}: {by_id}");
+        let listed = h.list_b(me, json!({})).await.expect("list");
+        assert_eq!(listed["messages"][0]["claimed_by_caller"], true);
+        let claimable = h
+            .list_b(me, json!({ "claimable_only": true }))
+            .await
+            .expect("claimable list");
+        assert_eq!(claimable["messages"], json!([]), "{session}");
+    }
+    let static_a = h
+        .pop(STATIC, json!({ "session_id": SESSION_A, "message_id": id }))
+        .await
+        .expect("pop runs");
+    assert!(static_a["message"].is_null(), "{static_a}");
+    let plain = h.list_b(STATIC, json!({})).await.expect("list");
+    assert!(plain["messages"][0].get("claimed_by_caller").is_none());
+    assert_eq!(h.pending_in_b().await, 1, "a broadcast stays pending");
+}
+
+/// A session of another project cannot claim a broadcast queued for
+/// project-b or learn which sessions claimed it (#2855): naming it as a
+/// static `session_id` is refused like any foreign session, and as a
+/// session-aware caller it claims as no session at all and gets nothing.
+/// Control: a project-b session then claims the untouched broadcast.
+#[tokio::test]
+async fn another_projects_session_cannot_claim_or_inspect_a_broadcast() {
+    let h = Harness::new().await;
+    h.session(h.b, SESSION_A, None).await;
+    h.session(h.c, "c-session", None).await;
+    let sent = h
+        .send(STATIC, json!({ "broadcast": true }))
+        .await
+        .expect("send broadcast");
+    let id = sent["message_id"].as_str().expect("id").to_owned();
+
+    for extra in [
+        json!({ "session_id": "c-session" }),
+        json!({ "session_id": "c-session", "message_id": id }),
+    ] {
+        let err = h
+            .pop(STATIC, extra.clone())
+            .await
+            .expect_err("a foreign session is refused");
+        assert!(err.contains("not a session you can see"), "{extra}: {err}");
+    }
+    let err = h
+        .list_b(
+            STATIC,
+            json!({ "claimable_only": true, "session_id": "c-session" }),
+        )
+        .await
+        .expect_err("a foreign session's view is refused");
+    assert!(err.contains("not a session you can see"), "{err}");
+    let outsider = as_session("c-session");
+    let popped = h
+        .pop(outsider, json!({ "message_id": id }))
+        .await
+        .expect("pop runs");
+    assert!(popped["message"].is_null(), "{popped}");
+    let listed = h.list_b(outsider, json!({})).await.expect("list");
+    assert!(
+        listed["messages"][0].get("claimed_by_caller").is_none(),
+        "{listed}"
+    );
+    let own = h
+        .call(
+            outsider,
+            "memory_message_list",
+            json!({ "workspace": WS, "project": ELSEWHERE }),
+        )
+        .await
+        .expect("own inbox");
+    assert_eq!(own["messages"], json!([]));
+
+    let popped = h
+        .pop(as_session(SESSION_A), json!({ "message_id": id }))
+        .await
+        .expect("pop");
+    assert_eq!(popped["message"]["id"], id.as_str(), "{popped}");
+}

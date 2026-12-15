@@ -325,6 +325,7 @@ diag-channel-inbox-needs-a-session-aware-claude = --channel inbox exige uma pont
 diag-fetching = buscando { $value0 }
 diag-fetching-returned-http = busca de { $value0 } retornou HTTP { $value1 }
 diag-pushing-the-inbox-channel-notification = enviando a notificação do canal da caixa de entrada
+diag-list-projects-empty-workspace = O valor de --workspace está vazio. Informe um nome de espaço de trabalho ou omita --workspace para listar todos os espaços de trabalho.
 diag-was-passed-empty-provide-a-non-empty = { $flag } foi informado vazio; informe um valor não vazio ou omita a flag de escopo opcional para usar o projeto que este diretório resolve
 diag-openclaw-plugin-installed-from = Plugin do OpenClaw instalado a partir de { $value0 }.
 diag-if-your-openclaw-gateway-did-not-auto = Se o gateway do OpenClaw não reiniciou sozinho, execute `openclaw gateway restart`.
@@ -749,6 +750,7 @@ diag-run-profile-environment-value-for-is-invalid = no perfil de execução { $n
 diag-run-profile-repeats-environment-key-with-different = o perfil de execução { $name } repete a chave de ambiente { $key } com maiúsculas/minúsculas diferentes
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT precisa ser true ou false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens precisa ser pelo menos 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens precisa ser pelo menos 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions precisa ser pelo menos 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent precisa ser pelo menos 1 (recebido 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT conta execuções simultâneas
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project precisa ser pelo menos 1 (recebido 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT limita chamadas simultâneas em segundo plano por projeto
@@ -1033,6 +1035,8 @@ diag-building-llm-provider-chains = criando cadeias de provedores LLM a partir d
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requer AI_MEMORY_LLM_PROVIDER ou um provedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requer OPENAI_API_KEY e llm_model
 diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requer GEMINI_API_KEY ou GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions com [rerank_endpoint] precisa de uma url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api precisa de uma rerank_endpoint.url https (ou http para um IP de loopback) e, para uma url que não seja de loopback, de rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requer [rerank_endpoint] com url e model (e api_key_env para uma url que não seja de loopback); nenhum endpoint ou chave é inferido
 diag-jail-encoding-choices = codificando as escolhas do jail
@@ -1115,3 +1119,9 @@ diag-profile-disconnect-incomplete = o desligamento do perfil não foi concluíd
 diag-profile-hook-unsupported = o hook do perfil não é um comando gerado compatível
 
 diag-profile-instruction-quoted = o marcador de propriedade das instruções do perfil está em uma citação
+
+diag-hermes-config-home = não foi possível localizar o diretório do Hermes para config.yaml
+diag-hermes-config-merge = não é possível atualizar o config.yaml do Hermes sem alterar as configurações existentes. Execute sem --apply e mescle a prévia manualmente
+diag-hermes-plugin-lifecycle = Plugin do Hermes detectado. Revise o hook { $event } existente do ai-memory antes de aplicar os hooks de ferramentas
+diag-hermes-hook-store = Não foi possível salvar a credencial do hook. O config.yaml do Hermes permanece inalterado.
+diag-hermes-hook-approval = Aprove os hooks no Hermes e reinicie o gateway.

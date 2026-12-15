@@ -97,8 +97,8 @@ CASES = [
     },
     {
         "name": "allow-the-wrong-harness-to-claim", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("(to_agent IS NULL OR to_agent = ?3)", "(?3 IS NOT NULL)", 2), ("(to_agent IS NULL OR to_agent = ?4)", "(?4 IS NOT NULL)", 1)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("(to_agent IS NULL OR to_agent = :agent)", "(:agent IS NOT NULL)", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "addressed_messages_are_claimed_once_only_by_the_selected_harness"],
     },
     {
@@ -142,8 +142,8 @@ CASES = [
     },
     {
         "name": "claim-mail-held-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 3)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
 ]

@@ -430,14 +430,13 @@ fn interrupted_stage_is_distinguished_from_original_by_manifest_hashes() {
     let staged = std::fs::read(recovery.join("0.original")).unwrap();
     assert_eq!(
         entry["replacement_sha256"],
-        format!("{:x}", Sha256::digest(staged))
+        lower_hex(Sha256::digest(staged))
     );
     assert_eq!(
         entry["original_sha256"],
-        format!(
-            "{:x}",
-            Sha256::digest(std::fs::read(args.config_dir.join("settings.json")).unwrap())
-        )
+        lower_hex(Sha256::digest(
+            std::fs::read(args.config_dir.join("settings.json")).unwrap()
+        ))
     );
     assert_ne!(entry["original_sha256"], entry["replacement_sha256"]);
     confirm(&mut args);

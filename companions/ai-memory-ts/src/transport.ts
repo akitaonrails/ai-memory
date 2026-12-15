@@ -92,12 +92,43 @@ function isAborted(signal: AbortSignal | undefined): boolean {
   return signal?.aborted === true;
 }
 
+/**
+ * Whether a `URL` hostname names this machine.
+ *
+ * Mirrors `cleartext_bearer_risk` in the Rust companions: the whole
+ * `127.0.0.0/8` block, the `.localhost` names RFC 6761 reserves for loopback,
+ * and IPv6 loopback including the IPv4-mapped form `URL` prints as
+ * `::ffff:7f00:1`.
+ */
 function isLoopbackHost(hostname: string): boolean {
-  return (
-    hostname === "localhost" ||
-    hostname === "[::1]" ||
-    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname)
-  );
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    return host === "localhost" || host.length > ".localhost".length;
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return isLoopbackIpv6(host.slice(1, -1));
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  return ipv4 !== null && ipv4[1] === "127";
+}
+
+/** Loopback IPv6, including the IPv4-mapped form `URL` re-serializes. */
+function isLoopbackIpv6(address: string): boolean {
+  if (address === "::1") {
+    return true;
+  }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
+  if (mapped === null) {
+    return false;
+  }
+  const [, highHex, lowHex] = mapped;
+  if (highHex === undefined || lowHex === undefined) {
+    return false;
+  }
+  const high = Number.parseInt(highHex, 16);
+  const low = Number.parseInt(lowHex, 16);
+  const address32 = (high << 16) | low;
+  return address32 >>> 24 === 127;
 }
 
 function validTimeout(value: unknown, field: string): number {

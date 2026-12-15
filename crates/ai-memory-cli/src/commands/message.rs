@@ -49,11 +49,21 @@ struct AgentMessage {
     to_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claimed_by_caller: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ListMessagesResponse {
     messages: Vec<AgentMessage>,
+    /// Echoed by a server that applied `claimable_only` (#2856). An older
+    /// server ignores the parameter and returns the whole inbox.
+    #[serde(default)]
+    claimable_only: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -66,6 +76,10 @@ struct PopMessageResponse {
 #[derive(Debug, Deserialize, Serialize)]
 struct SendMessageResponse {
     message_id: String,
+    /// Echoed by a server that queued broadcast mail (#2855). An older
+    /// server ignores the field and queues claim-once mail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -102,6 +116,10 @@ struct SendRequest<'a> {
     evidence: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     to_session: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    broadcast: bool,
     body: &'a str,
 }
 
@@ -112,6 +130,7 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
     super::refuse_empty_explicit(Some(args.to_workspace.as_str()), "--to-workspace")?;
     super::refuse_empty_explicit(Some(args.to_project.as_str()), "--to-project")?;
     super::refuse_empty_explicit(args.to_session.as_deref(), "--to-session")?;
+    super::refuse_empty_explicit(args.expires_at.as_deref(), "--expires-at")?;
 
     let (from_workspace, from_project) = super::resolve_scope(
         config,
@@ -150,10 +169,24 @@ async fn send(config: &Config, args: MessageSendArgs) -> Result<()> {
             nature: &args.nature,
             evidence: args.evidence.as_deref(),
             to_session: args.to_session.as_deref(),
+            expires_at: args.expires_at.as_deref(),
+            broadcast: args.broadcast,
             body: &body,
         },
     )
     .await?;
+    if args.broadcast && !resp.broadcast {
+        anyhow::bail!(
+            "{}",
+            i18n.format(
+                "cli-message-server-does-not-broadcast",
+                &[(
+                    "value0",
+                    super::show::terminal_text(&resp.message_id).to_string()
+                )]
+            )
+        );
+    }
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -212,17 +245,32 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
         super::resolve_scope(config, args.workspace.as_deref(), args.project.as_deref())?;
     let endpoint = ServerEndpoint::for_checkout(config).await?;
     let mailbox = if args.outbox { "outbox" } else { "inbox" };
+    super::refuse_empty_explicit(args.agent.as_deref(), "--agent")?;
+    super::refuse_empty_explicit(args.session.as_deref(), "--session")?;
 
-    let response: ListMessagesResponse = get_message_list(
-        &endpoint,
-        &[
-            ("workspace", workspace.as_str()),
-            ("project", project.as_str()),
-            ("box", mailbox),
-            ("limit", &args.limit.to_string()),
-        ],
-    )
-    .await?;
+    let limit = args.limit.to_string();
+    let mut query = vec![
+        ("workspace", workspace.as_str()),
+        ("project", project.as_str()),
+        ("box", mailbox),
+        ("limit", limit.as_str()),
+    ];
+    if args.claimable_only {
+        query.push(("claimable_only", "true"));
+        if let Some(agent) = args.agent.as_deref() {
+            query.push(("agent", agent));
+        }
+        if let Some(session) = args.session.as_deref() {
+            query.push(("session_id", session));
+        }
+    }
+    let response: ListMessagesResponse = get_message_list(&endpoint, &query).await?;
+    if args.claimable_only && !response.claimable_only {
+        anyhow::bail!(
+            "{}",
+            i18n.text("cli-message-server-does-not-filter-claimable-mail")
+        );
+    }
 
     if args.json {
         outln!("{}", serde_json::to_string_pretty(&response.messages)?)?;
@@ -305,6 +353,23 @@ async fn list(config: &Config, args: MessageListArgs) -> Result<()> {
                     &[("value0", super::show::terminal_text(session).to_string())]
                 )
             )?;
+        }
+        if let Some(expires_at) = m.expires_at.as_deref() {
+            outln!(
+                "{}",
+                i18n.format(
+                    "cli-message-expires-at",
+                    &[("value0", super::show::terminal_text(expires_at).to_string())]
+                )
+            )?;
+        }
+        if m.broadcast {
+            let key = if m.claimed_by_caller == Some(true) {
+                "cli-message-broadcast-claimed"
+            } else {
+                "cli-message-broadcast"
+            };
+            outln!("{}", i18n.format(key, &[]))?;
         }
     }
     Ok(())
@@ -879,6 +944,9 @@ mod tests {
             claimed_at: None,
             to_agent: None,
             to_session: None,
+            expires_at: None,
+            broadcast: false,
+            claimed_by_caller: None,
         }
     }
 
@@ -1068,6 +1136,8 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1092,6 +1162,8 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1114,6 +1186,8 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(
@@ -1134,6 +1208,8 @@ mod tests {
             to_session: None,
             body: None,
             json: false,
+            expires_at: None,
+            broadcast: false,
         };
         let error = send(&config, a).await.unwrap_err();
         assert!(

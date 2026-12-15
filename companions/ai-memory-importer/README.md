@@ -105,9 +105,10 @@ reserved family.
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
 index is skipped. In prose, a wikilink to another imported page is rewritten to
-its new path and a link to anything else becomes plain text, while fenced code
-blocks and inline code spans stay literal. `--workspace` and `--project` name
-the one destination.
+its new path and a link to anything else becomes plain text. Code blocks and
+inline code spans stay literal, including examples inside lists and block quotes
+and spans that cross line breaks. `--workspace` and `--project` name the one
+destination.
 
 `agentmemory-export --file <export.json> --mapping <mapping.json>` reads the
 `ExportData` JSON file agentmemory's export command writes. It takes a file
@@ -258,8 +259,10 @@ PPTX imports follow the presentation's slide order when the deck contains
 PowerPoint sections.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
-between cues. WebVTT comments are omitted; identifiers such as `NOTE123` keep
-their cue text. WebVTT character references such as `&amp;` and `&#233;` are
+between cues. WebVTT skips comments, styles, and regions. When the next line
+contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
+and the importer keeps the spoken text.
+WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
 

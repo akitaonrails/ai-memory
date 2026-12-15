@@ -456,10 +456,11 @@ attribution, not a role, and it is empty on anonymous and single-operator
 servers, so treat an empty value as not root. The server itself does not check
 who answers. `/web` shows the mailbox and leaves every message pending.
 
-The list is oldest-first, 50 rows by default and 200 at most, so keep the
-inbox you poll from drained. A companion can wake on the `message_send`
-observer webhook, then list; the webhook carries scope and actor, and the
-orchestrator still polls.
+The list is oldest first, 50 rows per page by default and 200 at most.
+If a full page has no match, pass its last `id` as `after_id` to
+`memory_message_list` and keep looking on the next page. A companion can
+wake on the `message_send` observer webhook, then list. The webhook carries
+scope and actor, and the orchestrator still polls.
 
 Full layout and limits:
 [`agent-messaging.md`](agent-messaging.md#operator-decisions-by-subject-and-body).
@@ -828,6 +829,7 @@ ai-memory workstreams                # list this checkout's managed workstreams
 ai-memory status                     # counts, paths, health
 ai-memory recover                    # replay outage spool/transcripts safely
 ai-memory list-projects              # every workspace/project the server knows about
+ai-memory list-projects --workspace team  # one workspace. A blank name is an error
 ai-memory project init               # pin this checkout's scope in a .ai-memory.toml
 ai-memory doctor                     # is every harness that ran here captured?
 ai-memory backfill                   # import prior local history into an empty store

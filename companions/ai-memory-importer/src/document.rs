@@ -1260,12 +1260,6 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         if webvtt && block_index == 0 && first.starts_with("WEBVTT") {
             continue;
         }
-        // A cue identifier may start with NOTE; only a complete NOTE token
-        // introduces a comment: https://www.w3.org/TR/webvtt1/#webvtt-comment-block
-        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
-        if webvtt && (matches!(first, "STYLE" | "REGION") || comment) {
-            continue;
-        }
         let timing_index = if is_timing_line(first) {
             Some(0)
         } else if lines.get(1).is_some_and(|line| is_timing_line(line)) {
@@ -1273,6 +1267,12 @@ fn extract_transcript(bytes: &[u8], webvtt: bool) -> Result<String> {
         } else {
             None
         };
+        // A timing line on line two makes the first line a cue identifier,
+        // even when it looks like metadata. https://www.w3.org/TR/webvtt1/#collect-a-webvtt-block
+        let comment = first == "NOTE" || first.starts_with("NOTE ") || first.starts_with("NOTE\t");
+        if webvtt && timing_index.is_none() && (matches!(first, "STYLE" | "REGION") || comment) {
+            continue;
+        }
         let payload_start = timing_index.map_or(0, |index| index + 1);
         for line in &lines[payload_start..] {
             if line.is_empty() {
@@ -2694,6 +2694,22 @@ mod tests {
         assert!(payload.len() < MAX_WORKING_TEXT_BYTES);
         let input = format!("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n{payload}\n");
         assert!(extract_transcript(input.as_bytes(), true).is_err());
+    }
+
+    #[test]
+    fn webvtt_distinguishes_cue_identifiers_from_metadata_blocks() {
+        let vtt = b"WEBVTT\n\n\
+            STYLE\n::cue { color: lime; }\n\n\
+            REGION\nid:intro\nwidth:40%\n\n\
+            NOTE a comment\nNot spoken\n\n\
+            STYLE\n00:00.000 --> 00:01.000\nFirst\n\n\
+            REGION\n00:01.000 --> 00:02.000\nSecond\n\n\
+            NOTE\n00:02.000 --> 00:03.000\nThird\n\n\
+            NOTE followup\n00:03.000 --> 00:04.000\nFourth\n";
+        assert_eq!(
+            extract_transcript(vtt, true).unwrap().trim(),
+            "First\n\nSecond\n\nThird\n\nFourth"
+        );
     }
 
     #[test]

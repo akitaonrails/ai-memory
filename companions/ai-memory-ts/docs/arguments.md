@@ -196,6 +196,8 @@ Methods: `messages.send`
 | `to_project` | `toProject` |
 | `to_agent` | `toAgent` |
 | `to_session` | `toSession` |
+| `expires_at` | `expiresAt` |
+| `broadcast` | `broadcast` |
 | `from_workspace` | `fromWorkspace` |
 | `from_project` | `fromProject` |
 | `from_agent` | `fromAgent` |
@@ -215,6 +217,9 @@ Methods: `messages.list`
 | `box` | `box` |
 | `limit` | `limit` |
 | `after_id` | `afterId` |
+| `claimable_only` | `claimableOnly` |
+| `agent` | `agent` |
+| `session_id` | `sessionId` |
 
 ## `memory_message_pop`
 

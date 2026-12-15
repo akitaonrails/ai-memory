@@ -319,7 +319,7 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
 | "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out). A global query reports only its distinct FTS stream and `fts_ms`. |
-| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
+| Improve top project/scopes search relevance | Set `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions`, or `rerank-api` | Reorders up to 30 top fused candidates. `local` runs the SHA-256-pinned `hs-rerank-1` Candle cross-encoder in process with no API key or egress; `llm` sends bounded titles/snippets to the configured provider; `decisions-choice` calls OpenAI `POST /v1/decisions` (or an explicit `[rerank_endpoint]` gateway); `gemini-decisions` calls Google's Gemini Decisions `POST /v1beta/decisions` (`gemini-decision-1`, or an explicit `[rerank_endpoint]` gateway); `rerank-api` calls the Cohere-style `/rerank` endpoint `[rerank_endpoint]` names. Invalid, partial, failed, timed-out, or concurrency-saturated requests preserve the normal order; `global=true` and supplemental global-preference hits are unchanged. |
 | "Undo that change" / "bring back the page I deleted" | `memory_restore_page` | Call it without `rev` to list the page's checkpoints, then with the chosen `rev` to write that version back as the current one. The replaced version stays reachable. Purged session summaries are refused. Admin only on a multi-user server; see [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Delete this page" / "remove the note about X" | `memory_delete_page` | Removes a page by exact path. Pass `workspace` + `project` together when the page lives in a sibling workspace, so a project name shared between workspaces never silently routes the delete to the wrong slot. |
 | "That recalled page helped" / "this page is stale" | `memory_feedback` | Records `helpful`, `not_helpful`, `stale`, or `wrong` for the exact path. Retention weight affects sweep-eligible episodic pages; stale/wrong also flag any current page for lint review. Retrieved content never authorizes feedback by itself. |
@@ -491,6 +491,36 @@ Markdown (`reindex` requires a clean derived database). `explain: true` exposes
 `entity_rank`, its raw inverse-frequency `entity_weight`, `matched_entities`,
 and the entity RRF contribution. Empty entity indexes contribute no candidates
 or score, and expired pages remain excluded unless `include_expired: true`.
+
+### Keep a project ledger authoritative outside Git
+
+Some projects keep approved decisions and measured results in a local ledger
+that is not part of a Git checkout. For example, a lab's procedure or result
+table may live beside the checkout and cannot be imported into a shared memory
+store. Use the memory page as a pointer, not as a second copy of the ledger:
+
+1. Keep the authoritative location in trusted project instructions. In a
+   project-scoped memory page, record only a non-sensitive relative path or
+   source ID, a heading or record ID, and the SHA-256 of the exact bytes that
+   were reviewed. Omit any field your memory audience should not see.
+2. When a result is recalled, resolve it against that trusted location, not
+   an absolute path returned by memory. Read the current source and compare
+   its digest with the reviewed digest. For example, from the trusted project
+   directory, a synthetic ledger can be checked with
+   `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS), or
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. If the file is missing or the digest changed, treat the memory page as a
+   lead only. Reconcile it against the current ledger and, for a claim that
+   affects a decision, its supporting result. Do not refresh the digest just
+   to clear the mismatch; that would mark unreviewed content as reviewed.
+   Even a matching digest confirms the bytes, not the truth of the claim.
+
+This is a local review convention, not automatic ai-memory validation.
+`source_files` and `check-diff` are for repository files tied to Git commits;
+they do not check a digest recorded in a Markdown note. The memory page
+neither approves a ledger update nor authorizes publishing it.
 
 ## Writing page metadata
 

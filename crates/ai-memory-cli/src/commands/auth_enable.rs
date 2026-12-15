@@ -212,11 +212,9 @@ fn record_token_file(config_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Clients `install-mcp --apply` writes a config file for. Pi has no MCP
-/// config (its extension reads the hook credential file), and DeepSeek
-/// Harness and Hermes Agent are print-only, so none has an entry to
-/// re-point. Hermes' entry is a bridge carrying no token, so a new token
-/// needs no edit there either.
+/// Clients whose MCP config may need a new token. Pi reads the hook
+/// credential file, DeepSeek Harness is print-only, and the Hermes bridge
+/// carries no token in config.yaml.
 fn rewirable_clients() -> impl Iterator<Item = McpClient> {
     <McpClient as clap::ValueEnum>::value_variants()
         .iter()

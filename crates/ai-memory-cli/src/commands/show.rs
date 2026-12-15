@@ -695,7 +695,7 @@ fn humanize_age(timestamp: Option<&str>) -> String {
     let Ok(then) = raw.parse::<jiff::Timestamp>() else {
         return "unknown activity".to_owned();
     };
-    super::humanize_age_secs((jiff::Timestamp::now() - then).get_seconds())
+    super::humanize_age_secs((jiff::Timestamp::now() - then).as_secs())
 }
 
 pub(super) fn harness_name(harness: RunHarnessChoice) -> String {

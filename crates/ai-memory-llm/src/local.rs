@@ -237,6 +237,42 @@ pub(crate) fn model_download_client() -> LlmResult<reqwest::Client> {
         .map_err(|e| LlmError::UnexpectedShape(e.to_string()))
 }
 
+/// Per-file ceiling for a model download.
+///
+/// The largest shipped file is the `multilingual-e5-small` weights (~470 MB),
+/// so this only rejects a response that could not be that model at all. It
+/// mirrors the reranker's `MAX_MODEL_FILE_BYTES`.
+const MODEL_FILE_CEILING_BYTES: usize = 512 * 1024 * 1024;
+
+/// Append `chunk` unless it would cross `ceiling`.
+///
+/// Split out of the download loop so the ceiling is testable without
+/// streaming half a gigabyte through a fixture server.
+fn extend_under_ceiling(bytes: &mut Vec<u8>, chunk: &[u8], ceiling: usize) -> bool {
+    if bytes.len().saturating_add(chunk.len()) > ceiling {
+        return false;
+    }
+    bytes.extend_from_slice(chunk);
+    true
+}
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::extend_under_ceiling;
+
+    #[test]
+    fn the_download_ceiling_refuses_a_chunk_that_would_cross_it() {
+        let mut bytes = vec![0u8; 8];
+
+        assert!(extend_under_ceiling(&mut bytes, &[1, 2], 10));
+        assert_eq!(bytes.len(), 10);
+        assert!(!extend_under_ceiling(&mut bytes, &[3], 10));
+        assert_eq!(bytes.len(), 10, "a refused chunk must not be appended");
+        assert!(!extend_under_ceiling(&mut bytes, &[0u8; 4], 10));
+        assert_eq!(bytes.len(), 10);
+    }
+}
+
 /// Download the files for `spec` with pinned checksums (atomic: tmp +
 /// verify + rename). Skips files already present and valid; a present
 /// file with a wrong checksum is replaced.
@@ -260,13 +296,22 @@ pub async fn fetch_model_for(models_root: &Path, spec: &LocalModelSpec) -> LlmRe
             file = name,
             "fetching local embedding model file"
         );
-        let bytes = client
+        let mut response = client
             .get(format!("{}/{name}", spec.base_url))
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+            .error_for_status()?;
+        // Stream the body under a ceiling instead of buffering whatever the
+        // host sends: `bytes()` allocated the whole response first, so a
+        // misbehaving host could exhaust memory before the pin below ran.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if !extend_under_ceiling(&mut bytes, &chunk, MODEL_FILE_CEILING_BYTES) {
+                return Err(LlmError::UnexpectedShape(format!(
+                    "downloaded {name} exceeds {MODEL_FILE_CEILING_BYTES} byte safety ceiling"
+                )));
+            }
+        }
         let digest = hex(&Sha256::digest(&bytes));
         if digest != pinned {
             return Err(LlmError::UnexpectedShape(format!(

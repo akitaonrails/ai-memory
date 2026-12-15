@@ -126,6 +126,45 @@ async fn insert_obs(
 }
 
 #[tokio::test]
+async fn reviewer_uses_the_configured_output_limit_independently_of_input() {
+    let tmp = TempDir::new().unwrap();
+    let (store, _wiki, ws, proj) = setup_store(tmp.path()).await;
+    let sid = begin_session(&store, ws, proj).await;
+    insert_obs(
+        &store,
+        ws,
+        proj,
+        sid,
+        ObservationKind::UserPrompt,
+        "request",
+        "Check the worker queue retry policy.",
+        7,
+    )
+    .await;
+    let llm = CapturingScriptedLlm {
+        requests: Default::default(),
+        response: empty_review_response(),
+    };
+    let mut cfg = AutoImproveReviewConfig {
+        min_observations: 1,
+        min_session_duration_secs: 0,
+        max_input_tokens: 12_000,
+        ..Default::default()
+    };
+    run_auto_improve_review(&store.reader, &llm, ws, proj, sid, cfg.clone())
+        .await
+        .unwrap();
+    cfg.max_output_tokens = 28_000;
+    run_auto_improve_review(&store.reader, &llm, ws, proj, sid, cfg)
+        .await
+        .unwrap();
+    let captured = llm.requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].max_tokens, 16_000);
+    assert_eq!(captured[1].max_tokens, 28_000);
+}
+
+#[tokio::test]
 async fn compacts_synth_session_page_and_empty_hooks_so_late_verification_fits_unclipped() {
     let tmp = TempDir::new().unwrap();
     let (store, wiki, ws, proj) = setup_store(tmp.path()).await;

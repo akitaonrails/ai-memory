@@ -14,6 +14,8 @@ diag-building-llm-provider-chains = building LLM provider chains from config
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model
 diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
 diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model (and api_key_env for a non-loopback url); no endpoint or key is inferred
 diag-aborted-no-input = aborted (no input)
@@ -334,6 +336,7 @@ diag-channel-inbox-needs-a-session-aware-claude = --channel inbox needs a sessio
 diag-fetching = fetching { $value0 }
 diag-fetching-returned-http = fetching { $value0 } returned HTTP { $value1 }
 diag-pushing-the-inbox-channel-notification = pushing the inbox channel notification
+diag-list-projects-empty-workspace = --workspace was passed empty. Provide a workspace name or omit --workspace to list all workspaces.
 diag-was-passed-empty-provide-a-non-empty = { $flag } was passed empty; provide a non-empty value, or omit an optional scope flag to use the project this directory resolves to
 diag-openclaw-plugin-installed-from = OpenClaw plugin installed from { $value0 }.
 diag-if-your-openclaw-gateway-did-not-auto = If your OpenClaw gateway did not auto-restart, run `openclaw gateway restart`.
@@ -758,6 +761,7 @@ diag-run-profile-environment-value-for-is-invalid = run profile { $name } enviro
 diag-run-profile-repeats-environment-key-with-different = run profile { $name } repeats environment key { $key } with different ASCII case
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT must be true or false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens must be at least 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens must be at least 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions must be at least 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent must be at least 1 (got 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project must be at least 1 (got 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT caps concurrent background calls per project
@@ -1106,3 +1110,9 @@ diag-profile-disconnect-incomplete = profile disconnect did not complete
 diag-profile-hook-unsupported = profile hook is not a supported generated command
 
 diag-profile-instruction-quoted = profile instruction ownership marker is quoted
+
+diag-hermes-config-home = could not locate the Hermes home for config.yaml
+diag-hermes-config-merge = cannot merge this Hermes config.yaml without changing existing settings. Run without --apply and merge the preview manually
+diag-hermes-plugin-lifecycle = Hermes plugin detected. Review the existing ai-memory { $event } hook before applying the tool hooks
+diag-hermes-hook-store = Could not store the hook credential. Leaving Hermes config.yaml unchanged.
+diag-hermes-hook-approval = Approve the hooks in Hermes and restart the gateway.

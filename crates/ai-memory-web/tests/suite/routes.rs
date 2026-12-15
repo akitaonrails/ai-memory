@@ -1186,6 +1186,116 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
     assert!(!html.contains("Sibling target") && !html.contains("Foreign target"));
 }
 
+/// #2839: a nested page's body links open the pages its link index lists.
+/// `./` and `../` links resolve from the page's directory; a bare link opens
+/// the project-root page when one exists in the same project and the page
+/// beside it otherwise.
+#[tokio::test]
+async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A root `c.md` in a sibling project must not count as existing here.
+    let other = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, other, "c.md", "# Foreign root c"))
+        .await
+        .unwrap();
+    for (path, body) in [
+        ("decisions/my note.md", "# Decision\n\n## Details\n\nWhy."),
+        ("concepts/b.md", "# Sibling\n\nNested sibling."),
+        ("b.md", "# Root page\n\nAt the root."),
+        ("concepts/c.md", "# Only beside\n\nNo root c."),
+        (
+            "concepts/a.md",
+            "[decision](<../decisions/my note.md#details>), [sibling](./b.md), \
+             [beside](c.md) and [root](b.md)",
+        ),
+    ] {
+        wiki.write_page(wiki_req(ws, proj, path, body))
+            .await
+            .unwrap();
+    }
+    let links = store
+        .reader
+        .page_links(ws, proj, "concepts/a.md".into(), None)
+        .await
+        .unwrap();
+    let mut indexed: Vec<String> = links.links.iter().map(|l| l.path.clone()).collect();
+    indexed.sort_unstable();
+    assert_eq!(
+        indexed,
+        [
+            "b.md",
+            "concepts/b.md",
+            "concepts/c.md",
+            "decisions/my note.md"
+        ]
+    );
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/concepts/a.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    // Only the rendered body: the sidebar lists the index's links too.
+    let start = html.find(r#"<div class="markdown-body">"#).unwrap();
+    let markdown_body = &html[start..start + html[start..].find("</div>").unwrap()];
+    let mut rendered: Vec<String> = markdown_body
+        .split(r#"href="w/default/scratch/p/"#)
+        .skip(1)
+        .filter_map(|rest| rest.split(['"', '#']).next())
+        .map(|href| href.replace("%20", " "))
+        .collect();
+    rendered.sort_unstable();
+    assert_eq!(rendered, indexed, "{markdown_body}");
+    assert!(
+        html.contains(r##"href="w/default/scratch/p/decisions/my%20note.md#details""##),
+        "{html}"
+    );
+    assert!(!html.contains(r#"href="../decisions"#), "{html}");
+
+    for (uri, text) in [
+        ("/w/default/scratch/p/decisions/my%20note.md", "Why."),
+        ("/w/default/scratch/p/concepts/b.md", "Nested sibling."),
+        ("/w/default/scratch/p/concepts/c.md", "No root c."),
+        ("/w/default/scratch/p/b.md", "At the root."),
+    ] {
+        let target = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(target.status(), StatusCode::OK, "{uri}");
+        let body = axum::body::to_bytes(target.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(text), "{uri}");
+    }
+}
+
 #[tokio::test]
 async fn smoke_page_not_found_returns_404() {
     let (_tmp, store, wiki) = setup().await;
@@ -4014,6 +4124,23 @@ async fn api_cors_supports_conditional_page_reads() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+    // The echoed origin depends on the request, so caches must vary on it.
+    for response in [&preflight, &resp] {
+        let vary: Vec<_> = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        for name in [
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+        ] {
+            assert!(vary.iter().any(|v| v == name.as_str()), "{vary:?}");
+        }
+    }
     assert_eq!(
         resp.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
         "true"
@@ -6394,6 +6521,8 @@ async fn send_mail(
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap();
@@ -6418,6 +6547,65 @@ async fn get_text(
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The inbox page marks broadcast mail (#2855), which every session may
+/// collect once, and leaves ordinary mail unmarked.
+#[tokio::test]
+async fn web_inbox_marks_broadcast_mail() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let note = "Broadcast: every session can collect it once";
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(
+        &store,
+        (ws, sender),
+        (ws, recipient),
+        "Ordinary",
+        "one taker",
+    )
+    .await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Ordinary"), "{body}");
+    assert!(!body.contains(note), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Everyone".to_owned()),
+            body: "all sessions".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+            expires_at: None,
+            broadcast: true,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(body.matches(note).count(), 1, "{body}");
 }
 
 /// The mailbox shows a project only mail addressed TO it, escapes the

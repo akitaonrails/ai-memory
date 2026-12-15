@@ -1133,8 +1133,8 @@ fn run_with_hook_connection(
     };
     // The inline bearer masked for any path that PRINTS the rendered block to
     // the terminal instead of writing it to a config file: every agent's
-    // preview (no `--apply`), and Hermes/Pool on `--apply` too — they have no
-    // file to write and print the ready-to-paste block, so a token embedded as
+    // preview (no `--apply`), Pool, and the Hermes store-failure fallback.
+    // These print the ready-to-paste block, so a token embedded as
     // the #552 store-failure fallback would otherwise land in the scrollback, a
     // CI log or an agent transcript (GHSA-6pmr-q79m-87vp items 1 and 2).
     let printed_auth_owned = auth.map(mask_secret);
@@ -1205,6 +1205,14 @@ fn run_with_hook_connection(
     // MiniMax Code's plugin hooks file follows MINIMAX_DATA_DIR, resolved the same way.
     if args.apply && args.agent == AgentChoice::Mcode && args.config_file.is_none() {
         args.config_file = Some(mcode_hooks_path(&config.runtime_env)?);
+    }
+    if args.apply && args.agent == AgentChoice::Hermes && args.config_file.is_none() {
+        let env = &config.runtime_env;
+        args.config_file = Some(
+            super::path_util::hermes_home(env, env.home_dir().map(Path::new))
+                .context("could not locate the Hermes home for config.yaml")?
+                .join("config.yaml"),
+        );
     }
     // Preserve an existing `--capture-assistant` opt-in on a bare re-apply. There
     // is no negative flag, so a re-run without `--capture-assistant` (notably the
@@ -1374,18 +1382,55 @@ fn run_with_hook_connection(
             }
             AgentChoice::Zero => apply_to_zero_hooks(&server_url, auth, &config.data_dir, &args),
             AgentChoice::Zcode => apply_to_zcode_hooks(&server_url, auth, &config.data_dir, &args),
-            // Nothing to write or stage: the block invokes the native `hook`
-            // subcommand, and the Hermes `config.yaml` is a YAML file the
-            // operator also edits (and Hermes itself gates hooks behind an
-            // acceptance prompt). `--apply` prints the same ready-to-paste
-            // block a preview does.
-            AgentChoice::Hermes => render_hermes(
-                &server_url,
-                printed_auth,
-                &config.data_dir,
-                args.project_strategy.and_then(ProjectStrategyArg::baked),
-                hermes_plugin_dir(&config.runtime_env).as_deref(),
-            ),
+            AgentChoice::Hermes => {
+                let path = args
+                    .config_file
+                    .as_deref()
+                    .context("could not locate the Hermes home for config.yaml")?;
+                let plugin = hermes_plugin_for_config(&config.runtime_env, Some(path));
+                let strategy = args.project_strategy.and_then(ProjectStrategyArg::baked);
+                // Keep the masked preview fallback when the credential store
+                // failed. Never put an inline token in a Hermes command.
+                if printed_auth.is_some() {
+                    eprintln!(
+                        "{}",
+                        crate::localization::diagnostic(
+                            i18n,
+                            "Could not store the hook credential. Leaving Hermes config.yaml unchanged."
+                        )
+                    );
+                    return render_hermes(
+                        &server_url,
+                        printed_auth,
+                        &config.data_dir,
+                        strategy,
+                        plugin.as_deref(),
+                    );
+                }
+                // Writing the profile can create a missing parent of the
+                // data dir. Use the same spelling on the first and later runs.
+                let data_dir = super::path_util::canonical_prefix(&config.data_dir);
+                let block = super::render_shared::build_hermes_hooks_yaml(
+                    &server_url,
+                    None,
+                    Some(&data_dir),
+                    strategy,
+                    hermes_hook_set(plugin.as_deref()),
+                );
+                let outcome = apply_atomic(path, |existing| {
+                    super::hermes_config::merge(existing, "hooks", &block)
+                })?;
+                println!(
+                    "✓ {} {}. {}",
+                    outcome.verb(),
+                    super::show::terminal_text(&path.display().to_string()),
+                    crate::localization::diagnostic(
+                        i18n,
+                        "Approve the hooks in Hermes and restart the gateway."
+                    )
+                );
+                Ok(())
+            }
             AgentChoice::Devin => {
                 let hooks_dir =
                     resolve_hooks_dir(args.hooks_dir.as_deref(), args.agent, &config.data_dir)?;
@@ -1677,9 +1722,9 @@ fn run_with_hook_connection(
         AgentChoice::Hermes => render_hermes(
             &server_url,
             auth,
-            &config.data_dir,
+            &super::path_util::canonical_prefix(&config.data_dir),
             strategy,
-            hermes_plugin_dir(&config.runtime_env).as_deref(),
+            hermes_plugin_for_config(&config.runtime_env, args.config_file.as_deref()).as_deref(),
         ),
         AgentChoice::Devin => {
             let hooks_dir =
@@ -1985,9 +2030,7 @@ fn existing_agent_config(args: &InstallHooksArgs) -> Option<String> {
             AgentChoice::Grok => grok_hooks_path().ok()?,
             AgentChoice::Zero => zero_hooks_path().ok()?,
             AgentChoice::Zcode => zcode_config_path().ok()?,
-            // Hermes' hook config is its home's `config.yaml`, which ai-memory
-            // never writes, so there is no install-owned file to recover a
-            // baked project strategy from.
+            // Resolved into args.config_file before apply, like Codex.
             AgentChoice::Hermes => return None,
             AgentChoice::Devin => devin_config_path().ok()?,
             AgentChoice::KimiCode => kimi_code_config_path().ok()?,
@@ -2040,6 +2083,10 @@ pub(crate) fn generated_integration_content_is_owned(agent: AgentChoice, existin
 /// TypeScript files carry an explicit ownership header.
 fn baked_project_strategy(agent: AgentChoice, existing: &str) -> Option<ProjectStrategyArg> {
     match agent {
+        AgentChoice::Hermes => {
+            let root: serde_json::Value = serde_saphyr::from_str(existing).ok()?;
+            project_strategy_from_json(root.get("hooks")?)
+        }
         AgentChoice::OpenCode
         | AgentChoice::OpenCode2
         | AgentChoice::Pi
@@ -2344,9 +2391,7 @@ fn infer_installed_mcp_config(
             "url",
         )),
         McpClient::Pi => Ok(None),
-        // DeepSeek Harness has no fixed MCP config file, and Hermes' is YAML
-        // ai-memory never writes; no AgentChoice counterpart routes either
-        // here, so this arm only satisfies exhaustiveness.
+        // Neither agent infers hook settings from an MCP entry.
         McpClient::Dsh | McpClient::Hermes => Ok(None),
         McpClient::AntigravityCli => Ok(infer_json_mcp_config(
             &content,
@@ -2477,9 +2522,7 @@ pub(crate) fn mcp_client_for_agent(agent: AgentChoice) -> Option<McpClient> {
         // no `McpClient::Zcode` whose config the installer could scrape a
         // server URL or token from.
         AgentChoice::Zcode => None,
-        // `install-mcp --client hermes` is print-only: ai-memory never writes
-        // Hermes' `config.yaml`, so there is no entry of its own to infer a
-        // server URL or token from.
+        // The Hermes stdio bridge reads the same config as the native hooks.
         AgentChoice::Hermes => None,
         AgentChoice::CopilotCli => Some(McpClient::CopilotCli),
         AgentChoice::Droid => Some(McpClient::Droid),
@@ -3977,6 +4020,15 @@ fn apply_to_antigravity_settings(
     Ok(())
 }
 
+/// Whether a hook command string names an ai-memory binary: `ai-memory`, the
+/// crate's `ai_memory` spelling, or the Windows 8.3 short name `AI-MEM~N` that
+/// Antigravity's unquoted `cmd /c` commands use for a spaced path (#2353).
+/// Callers still gate on the hook argv signature; this only names the binary.
+pub(crate) fn command_names_ai_memory_binary(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("ai-memory") || lower.contains("ai_memory") || lower.contains("ai-mem~")
+}
+
 /// Recognize an ai-memory Antigravity CLI `statusLine.command` string.
 ///
 /// Returns `None` if `command` is not an ai-memory statusline wrapper.
@@ -3985,7 +4037,7 @@ fn apply_to_antigravity_settings(
 /// pre-existing user `statusLine` command via `--chain-command-b64`.
 pub(crate) fn parse_antigravity_statusline_command(command: &str) -> Option<Option<String>> {
     use base64::Engine as _;
-    let is_ours = command.contains("ai-memory")
+    let is_ours = command_names_ai_memory_binary(command)
         && command.contains("hook")
         && (command.contains("--event statusline --agent antigravity-cli")
             || command.contains("--agent antigravity-cli --event statusline"));
@@ -9023,6 +9075,16 @@ pub(crate) fn hermes_plugin_dir(env: &crate::config::RuntimeEnv) -> Option<PathB
     Some(hermes_plugin_dir_in(home))
 }
 
+fn hermes_plugin_for_config(
+    env: &crate::config::RuntimeEnv,
+    config_file: Option<&Path>,
+) -> Option<PathBuf> {
+    config_file
+        .and_then(Path::parent)
+        .map(|dir| hermes_plugin_dir_in(dir.to_owned()))
+        .or_else(|| hermes_plugin_dir(env))
+}
+
 fn hermes_plugin_dir_in(hermes_home: PathBuf) -> PathBuf {
     hermes_home.join("plugins").join("ai-memory")
 }
@@ -9041,12 +9103,7 @@ pub(crate) fn hermes_hook_set(plugin_dir: Option<&Path>) -> HermesHookSet {
 /// `install-hooks --agent hermes`: print the ready-to-paste `hooks:` block for
 /// the Hermes home's `config.yaml`.
 ///
-/// ai-memory deliberately does not write that file. It is YAML the operator
-/// also edits (comments, other hooks) and would have to be spliced, and Hermes
-/// gates user hooks behind its own acceptance prompt (`hooks_auto_accept`
-/// asks before registering one), so entries appearing silently would fight
-/// both. There is nothing to stage either: the block invokes the native `hook`
-/// subcommand, not a `.sh` bundle.
+/// A preview never changes the profile. Hermes handles hook approval itself.
 fn render_hermes(
     server_url: &str,
     auth_token: Option<&str>,
@@ -9088,9 +9145,9 @@ fn render_hermes_output(
     out.push_str("# (`$HERMES_HOME/config.yaml`, else `~/.hermes/config.yaml`;\n");
     out.push_str("#  `%LOCALAPPDATA%\\hermes\\config.yaml` on Windows), and let Hermes\n");
     out.push_str("# accept it when it prompts (or set `hooks_auto_accept: true`).\n");
-    out.push_str("# ai-memory does not write that file: it is YAML you also edit, and\n");
-    out.push_str("# it would have to be spliced. Restart Hermes (and its gateway) to\n");
-    out.push_str("# load it.\n");
+    if auth_token.is_none() {
+        out.push_str("# Use --apply to add missing hooks. Restart Hermes and its gateway.\n");
+    }
     out.push_str(&format!("# AI-memory server URL: {server_url}\n"));
     if auth_token.is_some() {
         out.push_str("# Auth: this snippet embeds the token in each hook command —\n");
@@ -9130,8 +9187,11 @@ pub(crate) fn hermes_hook_set_notes(hook_set: HermesHookSet, plugin_dir: Option<
              #       on_session_end marks a turn\n\
              #       (Hermes fires it after every turn) and on_session_finalize\n\
              #       ends the session.\n\
-             # NOTE: a gateway session that expires idle is never finalized;\n\
-             #       close it with `ai-memory finalize-session --agent hermes`.\n\
+             # NOTE: Hermes sends no final event on gateway idle expiry.\n\
+             #       `ai-memory finalize-session --agent hermes` closes the\n\
+             #       latest match. Add `--session-id <id>` to select one.\n\
+             #       For automatic closure across all agents, configure\n\
+             #       `[sessions] idle_end_after_hours` on the server.\n\
              # NOTE: if you install the ai-memory memory-provider plugin\n\
              #       ({plugin}), keep only pre_tool_call and\n\
              #       post_tool_call: the plugin covers the rest. A plugin\n\
@@ -9724,15 +9784,25 @@ fn apply_to_mcode_plugin(
         .get("hooks")
         .and_then(serde_json::Value::as_object)
         .context("internal: build_mcode_hooks_payload didn't return a hooks object")?;
-    let manifest_outcome = apply_atomic(&manifest_path, |existing| {
-        mutate_json(existing, |root| {
-            for (key, value) in mcode_plugin_manifest() {
-                root.insert(key.to_owned(), serde_json::Value::from(value));
-            }
-            Ok(())
-        })
-    })?;
-    let hooks_outcome = apply_atomic(hooks_path, |existing| {
+    // mcode loads `<data dir>/plugins/ai-memory/` as a plugin and `uninstall`
+    // deletes only the two files it owns there, so a sibling `.bak-<ts>` would
+    // stay in the plugin and keep its directory from being pruned.
+    let backup = |stem: &str| PrivateBackup {
+        dir: data_dir.join("backups").join("mcode-plugin"),
+        stem: stem.to_owned(),
+    };
+    let manifest_backup = backup("mcode-plugin-manifest");
+    let hooks_backup = backup("mcode-hooks");
+    let manifest_outcome =
+        apply_atomic_with_backup(&manifest_path, Some(&manifest_backup), |existing| {
+            mutate_json(existing, |root| {
+                for (key, value) in mcode_plugin_manifest() {
+                    root.insert(key.to_owned(), serde_json::Value::from(value));
+                }
+                Ok(())
+            })
+        })?;
+    let hooks_outcome = apply_atomic_with_backup(hooks_path, Some(&hooks_backup), |existing| {
         mutate_json(existing, |root| {
             let hooks = root
                 .entry("hooks")
@@ -9745,6 +9815,7 @@ fn apply_to_mcode_plugin(
             Ok(())
         })
     })?;
+    let backup_note = format!("backup written under {}", manifest_backup.dir.display());
     for (path, outcome) in [
         (&manifest_path, manifest_outcome),
         (&hooks_path.to_path_buf(), hooks_outcome),
@@ -9755,7 +9826,7 @@ fn apply_to_mcode_plugin(
             path.display(),
             match outcome {
                 ApplyOutcome::Created => "new file",
-                ApplyOutcome::Updated => "backup written next to it",
+                ApplyOutcome::Updated => backup_note.as_str(),
                 ApplyOutcome::NoOp => "already up to date",
             }
         );
@@ -13580,8 +13651,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
     }
 
     /// Without the community plugin, Hermes' output wires the whole lifecycle
-    /// natively and still states the manual paste step (ai-memory does not
-    /// write `~/.hermes/config.yaml`).
+    /// natively and offers both preview and apply.
     #[test]
     fn render_hermes_output_wires_the_lifecycle_without_the_plugin() {
         let tmp = tempfile::tempdir().unwrap();
@@ -13594,7 +13664,7 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
             Some(&plugin),
         );
         assert!(out.contains("~/.hermes/config.yaml"));
-        assert!(out.contains("ai-memory does not"));
+        assert!(out.contains("--apply"));
         assert!(out.contains("hooks:\n"));
         assert!(out.contains("--agent hermes"));
         assert!(out.contains("without a shell"));
@@ -13611,6 +13681,9 @@ command = "AI_MEMORY_HOOK_URL=http://h AI_MEMORY_PROJECT_STRATEGY=repo-root /x/a
         assert!(out.contains("--event session-end "));
         assert!(out.contains("--event user-prompt-submit "));
         assert!(out.contains("finalize-session --agent hermes"));
+        assert!(out.contains("--session-id <id>"));
+        assert!(out.contains("[sessions] idle_end_after_hours"));
+        assert!(out.contains("across all agents"));
         // The operator learns what to drop if the plugin arrives later.
         assert!(out.contains(&plugin.display().to_string()));
         // The check cannot see a plugin installed under another profile.
@@ -20592,6 +20665,22 @@ process.stdout.write(JSON.stringify(tools.map((t) => ({
                 rewrapped["statusLine"]["command"].as_str().unwrap()
             ),
             Some(Some(user_cmd.to_string()))
+        );
+    }
+
+    #[test]
+    fn antigravity_statusline_recognizes_a_short_path_binary() {
+        let short = concat!(
+            r"C:\PROGRA~1\AI-MEM~1\AI-MEM~1.EXE --data-dir C:\Users\JANEDO~1\AppData\Local\AI-MEM~1",
+            " hook --event statusline --agent antigravity-cli --chain-command-b64 ZWNobyBvaw==",
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command(short),
+            Some(Some("echo ok".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_statusline_command("my-status hook --event statusline"),
+            None
         );
     }
 

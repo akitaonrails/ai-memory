@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ai_memory_core::{
     AgentKind, MANAGED_WORKSTREAM_PACKET_MARKER, NativeSessionIdentity, NewWorkstreamEvent,
-    Sanitizer, WorkstreamEventKind,
+    Sanitizer, WorkstreamEventKind, lower_hex,
 };
 use anyhow::{Context as _, Result, anyhow};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, params};
@@ -99,7 +99,7 @@ fn transcript_event_digest(event: &NewWorkstreamEvent) -> String {
         hasher.update(value.len().to_be_bytes());
         hasher.update(value.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -675,7 +675,7 @@ fn validate_transcript_cursor(
             .ok_or_else(|| anyhow!("native transcript cursor has no prefix identity"))?;
         let mut file = open_regular_transcript(&path)?;
         let actual = hash_file_prefix(&mut file, cursor.offset)?
-            .map(|hasher| format!("{:x}", hasher.finalize()))
+            .map(|hasher| lower_hex(hasher.finalize()))
             .ok_or_else(|| anyhow!("native transcript cursor prefix is incomplete"))?;
         if actual != expected {
             return Err(anyhow!(
@@ -951,7 +951,7 @@ fn transcript_baseline_blocking(
                 offset: committed_offset,
                 flavor: file_flavor(harness),
                 prefix_sha256: journal_rewrites_in_place(harness)
-                    .then(|| format!("{:x}", prefix_hasher.finalize())),
+                    .then(|| lower_hex(prefix_hasher.finalize())),
                 brain: None,
             })?)
         }
@@ -1715,7 +1715,7 @@ fn export_jsonl_range(
         let validated = if let Some(cursor) = cursor.as_ref().filter(|cursor| cursor.offset <= len)
             && let Some(expected) = cursor.prefix_sha256.as_deref()
             && let Some(hasher) = hash_file_prefix(&mut file, cursor.offset)?
-            && format!("{:x}", hasher.clone().finalize()) == expected
+            && lower_hex(hasher.clone().finalize()) == expected
         {
             Some((cursor.offset, hasher))
         } else {
@@ -1835,7 +1835,7 @@ fn export_jsonl_range(
             // The same record id rule as a parsed record, so the marker keeps
             // its event id across a journal rewrite.
             let record_id = if rewrites {
-                format!("{:x}", raw_hasher.finalize())
+                lower_hex(raw_hasher.finalize())
             } else {
                 format!("byte-{record_start}")
             };
@@ -1919,7 +1919,7 @@ fn export_jsonl_range(
             // exchange's Prompt/AssistantMessage/ToolResults records, so
             // the line hash is its unique record id as well.
             let raw = line.strip_suffix(b"\n").unwrap_or(&line);
-            let base = format!("{:x}", Sha256::digest(raw));
+            let base = lower_hex(Sha256::digest(raw));
             // The first occurrence keeps the bare content hash, so every unique
             // record (and the first of any repeated set) stays byte-stable
             // across a rewrite exactly as before; only a later byte-identical
@@ -2090,7 +2090,7 @@ fn export_jsonl_range(
                     (!has_more)
                         .then(|| final_cursor.and_then(|cursor| cursor.prefix_sha256))
                         .flatten()
-                        .or_else(|| Some(format!("{:x}", prefix_hasher.finalize())))
+                        .or_else(|| Some(lower_hex(prefix_hasher.finalize())))
                 } else {
                     None
                 },
@@ -2236,9 +2236,7 @@ fn count_prefix_record_occurrences(file: &mut File, len: u64) -> Result<HashMap<
             break;
         }
         let raw = line.strip_suffix(b"\n").unwrap_or(&line);
-        *counts
-            .entry(format!("{:x}", Sha256::digest(raw)))
-            .or_insert(0) += 1;
+        *counts.entry(lower_hex(Sha256::digest(raw))).or_insert(0) += 1;
     }
     Ok(counts)
 }
@@ -4218,7 +4216,7 @@ fn opencode_revision(id: &str, part: &str) -> RecordRevision {
     let seed = format!("{id}\0{part}");
     RecordRevision {
         id: id.to_owned(),
-        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+        digest: lower_hex(Sha256::digest(seed.as_bytes())),
     }
 }
 
@@ -4459,7 +4457,7 @@ fn crush_revision(id: &str, role: &str, parts: &str, is_summary: i64) -> RecordR
     let seed = format!("{id}\0{role}\0{is_summary}\0{parts}");
     RecordRevision {
         id: id.to_owned(),
-        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+        digest: lower_hex(Sha256::digest(seed.as_bytes())),
     }
 }
 
@@ -4975,7 +4973,7 @@ fn push_event(
         kind.as_str()
     );
     events.push(NewWorkstreamEvent {
-        event_id: format!("native:{:x}", Sha256::digest(seed.as_bytes())),
+        event_id: format!("native:{}", lower_hex(Sha256::digest(seed.as_bytes()))),
         agent,
         native_session_id: session.to_string(),
         source_record_id: Some(record_id.to_string()),
@@ -5432,7 +5430,43 @@ fn open_no_follow(path: &Path) -> std::io::Result<File> {
         .open(path)
 }
 
-#[cfg(not(unix))]
+/// Windows has no `O_NOFOLLOW`. `FILE_FLAG_OPEN_REPARSE_POINT` opens a reparse
+/// point itself instead of following it, and a handle that is a symbolic link
+/// or junction is refused, which closes the check-to-open race the Unix
+/// `dev`/`ino` comparison covers. Other reparse points, such as OneDrive
+/// placeholders or deduplicated files, do not redirect the path but may not
+/// serve their data through a handle opened that way, so they are reopened
+/// normally. A regular file opens exactly as before.
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // winnt.h: do not traverse the reparse point.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    // std reads the reparse tag from the handle, and `is_symlink` is true for
+    // name-surrogate tags: symbolic links and junctions.
+    if metadata.file_type().is_symlink() {
+        return Err(not_a_regular_file(path));
+    }
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(file);
+    }
+    drop(file);
+    let file = File::open(path)?;
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(not_a_regular_file(path));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_no_follow(path: &Path) -> std::io::Result<File> {
     File::open(path)
 }
@@ -5862,14 +5896,14 @@ fn gemini_checkout_hashes(cwd: &Path) -> Vec<String> {
     let mut candidates = Vec::new();
     let mut push_path = |path: &Path| {
         let raw = path.to_string_lossy();
-        let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+        let digest = lower_hex(Sha256::digest(raw.as_bytes()));
         if !candidates.contains(&digest) {
             candidates.push(digest);
         }
         #[cfg(windows)]
         {
             let slashed = raw.replace('\\', "/");
-            let slash_digest = format!("{:x}", Sha256::digest(slashed.as_bytes()));
+            let slash_digest = lower_hex(Sha256::digest(slashed.as_bytes()));
             if !candidates.contains(&slash_digest) {
                 candidates.push(slash_digest);
             }
@@ -6521,7 +6555,7 @@ fn export_antigravity(
         && cursor.offset <= len
         && let Some(expected) = cursor.prefix_sha256.as_deref()
         && let Some(hasher) = hash_file_prefix(&mut file, cursor.offset)?
-        && format!("{:x}", hasher.finalize()) == expected
+        && lower_hex(hasher.finalize()) == expected
     {
         cursor.offset
     } else {
@@ -6598,7 +6632,7 @@ fn export_antigravity(
         };
         let prompt = || HistoryPrompt {
             offset: line_offset,
-            hash: format!("{:x}", Sha256::digest(raw)),
+            hash: lower_hex(Sha256::digest(raw)),
             millis: entry.millis,
             display: entry.display.to_string(),
             metadata: json!({}),
@@ -6746,7 +6780,7 @@ fn export_antigravity(
             path: history.to_string_lossy().into_owned(),
             offset,
             flavor: None,
-            prefix_sha256: Some(format!("{:x}", prefix_hasher.finalize())),
+            prefix_sha256: Some(lower_hex(prefix_hasher.finalize())),
             brain: new_brain,
         })?),
         events,
@@ -6843,7 +6877,7 @@ fn antigravity_brain_events(
         && Path::new(&bc.path) == canonical
         && bc.offset <= brain_len
         && let Some(hasher) = hash_file_prefix(&mut file, bc.offset)?
-        && format!("{:x}", hasher.finalize()) == bc.prefix_sha256
+        && lower_hex(hasher.finalize()) == bc.prefix_sha256
     {
         bc.offset
     } else {
@@ -6921,7 +6955,7 @@ fn antigravity_brain_events(
             turn_user_index += 1;
             last_turn_ts = created_at.clone();
             if include_user_prompts {
-                let hash = format!("{:x}", Sha256::digest(raw));
+                let hash = lower_hex(Sha256::digest(raw));
                 let record = format!("brain-{}-{}", step_idx.unwrap_or(start), &hash[..16]);
                 let mut single = Vec::with_capacity(1);
                 push_event(
@@ -7000,7 +7034,7 @@ fn antigravity_brain_events(
             continue;
         };
         let step = value.get("step_index").and_then(Value::as_u64);
-        let hash = format!("{:x}", Sha256::digest(raw));
+        let hash = lower_hex(Sha256::digest(raw));
         let record = format!("brain-{}-{}", step.unwrap_or(start), &hash[..16]);
         let mut step_events = Vec::new();
         antigravity_brain_model_events(
@@ -7065,7 +7099,7 @@ fn antigravity_brain_events(
     let cursor = AntigravityBrainCursor {
         path: canonical.to_string_lossy().into_owned(),
         offset,
-        prefix_sha256: format!("{:x}", brain_hasher.finalize()),
+        prefix_sha256: lower_hex(brain_hasher.finalize()),
     };
     Ok((
         BrainExportOutput {
@@ -8085,7 +8119,7 @@ fn opencode2_revision(id: &str, message_type: &str, data: &str) -> RecordRevisio
     let seed = format!("{id}\0{message_type}\0{data}");
     RecordRevision {
         id: id.to_owned(),
-        digest: format!("{:x}", Sha256::digest(seed.as_bytes())),
+        digest: lower_hex(Sha256::digest(seed.as_bytes())),
     }
 }
 
@@ -8915,6 +8949,37 @@ mod tests {
         assert!(open_regular_transcript(&dangling).is_err());
     }
 
+    /// The same refusal on Windows, where there is no `O_NOFOLLOW`: the opener
+    /// asks for the reparse point itself and the attribute check rejects it.
+    /// Creating a link needs `SeCreateSymbolicLinkPrivilege` (admin or Developer
+    /// Mode), so an unprivileged run reports the skip instead of passing.
+    #[cfg(windows)]
+    #[test]
+    fn a_symlinked_transcript_is_refused_on_windows() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("session.jsonl");
+        std::fs::write(&real, b"{\"type\":\"user\"}\n").unwrap();
+
+        let link = dir.path().join("link.jsonl");
+        if let Err(error) = symlink_file(&real, &link) {
+            eprintln!("skipping: this process cannot create a symlink: {error}");
+            return;
+        }
+
+        assert!(
+            open_regular_transcript(&real).is_ok(),
+            "the file a session names still opens"
+        );
+        let error = open_regular_transcript(&link).expect_err("a symlink must be refused");
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert!(
+            open_transcript(ManagedHarness::Codex, &link).is_err(),
+            "the refusal holds through open_transcript"
+        );
+    }
+
     #[test]
     fn the_event_cut_drops_a_token_it_lands_inside() {
         // (input, max, kept)
@@ -8989,7 +9054,7 @@ mod tests {
         );
         assert_eq!(
             event.event_id,
-            format!("native:{:x}", Sha256::digest(seed.as_bytes()))
+            format!("native:{}", lower_hex(Sha256::digest(seed.as_bytes())))
         );
     }
 
@@ -9689,7 +9754,7 @@ mod tests {
         assert_eq!(cursor.offset, journal.len() as u64);
         assert_eq!(
             cursor.prefix_sha256.as_deref(),
-            Some(format!("{:x}", Sha256::digest(journal.as_bytes())).as_str())
+            Some(lower_hex(Sha256::digest(journal.as_bytes())).as_str())
         );
 
         fs::write(&wire, format!("{journal}{}\n", message("user", "three"))).unwrap();
@@ -9813,7 +9878,7 @@ mod tests {
         assert_eq!(unfinished.offset, first.len() as u64);
         assert_eq!(
             unfinished.prefix_sha256.as_deref(),
-            Some(format!("{:x}", Sha256::digest(first.as_bytes())).as_str())
+            Some(lower_hex(Sha256::digest(first.as_bytes())).as_str())
         );
 
         let journal = format!("{first}{oversized}\n{}\n", message("assistant", "two"));
@@ -13358,7 +13423,7 @@ mod tests {
         let first_line = raw.lines().next().unwrap();
         assert_eq!(
             export.events[0].source_record_id.as_deref(),
-            Some(format!("{:x}", Sha256::digest(first_line.as_bytes())).as_str())
+            Some(lower_hex(Sha256::digest(first_line.as_bytes())).as_str())
         );
         fs::write(&wire, &raw).unwrap();
         let reimport = export_jsonl(ManagedHarness::Kimi, &wire, "session_aaa", None).unwrap();
@@ -13962,14 +14027,12 @@ mod tests {
 
         let matching_id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
         let foreign_id = "9b2eb58f-c245-4fef-b4e2-328b6e6d5f6e";
-        let cwd_hash = format!(
-            "{:x}",
-            Sha256::digest(cwd.canonicalize().unwrap().to_string_lossy().as_bytes())
-        );
-        let foreign_hash = format!(
-            "{:x}",
-            Sha256::digest(foreign.canonicalize().unwrap().to_string_lossy().as_bytes())
-        );
+        let cwd_hash = lower_hex(Sha256::digest(
+            cwd.canonicalize().unwrap().to_string_lossy().as_bytes(),
+        ));
+        let foreign_hash = lower_hex(Sha256::digest(
+            foreign.canonicalize().unwrap().to_string_lossy().as_bytes(),
+        ));
 
         let matching_chats = root.join("repo").join("chats");
         let foreign_chats = root.join("other-repo").join("chats");
@@ -14080,10 +14143,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let cwd = temp.path().join("repo");
         fs::create_dir_all(&cwd).unwrap();
-        let cwd_hash = format!(
-            "{:x}",
-            Sha256::digest(cwd.canonicalize().unwrap().to_string_lossy().as_bytes())
-        );
+        let cwd_hash = lower_hex(Sha256::digest(
+            cwd.canonicalize().unwrap().to_string_lossy().as_bytes(),
+        ));
         let id = "4c1ea47e-b134-4efe-a3d1-217a5d5c4e5d";
         let real = temp.path().join("real.jsonl");
         fs::write(

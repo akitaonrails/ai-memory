@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetScope, AgentBackupEntry, AgentBackupManifest,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use anyhow::{Context as _, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
@@ -363,7 +364,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
             StagedAsset {
                 path: staged_path,
                 size,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256: lower_hex(hasher.finalize()),
             },
         );
     }
@@ -559,7 +560,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[derive(Debug, Default)]

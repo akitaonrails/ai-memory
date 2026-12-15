@@ -2650,6 +2650,7 @@ async fn start_maintenance_scheduler(
                             compacted = outcome.compacted,
                             expired = outcome.expired,
                             hard_deleted = outcome.hard_deleted,
+                            expired_messages = outcome.expired_messages,
                             observations_pruned = outcome.observations_pruned,
                             token_call_tools_pruned = outcome.token_call_tools_pruned,
                             abandoned_sessions_closed = outcome.abandoned_sessions_closed,
@@ -3306,6 +3307,7 @@ struct ScheduledSweepTickOutcome {
     compacted: usize,
     expired: usize,
     hard_deleted: usize,
+    expired_messages: usize,
     observations_pruned: usize,
     token_call_tools_pruned: usize,
     ledgers_pruned: usize,
@@ -3415,6 +3417,7 @@ async fn run_scheduled_sweep_tick_with_cancel(
                     .count();
                 outcome.expired += report.expired.len();
                 outcome.hard_deleted += report.hard_deleted;
+                outcome.expired_messages += report.expired_messages;
                 outcome.observations_pruned += report.observations_pruned;
                 outcome.token_call_tools_pruned += report.token_call_tools_pruned;
                 outcome.ledgers_pruned += report.ledgers_pruned;
@@ -3765,6 +3768,7 @@ fn auto_improve_review_config_from_settings(
         min_session_duration_secs: settings.min_session_duration_secs,
         min_confidence: settings.min_confidence,
         max_input_tokens: settings.max_input_tokens,
+        max_output_tokens: settings.max_output_tokens,
         max_proposals_per_run: settings.max_proposals_per_run,
         include_raw_fallback: settings.include_raw_fallback,
         include_global_titles: settings.include_global_titles,
@@ -4074,14 +4078,16 @@ fn configure_consolidator(
         server = server.with_consolidator(wiki.clone(), consolidator.clone());
     }
     let rerank_endpoint = match reranker_backend {
-        Some(RerankerBackend::RerankApi | RerankerBackend::DecisionsChoice) => {
-            config.rerank_endpoint()?
-        }
+        Some(
+            RerankerBackend::RerankApi
+            | RerankerBackend::DecisionsChoice
+            | RerankerBackend::GeminiDecisions,
+        ) => config.rerank_endpoint()?,
         _ => {
             if config.rerank_endpoint.is_set() {
                 tracing::warn!(
-                    "[rerank_endpoint] is set but reranker is neither `rerank-api` nor \
-                     `decisions-choice`; it is ignored"
+                    "[rerank_endpoint] is set but reranker is not `rerank-api`, \
+                     `decisions-choice`, or `gemini-decisions`; it is ignored"
                 );
             }
             None
@@ -4160,6 +4166,46 @@ fn configure_consolidator(
                 {
                     adapter = adapter.with_base_url(base_url);
                 }
+                Arc::new(adapter)
+            }
+            (RerankerBackend::GeminiDecisions, Some(endpoint)) => {
+                let adapter = ai_memory_llm::GeminiDecisionsReranker::gateway(
+                    endpoint.auth,
+                    endpoint.model,
+                    &endpoint.url,
+                )
+                .context(
+                    "AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https \
+                     url (or http to a loopback IP) and, for a non-loopback url, \
+                     rerank_endpoint.api_key_env",
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
+                Arc::new(adapter)
+            }
+            (RerankerBackend::GeminiDecisions, None) => {
+                let key = config
+                    .provider_api_key(ProviderChoice::Gemini)
+                    .filter(|key| !key.expose_secret().trim().is_empty());
+                let Some(key) = key else {
+                    anyhow::bail!(
+                        "AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY"
+                    );
+                };
+                let auth = ProviderAuth::required_api_key_from_env(
+                    "GEMINI_API_KEY or GOOGLE_API_KEY",
+                    Some(key),
+                );
+                let adapter = ai_memory_llm::GeminiDecisionsReranker::new(
+                    auth,
+                    ai_memory_llm::GEMINI_DECISIONS_DEFAULT_MODEL,
+                )?
+                .with_timeout_secs(config.rerank_timeout_secs)
+                .with_health(provider_health.clone())
+                .with_scheduler(llm_scheduler.clone());
+                provider_health.set_scheduler(llm_scheduler);
                 Arc::new(adapter)
             }
             (RerankerBackend::Local, _) => {

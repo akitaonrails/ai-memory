@@ -25,6 +25,8 @@
 //! whose `StdRng` stream may change between releases: the published sha256
 //! of a seed's output must stay reproducible.
 
+use ai_memory_core::lower_hex;
+
 use crate::ab::{Fixture, FixtureObservation};
 
 const LEN: usize = 300;
@@ -62,7 +64,7 @@ pub const AT_RISK: [&str; 8] = [
 pub fn dump(fx: &Fixture) -> serde_json::Result<(String, String)> {
     use sha2::{Digest, Sha256};
     let json = serde_json::to_string_pretty(fx)?;
-    let sha = format!("{:x}", Sha256::digest(json.as_bytes()));
+    let sha = lower_hex(Sha256::digest(json.as_bytes()));
     Ok((json, sha))
 }
 

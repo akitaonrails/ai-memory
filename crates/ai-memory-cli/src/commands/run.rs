@@ -41,7 +41,9 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{RunArgs, RunHarnessChoice};
-use crate::commands::transcript_capture::{TranscriptCapture, TranscriptCaptureState};
+use crate::commands::transcript_capture::{
+    PageWindow, SPLIT_TOOL_TURN_LOSS, TranscriptCapture, TranscriptCaptureState,
+};
 use crate::commands::{path_util, resolve_scope_noting_marker_project};
 use crate::config::Config;
 use crate::http_client::{
@@ -2859,11 +2861,13 @@ impl ChildSignalListeners {
 fn send_signal_to_pid(pid: u32, signal: sysinfo::Signal) -> bool {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(pid);
-    let mut system = System::new();
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[pid]),
         true,
-        ProcessRefreshKind::new(),
+        ProcessRefreshKind::nothing(),
     );
     system
         .process(pid)
@@ -5298,27 +5302,8 @@ fn effective_store(
     } else {
         cwd.join(root)
     };
-    std::fs::canonicalize(&absolute).unwrap_or_else(|_| canonical_prefix(&clean_path(&absolute)))
-}
-
-/// Canonicalize the deepest existing ancestor and keep the missing tail, so a
-/// store that does not exist yet still compares equal to the same directory
-/// once it does (on macOS, `/var` vs `/private/var`).
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut existing = path;
-    loop {
-        if let Ok(real) = std::fs::canonicalize(existing) {
-            return tail.iter().rev().fold(real, |acc, part| acc.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                existing = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    std::fs::canonicalize(&absolute)
+        .unwrap_or_else(|_| path_util::canonical_prefix(&clean_path(&absolute)))
 }
 
 fn remember_session_store(
@@ -6322,8 +6307,9 @@ async fn import_managed_run_transcripts(
             .then(|| prepared_source_cursor.map(str::to_owned))
             .flatten();
         let mut session_state = capture.session_state();
+        let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
         let mut pages = 0_usize;
-        while pages < MAX_EXPORT_PAGES_PER_RUN {
+        while window.allows(pages) {
             pages += 1;
             match export_transcript_page(
                 harness,
@@ -6345,7 +6331,8 @@ async fn import_managed_run_transcripts(
                             ),
                         );
                     }
-                    if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                    let is_last = window.is_last(pages, page.has_more, &page.transcript.events);
+                    if page.has_more && is_last {
                         push_unique_loss(
                             &mut losses,
                             format!(
@@ -6393,7 +6380,7 @@ async fn import_managed_run_transcripts(
                         }
                     }
                     cursor = next_cursor;
-                    if !has_more || cursor.is_none() {
+                    if is_last || !has_more || cursor.is_none() {
                         break;
                     }
                 }
@@ -6481,6 +6468,7 @@ async fn import_managed_run_transcripts(
     flush_transcript_best_effort(i18n, harness, home, cwd, session_dir, followed_id).await;
 
     let mut capture_state = capture.session_state();
+    let mut window = PageWindow::new(MAX_EXPORT_PAGES_PER_RUN);
     let mut last_advanced_cursor = recovery_start_cursor.map(str::to_owned);
     let mut pages = 0_usize;
     loop {
@@ -6540,12 +6528,15 @@ async fn import_managed_run_transcripts(
                 for loss in page.transcript.losses {
                     push_unique_loss(&mut losses, loss);
                 }
-                let is_final_page = !page.has_more || pages >= MAX_EXPORT_PAGES_PER_RUN;
-                if page.has_more && pages >= MAX_EXPORT_PAGES_PER_RUN {
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
+                if page.has_more && is_final_page {
                     push_unique_loss(
                         &mut losses,
                         "native transcript import reached the per-run window limit; cursor advanced and remaining events will import on the next run".to_owned(),
                     );
+                    if window.split_tool_turn() {
+                        push_unique_loss(&mut losses, SPLIT_TOOL_TURN_LOSS.to_owned());
+                    }
                 }
                 let filtered_events = capture
                     .filter_ledger_events_stateful(&mut capture_state, page.transcript.events);
@@ -7094,6 +7085,7 @@ fn nonempty_session(value: &str) -> Option<String> {
 
 fn lease_owner() -> String {
     let host = sysinfo::System::host_name()
+        .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())
         .filter(|value| !value.trim().is_empty());
     lease_owner_label(host.as_deref(), std::process::id())

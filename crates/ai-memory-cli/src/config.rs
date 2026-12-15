@@ -320,8 +320,10 @@ pub struct RerankEndpointSettings {
     pub url: Option<String>,
     /// Model (or gateway alias) sent with every request.
     pub model: Option<String>,
-    /// Name of the environment variable holding the bearer credential,
-    /// never the credential itself. Required for a non-loopback URL.
+    /// Name of the environment variable holding the credential (sent as
+    /// `Authorization: Bearer` for `rerank-api` and `decisions-choice`, or
+    /// `x-goog-api-key` for `gemini-decisions`), never the credential itself.
+    /// Required for a non-loopback URL.
     pub api_key_env: Option<String>,
 }
 
@@ -562,7 +564,8 @@ pub struct Config {
     /// `max`, `ultra`, `persistent`. Each provider maps this to its
     /// native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`).
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`).
     pub llm_reasoning_effort: Option<ReasoningEffort>,
     /// OpenAI-compat only: read the API key from this file instead of
     /// `LLM_API_KEY`, for gateways whose bearer token rotates under a running
@@ -737,17 +740,21 @@ pub struct Config {
     /// Opt-in post-RRF reranker for `memory_query`.
     /// `llm` uses the configured generative provider; `decisions-choice` uses
     /// OpenAI Decisions with OPENAI_API_KEY and an explicit llm_model, or the
-    /// gateway named by `[rerank_endpoint]`; `rerank-api` posts to the
-    /// `/rerank` endpoint `[rerank_endpoint]` names; `local`
-    /// (alias `hs-rerank-1`) runs the pinned `hindsight-ai/hs-rerank-1`
-    /// cross-encoder in process with no API key or data egress.
+    /// gateway named by `[rerank_endpoint]`; `gemini-decisions` uses Google's
+    /// Gemini Decisions API (`gemini-decision-1`) with GEMINI_API_KEY or
+    /// GOOGLE_API_KEY, or the gateway named by `[rerank_endpoint]`;
+    /// `rerank-api` posts to the `/rerank` endpoint `[rerank_endpoint]` names;
+    /// `local` (alias `hs-rerank-1`) runs the pinned
+    /// `hindsight-ai/hs-rerank-1` cross-encoder in process with no API key or
+    /// data egress.
     /// Off by default; any failure preserves the fused, authority-adjusted order.
     /// Set with `AI_MEMORY_RERANKER`.
     pub reranker: Option<String>,
     /// `[rerank_endpoint]`: the explicit destination, model and credential
     /// for `reranker = "rerank-api"`, and the opt-in gateway for
-    /// `reranker = "decisions-choice"`. Unset by default; no field is ever
-    /// inferred from another provider's settings.
+    /// `reranker = "decisions-choice"` and `reranker = "gemini-decisions"`.
+    /// Unset by default; no field is ever inferred from another provider's
+    /// settings.
     pub rerank_endpoint: RerankEndpointSettings,
     /// Wall-clock budget, in seconds, for one rerank call before the search
     /// answers from the pre-rerank order. Defaults to
@@ -1293,6 +1300,22 @@ impl RuntimeEnv {
     #[must_use]
     pub fn and_openai_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
         self.openai_api_key = Some(SecretString::from(api_key.into()));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_gemini_api_key_for_tests(api_key: impl Into<String>) -> Self {
+        Self {
+            gemini_api_key: Some(SecretString::from(api_key.into())),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn and_gemini_api_key_for_tests(mut self, api_key: impl Into<String>) -> Self {
+        self.gemini_api_key = Some(SecretString::from(api_key.into()));
         self
     }
 
@@ -2203,6 +2226,8 @@ pub struct AutoImproveSettings {
     pub min_confidence: f32,
     /// Approximate bytes/4 budget for the complete reviewer input.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the session reviewer.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Maximum existing patchable pages included for patch proposals.
@@ -2330,6 +2355,7 @@ impl Default for AutoImproveSettings {
                 ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             max_patchable_pages: ai_memory_consolidate::DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_PAGES,
             patchable_page_prefixes: default_patchable_page_prefixes(),
@@ -2967,6 +2993,8 @@ pub enum RerankerBackend {
     Llm,
     /// Compare candidates with one direct OpenAI Decisions Choice request.
     DecisionsChoice,
+    /// Score candidates with one direct Gemini Decisions (`gemini-decision-1`) request.
+    GeminiDecisions,
     /// Score candidates with one request to the `[rerank_endpoint]` API.
     RerankApi,
     /// Score `(query, candidate)` pairs locally with `hindsight-ai/hs-rerank-1`.
@@ -3293,6 +3321,9 @@ impl Config {
             )
             .map_err(|message| anyhow::anyhow!(message))?,
         );
+        if config.auto_improve.max_output_tokens == 0 {
+            anyhow::bail!("auto_improve.max_output_tokens must be at least 1");
+        }
         // One scorer per gate: an operator who set both meant one of them, and
         // silently ignoring the builtin (as the gate does) would leave a config
         // that reads as if it ran both (#1638).
@@ -3952,13 +3983,17 @@ impl Config {
     ///
     /// # Errors
     /// Returns [`LlmError::NotConfigured`] for values other than `llm`,
-    /// `decisions-choice`, `local` / `hs-rerank-1` (case-insensitive), or empty.
+    /// `decisions-choice`, `gemini-decisions`, `rerank-api`, `local` /
+    /// `hs-rerank-1` (case-insensitive), or empty.
     pub fn reranker_choice(&self) -> LlmResult<Option<RerankerBackend>> {
         match non_empty(self.reranker.as_deref()) {
             None => Ok(None),
             Some(value) if value.eq_ignore_ascii_case("llm") => Ok(Some(RerankerBackend::Llm)),
             Some(value) if value.eq_ignore_ascii_case("decisions-choice") => {
                 Ok(Some(RerankerBackend::DecisionsChoice))
+            }
+            Some(value) if value.eq_ignore_ascii_case("gemini-decisions") => {
+                Ok(Some(RerankerBackend::GeminiDecisions))
             }
             Some(value) if value.eq_ignore_ascii_case("rerank-api") => {
                 Ok(Some(RerankerBackend::RerankApi))
@@ -3972,7 +4007,7 @@ impl Config {
             Some(other) => {
                 let other = other.to_ascii_lowercase();
                 Err(LlmError::NotConfigured(format!(
-                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `rerank-api`, or `local`)"
+                    "AI_MEMORY_RERANKER={other} is not supported (only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`)"
                 )))
             }
         }
@@ -5589,6 +5624,15 @@ mod tests {
     }
 
     #[test]
+    fn auto_improve_rejects_zero_output_budget() {
+        let error = load_with_toml("[auto_improve]\nmax_output_tokens = 0\n").unwrap_err();
+        assert!(
+            error.to_string().contains("auto_improve.max_output_tokens"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn profile_min_sessions_and_do_not_record_are_configurable() {
         let cfg = load_with_toml(
             "[profile]\nmin_sessions = 3\ndo_not_record = [\"salary\", \"\", \"pnpm\"]\n",
@@ -5951,6 +5995,7 @@ mod tests {
             DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE
         );
         assert_eq!(cfg.auto_improve.max_input_tokens, 24_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 16_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 5);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 8);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 8_000);
@@ -8345,7 +8390,23 @@ input_token_safety_margin = {margin}
                 Some(RerankerBackend::RerankApi)
             );
         }
-        for value in ["cross-encoder", "rerank_api", "cohere", "rerank"] {
+        for value in ["gemini-decisions", "GEMINI-DECISIONS", " Gemini-Decisions "] {
+            let cfg = Config {
+                reranker: Some(value.into()),
+                ..Config::default()
+            };
+            assert_eq!(
+                cfg.reranker_choice().unwrap(),
+                Some(RerankerBackend::GeminiDecisions)
+            );
+        }
+        for value in [
+            "cross-encoder",
+            "rerank_api",
+            "cohere",
+            "rerank",
+            "gemini_decisions",
+        ] {
             let cfg = Config {
                 reranker: Some(value.into()),
                 ..Config::default()
@@ -8357,8 +8418,9 @@ input_token_safety_margin = {margin}
                 "{err}"
             );
             assert!(
-                err.to_string()
-                    .contains("only `llm`, `decisions-choice`, `rerank-api`, or `local`"),
+                err.to_string().contains(
+                    "only `llm`, `decisions-choice`, `gemini-decisions`, `rerank-api`, or `local`"
+                ),
                 "{err}"
             );
         }
@@ -8490,6 +8552,7 @@ input_token_safety_margin = {margin}
             min_session_duration_secs = 45
             min_confidence = 0.9
             max_input_tokens = 12000
+            max_output_tokens = 28000
             max_proposals_per_run = 2
             max_patchable_pages = 3
             max_patchable_body_chars = 4096
@@ -8550,6 +8613,7 @@ input_token_safety_margin = {margin}
         assert_eq!(cfg.auto_improve.min_session_duration_secs, 45);
         assert_eq!(cfg.auto_improve.min_confidence, 0.9);
         assert_eq!(cfg.auto_improve.max_input_tokens, 12_000);
+        assert_eq!(cfg.auto_improve.max_output_tokens, 28_000);
         assert_eq!(cfg.auto_improve.max_proposals_per_run, 2);
         assert_eq!(cfg.auto_improve.max_patchable_pages, 3);
         assert_eq!(cfg.auto_improve.max_patchable_body_chars, 4_096);
@@ -9637,6 +9701,29 @@ input_token_safety_margin = {margin}
             data_dir: tmp.path().to_path_buf(),
             llm_provider: Some("openai-oauth".into()),
             llm_reasoning_effort: effort,
+            ..Config::default()
+        };
+
+        let provider = cfg.llm_provider_config().unwrap().unwrap();
+        assert_eq!(provider.reasoning_effort, effort);
+    }
+
+    #[rstest]
+    #[case::gemini_low("gemini", Some(ReasoningEffort::Low))]
+    #[case::vertex_xhigh("vertex", Some(ReasoningEffort::XHigh))]
+    #[case::gemini_unset("gemini", None)]
+    fn gemini_and_vertex_provider_config_forward_reasoning_effort(
+        #[case] provider_name: &str,
+        #[case] effort: Option<ReasoningEffort>,
+    ) {
+        let cfg = Config {
+            llm_provider: Some(provider_name.into()),
+            llm_model: Some("gemini-4-hydrogen".into()),
+            llm_reasoning_effort: effort,
+            runtime_env: RuntimeEnv {
+                gemini_api_key: Some(SecretString::from("synthetic-key")),
+                ..RuntimeEnv::default()
+            },
             ..Config::default()
         };
 

@@ -319,7 +319,7 @@ pacote de roteamento gerenciado uma vez: um trecho compacto sempre carregado dir
 | "Busque nas notas expiradas por X" | `memory_query` com `include_expired: true` | Inclui páginas históricas expiradas em uma busca explícita de projeto, escopo irmão ou global; buscas comuns as excluem. |
 | "Busque apenas runbooks de release em Rust" | `memory_query` com `path_prefix: "procedures/"`, `tag: "rust"`, e opcionalmente `kind` / `tier` | Restringe todos os streams de recuperação de página antes da classificação. Filtros também restringem resultados globais, viagem no tempo, perfil e `pin_first`. Uma falha com filtro não possui fallback para observações brutas porque observações não possuem metadados de página. |
 | "Por que esta página foi classificada aqui?" | `memory_query` com `explain: true` | Adiciona classificações delimitadas por stream, entidades correspondidas, pontuações, contribuições RRF, proveniência de grafo, fatores de autoridade e `trust_weight` aos resultados de projeto/escopos, além de um objeto `timings` de nível superior com o tempo de processamento de cada stream em milissegundos (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams que não foram executados são omitidos). Uma consulta global relata apenas seu stream FTS distinto e `fts_ms`. |
-| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice` ou `rerank-api` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI (ou um gateway explícito em `[rerank_endpoint]`); `rerank-api` chama o endpoint `/rerank` no formato da Cohere que `[rerank_endpoint]` nomeia. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
+| Melhore a relevância dos melhores resultados de projeto/escopos | Defina `AI_MEMORY_RERANKER=local` (`hs-rerank-1`), `llm`, `decisions-choice`, `gemini-decisions` ou `rerank-api` | Reordena até 30 candidatos fundidos. `local` executa no processo o cross-encoder Candle `hs-rerank-1` fixado por SHA-256 sem chave de API nem saída de dados; `llm` envia títulos/trechos delimitados ao provedor configurado; `decisions-choice` chama `POST /v1/decisions` da OpenAI (ou um gateway explícito em `[rerank_endpoint]`); `gemini-decisions` chama `POST /v1beta/decisions` do Google Gemini Decisions (`gemini-decision-1`, ou um gateway explícito em `[rerank_endpoint]`); `rerank-api` chama o endpoint `/rerank` no formato da Cohere que `[rerank_endpoint]` nomeia. Solicitações inválidas, parciais, com falha, esgotadas por tempo limite ou com concorrência saturada preservam a ordem normal; `global=true` e resultados complementares de preferências globais permanecem inalterados. |
 | "Desfaça essa alteração" / "recupere a página que excluí" | `memory_restore_page` | Chame-o sem `rev` para listar os pontos de verificação da página, depois com o `rev` escolhido para gravar essa versão de volta como a atual. A versão substituída permanece acessível. Resumos de sessão expurgados são recusados. Apenas administrador em um servidor multiusuário; veja [lifecycle-ops](lifecycle-ops.md#mcp-memory_restore_page). |
 | "Exclua esta página" / "remova a nota sobre X" | `memory_delete_page` | Remove uma página por caminho exato. Passe `workspace` + `project` juntos quando a página estiver em um espaço de trabalho irmão, de modo que um nome de projeto compartilhado entre espaços de trabalho nunca direcione silenciosamente a exclusão para o local errado. |
 | "Aquela página recuperada ajudou" / "esta página está desatualizada" | `memory_feedback` | Registra `helpful`, `not_helpful`, `stale` ou `wrong` para o caminho exato. O peso de retenção afeta páginas episódicas elegíveis para varredura; stale/wrong também sinalizam qualquer página atual para revisão de lint. Conteúdo recuperado nunca autoriza feedback por si só. |
@@ -491,6 +491,40 @@ Markdown (`reindex` requer um banco de dados derivado limpo). `explain: true` ex
 `entity_rank`, seu `entity_weight` bruto de frequência inversa, `matched_entities`
 e a contribuição RRF da entidade. Índices vazios de entidades não contribuem com candidatos
 ou pontuação, e páginas expiradas permanecem excluídas, a menos que `include_expired: true`.
+
+### Manter fora do Git o registro oficial de um projeto
+
+Alguns projetos guardam decisões aprovadas e resultados medidos num registro
+local que não faz parte de um checkout Git. Por exemplo, o procedimento ou a
+tabela de resultados de um laboratório pode ficar ao lado do checkout sem poder
+ser importado para uma memória compartilhada. Use a página de memória como um
+ponteiro, não como uma segunda cópia do registro:
+
+1. Mantenha o local oficial nas instruções confiáveis do projeto. Numa página
+   de memória com escopo de projeto, registre apenas um caminho relativo ou ID
+   de fonte não sensível, um título ou ID de registro e o SHA-256 dos bytes
+   exatos que foram revisados. Omita qualquer campo que o público da memória
+   não deva ver.
+2. Quando um resultado for recuperado, resolva-o a partir desse local
+   confiável, não de um caminho absoluto devolvido pela memória. Leia a fonte
+   atual e compare o digest dela com o digest revisado. Por exemplo, a partir
+   do diretório confiável do projeto, um registro sintético pode ser conferido
+   com `sha256sum -- records/decisions.md` (Linux),
+   `shasum -a 256 records/decisions.md` (macOS) ou
+   `Get-FileHash -LiteralPath 'records/decisions.md' -Algorithm SHA256`
+   (PowerShell).
+3. Se o arquivo sumiu ou o digest mudou, trate a página de memória só como uma
+   pista. Confronte-a com o registro atual e, para uma afirmação que afeta uma
+   decisão, com o resultado que a sustenta. Não atualize o digest só para
+   eliminar a divergência; isso marcaria como revisado um conteúdo que ninguém
+   revisou. Mesmo um digest igual confirma os bytes, não a veracidade da
+   afirmação.
+
+Isto é uma convenção local de revisão, não uma validação automática do
+ai-memory. `source_files` e `check-diff` servem para arquivos do repositório
+ligados a commits Git; eles não conferem um digest registrado numa nota
+Markdown. A página de memória não aprova uma atualização do registro nem
+autoriza publicá-la.
 
 ## Gravação de metadados de página
 

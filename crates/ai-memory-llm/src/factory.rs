@@ -155,8 +155,10 @@ pub struct ProviderConfig {
     /// Optional reasoning / thinking effort. Each provider maps this to
     /// its native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`). `None` omits
-    /// the field so the model default applies. Gemini and Copilot ignore it.
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`). `None` leaves the provider default
+    /// (for Gemini / Vertex: `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+    /// non-lite, omitted elsewhere). Copilot and Cursor ignore it.
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// Operator-supplied HTTP headers sent on every chat request. Gateways
     /// that require a caller-identifying header (OpenCode asks for
@@ -473,6 +475,7 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             Ok(Arc::new(
                 provider
                     .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
                     .with_extra_headers(extra_headers),
             ))
         }
@@ -485,6 +488,7 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             Ok(Arc::new(
                 provider
                     .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
                     .with_extra_headers(extra_headers),
             ))
         }

@@ -32,8 +32,8 @@ outbox).
 - **Fail closed on an unknown recipient.** The recipient project must already
   exist (an agent must have run there at least once). A typo is rejected, not
   turned into a dead inbox nobody reads.
-- **Bounded.** Each recipient inbox holds at most 256 pending messages; a full
-  inbox rejects new sends.
+- **Bounded.** Each recipient inbox holds at most 256 pending messages,
+  counting any held for editing; a full inbox rejects new sends.
 - **Epistemic provenance.** A sender may classify a claim as `measured`,
   `reported`, `inferred`, or `unknown` (the compatibility default). A measured
   claim is refused unless it includes non-empty supporting `evidence`; both
@@ -55,8 +55,8 @@ profile):
 
 | Tool | Role |
 |---|---|
-| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session. The same project is a valid recipient. |
-| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. |
+| `memory_message_send` | Send to `to_workspace` + `to_project`'s inbox; optional `to_agent` restricts claiming to a registered harness, and optional `to_session` to one registered session; optional `expires_at` ends delivery at an instant; `broadcast=true` lets every session pop it once. The same project is a valid recipient. |
+| `memory_message_list` | List pending mail. `box="inbox"` (default) or `box="outbox"`. Read-only. Pass `after_id` with the last id from one page to read the next; an unknown or foreign id returns an empty page. `claimable_only=true` lists only the inbox mail this session could pop. Broadcast mail carries `broadcast: true` and, for the caller's session, `claimed_by_caller`. |
 | `memory_message_pop` | Claim the next inbox message (oldest, or a specific `message_id`). Static clients pass `session_id` to receive mail addressed to their session. |
 | `memory_message_cancel` | Retract a sent message (`message_id`), or clear the whole outbox. |
 
@@ -112,6 +112,89 @@ Messages sent before 3.8 have no session address and are claimed exactly as
 before. A message addressed to a session that is later deleted stays queued
 and unclaimable until its sender cancels it; it never falls back to shared
 mail.
+
+### Listing only the mail you can claim
+
+`memory_message_list` shows the whole inbox, including mail addressed to other
+harnesses and sessions. When several sessions share one project inbox, pass
+`claimable_only: true` (CLI `message list --claimable-only`, `GET /messages`
+`claimable_only=true`) to see only what the calling session could pop: shared
+mail, mail for its harness and mail for its session, without expired mail.
+
+The server decides with the same claimant and the same claim rule as
+`memory_message_pop`, so the filtered list never offers a message the pop would
+refuse. A session-aware client is filtered as its own session. A static client
+passes `agent` and `session_id` as it would on a pop (CLI `--agent`,
+`--session`); a `session_id` naming another session of a session-aware caller,
+or a session the caller cannot see, is refused the same way the pop refuses it.
+The filter applies to the inbox only. The response carries `claimable_only:
+true` when the filter ran; the CLI refuses an answer without it, which is what
+an older server that ignores the parameter returns.
+
+### Expiring mail
+
+Many messages are status notices that go stale within hours ("main is now
+`<sha>`", "the review finished"). Set `expires_at` on `memory_message_send`
+(CLI `--expires-at`, `/messages/send` `expires_at`) to end delivery at a given
+instant. It takes the same values as a page's `expires_at`: an RFC 3339
+instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC. The value
+must be in the future; a past or unparseable one is refused and nothing is
+queued.
+
+From that instant the message:
+
+- is left out of `memory_message_list` (inbox and outbox), the CLI listing,
+  the `/web` project cards and pending view, `memory_briefing`'s
+  `pending_message_count`, and the session-start and mid-session inbox
+  notices;
+- is skipped by a queue pop, and a pop by `message_id` is refused with
+  `message_expired` (HTTP 409 on `/messages/pop`). That reason is given only to
+  a caller that could otherwise have claimed the message, so it says nothing
+  about mail addressed to another harness or session;
+- no longer counts against the 256-message inbox bound;
+- is deleted by the next forget sweep of the recipient project, whose report
+  counts it as `expired_messages`. A dry run counts without deleting. Claimed
+  and cancelled messages are left to `message purge`, whatever their expiry.
+
+Listings return each message's `expires_at` (null when it does not expire).
+Messages sent before 3.8 have no expiry and wait as before.
+
+### Broadcast mail
+
+Ordinary mail is claimed once: the first session to pop it takes it from
+everyone else. Some notices are for every session working in a project ("the
+API moved to v2", "main is frozen until the release lands"). Set `broadcast:
+true` on `memory_message_send` (CLI `--broadcast`, `/messages/send`
+`broadcast`) and each session of the recipient project can pop the message
+once.
+
+- **Who receives it.** Every session of the recipient project, or with
+  `to_agent` every session of that harness there. `to_session` cannot be
+  combined with `broadcast` and is refused: mail for one session is ordinary
+  addressed mail.
+- **Claiming it.** A pop records a receipt for the claiming session instead of
+  taking the message. The same session never gets it twice, by queue or by
+  `message_id`, even when two of its pops race. A pop that names no session
+  (a static client that passes no `session_id`) cannot claim a broadcast,
+  because there is no session to record the receipt for.
+- **How long it lasts.** A broadcast stays pending until it expires or its
+  sender cancels it. Popping does not finish it, so pair it with `expires_at`.
+  A cancel or the expiry ends it for every session at once, including those
+  that never popped it. The forget sweep deletes it once expired, and `message
+  purge` once cancelled; its receipts go with it.
+- **What listings show.** Each message carries `broadcast`. When the caller
+  is a session recorded in the project, broadcast mail also carries
+  `claimed_by_caller`, true once that session popped it. `claimable_only`, the
+  inbox notices and the CLI's queue pop leave out a broadcast the session
+  already popped. `/web` and the CLI label broadcast mail.
+
+Receipts belong to a message and to a session and leave with either, so a
+project purge, a session purge and the finished-mail purge leave no orphans.
+Merging one project into another carries its broadcasts and their receipts,
+so a session that popped one before the merge does not get it again. The send
+result echoes `broadcast: true`; the CLI checks for it and, when an older
+server ignored the flag and queued ordinary mail, names the queued message
+and the `message cancel` command to retract it.
 
 **In Claude (project B), receiving:**
 
@@ -181,11 +264,16 @@ echo "…request…" | ai-memory message send --to-workspace default --to-projec
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <your-session-id>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
 ai-memory message send --to-workspace default --to-project project-b \
     --to-session <session-id> "Rebase your branch on main."
 ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Freeze promotions until the release lands."
+ai-memory message send --to-workspace default --to-project project-b \
+    --broadcast --expires-at 2026-12-31 "The API moved to v2."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
 
@@ -209,6 +297,17 @@ scheduled empty-project cleanup. The command uses the root-only
 The CLI resolves the current project as the sender/reader scope, the same way
 `ai-memory handoffs` does. Its message text caps count Unicode characters after
 secret scrubbing.
+
+`ai-memory message list` shows 50 pending messages by default and up to
+200 with `--limit`. To read the next page from the shell, use
+`ai-memory call` with the same workspace and project. Replace `<last-id>`
+with the last row's `id` from the first command.
+
+```sh
+ai-memory message list --workspace default --project project-b --limit 200 --json
+ai-memory call memory_message_list \
+    '{"workspace":"default","project":"project-b","limit":200,"after_id":"<last-id>"}'
+```
 
 Both CLI and MCP sends run `message_send` admission against the **recipient**
 scope: deciding webhooks run before insertion, and observers run asynchronously
@@ -353,26 +452,26 @@ structured decision companion is still separate; see
 
 ### How the asker sees the answer
 
-Poll `memory_message_list` on the asking project's inbox. Take the oldest
-pending row whose subject is exactly `decision-reply: ` plus the saved
-`message_id`. List is oldest-first and returns pending rows only, at most
-`limit` of them (default 50, maximum 200), with no offset. A reply that sits
-behind more than `limit` older pending rows is outside that page, so keep this
-inbox drained: pop mail you have finished with, and cancel questions you have
-given up on. A project used only for these replies stays inside the window.
+Poll `memory_message_list` on the asking project's inbox. Look for the
+oldest pending row whose subject is exactly `decision-reply: ` plus the
+saved question ID. Results are oldest first, 50 per page by default and
+200 at most. If a full page has no match, pass the last row's `id` as
+`after_id` on the next call. Repeat until you find a match or reach a
+short or empty page. Start each new poll at the first page. Reading
+another page leaves unrelated mail pending.
 
 Each row includes `id`, `subject`, `body`, `state` (`pending`),
 `from_owner_user`, `from_workspace_id`, `from_project_id`, and `from_agent`.
 Judge who answered from `from_owner_user` (the sender credential, when the
-call authenticated as a user) and from the sender project. A message sent
-through MCP or `ai-memory message send` records `from_agent` as `other`; the
-credential and the sender project are the provenance.
+call authenticated as a user) and the sender project. `from_agent` identifies
+a harness. MCP can record a session's harness or one declared by the sender.
+`ai-memory message send` records `other`.
 
-Pop that reply with its `message_id` when you accept it. A pop claims it
-once. Leave it listed until then so a retry still sees it. Then
-`memory_message_cancel` the question, so the mailbox drops the stale ask.
-Cancelling the question leaves the reply where it is: the reply was sent by
-the answerer and sits in the asker's inbox.
+When you accept the answer, pass the reply's own `id` as `message_id` to
+`memory_message_pop`. Leave it pending until then so a retry can find it.
+Pass the saved question ID to `memory_message_cancel` to retract the
+original question. Canceling the question has no effect on the reply
+in the asker's inbox.
 
 Further replies to the same id can still arrive. The convention is that the
 oldest pending match is the answer; pop or leave the rest as ordinary mail.
@@ -432,7 +531,7 @@ project that holds the mailbox and to the project the message came from, the
 same access that sending it needed. Held messages show as Editing. A banner above the list counts them and links
 to them; Continue editing and Discard changes work from any tab. Closing an
 editor tab leaves the message held outside the queue until someone saves or
-discards it. The legacy GET-only login cannot
+discards it. A held message still counts toward the inbox's 256-message limit. The legacy GET-only login cannot
 edit.
 
 Queuing a message does not start or wake an agent, or authorize it to follow

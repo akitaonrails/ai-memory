@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, ManagedRunId, SessionId};
+use ai_memory_core::{AgentKind, ManagedRunId, SessionId, lower_hex};
 use ai_memory_hooks::capture_policy::metadata_only_body;
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy, CaptureSource, FILE_FIELD_KEY,
@@ -525,10 +525,9 @@ fn briefed_marker_path(
 fn briefed_session_key(agent: &str, session_id: Option<&str>, cwd: Option<&str>) -> String {
     session_id.map_or_else(
         || {
-            format!(
-                "{:x}",
-                Sha256::digest(format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes())
-            )
+            lower_hex(Sha256::digest(
+                format!("{agent}\n{}", cwd.unwrap_or_default()).as_bytes(),
+            ))
         },
         sanitize_briefed_key,
     )
@@ -763,18 +762,18 @@ async fn sync_attached_claude_transcript(
     } else {
         ai_memory_core::WorkstreamCheckpoint::default()
     };
-    let max_pages = if complete {
+    let mut window = super::transcript_capture::PageWindow::new(if complete {
         MAX_ATTACH_PAGES_PER_SESSION_END
     } else {
         MAX_ATTACH_PAGES_PER_STOP
-    };
+    });
     let capture = super::transcript_capture::TranscriptCapture::for_checkout(data_dir, cwd_path);
     let mut capture_state = capture.session_state();
     let mut last_advanced_cursor = poll.source_cursor;
     let mut losses = Vec::new();
     let mut pages = 0_usize;
 
-    while pages < max_pages {
+    while window.allows(pages) {
         pages += 1;
         let exported = match last_advanced_cursor.as_deref() {
             Some(cursor) => {
@@ -813,11 +812,15 @@ async fn sync_attached_claude_transcript(
                         losses.push(loss);
                     }
                 }
-                let is_final_page = !page.has_more || pages >= max_pages;
+                let is_final_page = window.is_last(pages, page.has_more, &page.transcript.events);
                 if complete && is_final_page && page.has_more {
                     let note = "native transcript import reached the per-hook window limit; cursor advanced and remaining events remain in the native transcript".to_string();
                     if !losses.contains(&note) {
                         losses.push(note);
+                    }
+                    let split = super::transcript_capture::SPLIT_TOOL_TURN_LOSS.to_string();
+                    if window.split_tool_turn() && !losses.contains(&split) {
+                        losses.push(split);
                     }
                 }
                 let events = capture
@@ -1477,7 +1480,7 @@ fn antigravity_prompt_ingest_key(
         || format!("offset:{}", prompt.line_offset),
         |step| format!("step:{step}"),
     );
-    let text = format!("{:x}", Sha256::digest(prompt.text.as_bytes()));
+    let text = lower_hex(Sha256::digest(prompt.text.as_bytes()));
     let created_at = prompt.created_at.as_deref().unwrap_or("");
     let mut hasher = Sha256::new();
     for part in [
@@ -1490,7 +1493,7 @@ fn antigravity_prompt_ingest_key(
         hasher.update(part.len().to_be_bytes());
         hasher.update(part.as_bytes());
     }
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = lower_hex(hasher.finalize());
     format!("agy_{}", &digest[..60])
 }
 
@@ -1543,7 +1546,7 @@ fn native_tool_ingest_key(
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(lower_hex(hasher.finalize()))
 }
 
 /// Recovered Antigravity prompts (and optional turn-final reply) ready to
@@ -2142,8 +2145,7 @@ fn hermes_profile_marker_cwd(runtime_env: &RuntimeEnv, profile: Option<&str>) ->
 pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()> {
     if AgentKind::from_wire(&args.agent) == AgentKind::AntigravityCli && args.event == "statusline"
     {
-        let mut stdin_bytes = Vec::new();
-        std::io::stdin().read_to_end(&mut stdin_bytes).ok();
+        let stdin_bytes = read_capped_stdin(std::io::stdin());
         let runtime_env = RuntimeEnv::from_process();
         let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
         let code = run_antigravity_statusline(
@@ -2158,8 +2160,7 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         }
         return Ok(());
     }
-    let mut payload = String::new();
-    std::io::stdin().read_to_string(&mut payload).ok();
+    let payload = read_capped_stdin_string(std::io::stdin());
     let mut stdout = std::io::stdout();
     run_with_payload(
         data_dir,
@@ -2169,6 +2170,28 @@ pub async fn run(data_dir: Option<PathBuf>, args: HookArgs) -> anyhow::Result<()
         spawn_background_drainer,
     )
     .await
+}
+
+/// Cap on hook stdin. It matches the spool entry cap, because a payload past
+/// that size can be written to the spool but never read back, so the front
+/// door refuses to allocate for it instead of reading it whole and failing
+/// later.
+const MAX_HOOK_STDIN_BYTES: u64 = super::hook_spool::MAX_SPOOL_ENTRY_BYTES;
+
+/// Read hook stdin as bytes, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin<R: std::io::Read>(reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader.take(MAX_HOOK_STDIN_BYTES).read_to_end(&mut buf);
+    buf
+}
+
+/// Read hook stdin as a string, bounded by [`MAX_HOOK_STDIN_BYTES`].
+fn read_capped_stdin_string<R: std::io::Read>(reader: R) -> String {
+    let mut payload = String::new();
+    let _ = reader
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_string(&mut payload);
+    payload
 }
 
 /// Observe an Antigravity CLI `statusLine` payload on stdin, update the
@@ -4482,6 +4505,34 @@ mod tests {
             assert!(text.contains(LINEAGE_ENV));
             assert!(!text.contains(bad), "the value is not echoed: {text}");
         }
+    }
+
+    #[test]
+    fn read_capped_stdin_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
+    }
+
+    #[test]
+    fn read_capped_stdin_keeps_a_normal_payload_intact() {
+        let payload = br#"{"agent":"claude-code","event":"user-prompt-submit"}"#.to_vec();
+        let read = read_capped_stdin(std::io::Cursor::new(payload.clone()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_keeps_a_normal_payload_intact() {
+        let payload = r#"{"agent":"claude-code","event":"session-end"}"#;
+        let read = read_capped_stdin_string(std::io::Cursor::new(payload.as_bytes()));
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn read_capped_stdin_string_stops_at_the_cap() {
+        let oversized = vec![b'x'; (MAX_HOOK_STDIN_BYTES as usize) + 1024];
+        let read = read_capped_stdin_string(std::io::Cursor::new(oversized));
+        assert_eq!(read.len() as u64, MAX_HOOK_STDIN_BYTES);
     }
 
     #[test]
@@ -12768,10 +12819,9 @@ mod tests {
         assert_eq!(stdout, b"AMWS-HANDOFF-DELTA\n");
         let first = first_request(&mut requests).await.unwrap();
         assert!(first.contains("&briefing=true"), "{first}");
-        let expected_key = format!(
-            "{:x}",
-            Sha256::digest(format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes())
-        );
+        let expected_key = lower_hex(Sha256::digest(
+            format!("kimi-code\n{}", cwd.to_str().unwrap()).as_bytes(),
+        ));
         assert!(data_dir.join("briefed").join(expected_key).is_file());
 
         let mut stdout = Vec::new();
@@ -16180,9 +16230,73 @@ mod tests {
         );
         let tail_hits = store
             .reader
-            .search_workstream_events(ws_id, "\"end-turn-4999\"".to_string(), 10, sanitizer)
+            .search_workstream_events(
+                ws_id,
+                "\"end-turn-4999\"".to_string(),
+                10,
+                sanitizer.clone(),
+            )
             .await
             .unwrap();
         assert_eq!(tail_hits.len(), 1);
+
+        // Part C (#2880): the same split, but an ordinary one-page `Stop` runs
+        // first. Its window ends between the calls and their results, so it
+        // reads on to the results instead of leaving them to the
+        // `SessionEnd`, whose fresh capture state could not pair them.
+        let sid_split = "94e41265-4001-431c-828e-1c54953e59cc";
+        let path_split = transcript_dir.join(format!("{sid_split}.jsonl"));
+        let split_payload = serde_json::json!({
+            "session_id": sid_split,
+            "cwd": repo,
+            "transcript_path": path_split,
+        })
+        .to_string();
+        run_with_payload_in_home(
+            Some(data_dir.clone()),
+            claude_args("session-start"),
+            split_payload.clone(),
+            &mut Vec::new(),
+            |_, _| Ok(()),
+            Some(home.clone()),
+            env.clone(),
+        )
+        .await
+        .unwrap();
+        let raw_split = raw_end
+            .replace(sid_end, sid_split)
+            .replace("SESSION_END_SECRET_CANARY", "STOP_SPLIT_SECRET_CANARY")
+            .replace("SESSION_END_PUBLIC_CANARY", "STOP_SPLIT_PUBLIC_CANARY");
+        fs::write(&path_split, &raw_split).unwrap();
+        for event in ["stop", "session-end"] {
+            run_with_payload_in_home(
+                Some(data_dir.clone()),
+                claude_args(event),
+                split_payload.clone(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+                Some(home.clone()),
+                env.clone(),
+            )
+            .await
+            .unwrap();
+        }
+        let split_hits = |needle: &str| {
+            store
+                .reader
+                .search_workstream_events(ws_id, needle.to_string(), 10, sanitizer.clone())
+        };
+        assert_eq!(
+            split_hits("STOP_SPLIT_PUBLIC_CANARY").await.unwrap().len(),
+            1,
+            "a Stop window that splits a tool turn must keep the public ToolResult"
+        );
+        assert!(
+            split_hits("STOP_SPLIT_SECRET_CANARY")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the excluded ToolResult stays dropped"
+        );
     }
 }

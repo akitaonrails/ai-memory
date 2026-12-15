@@ -1597,6 +1597,11 @@ antigravity-cli` wires five of its
   `Stop`, so the checkpoint includes them. A cancelled, failed or
   budget-limited loop is not a checkpoint.
 
+Every event is filed under the project of the first non-empty `workspacePaths`
+entry. The payload's `cwd` is the agent's default command directory, and a
+tool call on a file outside the repository moves it to that file's directory,
+so `cwd` is used only when `workspacePaths` names no directory (#2888).
+
 Global CLI installs also configure the `statusLine` token observer in
 `~/.gemini/antigravity-cli/settings.json`. Antigravity launches the observer
 through `cmd.exe` on Windows and `sh` on macOS and Linux. The observer uses
@@ -1932,7 +1937,9 @@ explicit `workspace` and `project` on project-scoped calls.
 The hooks are a local plugin. `--apply` writes
 `<data dir>/plugins/ai-memory/.claude-plugin/plugin.json` (the manifest) and
 merges ai-memory's entries into `hooks/hooks.json` next to it, keeping any
-other hook in that file. mcode discovers and enables a local plugin on its own,
+other hook in that file. When a re-run changes either file, the previous copy
+goes to `backups/mcode-plugin/` under ai-memory's own data dir, not into the
+plugin, so `uninstall` can still remove the whole directory. mcode discovers and enables a local plugin on its own,
 with no `mcode plugin enable` step, and loads its hooks in the TUI,
 `mcode exec` and `mcode acp`. `mcode plugin list` shows it as
 `ai-memory@local`. Each entry runs the native
@@ -2451,10 +2458,17 @@ ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
 Hermes splits each configured `command` with `shlex.split` and runs it with
 **no shell**, passing the event JSON on stdin, so the generated entry invokes
 the native `ai-memory hook` command directly (the same exec-form shape Zero and
-ZCode use) and there is no script bundle to stage. ai-memory never writes the
-file, `--apply` included: the Hermes `config.yaml` is YAML you also edit, and
-Hermes gates user hooks behind its own acceptance prompt (`hooks_auto_accept`).
-Paste the block, let Hermes accept it, and restart Hermes and its gateway.
+ZCode use) and there is no script bundle to stage. Paste the block or add
+`--apply` to the command above to install the hooks directly. Approve them
+in Hermes and restart Hermes and its gateway.
+
+Both installers accept `--apply` and an optional `--config-file` for a
+specific profile. They add missing entries, keep existing commands first
+and back up an existing file before replacing it. Running the same command
+again leaves the file alone. Neither command changes hook approvals.
+If an ai-memory entry differs or the YAML layout cannot be merged safely,
+run without `--apply` and review the preview. Remove old entries by hand
+when changing the server or uninstalling.
 
 Hermes runs a hook only when its exact `(event, command)` pair is in that
 home's `shell-hooks-allowlist.json`, or when `hooks_auto_accept`,
@@ -2485,13 +2499,28 @@ A `delegate_task` child runs as a Hermes session of its own (`platform`
 its first turn must not claim the handoff, and nothing would ever finalize it.
 Its tool events are still captured.
 
-A gateway session that expires idle is never finalized by Hermes. Close it
-from the session's project directory, or name it with `--session-id`:
+Idle time alone does not trigger `on_session_finalize` in a Hermes gateway.
+From the project directory, the first command closes the latest matching
+open session. If several conversations share that project, use the second
+command with the ai-memory session UUID from the session page URL.
 
 ```bash
 ai-memory finalize-session --agent hermes
 ai-memory finalize-session --agent hermes --session-id <id>
 ```
+
+For automatic closure, set the idle threshold in the **server's** configuration.
+This example sets a six-hour threshold.
+
+```toml
+[sessions]
+idle_end_after_hours = 6
+```
+
+With maintenance enabled, the server checks every 15 minutes. The setting
+covers **all agents** and replaces the forget sweep's 48-hour closure. The
+sweep skips sessions owned by active managed runs and creates no handoff.
+The [default threshold](config-properties.md#sessions) is `0` (off).
 
 Hermes reports its own process directory as the payload `cwd`; for a gateway
 that is wherever the gateway started. The hook routes by `TERMINAL_CWD`
@@ -2520,10 +2549,17 @@ process directory and, under `capture_mode = allowlist`, is captured only if
 that directory carries a marker. See [marker-file.md](marker-file.md) for the
 routing rules.
 
+On [Hermes 1.0.1](https://github.com/akitaonrails/ai-memory/issues/2827),
+two sessions in the default profile can share the [gateway's directory](https://github.com/NousResearch/hermes-agent/issues/146570)
+in both `cwd` and `TERMINAL_CWD`. If a wrapper already knows the session's
+project directory, set `TERMINAL_CWD` to that absolute path **only for the
+hook subprocess**. A valid inherited `TERMINAL_CWD` takes precedence over
+a rewritten JSON `cwd`.
+
 The community [`ai-memory-hermes-plugin`](https://github.com/MrLuciano/ai-memory-hermes-plugin)
 memory provider also posts prompts and session ends and claims the handoff.
 When it is installed in `$HERMES_HOME/plugins/ai-memory`, `install-hooks` and
-`setup-agent` print only the two tool events, so prompts are not captured twice
+`setup-agent` generate only the two tool events, so prompts are not captured twice
 and the handoff is not claimed twice. If you install the plugin later, delete
 the four lifecycle entries. The check only asks whether that directory exists
 where the command runs: a plugin disabled with `hermes plugins disable` but
@@ -2532,7 +2568,8 @@ under a profile's `HERMES_HOME` is seen only when the command runs with that
 `HERMES_HOME`. Adjust the pasted block by hand in either case.
 
 For MCP, `ai-memory install-mcp --client hermes` prints an `mcp_servers:` entry
-for the same file (see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
+for the same file. Add `--apply` to install it
+(see [mcp-install.md](mcp-install.md#hermes-agent)). Hermes
 does not read MCP server instructions, so also install the skills:
 `ai-memory install-skills --scope global --agent hermes` writes them to the
 Hermes home's `skills/` (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on
@@ -2588,22 +2625,22 @@ volumes:
   hermes-home:
 ```
 
-Run `install-hooks --apply` (which persists `/opt/data/ai-memory-client/auth-token`
-with mode `0600` for both hooks and `mcp-bridge`, so the printed `hooks:` block
-omits `--auth-token` and Hermes's sanitized MCP environment still authenticates),
-`install-mcp`, and `install-skills` as the `hermes` user inside the container so
-the generated commands record `/usr/local/bin/ai-memory` and
-`http://ai-memory:49374`:
+Run these commands as the `hermes` user inside the container. This records
+the container's binary path and server URL in `/opt/data/config.yaml`.
+Run the hooks installer first so it stores the shared credential in
+`/opt/data/ai-memory-client/auth-token` with mode `0600`. The MCP bridge
+can read that file even when Hermes filters its environment.
 
 ```bash
 docker compose exec -u hermes hermes ai-memory install-hooks --agent hermes --apply
-docker compose exec -u hermes hermes ai-memory install-mcp --client hermes
+docker compose exec -u hermes hermes ai-memory install-mcp --client hermes --apply
 docker compose exec -u hermes hermes ai-memory install-skills --scope global --agent hermes
 ```
 
-Paste the printed `hooks:` and `mcp_servers:` blocks into `/opt/data/config.yaml`
-and approve the hooks once (`hermes --accept-hooks chat` or
-`HERMES_ACCEPT_HOOKS=1`).
+Approve the hooks once in the same profile by starting an interactive
+Hermes session inside the container, then restart the gateway. To preview
+the YAML without changing the file, omit `--apply` from `install-hooks`
+or `install-mcp`.
 
 **Remote-server scope and `ignore_paths` trade-offs in containers:**
 
@@ -3460,7 +3497,7 @@ ai-memory works in three intensity tiers:
 | **+ GitHub Copilot** | Same LLM features using a GitHub Copilot subscription | `AI_MEMORY_LLM_PROVIDER=copilot` + `ai-memory auth login copilot` or `COPILOT_GITHUB_TOKEN` | Uses your Copilot subscription |
 | **+ Cursor subscription** | Same LLM features using the logged-in Cursor Agent CLI. Read-only `--mode ask`; does not pass `--yolo` | `AI_MEMORY_LLM_PROVIDER=cursor` + `agent` on `PATH` (or `AI_MEMORY_CURSOR_AGENT`) | Uses your Cursor subscription |
 | **+ Google Cloud credits** | Same LLM features with Gemini through Vertex AI, billed to a Google Cloud project so Cloud credits pay for it | `AI_MEMORY_LLM_PROVIDER=vertex` + `gcloud auth application-default login` (or `GOOGLE_APPLICATION_CREDENTIALS`) + `GOOGLE_CLOUD_PROJECT` | Billed to your Google Cloud project |
-| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
+| **+ LLM reranking** | At most one relevance pass over up to 30 bounded project/scopes search candidates; normal order is preserved on invalid, failed, timed-out, or concurrency-saturated responses | `AI_MEMORY_RERANKER=llm` + any configured LLM provider, or `AI_MEMORY_RERANKER=decisions-choice` + `OPENAI_API_KEY` + `llm_model` (direct OpenAI Decisions, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=gemini-decisions` + `GEMINI_API_KEY`/`GOOGLE_API_KEY` (direct Gemini Decisions `gemini-decision-1`, or a `[rerank_endpoint]` gateway), or `AI_MEMORY_RERANKER=rerank-api` + `[rerank_endpoint]` (Cohere-style `/rerank`) | One provider call per eligible query, at most four concurrently |
 | **+ Hybrid retrieval** | Adds vector cosine similarity to FTS5 + entity + graph RRF. Better recall on paraphrased queries | `AI_MEMORY_EMBEDDING_PROVIDER=openai` + `OPENAI_API_KEY` (or `EMBEDDING_API_KEY`) | ~$0.0001 / page on backfill |
 
 ### Recommended models (chosen as defaults)
@@ -3726,7 +3763,13 @@ accept those fields (Haiku 4.5 omits them because it rejects them, while Haiku
 5.5 receives them; Fable 5 / Mythos 5 / Mythos Preview / Opus 5.5 omit
 `thinking: disabled` because those models reject it, and Sonnet 5.5, which
 rejects it too, receives `thinking: between_tools` for `none`). `ultra` and `persistent` clamp to `max` on OpenAI-style
-hosts. Gemini and Copilot ignore the key.
+hosts. Gemini and Vertex map the key to `generationConfig.thinkingConfig`:
+`thinkingLevel` on Gemini 3 and Gemini 4 models (clamped to each model's
+published levels, e.g. `LOW`/`MEDIUM`/`HIGH`/`XHIGH` on `gemini-4-hydrogen` and
+`gemini-4-neon`, omitting `MINIMAL` where unsupported) and `thinkingBudget` on
+Gemini 2.5 models (`0` for `none` on Flash/Flash-Lite, `1024`/`8192`/`24576`
+otherwise); leaving it unset preserves `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+non-lite and omits `thinkingConfig` elsewhere. Copilot and Cursor ignore the key.
 
 [Atlas Cloud](https://www.atlascloud.ai/models/qwen/qwen3.5-flash) uses the
 same provider; no Atlas-specific ai-memory provider is needed. Pass its API key
@@ -3897,6 +3940,23 @@ If reasoning output crowds the token budget on structured JSON consolidation
 calls, set `AI_MEMORY_LLM_COMPAT_DISABLE_THINKING=true`. See the
 [Nodecode docs](https://nodecode.ai/docs/cyber) for details. This example
 configures the LLM only; configure embeddings separately.
+
+[Atlara](https://atlara.ai) serves an OpenAI-compatible API and also uses the
+existing `openai-compat` provider. Create a key at https://cloud.atlara.ai and
+pass it through the generic compatibility credential:
+
+```bash
+-e AI_MEMORY_LLM_PROVIDER=openai-compat
+-e AI_MEMORY_LLM_BASE_URL=https://api.atlara.ai/v1
+-e AI_MEMORY_LLM_MODEL=DeepSeek-V4.1-Flash
+-e LLM_API_KEY="$ATLARA_API_KEY"
+```
+
+Model ids are case-sensitive, e.g. `DeepSeek-V4.1-Flash`, `GLM-5.3` or
+`claude-haiku-5.5`; `GET https://api.atlara.ai/v1/models` lists the ids your
+key can use. These models accept the default strict `json_schema` structured
+calls. See the [Atlara API docs](https://cloud.atlara.ai/docs) for details.
+This example configures the LLM only; configure embeddings separately.
 
 [AssetFeed](https://assetfeed.com/models/embeddings)
 serves an OpenAI-format embeddings endpoint and works with the

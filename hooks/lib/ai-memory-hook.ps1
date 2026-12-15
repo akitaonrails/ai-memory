@@ -27,8 +27,13 @@ function Get-AiMemoryCwd {
         # Cursor tool events send a per-command top-level `cwd` alongside
         # `workspace_roots`. Prefer `workspace_roots[0]` for Cursor payloads
         # and fall back to `cwd` only when `workspace_roots` is missing or empty (#2546).
-        if ($IsCursor) {
-            $Roots = $Parsed.workspace_roots
+        # Antigravity documents `cwd` as the agent's default command directory
+        # and `workspacePaths` as the mounted workspaces
+        # (https://antigravity.google/docs/hooks); a tool call on a file
+        # outside the repository moves `cwd`, so `workspacePaths` wins (#2888).
+        $WorkspaceKeys = if ($IsCursor) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
+        foreach ($Name in $WorkspaceKeys) {
+            $Roots = $Parsed.$Name
             if ($Roots -is [System.Array]) {
                 foreach ($Root in $Roots) {
                     if ($Root -is [string] -and $Root.Trim().Length -gt 0) {
@@ -41,10 +46,9 @@ function Get-AiMemoryCwd {
             $Value = $Parsed.$Name
             if ($Value -is [string] -and $Value.Length -gt 0) { return $Value }
         }
-        # `workspacePaths` is Antigravity's spelling, `workspace_roots`
-        # Cursor's. Older Cursor payloads omit `cwd` on session events and
-        # send `cwd: ""` on tool events, so the empty checks above fall through.
-        foreach ($Name in @("workspacePaths", "workspace_roots")) {
+        # Older Cursor payloads omit `cwd` on session events and send
+        # `cwd: ""` on tool events, so the empty checks above fall through.
+        foreach ($Name in @("workspace_roots")) {
             $Paths = $Parsed.$Name
             if ($null -ne $Paths -and $Paths.Count -gt 0 -and $Paths[0] -is [string] -and $Paths[0].Length -gt 0) {
                 return $Paths[0]
@@ -53,13 +57,14 @@ function Get-AiMemoryCwd {
     } catch {
     }
     $IsCursorRegex = $IsCursorAgent -or [regex]::IsMatch($Payload, '"cursor_version"\s*:\s*"[^"\s][^"]*"')
-    if ($IsCursorRegex) {
-        $cursorRootMatch = [regex]::Match($Payload, '"workspace_roots"\s*:\s*\[\s*"([^"]+)"')
-        if ($cursorRootMatch.Success) { return $cursorRootMatch.Groups[1].Value }
+    $WorkspaceKeys = if ($IsCursorRegex) { @("workspace_roots", "workspacePaths") } else { @("workspacePaths") }
+    foreach ($Name in $WorkspaceKeys) {
+        $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
+        if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
     }
     $match = [regex]::Match($Payload, '"cwd"\s*:\s*"([^"]+)"')
     if ($match.Success) { return $match.Groups[1].Value }
-    foreach ($Name in @("workspacePaths", "workspace_roots")) {
+    foreach ($Name in @("workspace_roots")) {
         $workspaceMatch = [regex]::Match($Payload, '"' + $Name + '"\s*:\s*\[\s*"([^"]+)"')
         if ($workspaceMatch.Success) { return $workspaceMatch.Groups[1].Value }
     }

@@ -749,13 +749,40 @@ describe("handoffs", () => {
 });
 
 describe("messages", () => {
+  it("send marks broadcast mail and refuses it with toSession", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      broadcast: true,
+    }));
+    const sent = await memory.messages.send({ to: OTHER, broadcast: true, body: "for everyone" });
+    assert.equal(server.lastArgs()["broadcast"], true);
+    assert.equal(sent.broadcast, true);
+    await memory.messages.send({ to: OTHER, broadcast: false, body: "ordinary" });
+    assert.equal(server.lastArgs()["broadcast"], undefined);
+    await assert.rejects(
+      memory.messages.send({ to: OTHER, broadcast: true, toSession: "s", body: "b" }),
+      ArgumentError,
+    );
+    server.tools.set("memory_message_list", () => ({
+      messages: [{ ...payloads.messageRow, broadcast: true, claimed_by_caller: true }],
+    }));
+    const listed = await memory.messages.list();
+    assert.equal(listed.messages[0]?.broadcast, true);
+    assert.equal(listed.messages[0]?.claimedByCaller, true);
+  });
+
   it("send uses the client scope as sender and names the recipient", async () => {
     const { server, memory } = setup();
-    server.tools.set("memory_message_send", () => ({ message_id: payloads.MESSAGE_ID }));
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      expires_at: "2026-12-31T23:59:59.999999Z",
+    }));
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
       toSession: "codex-session-a",
+      expiresAt: "2026-12-31",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
@@ -767,6 +794,7 @@ describe("messages", () => {
       to_project: "other",
       to_agent: "codex",
       to_session: "codex-session-a",
+      expires_at: "2026-12-31",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -776,6 +804,8 @@ describe("messages", () => {
       evidence: "tests/export.test.ts:42",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
+    assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
+    assert.equal(sent.broadcast, false);
     assert.equal(sent.truncated, undefined);
     assert.equal(sent.truncatedFields, undefined);
   });
@@ -809,6 +839,9 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.evidence, "source message 42");
     assert.equal(listed.messages[0]?.toAgent, null);
     assert.equal(listed.messages[0]?.toSession, null);
+    assert.equal(listed.messages[0]?.expiresAt, null);
+    assert.equal(listed.messages[0]?.broadcast, false);
+    assert.equal(listed.messages[0]?.claimedByCaller, undefined);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -823,6 +856,19 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
+    await memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "codex-session-a" });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      claimable_only: true,
+      agent: "codex",
+      session_id: "codex-session-a",
+    });
+    await assert.rejects(memory.messages.list({ agent: "codex" }), ArgumentError);
+    await assert.rejects(
+      memory.messages.list({ claimableOnly: true, box: "outbox" }),
+      ArgumentError,
+    );
     const popped = await memory.messages.pop({
       messageId: payloads.MESSAGE_ID,
       agent: "codex",
@@ -1212,6 +1258,7 @@ describe("wire names", () => {
         to: OTHER,
         toAgent: "codex",
         toSession: "s",
+        expiresAt: "2999-01-01",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",
@@ -1219,7 +1266,9 @@ describe("wire names", () => {
         nature: "measured",
         evidence: "test:1",
       }),
+      memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
+      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
       memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];

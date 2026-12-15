@@ -888,6 +888,12 @@ pub struct MessageSendArgs {
     /// Only this session of the recipient project may collect the message.
     #[arg(long)]
     pub to_session: Option<String>,
+    /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
+    #[arg(long)]
+    pub expires_at: Option<String>,
+    /// Let every session of the recipient project collect the message once.
+    #[arg(long, conflicts_with = "to_session")]
+    pub broadcast: bool,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -916,6 +922,15 @@ pub struct MessageListArgs {
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+    /// List only the inbox mail this harness and session could pop.
+    #[arg(long, conflicts_with = "outbox")]
+    pub claimable_only: bool,
+    /// With `--claimable-only`: the receiving harness (for example codex).
+    #[arg(long, requires = "claimable_only")]
+    pub agent: Option<String>,
+    /// With `--claimable-only`: your own session id.
+    #[arg(long, requires = "claimable_only")]
+    pub session: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,
@@ -2792,10 +2807,9 @@ pub enum AgentChoice {
     /// including after resuming an old native session. When the community
     /// memory-provider plugin is installed under `$HERMES_HOME/plugins`, only
     /// the tool events are wired, since the plugin owns the rest.
-    /// That `config.yaml` is NOT written: it is YAML the installer would
-    /// have to splice, and Hermes gates user hooks behind its own acceptance
-    /// prompt (`hooks_auto_accept`), so `install-hooks --agent hermes` prints
-    /// the ready-to-paste block.
+    /// Prints a ready-to-paste block by default. Use `--apply` to add
+    /// missing hooks to the profile's `config.yaml` with a backup.
+    /// Hermes still prompts for hook approval.
     #[value(alias = "hermes-agent")]
     Hermes,
     /// GitHub Copilot CLI — JSON-config lifecycle hooks in
@@ -3280,8 +3294,8 @@ pub enum McpClient {
     #[value(alias = "deepseek-harness", alias = "deepseek_harness")]
     Dsh,
     /// Hermes Agent (Nous Research) — the `mcp_servers:` map of the Hermes
-    /// home's `config.yaml`. Print-only (--apply is refused): ai-memory has
-    /// no YAML editor for that file, which the operator also edits. The entry
+    /// home's `config.yaml`. Use `--apply` to add the missing entry with a
+    /// backup, or omit it to preview the YAML. The entry
     /// is a stdio `ai-memory mcp-bridge --no-session-id`, so it carries no
     /// token. Lifecycle capture is installed separately with `install-hooks
     /// --agent hermes`.

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
+use ai_memory_core::lower_hex;
+
 static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn cli_test_lock() -> MutexGuard<'static, ()> {
@@ -164,7 +166,7 @@ fn claude_desktop_config_in(home: &Path) -> PathBuf {
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn write_agent_archive(path: &Path, entries: serde_json::Value, bodies: &[(&str, &[u8])]) {

@@ -91,7 +91,6 @@ pub const DEFAULT_AUTO_IMPROVE_MAX_FINAL_BODY_CHARS: usize = MAX_PROPOSAL_BODY_C
 pub const DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS: usize = 2_000;
 /// Default approximate token budget for one procedure page.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS: usize = 2_000;
-const DEFAULT_REVIEW_MAX_TOKENS: u32 = 16_000;
 const MAX_SESSION_PAGE_CHARS: usize = 32_000;
 const SAMPLE_LIMIT_WITH_SESSION_PAGE: usize = 48;
 const SAMPLE_LIMIT_WITHOUT_SESSION_PAGE: usize = 72;
@@ -120,6 +119,8 @@ pub const DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS: usize = 8;
 pub const DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS: u64 = 120;
 /// Default approximate input token budget for one review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS: usize = 24_000;
+/// Default output token limit for one session review.
+pub const DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS: u32 = 16_000;
 /// Default maximum validated proposals per review.
 pub const DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS: usize = 5;
 /// Default synthetic actor name for autonomous proposal provenance.
@@ -184,6 +185,8 @@ pub struct AutoImproveReviewConfig {
     pub min_confidence: f32,
     /// Approximate total input budget, using bytes/4.
     pub max_input_tokens: usize,
+    /// Maximum output tokens requested from the review model.
+    pub max_output_tokens: u32,
     /// Maximum validated proposals returned from one run.
     pub max_proposals_per_run: usize,
     /// Whether raw fallback content may be considered. Hooks still provide raw observations.
@@ -235,6 +238,7 @@ impl Default for AutoImproveReviewConfig {
             min_session_duration_secs: DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
             min_confidence: DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
             max_input_tokens: DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
             include_raw_fallback: false,
             include_global_titles: false,
@@ -811,7 +815,7 @@ pub async fn run_auto_improve_review(
                     role: Role::User,
                     content: prompt_input.prompt,
                 }],
-                max_tokens: DEFAULT_REVIEW_MAX_TOKENS,
+                max_tokens: cfg.max_output_tokens,
                 temperature: Some(0.1),
             };
             // One review call is one LLM operation: a fresh identity, never
@@ -857,6 +861,16 @@ pub async fn run_auto_improve_review(
                 }
                 proposals = kept;
             }
+            retarget_proposal_title_links(
+                reader,
+                workspace_id,
+                project_id,
+                &cfg,
+                &existing_index,
+                &mut proposals,
+                &mut rejected_candidates,
+            )
+            .await?;
             rejected_candidates.extend(prompt_input.rejected_candidates);
             warnings.extend(prompt_input.warnings);
             let eval_results = apply_eval_gate(
@@ -895,6 +909,77 @@ pub async fn run_auto_improve_review(
             })
         }
     }
+}
+
+/// Repoint a proposal's `[[Title]]` wikilinks at the one existing page, or
+/// the one other proposal of this run, that carries the title (#2869). Only
+/// text the reviewer wrote changes: a full page's body, or a patch's edit
+/// contents, which are then materialized again. A proposal is validated again
+/// after a rewrite, since the longer links count toward its budgets.
+async fn retarget_proposal_title_links(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cfg: &AutoImproveReviewConfig,
+    existing_index: &ExistingPageIndex,
+    proposals: &mut Vec<AutoImproveProposal>,
+    rejected: &mut Vec<AutoImproveRejectedCandidate>,
+) -> AutoImproveResult<()> {
+    let siblings: Vec<(String, String)> = proposals
+        .iter()
+        .map(|p| (p.title.clone(), p.path.clone()))
+        .collect();
+    let mut kept = Vec::with_capacity(proposals.len());
+    for mut proposal in std::mem::take(proposals) {
+        let Ok(path) = PagePath::new(&proposal.path) else {
+            kept.push(proposal);
+            continue;
+        };
+        let patch = proposal.edit_mode == "patch";
+        let texts: Vec<&str> = if patch {
+            proposal.edits.iter().map(|e| e.content.as_str()).collect()
+        } else {
+            vec![proposal.body_markdown.as_str()]
+        };
+        let bodies: Vec<(&PagePath, &str)> = texts.into_iter().map(|t| (&path, t)).collect();
+        let redirects = crate::link_guard::title_link_redirects(
+            reader,
+            workspace_id,
+            project_id,
+            &bodies,
+            &siblings,
+        )
+        .await?;
+        if redirects.is_empty() {
+            kept.push(proposal);
+            continue;
+        }
+        if patch {
+            for edit in &mut proposal.edits {
+                edit.content =
+                    ai_memory_wiki::retarget_title_wikilinks(&edit.content, &path, &redirects);
+            }
+        } else {
+            proposal.body_markdown = ai_memory_wiki::retarget_title_wikilinks(
+                &proposal.body_markdown,
+                &path,
+                &redirects,
+            );
+        }
+        match validate_proposal(&mut proposal, cfg, existing_index) {
+            Ok(()) => kept.push(proposal),
+            Err(reason) => rejected.push(AutoImproveRejectedCandidate {
+                reason,
+                evidence: proposal.path.clone(),
+                target_path: Some(proposal.path),
+                kind: Some(proposal.kind),
+                operation: Some(proposal.operation),
+                edit_mode: Some(proposal.edit_mode),
+            }),
+        }
+    }
+    *proposals = kept;
+    Ok(())
 }
 
 /// What the review's single snapshot read produced: the preflight's
@@ -3233,6 +3318,7 @@ mod tests {
             min_session_duration_secs: 60,
             min_confidence: 0.75,
             max_input_tokens: 24_000,
+            max_output_tokens: DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS,
             max_proposals_per_run: 2,
             include_raw_fallback: false,
             include_global_titles: false,

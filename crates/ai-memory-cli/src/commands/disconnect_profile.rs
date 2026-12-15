@@ -322,6 +322,7 @@ fn owned_skill(path: &str, content: &str) -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod disk {
     use super::*;
+    use ai_memory_core::lower_hex;
     use ai_memory_core::routing_skills::MANAGED_SKILLS;
     use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
     use sha2::{Digest, Sha256};
@@ -517,7 +518,7 @@ mod disk {
                 files.push(file);
             }
         }
-        Ok((format!("{:x}", hash.finalize()), files))
+        Ok((lower_hex(hash.finalize()), files))
     }
 
     fn private_file(dir: &File, name: &str) -> Result<File> {
@@ -615,8 +616,8 @@ mod disk {
         let entries: Vec<_> = files.iter().enumerate().map(|(index, file)| serde_json::json!({
             "path": file.path,
             "recovery_file": format!("{index}.original"),
-            "original_sha256": format!("{:x}", Sha256::digest(&file.original)),
-            "replacement_sha256": file.replacement.as_ref().map(|bytes| format!("{:x}", Sha256::digest(bytes))),
+            "original_sha256": lower_hex(Sha256::digest(&file.original)),
+            "replacement_sha256": file.replacement.as_ref().map(|bytes| lower_hex(Sha256::digest(bytes))),
         })).collect();
         let journal = serde_json::json!({ "schema_version": 1, "plan_digest": report.plan_digest, "operations": entries });
         serde_json::to_writer(&mut manifest, &journal).map_err(|_| "recovery-write-failed")?;

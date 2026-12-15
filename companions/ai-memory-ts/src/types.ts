@@ -1049,6 +1049,20 @@ export interface SendMessageArgs {
    */
   toSession?: string;
   /**
+   * Stop delivering the message after this instant: an RFC 3339 timestamp or
+   * a `YYYY-MM-DD` date (the end of that day, UTC), in the future. After it
+   * the message is no longer listed or counted, a pop by id is refused, and
+   * the forget sweep deletes it. Omit for mail that waits until popped.
+   */
+  expiresAt?: string;
+  /**
+   * Let every session of the recipient project (of `toAgent`, when set) pop
+   * the message once, instead of the first pop taking it. It stays pending
+   * until it expires or you cancel it, so pair it with `expiresAt`. Cannot be
+   * combined with `toSession`.
+   */
+  broadcast?: boolean;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -1082,6 +1096,10 @@ export interface FieldTruncation {
 export interface SendMessageResult {
   /** Message id. */
   readonly messageId: string;
+  /** The expiry the server stored, as an RFC 3339 instant, or `null` for none. */
+  readonly expiresAt: string | null;
+  /** Whether the server queued the message as broadcast mail. */
+  readonly broadcast: boolean;
   /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
@@ -1117,6 +1135,16 @@ export interface Message {
   readonly toAgent: string | null;
   /** The one session that may claim the message, or `null` when any may. */
   readonly toSession: string | null;
+  /** When the message stops being delivered, or `null` when it does not expire. */
+  readonly expiresAt: string | null;
+  /** Whether every session may pop the message once (broadcast mail). */
+  readonly broadcast: boolean;
+  /**
+   * For broadcast mail listed or popped as a session recorded in the
+   * recipient project: whether that session already popped it. `undefined`
+   * for ordinary mail, or when the server knows no session for the caller.
+   */
+  readonly claimedByCaller: boolean | undefined;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */
@@ -1134,6 +1162,16 @@ export interface ListMessagesArgs extends ScopedArgs {
    * omit it for the first page. An unknown or foreign id yields an empty page.
    */
   afterId?: string;
+  /**
+   * Inbox only: return just the messages this session could claim with
+   * {@link MessagesNamespace.pop} (shared mail, mail for its harness, mail
+   * for its session). The server applies the pop's own rule.
+   */
+  claimableOnly?: boolean;
+  /** With `claimableOnly`: the receiving harness, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** With `claimableOnly`: your own session id, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
 }
 
 /** Result of {@link MessagesNamespace.list}. */

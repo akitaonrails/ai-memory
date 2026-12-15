@@ -88,6 +88,7 @@ pub mod error;
 pub mod factory;
 pub mod fallback;
 pub mod gemini;
+pub mod gemini_decisions;
 pub mod google;
 pub mod google_auth;
 pub mod health;
@@ -146,6 +147,9 @@ pub use factory::{
 };
 pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, FallbackLlmProvider};
 pub use gemini::{GeminiProvider, vertex_base_url};
+pub use gemini_decisions::{
+    DEFAULT_MODEL as GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker,
+};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
     CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
