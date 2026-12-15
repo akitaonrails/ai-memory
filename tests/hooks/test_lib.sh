@@ -2474,6 +2474,35 @@ case "$(command uname -s)" in
     *) assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)" ;;
 esac
 rm -f "$ENVTOK_STAGED"
+
+# A data dir the hook cannot create or write used to put the bearer on
+# curl's argv; it now stages the header through mktemp under TMPDIR (#2933).
+ENVTOK_TMPDIR="$TMP/env-token-tmpdir"
+mkdir -p "$ENVTOK_TMPDIR"
+# A path under a regular file can never be created, so neither capture site
+# nor the spool can make the data dir appear mid-test.
+: >"$TMP/env-token-not-a-dir"
+AI_MEMORY_DATA_DIR="$TMP/env-token-not-a-dir/data"
+ENVTOK_FALLBACK=$(TMPDIR="$ENVTOK_TMPDIR" ai_memory_env_token_header_file)
+assert_eq "an unwritable data dir stages the header under TMPDIR" "$ENVTOK_TMPDIR" "$(dirname "${ENVTOK_FALLBACK:-/none/x}")"
+assert_eq "the TMPDIR header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_FALLBACK" 2>/dev/null || printf missing)"
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the TMPDIR header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_FALLBACK" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_FALLBACK"
+
+# End to end: both capture sites send the env bearer through `-H @file` with
+# no data dir, never as an argv header, and clean the staged file up.
+rm -f "$FAKE_CURL_LOG"
+printf '{}' | TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_post_hook 'http://memory.test/hook?event=post-tool-use&agent=claude-code'
+TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_get_handoff 'http://memory.test/handoff?session_id=s&cwd=/work' >/dev/null || true
+assert_eq "both capture sites ran without a writable data dir" "2" "$(wc -l <"$FAKE_CURL_LOG" | tr -d ' ')"
+assert_eq "no capture site put the env bearer on argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
+assert_eq "both capture sites read a staged header file" "2" "$(grep -c -- "-H @$ENVTOK_TMPDIR/ai-memory-auth\." "$FAKE_CURL_LOG")"
+assert_eq "the staged TMPDIR headers were removed" "0" "$(find "$ENVTOK_TMPDIR" -type f | wc -l | tr -d ' ')"
 unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 
 # --- summary ----------------------------------------------------------

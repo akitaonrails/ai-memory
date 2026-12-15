@@ -17,9 +17,9 @@ version in [`docs/changelog/`](docs/changelog/):
   path. When the data dir could not take the staged `0600` header file,
   `hooks/_lib.sh` fell back to `curl -H "Authorization: Bearer …"`, which
   put the bearer back in `ps` argv, against the rule #552 introduced. The
-  request now goes out unauthenticated when staging fails (the server
-  answers 4xx, which the spool does not retry), so the bearer never
-  reaches argv. (#2933)
+  header file is now staged through `mktemp` under `TMPDIR` when the data
+  dir is missing or read-only, so the bearer never reaches argv and the
+  event still authenticates. (#2933)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

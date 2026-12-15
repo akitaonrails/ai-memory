@@ -1156,13 +1156,22 @@ ai_memory_auth_header_file() {
 # `auth-header` above, derived from the environment instead, so the bearer
 # never reaches curl's argv where `ps` can read it (#552). The per-process
 # name keeps concurrent hooks from clobbering each other; the caller removes
-# the file once the POST is done.
+# the file once the POST is done. A missing or read-only data dir stages the
+# file through `mktemp` (created 0600) instead: the bearer still stays out of
+# argv and the event still authenticates (#2933).
 ai_memory_env_token_header_file() {
-    _ametd=$(ai_memory_state_dir) || return 0
-    [ -d "$_ametd" ] || return 0
-    _ametf="$_ametd/auth-header.$$"
-    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null || return 0
-    printf '%s' "$_ametf"
+    _ametd=$(ai_memory_state_dir) || _ametd=''
+    _ametf=''
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ]; then
+        _ametf="$_ametd/auth-header.$$"
+    else
+        _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    fi
+    if (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$_ametf") 2>/dev/null; then
+        printf '%s' "$_ametf"
+    else
+        rm -f "$_ametf" 2>/dev/null
+    fi
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1211,10 +1220,8 @@ ai_memory_post_hook() {
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Stage the bearer in a 0600 header file so it never reaches curl's
         # argv (#552), then let the file branch below carry it. A read-only
-        # data dir used to fall back to an inline `-H` header, which put the
-        # bearer back in `ps`; there is no inline fallback any more. Without
-        # the file the request goes out unauthenticated (4xx), which the
-        # spool deliberately does not retry, and the event is dropped.
+        # data dir stages it under TMPDIR instead; there is no inline `-H`
+        # fallback, which would put the bearer back in `ps` (#2933).
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
@@ -1282,9 +1289,7 @@ ai_memory_get_handoff() {
     _amenvhdr=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Same staging as `ai_memory_post_hook`: keep the bearer out of argv
-        # (#552). No inline fallback: without the file the request goes out
-        # unauthenticated and the server answers 4xx, which this function
-        # already drops (only 2xx bodies are printed).
+        # (#552), with no inline fallback (#2933).
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
