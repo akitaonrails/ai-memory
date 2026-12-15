@@ -39,6 +39,9 @@ version in [`docs/changelog/`](docs/changelog/):
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no
   bound when repeated. (#2884)
+- Serialized overlapping `SessionEnd` deliveries for the same session.
+  Two ends with different or missing ingest keys could offer another
+  automatic handoff after a successor had already accepted the first.
 - Refused page writes at the project's `_meta.md` scope manifest. A
   `memory_write_page` call with `path: "_meta.md"` replaced the manifest with
   an ordinary page, and `reindex` then failed for the whole wiki because the

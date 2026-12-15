@@ -116,7 +116,13 @@ pub type ProjectCacheKey = (String, String, String, String, String);
 pub type ProjectCache = Arc<tokio::sync::Mutex<ProjectCacheStore>>;
 
 type IngestGate = tokio::sync::Mutex<()>;
-type IngestGateMap = HashMap<(ProjectId, String), Weak<IngestGate>>;
+type IngestGateMap = HashMap<IngestGateKey, Weak<IngestGate>>;
+
+#[derive(PartialEq, Eq, Hash)]
+enum IngestGateKey {
+    Delivery(ProjectId, String),
+    SessionEnd(SessionId),
+}
 
 /// Per-key process gates prevent an overlapping retry from racing the original
 /// delivery's downstream wiki/handoff effects.
@@ -131,12 +137,16 @@ impl IngestGates {
         project_id: ProjectId,
         ingest_key: &str,
     ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.lock_scope(IngestGateKey::Delivery(project_id, ingest_key.to_owned()))
+            .await
+    }
+
+    async fn lock_scope(&self, map_key: IngestGateKey) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut entries = self.entries.lock().await;
             if entries.len() >= DEFAULT_INGEST_GATE_MAX_ENTRIES {
                 entries.retain(|_, gate| gate.strong_count() > 0);
             }
-            let map_key = (project_id, ingest_key.to_owned());
             if let Some(gate) = entries.get(&map_key).and_then(Weak::upgrade) {
                 gate
             } else {
@@ -7020,6 +7030,19 @@ async fn process_authorized(
     // shared, as before. The same value owns the SessionEnd handoff below, so
     // the session and its baton can never disagree about who they belong to.
     let owner_stamp = owner_stamp_for_event(state, actor.as_ref()).await;
+    // A second end can still see an open session until the first commits
+    // its watermark and handoff. Serialize ends by session even without a
+    // shared ingest key. Always take this gate before the project key.
+    let _end_guard = if env.event == HookEvent::SessionEnd {
+        Some(
+            state
+                .ingest_gates
+                .lock_scope(IngestGateKey::SessionEnd(session_id))
+                .await,
+        )
+    } else {
+        None
+    };
     // A keyed event claims its project-scoped key in the same transaction as
     // the observation. A pending replay resumes the downstream wiki/handoff
     // effects without duplicating the observation; only a delivery whose
@@ -24959,6 +24982,34 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn keyed_session_end_replay_waits_for_the_first_delivery_tail() {
+        assert_one_session_end(Some("same-end"), Some("same-end")).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_session_ends_with_different_keys_create_one_handoff() {
+        assert_one_session_end(Some("first-end"), Some("other-end")).await;
+    }
+
+    #[tokio::test]
+    async fn overlapping_session_ends_without_keys_create_one_handoff() {
+        assert_one_session_end(None, None).await;
+    }
+
+    #[tokio::test]
+    async fn ending_one_session_does_not_gate_another_session() {
+        let gates = IngestGates::default();
+        let _first = gates
+            .lock_scope(IngestGateKey::SessionEnd(SessionId::new()))
+            .await;
+        let _other = tokio::time::timeout(
+            Duration::from_secs(2),
+            gates.lock_scope(IngestGateKey::SessionEnd(SessionId::new())),
+        )
+        .await
+        .expect("unrelated session ends must progress independently");
+    }
+
+    async fn assert_one_session_end(first_key: Option<&str>, second_key: Option<&str>) {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let entered_hook = entered.clone();
@@ -25006,7 +25057,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let mut end = session_envelope("session-end", "gated-end", "/tmp/scratch");
-        end.ingest_key = Some("same-end".into());
+        end.ingest_key = first_key.map(str::to_owned);
         let first_state = state.clone();
         let first = tokio::spawn(async move {
             process_authorized(
@@ -25026,7 +25077,7 @@ pub(crate) mod tests {
             .expect("first SessionEnd reached the paused tail");
 
         let mut retry_end = session_envelope("session-end", "gated-end", "/tmp/scratch");
-        retry_end.ingest_key = Some("same-end".into());
+        retry_end.ingest_key = second_key.map(str::to_owned);
         let retry_state = state.clone();
         let mut retry = tokio::spawn(async move {
             process_authorized(
@@ -25043,7 +25094,7 @@ pub(crate) mod tests {
             tokio::time::timeout(Duration::from_millis(100), &mut retry)
                 .await
                 .is_err(),
-            "same keyed replay passed the gate before the first tail completed"
+            "overlapping end passed the gate before the first tail completed"
         );
         release.notify_one();
         first.await.unwrap().unwrap();
@@ -25066,17 +25117,17 @@ pub(crate) mod tests {
                 .filter(|observation| observation.kind == ObservationKind::SessionEnd)
                 .count(),
             1,
-            "same keyed replay duplicated SessionEnd"
+            "overlapping end duplicated SessionEnd"
         );
         assert_eq!(
             state.reader.reindex_target_status().await.unwrap().handoffs,
             1,
-            "same keyed replay created a second automatic handoff, including expired rows"
+            "overlapping end created a second automatic handoff, including expired rows"
         );
         assert_eq!(
             state.reader.status_counts().await.unwrap().pages_all,
             1,
-            "same keyed replay rewrote the summary page"
+            "overlapping end rewrote the summary page"
         );
     }
 
