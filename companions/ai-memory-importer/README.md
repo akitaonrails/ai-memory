@@ -322,6 +322,8 @@ The agentmemory routes keep the same dry-run default, `--apply` plus
   `session-logs`, `procedures`, `decisions`, `gotchas`, `profile`) or starts
   with `_` or `.` are refused. Every planned path is checked to stay under the
   prefix, and two records that map to one path abort the plan.
+  Each session can have at most one summary. If two summaries share a
+  `sessionId`, resolve the duplicate in the export before importing.
 - Vault folders and entries that are symlinks are refused; hidden entries and
   non-Markdown files are skipped and counted. Pages are capped at 1 MiB each
   and 100,000 per vault; an export file at 256 MiB.
