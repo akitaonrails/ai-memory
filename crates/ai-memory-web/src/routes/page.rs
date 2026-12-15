@@ -45,9 +45,11 @@ pub(crate) async fn handler(
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let caller = super::caller_from_auth(level, viewer);
-    if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
-        return localized_refusal_response(&i18n, &refusal);
-    }
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
+        Ok(authorized) => authorized,
+        Err(refusal) => return localized_refusal_response(&i18n, &refusal),
+    };
+    let project = super::stored_project_name(&state, &workspace, project, authorized).await;
     let meta = match state.reader.page_meta(&workspace, &project, &path).await {
         Ok(Some(m)) => m,
         // Not a page — it may be a namespace (directory) link, e.g. the OKF

@@ -957,7 +957,12 @@ pub(crate) fn plan(
     let mut summary_by_session: HashMap<&str, &Summary> = HashMap::new();
     for summary in &summaries {
         validate_id(&summary.session_id, "summary session")?;
-        summary_by_session.insert(summary.session_id.as_str(), summary);
+        if summary_by_session
+            .insert(summary.session_id.as_str(), summary)
+            .is_some()
+        {
+            bail!("duplicate summary for session {:?}", summary.session_id);
+        }
     }
     let mut session_ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     for summary in &summaries {

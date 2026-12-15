@@ -208,6 +208,11 @@ twin row can carry another project's old name), and the admin project
 operations accept the id where the name is ambiguous. A restricted project's
 row, id included, is hidden from a caller without a grant.
 
+Every route below that takes `{project}` in its path also accepts the names
+MCP tools accept for it: the canonical path-style name derived from its git
+identity, or its legacy basename when that names one project. Each route
+then answers for that project exactly as it does for its stored name.
+
 Rows are ordered newest first by `last_activity`: the latest observation,
 session start, or latest unexpired page update. A project with none of these
 has `last_activity: null` and sorts last. `last_updated` measures only the

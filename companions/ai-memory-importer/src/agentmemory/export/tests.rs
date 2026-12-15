@@ -363,6 +363,23 @@ fn malformed_inputs_are_refused_before_planning() {
 }
 
 #[tokio::test]
+async fn duplicate_session_summaries_are_refused_before_any_write() {
+    let export = json!({
+        "sessions": [{"id": "ses_1", "project": "api"}],
+        "summaries": [
+            {"sessionId": "ses_1", "narrative": "Cap the queue."},
+            {"sessionId": "ses_1", "narrative": "Rotate the logs."}
+        ]
+    });
+    let fixture = fixture_files(&export, &fixture_mapping());
+    let server = MockServer::start(&[]);
+    let error = run(args(&fixture, &server.url)).await.unwrap_err();
+    assert!(error.to_string().contains("duplicate summary"), "{error:#}");
+    assert!(server.state().requests.is_empty());
+    assert!(!fixture.manifest.exists());
+}
+
+#[tokio::test]
 async fn apply_rebuilds_the_supersession_chain_conditionally() {
     let fixture = fixture_files(&fixture_export(), &fixture_mapping());
     let server = MockServer::start(&[]);

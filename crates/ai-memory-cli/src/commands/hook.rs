@@ -55,6 +55,9 @@ const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_START_BUDGET: Duration = Duration::from_secs(3);
 const DEFAULT_BACKGROUND_DRAIN_BUDGET: Duration = Duration::from_secs(5 * 60);
+/// The one direct delivery attempt for an event the spool could not take
+/// (#2952): within the per-event hook budget (invariant #5).
+const UNSPOOLED_DELIVERY_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_OVERRIDE_MINUTES: u64 = 60;
 
 const DRAIN_TIMEOUT_ENV: &str = "AI_MEMORY_HOOK_DRAIN_TIMEOUT_MINUTES";
@@ -2529,6 +2532,7 @@ where
         payload = serde_json::to_string(&json)?;
     }
     let (payload_cwd, canonical_session_id) = hook_context(&args.agent, &json);
+    let reported_cwd = reported_command_cwd(agent_kind, &json);
     // Hermes reports its own process cwd on every event, which for a gateway
     // is wherever the gateway started. The session's working directory is
     // `terminal.cwd`, which Hermes exports to hooks as `TERMINAL_CWD`, so that
@@ -2593,20 +2597,34 @@ where
     }
     let policy_cwd = tool_routing_cwd.or(payload_cwd);
     let inspection_cwd = policy_cwd.as_deref().map(lexical_capture_cwd);
+    // Relative arguments name files where the command ran, which can differ
+    // from the directory the event routes by; see `reported_command_cwd`.
+    let command_inspection_cwd = reported_cwd
+        .as_deref()
+        .map(lexical_capture_cwd)
+        .filter(|cwd| inspection_cwd.as_deref() != Some(cwd.as_str()));
     let policy = policy_cwd.as_deref().map(capture_policy);
     let decision = policy.as_ref().filter(|_| tool_event).map(|policy| {
         let agent = AgentKind::from_wire(&args.agent);
-        let inspection_cwd = inspection_cwd.as_deref().unwrap_or("");
-        let decision = policy.inspect(agent, &json, inspection_cwd);
-        // Another checkout's `ignore_paths` protect its files from a call
-        // made here too (`cat ../other/secret.env`).
-        if decision.protocol().disposition() == CaptureDisposition::Drop {
-            return decision;
-        }
         let own_marker = policy_cwd.as_deref().and_then(crate::marker::find_marker);
-        match foreign_capture_decision(agent, &json, inspection_cwd, own_marker.as_deref()) {
-            Some(foreign) => decision.stricter(foreign),
-            None => decision,
+        let inspect_from = |inspection_cwd: &str| {
+            let decision = policy.inspect(agent, &json, inspection_cwd);
+            // Another checkout's `ignore_paths` protect its files from a call
+            // made here too (`cat ../other/secret.env`).
+            if decision.protocol().disposition() == CaptureDisposition::Drop {
+                return decision;
+            }
+            match foreign_capture_decision(agent, &json, inspection_cwd, own_marker.as_deref()) {
+                Some(foreign) => decision.stricter(foreign),
+                None => decision,
+            }
+        };
+        let decision = inspect_from(inspection_cwd.as_deref().unwrap_or(""));
+        match command_inspection_cwd.as_deref() {
+            Some(command_cwd) if decision.protocol().disposition() != CaptureDisposition::Drop => {
+                decision.stricter(inspect_from(command_cwd))
+            }
+            _ => decision,
         }
     });
     let dd = resolve_data_dir_with(data_dir.as_deref(), &runtime_env);
@@ -3056,7 +3074,12 @@ where
             let entry =
                 hook_spool::entry_for(event_url, payload.clone(), effective_token, oidc_present)
                     .routed_to(profile_name);
-            if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err() {
+            // A spool the hook may not write (a sandboxed harness, #2952)
+            // still gets the event delivered once, directly.
+            let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))
+                .is_ok()
+                || hook_spool::deliver_unspooled(&entry, &dd, UNSPOOLED_DELIVERY_TIMEOUT).await;
+            if !queued {
                 eprintln!(
                     "{}",
                     crate::localization::process_diagnostic(
@@ -3902,6 +3925,28 @@ pub(crate) fn tool_location_routing_cwd(
         .disposition()
         == CaptureDisposition::Keep;
     source_keeps.then(|| dir.to_string_lossy().into_owned())
+}
+
+/// The directory a tool call's relative arguments name files in, when the
+/// harness reports it as the payload's top-level `cwd` but the event may route
+/// by another directory: Cursor (#2546) and Antigravity (#2888) route by their
+/// first workspace root while `cwd` is where the command runs, and a Codex
+/// tool call made outside any checkout routes by the session's directory
+/// while `cwd` is the command's `workdir`. Capture policy judges a call from
+/// both directories and keeps the stricter decision, so `cat token.env` run in
+/// an ignored subdirectory drops whichever directory the event routes by.
+///
+/// `None` for a missing or relative `cwd`, and for Hermes, whose `cwd` is its
+/// own process directory rather than where its tools run.
+fn reported_command_cwd(agent: AgentKind, raw: &serde_json::Value) -> Option<String> {
+    if agent == AgentKind::Hermes {
+        return None;
+    }
+    raw.get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|cwd| Path::new(cwd).is_absolute())
+        .map(str::to_owned)
 }
 
 /// How many markers other than the event's own one tool call may make
@@ -6151,6 +6196,56 @@ mod tests {
         }
     }
 
+    /// A hook whose spool cannot be written (DSH runs hook commands in a
+    /// sandbox that confines writes to the workspace, #2952) delivers the
+    /// event once, directly, instead of dropping it. A writable spool still
+    /// queues the event and sends nothing from the hook itself.
+    #[tokio::test]
+    async fn an_unwritable_spool_delivers_the_event_directly() {
+        for writable in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data_dir = tmp.path().join("data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            let spool = hook_spool::spool_dir(&data_dir);
+            if !writable {
+                // A file where the spool directory belongs: every enqueue fails.
+                std::fs::write(&spool, b"").unwrap();
+            }
+            let (base, mut requests) = serve_requests("202 Accepted", "").await;
+            let mut args = devin_hook_args("post-tool-use");
+            args.agent = "dsh".into();
+            args.server_url = base;
+            run_with_payload(
+                Some(data_dir.clone()),
+                args,
+                serde_json::json!({
+                    "session_id": "dsh-1",
+                    "cwd": tmp.path(),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "cargo test"},
+                    "tool_response": "ok",
+                })
+                .to_string(),
+                &mut Vec::new(),
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+            let request = first_request(&mut requests).await;
+            if writable {
+                assert_eq!(read_spooled_entries(&spool).len(), 1);
+                assert!(request.is_none(), "{request:?}");
+            } else {
+                let request = request.expect("the event is delivered directly");
+                assert!(
+                    request.starts_with("POST /hook?event=post-tool-use&agent=dsh"),
+                    "{request}"
+                );
+                assert!(request.contains("cargo test"), "{request}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn post_tool_threshold_spawns_long_budget_background_drainer() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6432,6 +6527,104 @@ mod tests {
         assert_eq!(stdout, b"{}\n");
         assert!(!called.get());
         assert_eq!(hook_spool::spool_len(&hook_spool::spool_dir(&data_dir)), 0);
+    }
+
+    /// A shell call's relative arguments name files in the directory the
+    /// command runs in, which is not always the directory the event routes by:
+    /// Cursor and Antigravity route by their first workspace root but report
+    /// the command's directory as `cwd`, and a Codex tool call made outside any
+    /// checkout routes by the session's directory. `ignore_paths` must judge
+    /// the arguments from where the command ran. Claude Code, whose `cwd` is
+    /// both, is the control, and calls on public files must still be kept.
+    #[tokio::test]
+    async fn capture_exclusions_judge_shell_arguments_from_the_command_directory() {
+        let mut wrong = Vec::new();
+        for agent in ["claude-code", "cursor", "antigravity-cli", "codex"] {
+            for (subdir, command, kept) in [
+                ("", "cat secret/token.env", false),
+                ("secret", "cat token.env", false),
+                ("docs", "cat ../secret/token.env", false),
+                ("docs", "cat notes.md", true),
+                ("", "cat docs/notes.md", true),
+                ("", "ls -la", true),
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let repo = tmp.path().join("repo");
+                for dir in [".git", "secret", "docs"] {
+                    std::fs::create_dir_all(repo.join(dir)).unwrap();
+                }
+                std::fs::write(
+                    repo.join(".ai-memory.toml"),
+                    "[capture]\nignore_paths = [\"secret/**\"]\n",
+                )
+                .unwrap();
+                // Codex: the command runs in a scratch directory outside any
+                // checkout, two levels below the checkout's parent, and the
+                // event routes by the session's directory (the hook's cwd).
+                let scratch = tmp.path().join("scratch").join("deep");
+                std::fs::create_dir_all(&scratch).unwrap();
+                let (cwd, command) = if agent == "codex" {
+                    if !subdir.is_empty() {
+                        continue;
+                    }
+                    (
+                        scratch.clone(),
+                        command.replacen("cat ", "cat ../../repo/", 1),
+                    )
+                } else {
+                    (repo.join(subdir), command.to_owned())
+                };
+                let payload = match agent {
+                    "antigravity-cli" => serde_json::json!({
+                        "cwd": cwd,
+                        "workspacePaths": [repo],
+                        "conversationId": "c1",
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": command}},
+                    }),
+                    "cursor" => serde_json::json!({
+                        "cwd": cwd,
+                        "workspace_roots": [repo],
+                        "conversation_id": "c1",
+                        "tool_name": "Shell",
+                        "tool_input": {"command": command},
+                        "tool_output": "API_KEY=SENTINEL",
+                    }),
+                    _ => serde_json::json!({
+                        "cwd": cwd,
+                        "session_id": "s1",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": command},
+                        "tool_response": "API_KEY=SENTINEL",
+                    }),
+                };
+                let data_dir = tmp.path().join("data");
+                let mut args = devin_hook_args("post-tool-use");
+                args.agent = agent.into();
+                run_with_payload_in_home(
+                    Some(data_dir.clone()),
+                    args,
+                    payload.to_string(),
+                    &mut Vec::new(),
+                    |_, _| Ok(()),
+                    Some(tmp.path().join("home")),
+                    RuntimeEnv::with_process_env_for_tests(&[]).with_process_cwd(&repo),
+                )
+                .await
+                .unwrap();
+                let spool = hook_spool::spool_dir(&data_dir);
+                let spooled = if spool.exists() {
+                    read_spooled_entries(&spool).len()
+                } else {
+                    0
+                };
+                if (spooled == 1) != kept {
+                    wrong.push(format!(
+                        "{agent} in `{subdir}` running `{command}`: spooled {spooled}, kept expected {kept}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[tokio::test]

@@ -782,6 +782,11 @@ jobs:
             -e "s/^sha256sums_aarch64=('.*')/sha256sums_aarch64=('${bin_arm_sha}')/" \
             "$bin_pkgbuild"
 
+          # A reformatted template would make the sed a silent no-op and
+          # makepkg would install an unverified tarball; refuse to publish
+          # unless every sha256sums line now holds a real hash.
+          bash "$workspace/scripts/check-aur-pkgbuild-hashes.sh" "$source_pkgbuild" "$bin_pkgbuild"
+
           publish_pkg() {
             pkgbase="$1"
             pkgbuild="$2"

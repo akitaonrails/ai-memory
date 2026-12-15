@@ -554,8 +554,9 @@ This flake ships a NixOS module (`nixosModules.default`) with a
 (`nologin`, no linger) plus a hardened systemd sandbox
 (`ProtectSystem = "strict"`, empty capability sets,
 `MemoryDenyWriteExecute`, `RestrictAddressFamilies`, and the rest; see
-[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). Packaged FHS units
-under `packaging/systemd/` keep their existing lighter hardening.
+[`nix/systemd-sandbox.nix`](nix/systemd-sandbox.nix)). The packaged FHS
+system unit under `packaging/systemd/` carries the same sandbox; the user
+unit keeps the lighter set because a user manager cannot drop capabilities.
 The flake exports packages for `x86_64-linux`, `aarch64-linux`, and
 `aarch64-darwin`. Intel macOS remains supported by the release tarball and
 Homebrew, but not by the pinned Nixpkgs revision.

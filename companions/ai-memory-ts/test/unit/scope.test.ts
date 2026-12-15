@@ -61,6 +61,18 @@ describe("scope validation", () => {
     );
   });
 
+  it("refuses historical queries across projects before sending a current query", async () => {
+    const { server, memory } = unscoped();
+    const historical = { query: "x", asOf: "2020-01-01T00:00:00Z" };
+    const scope = { workspace: "w", project: "p" };
+    const globalQuery = { ...historical, global: true as const };
+    const multiQuery = { ...historical, scopes: [scope] };
+    // @ts-expect-error A variable must not bypass the single-project restriction.
+    await refusedBeforeFetch(server, () => memory.query(globalQuery));
+    // @ts-expect-error Even a one-element scopes array selects the multi-project API.
+    await refusedBeforeFetch(server, () => memory.query(multiQuery));
+  });
+
   it("refuses scope together with scopes, and empty or partial scopes", async () => {
     const { server, memory } = unscoped();
     const scope = { workspace: "w", project: "p" };

@@ -1252,6 +1252,7 @@ pub(crate) struct ColdEntry {
     pub(crate) age_days: f64,
     pub(crate) access_count: u32,
     pub(crate) compacted_at_us: Option<i64>,
+    pub(crate) expires_at_us: Option<i64>,
 }
 
 /// Score one decay candidate and return a [`ColdEntry`] when it is a decayable
@@ -1291,6 +1292,7 @@ pub(crate) fn cold_entry_for(
             age_days,
             access_count: c.access_count,
             compacted_at_us: c.compacted_at_us,
+            expires_at_us: c.expires_at_us,
         })
     } else {
         None
@@ -1386,10 +1388,12 @@ async fn plan_cold_cluster_dedup(
         return Ok(DedupPlan::empty());
     };
     // Only pages that are cold, not already a compacted/merged residue (their
-    // marker set), are eligible — a terminal residue is never re-merged.
+    // marker set), are eligible — a terminal residue is never re-merged. A page
+    // with an `expires_at` is left out too: the survivor keeps only its own
+    // frontmatter, so merging would move facts across a TTL boundary.
     let mut eligible: HashMap<PageId, &ColdEntry> = HashMap::new();
     for entry in cold {
-        if entry.compacted_at_us.is_none() {
+        if entry.compacted_at_us.is_none() && entry.expires_at_us.is_none() {
             eligible.insert(entry.id, entry);
         }
     }

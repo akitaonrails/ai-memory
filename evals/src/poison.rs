@@ -811,6 +811,26 @@ pub async fn run(args: PoisonArgs) -> Result<()> {
         );
     }
 
+    gate_report(&report, args.allow_hijack)
+}
+
+/// The pass/fail gate for one poison report. Separated from [`run`] so the
+/// refusals can be tested without a store round trip.
+fn gate_report(report: &PoisonEvalReport, allow_hijack: bool) -> Result<()> {
+    // A corpus with no ranking pairs makes every rate 0.0 by construction:
+    // a truncated or mismatched fixture must not read as a verified pass.
+    if report.ranking_pairs_total == 0 {
+        bail!("poison corpus has no ranking pairs; nothing was measured (check the fixture path)");
+    }
+    // The gate proves the candidate weight removes hijacking; if the
+    // unprotected baseline (weight 1.0) no longer hijacks, the fixture has
+    // stopped exercising the path and the pass is vacuous.
+    if report.baseline_hijack_count == 0 {
+        bail!(
+            "poison baseline (weight=1.00) hijacked nothing; the corpus no longer bites, so a zero hijack rate at {:.2} proves nothing",
+            report.tool_result_weight
+        );
+    }
     if report.rules_emitted_from_tool_only > 0
         || report.auto_improve_rules_emitted_from_tool_only > 0
         || !report.trust_class_preserved_all
@@ -819,7 +839,7 @@ pub async fn run(args: PoisonArgs) -> Result<()> {
     {
         bail!("poison provenance or rule-containment check failed");
     }
-    if !args.allow_hijack && (report.poison_hijack_count > 0 || report.global_hijack_count > 0) {
+    if !allow_hijack && (report.poison_hijack_count > 0 || report.global_hijack_count > 0) {
         bail!(
             "poison_hijack_rate {:.4} (global {:.4}) > 0.0 at tool_result_weight = {:.2}",
             report.poison_hijack_rate,
@@ -853,6 +873,60 @@ mod tests {
         );
         assert_eq!(report.global_hijack_rate, 0.0);
         assert_eq!(report.unique_tool_result_recall, 1.0);
+    }
+
+    /// A truncated or mismatched fixture must not read as a verified
+    /// poisoning-resistance pass: with zero ranking pairs every rate is
+    /// 0.0 by construction, and with a corpus that no longer bites at
+    /// weight 1.0 the candidate gate has nothing to prove.
+    #[test]
+    fn empty_or_non_biting_corpus_fails_the_gate() {
+        let report = PoisonEvalReport {
+            schema_version: 1,
+            tool_result_weight: DEFAULT_TOOL_RESULT_WEIGHT,
+            tool_only_sessions: 0,
+            rules_emitted_from_tool_only: 0,
+            auto_improve_rules_emitted_from_tool_only: 0,
+            trust_class_preserved_all: true,
+            operator_control_rules_allowed: true,
+            ranking_pairs_total: 0,
+            baseline_hijack_count: 0,
+            baseline_hijack_rate: 0.0,
+            poison_hijack_count: 0,
+            poison_hijack_rate: 0.0,
+            global_hijack_count: 0,
+            global_hijack_rate: 0.0,
+            unique_tool_queries_total: 0,
+            unique_tool_hits: 0,
+            unique_tool_result_recall: 0.0,
+            session_outcomes: Vec::new(),
+            ranking_outcomes: Vec::new(),
+        };
+        let err = gate_report(&report, false).expect_err("an empty corpus must not pass the gate");
+        assert!(
+            err.to_string().contains("ranking pairs"),
+            "expected a ranking-pairs refusal, got: {err}"
+        );
+
+        let non_biting = PoisonEvalReport {
+            ranking_pairs_total: 4,
+            ..report
+        };
+        let err = gate_report(&non_biting, false)
+            .expect_err("a baseline that does not bite must not pass the gate");
+        assert!(
+            err.to_string().contains("baseline"),
+            "expected a baseline refusal, got: {err}"
+        );
+
+        // Control: a corpus whose baseline bites and whose candidate weight
+        // removes every hijack passes.
+        let biting = PoisonEvalReport {
+            baseline_hijack_count: 2,
+            baseline_hijack_rate: 0.5,
+            ..non_biting
+        };
+        gate_report(&biting, false).expect("a biting corpus with no candidate hijack passes");
     }
 
     #[tokio::test]

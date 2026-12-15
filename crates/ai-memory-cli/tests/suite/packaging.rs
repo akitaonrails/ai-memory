@@ -219,6 +219,64 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+/// The system manager can apply the full sandbox the NixOS module already
+/// ships (`nix/systemd-sandbox.nix`); the user manager cannot. The packaged
+/// FHS system unit carried only the light set, so a compromised server on an
+/// AUR/RPM install kept a much wider kernel surface than the same binary on
+/// NixOS.
+#[test]
+fn systemd_system_unit_applies_the_full_sandbox_hardening() {
+    let system = read_repo("packaging/systemd/ai-memory.service");
+    for directive in [
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "MemoryDenyWriteExecute=true",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "RestrictNamespaces=true",
+        "RestrictRealtime=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "PrivateDevices=true",
+        "RemoveIPC=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectKernelLogs=true",
+        "ProtectControlGroups=true",
+        "ProtectClock=true",
+        "ProtectHostname=true",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+    ] {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "the system unit must carry {directive}"
+        );
+    }
+    // Every directive the NixOS sandbox sets must stay in the FHS system
+    // unit, so a new Nix-only hardening line fails here instead of drifting.
+    let nix = read_repo("nix/systemd-sandbox.nix");
+    let nix_keys: Vec<&str> = nix
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .filter(|key| key.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    assert!(
+        nix_keys.len() >= 20,
+        "parsed too few Nix sandbox keys: {nix_keys:?}"
+    );
+    for key in nix_keys {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{key}="))),
+            "the system unit must carry the Nix sandbox directive {key}"
+        );
+    }
+}
+
 // Each of these makes systemd drop capabilities from the bounding set, which an
 // unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
 // exits 218/CAPABILITIES before the binary runs (#2781).
@@ -273,6 +331,12 @@ fn launchd_agent_plist_is_home_independent_and_unthrottled() {
     assert!(agent.contains("<key>RunAtLoad</key>\n  <true/>"));
     assert!(agent.contains("<key>KeepAlive</key>\n  <true/>"));
 
+    // launchd's inherited soft limit can be 256 descriptors, which a busy
+    // server exhausts (#2936). The macOS-only plutil test checks the type.
+    assert!(agent.contains(
+        "<key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfFiles</key>\n    <integer>65536</integer>\n  </dict>"
+    ));
+
     // launchctl addresses the job by Label, so a Label that disagrees with the
     // filename silently invalidates every bootout/kickstart command we publish.
     let label = Path::new(LAUNCHD_AGENT_PLIST)
@@ -300,6 +364,30 @@ fn launchd_agent_plist_is_a_valid_property_list() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_agent_sets_a_soft_file_limit_for_busy_servers() {
+    let output = Command::new("plutil")
+        .args([
+            "-extract",
+            "SoftResourceLimits.NumberOfFiles",
+            "raw",
+            "-expect",
+            "integer",
+            "-o",
+            "-",
+        ])
+        .arg(repo_root().join(LAUNCHD_AGENT_PLIST))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65536");
 }
 
 #[test]
@@ -409,6 +497,97 @@ fn const_str_slice_body<'a>(src: &'a str, name: &str) -> &'a str {
     &from[..end]
 }
 
+/// The AUR job rewrites the `sha256sums` placeholders with `sed` and pushes.
+/// If the template is ever reformatted the sed silently no-ops and makepkg
+/// installs an unverified tarball, so the job must refuse to publish while a
+/// placeholder survives. The guard reads only sha256sums lines: the source
+/// PKGBUILD also exports `TAILWIND_SKIP`, so a plain grep for `SKIP` would
+/// refuse every correctly rewritten release.
+#[test]
+fn aur_publish_runs_the_hash_guard_after_the_rewrite() {
+    let release = read_repo(".github/workflows/release.yml");
+    let aur_job = release
+        .split("\n  aur:\n")
+        .nth(1)
+        .expect("release.yml has an aur job");
+    let sed_pos = aur_job
+        .find("s/^sha256sums_aarch64=")
+        .expect("the aur job rewrites the binary sha256sums");
+    let guard_pos = aur_job
+        .find("scripts/check-aur-pkgbuild-hashes.sh\" \"$source_pkgbuild\" \"$bin_pkgbuild\"")
+        .expect("the aur job runs the hash guard on both generated PKGBUILDs");
+    let publish_pos = aur_job
+        .find("publish_pkg ")
+        .expect("the aur job publishes the packages");
+    assert!(
+        sed_pos < guard_pos && guard_pos < publish_pos,
+        "the hash guard must run after the sed rewrites and before publishing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn aur_hash_guard_refuses_placeholders_and_accepts_rewritten_pkgbuilds() {
+    let script = repo_root().join("scripts/check-aur-pkgbuild-hashes.sh");
+    let run = |files: &[&Path]| {
+        let mut command = Command::new("bash");
+        command.arg(&script).args(files);
+        command.output().unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("PKGBUILD.source");
+    let bin = tmp.path().join("PKGBUILD.bin");
+    let source_template = read_repo("packaging/aur/PKGBUILD");
+    let bin_template = read_repo("packaging/aur/PKGBUILD-bin");
+    assert!(
+        source_template.contains("TAILWIND_SKIP"),
+        "the fixture must keep the SKIP-named variable that a naive grep trips on"
+    );
+
+    std::fs::write(&source, &source_template).unwrap();
+    std::fs::write(&bin, &bin_template).unwrap();
+    let refused = run(&[&source, &bin]);
+    assert!(
+        !refused.status.success(),
+        "unrewritten templates must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("sha256sums=('SKIP')"), "{stderr}");
+    assert!(stderr.contains("sha256sums_aarch64=('SKIP')"), "{stderr}");
+
+    // The same rewrite the release job's sed performs.
+    let hash = "a".repeat(64);
+    let rewrite = |text: &str| {
+        text.lines()
+            .map(|line| match line.split_once("=('SKIP')") {
+                Some((key, "")) if key.starts_with("sha256sums") => format!("{key}=('{hash}')"),
+                _ => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    std::fs::write(&source, rewrite(&source_template)).unwrap();
+    std::fs::write(&bin, rewrite(&bin_template)).unwrap();
+    let accepted = run(&[&source, &bin]);
+    assert!(
+        accepted.status.success(),
+        "rewritten PKGBUILDs must pass: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    // One placeholder left in one file is still a refusal.
+    std::fs::write(
+        &bin,
+        rewrite(&bin_template).replacen(
+            &format!("sha256sums_x86_64=('{hash}')"),
+            "sha256sums_x86_64=('SKIP')",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(!run(&[&source, &bin]).status.success());
+}
+
 #[test]
 fn aur_packages_install_all_native_assets() {
     for path in ["packaging/aur/PKGBUILD", "packaging/aur/PKGBUILD-bin"] {
@@ -487,6 +666,95 @@ fn docker_source_build_uses_vendored_tailwind() {
     assert!(
         !dockerfile.contains("TAILWIND"),
         "the vendored stylesheet is the default; the image build must not opt into a regeneration"
+    );
+}
+
+/// The shipped compose templates are what an operator copies to a homelab
+/// host holding bearer tokens and LLM keys. A mutable `:latest` tag on
+/// ai-memory itself turns `docker compose pull` into an unreviewed upgrade,
+/// and the release already publishes a versioned tag (`docs/deploy.md` says
+/// to pin a version rather than `latest`); the templates should pin it
+/// rather than track the floating tag.
+#[test]
+fn docker_compose_templates_do_not_track_latest() {
+    let cargo = read_repo("Cargo.toml");
+    let workspace_version = cargo
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("workspace Cargo.toml has a version line");
+    let release = read_repo("bin/release");
+    for file in [
+        "docker/docker-compose.prod.yml.example",
+        "docker/compose.tls.caddy.yml",
+        "docker/compose.tls.cloudflared.yml",
+    ] {
+        // `bin/release` rewrites the pin, or the release commit fails this
+        // test the moment Cargo.toml is bumped.
+        assert!(
+            release.contains(&format!("$REPO_ROOT/{file}")),
+            "bin/release must pin {file} to the release version"
+        );
+        let text = read_repo(file);
+        let image_lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("image:") && line.contains("akitaonrails/ai-memory"))
+            .collect();
+        assert_eq!(
+            image_lines.len(),
+            1,
+            "{file} must name the ai-memory image exactly once: {image_lines:?}"
+        );
+        for trimmed in image_lines {
+            assert!(
+                !trimmed.ends_with(":latest"),
+                "{file} tracks a mutable ai-memory tag: {trimmed}"
+            );
+            // The pinned tag must be the version the workspace ships, so
+            // the template does not drift from Cargo.toml between releases.
+            assert!(
+                trimmed.ends_with(&format!(":{workspace_version}")),
+                "{file} pins a tag that is not the workspace version: {trimmed}"
+            );
+        }
+    }
+}
+
+/// The process-guard env seams (`AI_MEMORY_TEST_FORCE_SIBLING_PIDS`,
+/// `AI_MEMORY_TEST_NO_PROCESS_GUARD`) exist so the destructive-command tests
+/// can exercise the refusal path without a real sibling. They must not be
+/// reachable in a release build: any process that can set an env var would
+/// otherwise be able to switch the live-writer guard off.
+#[test]
+fn process_guard_test_seams_are_gated_to_debug_builds() {
+    let source = read_repo("crates/ai-memory-cli/src/process_guard.rs");
+    let code_lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim().starts_with("//"))
+        .collect();
+    let joined = code_lines.join("\n");
+    let mut seen_seam = false;
+    for (idx, line) in code_lines.iter().enumerate() {
+        if !line.contains("AI_MEMORY_TEST_") {
+            continue;
+        }
+        seen_seam = true;
+        // The gate sits in the enclosing statement, which rustfmt may wrap
+        // over a few lines; look at the surrounding window.
+        let start = idx.saturating_sub(4);
+        let end = (idx + 2).min(code_lines.len());
+        let window = code_lines[start..end].join("\n");
+        assert!(
+            window.contains("test_seams_enabled()"),
+            "line {} reads a test seam without the debug-build gate:\n{window}",
+            idx + 1
+        );
+    }
+    assert!(seen_seam, "expected the process_guard seams to still exist");
+    assert!(
+        joined.matches("test_seams_enabled()").count() >= 2,
+        "both seams must consult the debug-build gate"
     );
 }
 

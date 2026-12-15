@@ -366,6 +366,30 @@ ENVEOF
   return 0
 }
 
+# The shipped compose templates pin a release tag, so `compose up -d` keeps
+# the container on that tag even though a newer ${IMAGE} was just pulled.
+# Say so instead of implying the server moved to the pulled image.
+warn_compose_pins_other_image() {
+  local container="$1" compose_dir="$2" running
+  running="$("${DOCKER}" inspect "${container}" --format '{{.Config.Image}}' 2>/dev/null)" || return 0
+  [ -n "${running}" ] || return 0
+  if [ "$(normalize_image_ref "${running}")" != "$(normalize_image_ref "${IMAGE}")" ]; then
+    echo "→ the compose file runs ${running}, not the pulled ${IMAGE}"
+    echo "  It pins a tag, so the container stays on it. To upgrade, set the"
+    echo "  ai-memory image: line in ${compose_dir} to the new release tag and run:"
+    echo "      cd ${compose_dir} && ${DOCKER} compose up -d"
+  fi
+}
+
+# `docker.io/akitaonrails/ai-memory:latest` and `akitaonrails/ai-memory:latest`
+# name the same image.
+normalize_image_ref() {
+  local ref="$1"
+  ref="${ref#docker.io/}"
+  ref="${ref#index.docker.io/}"
+  printf '%s\n' "${ref}"
+}
+
 # A compose file found in a conventional location is only relevant when its
 # project actually owns the running container. A stale or unrelated file may
 # declare the same container_name and `compose up` would then fail with a name
@@ -494,6 +518,7 @@ cmd_upgrade() {
       echo "→ restarting local ai-memory container via ${DOCKER} compose (${compose_dir})"
       ( cd "${compose_dir}" && "${DOCKER}" compose up -d ) \
         || echo "  (compose restart failed; re-run manually: cd ${compose_dir} && ${DOCKER} compose up -d)"
+      warn_compose_pins_other_image "ai-memory" "${compose_dir}"
     else
       if [ -n "${compose_dir}" ]; then
         echo "→ the compose file at ${compose_dir} does not manage the running ai-memory container"

@@ -158,10 +158,13 @@ from hook paths.
    and path that do not fit the block's budget are omitted together.
    When the model still links a page by its title (`[[Rotate service logs]]`),
    consolidation and auto-improve point the link at that page's path and keep
-   the title as its label. This happens only when the target is not already a
-   page path and exactly one page in the project, or one other page of the same
-   batch or review, carries that title. An unknown or ambiguous title stays a
-   pending link.
+   the original label, or the title if there is no label. A query or fragment
+   stays on the link, so `[[Rotate service logs#restart|steps]]` becomes
+   `[[procedures/rotate-logs.md#restart|steps]]`. An existing path takes
+   precedence. The title must identify exactly one page in the project
+   or one other page of the same batch or review. A link stays pending if
+   the title is unknown or ambiguous, or if the path would point elsewhere
+   as a wikilink (for example, a filename containing a literal `#`).
    The default single-page and batch prompts lead the user content with their stable
    blocks (the fixed batch text, meaning header + field schema, and the
    project instructions), followed by the current body / slot and title state, and

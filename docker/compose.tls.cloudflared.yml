@@ -33,7 +33,9 @@ name: ai-memory-cloudflared
 
 services:
   ai-memory:
-    image: akitaonrails/ai-memory:latest
+    # Pin a release tag (docs/deploy.md); the release publishes
+    # `akitaonrails/ai-memory:<version>`.
+    image: akitaonrails/ai-memory:3.7.5
     container_name: ai-memory
     restart: unless-stopped
     # No host port. The tunnel reaches ai-memory over the internal
@@ -48,6 +50,8 @@ services:
       - RUST_LOG=ai_memory=info,ai_memory_store=info,ai_memory_wiki=info,ai_memory_mcp=info,tracing_appender=warn
 
   cloudflared:
+    # Third-party image: pin a release tag (or a digest) if you want
+    # upgrades to be deliberate; `latest` tracks Cloudflare's releases.
     image: cloudflare/cloudflared:latest
     container_name: ai-memory-tunnel
     restart: unless-stopped

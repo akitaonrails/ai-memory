@@ -1869,6 +1869,26 @@ mod tests {
             .auto_improve_telemetry_aggregate(ws, proj, 0, 1)
             .await
             .unwrap();
+        // The seven learning proposals tie, so the first path wins alphabetically.
+        assert_eq!(aggregate.top_targets.len(), 7);
+        assert_eq!(top_one.top_targets.len(), 1);
+        assert_eq!(top_one.top_targets[0].key, "notes/approved.md");
+        assert_eq!(
+            top_one.proposals_by_status.len(),
+            aggregate.proposals_by_status.len()
+        );
+
+        let top_zero = store
+            .reader
+            .auto_improve_telemetry_aggregate(ws, proj, 0, 0)
+            .await
+            .unwrap();
+        assert!(top_zero.top_targets.is_empty());
+        assert_eq!(
+            top_zero.proposals_by_kind.len(),
+            aggregate.proposals_by_kind.len()
+        );
+
         assert_eq!(top_one.rejections_by_reason.len(), 1);
         assert_eq!(
             top_one.eval_gate_rejections, 4,

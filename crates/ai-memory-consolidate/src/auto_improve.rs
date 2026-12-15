@@ -770,8 +770,10 @@ pub async fn run_auto_improve_review(
                 .filter(|page| prompt_input.patchable_paths.contains(&page.path))
                 .cloned()
                 .collect();
+            let project_pages = load_project_page_index(reader, workspace_id, project_id).await?;
             let existing_index =
                 ExistingPageIndex::from_pages(&reviewer_recent_pages, &prompt_patchable_pages)
+                    .with_project_pages(&project_pages)
                     .with_global_pages(&global_pages);
             let estimated_input_tokens = reviewer_estimated_input_tokens(&prompt_input.prompt);
             let input_budget = cfg.max_input_tokens;
@@ -1611,6 +1613,27 @@ impl ExistingPageIndex {
         }
     }
 
+    /// Adds every latest unexpired page in the project to the duplicate
+    /// sets. The reviewer briefing is recency-capped (100 pages), so a page
+    /// older than that window would otherwise be invisible to the
+    /// duplicate-path/title checks and a proposal could duplicate it.
+    /// `sessions/` pages are skipped for the same reason the reviewer's
+    /// briefing drops them: they are never a target, and a session page's
+    /// title must not block a durable page that shares it.
+    pub(crate) fn with_project_pages(mut self, pages: &[ai_memory_store::PageSummary]) -> Self {
+        let durable = pages
+            .iter()
+            .filter(|page| !page.path.starts_with("sessions/"));
+        for page in durable {
+            self.paths.insert(page.path.clone());
+            let title = normalize_title(&page.title);
+            if !title.is_empty() {
+                self.titles.insert(title);
+            }
+        }
+        self
+    }
+
     /// Adds the reserved `_global` scope's pages as read-only duplicates: a
     /// full-page proposal may not reuse their paths or titles, and none of
     /// them is ever a patch target.
@@ -1696,6 +1719,23 @@ pub(crate) async fn load_patchable_pages(
         }
     }
     Ok(out)
+}
+
+/// Every latest unexpired page in the project, as path+title rows for the
+/// duplicate check. The reviewer briefing is recency-capped (100 pages), so
+/// the duplicate index is built from the full project listing instead;
+/// `list_unexpired_pages` resolves the scope by its manifest names.
+pub(crate) async fn load_project_page_index(
+    reader: &ReaderPool,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+) -> AutoImproveResult<Vec<ai_memory_store::PageSummary>> {
+    let Some(scope) = reader.scope_row_by_ids(workspace_id, project_id).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(reader
+        .list_unexpired_pages(&scope.workspace_name, &scope.project_name)
+        .await?)
 }
 
 /// Maximum `_global` pages listed for the reviewer's duplicate check.

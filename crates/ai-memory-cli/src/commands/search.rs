@@ -100,9 +100,24 @@ fn render_text(i18n: &ai_memory_core::i18n::Localizer, query: &str, hits: &[Hit]
             ),
         };
         let _ = writeln!(out, "    {}", terminal_text(&hit.title));
-        let _ = writeln!(out, "    {}", terminal_body(&hit.snippet));
+        let _ = writeln!(out, "    {}", terminal_body(&snippet_text(&hit.snippet)));
     }
     out
+}
+
+/// `/admin/search` returns each snippet as the HTML that
+/// `ai_memory_store::highlighted_snippet_html` builds: page text escaped and
+/// matches wrapped in `<mark>`. The terminal shows the page text instead.
+/// Page text cannot carry a raw `<mark>`, since the server escapes it, and
+/// `&amp;` is decoded last so an escaped entity in the page stays literal.
+fn snippet_text(html: &str) -> String {
+    html.replace("<mark>", "")
+        .replace("</mark>", "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -139,6 +154,37 @@ mod tests {
         assert_eq!(json[0]["workspace"], "acme");
         assert_eq!(json[0]["project"], "api");
         assert_eq!(json[1]["project"], "web");
+    }
+
+    #[test]
+    fn snippets_render_as_the_page_text_not_html() {
+        let start = ai_memory_store::FTS_HIGHLIGHT_START;
+        let end = ai_memory_store::FTS_HIGHLIGHT_END;
+        let raw = format!(
+            "Don't pipe a <b> tag & {start}zephyrine{end} into \"sh\"; \
+             <mark>literal</mark> and &lt;already escaped&gt; stay as written."
+        );
+        let html = ai_memory_store::highlighted_snippet_html(&raw);
+        assert_eq!(snippet_text(&html), ai_memory_store::plain_snippet(&raw));
+
+        let hits = vec![hit(serde_json::json!({
+            "path": "notes/quoting.md", "title": "Quoting",
+            "snippet": html, "rank": -1.5
+        }))];
+        let text = render_text(
+            &ai_memory_core::i18n::Localizer::default(),
+            "zephyrine",
+            &hits,
+        );
+        assert!(
+            text.contains(
+                "    Don't pipe a <b> tag & zephyrine into \"sh\"; \
+                 <mark>literal</mark> and &lt;already escaped&gt; stay as written.\n"
+            ),
+            "{text}"
+        );
+        let json = serde_json::to_value(&hits).unwrap();
+        assert_eq!(json[0]["snippet"], html, "--json keeps the server's HTML");
     }
 
     #[test]

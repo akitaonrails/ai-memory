@@ -917,6 +917,14 @@ TOKEN=$(ai-memory generate-auth-token)
 printf 'AI_MEMORY_AUTH_TOKEN=%s\n' "$TOKEN" | sudo tee -a /etc/ai-memory/env
 ```
 
+The system unit runs under the same sandbox as the NixOS module: no
+capabilities, `MemoryDenyWriteExecute`, restricted address families and
+namespaces, a private `/dev`, and `UMask=0077`. A CLI-backed LLM provider
+whose binary relies on a JIT runtime, such as one built on Node.js, cannot
+start under `MemoryDenyWriteExecute`. Relax only that directive with a
+drop-in (`sudo systemctl edit ai-memory.service`, then add
+`MemoryDenyWriteExecute=false` under `[Service]`).
+
 Start and inspect the service:
 
 ```bash

@@ -372,6 +372,10 @@ haystacks). Nothing is mocked:
    count once. The 30 abstention questions are excluded and reported
    separately.
 
+The evaluator applies `--question-id`, then `--sample`, excludes abstention
+questions, and finally applies `--stratify`. If no questions remain, it exits
+with an error before starting a server or writing a report.
+
 The dataset (278 MB) is NOT committed; it downloads to
 `evals/datasets/` (gitignored) with a pinned sha256 that fails loudly
 on upstream drift.

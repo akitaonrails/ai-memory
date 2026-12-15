@@ -183,6 +183,133 @@ async fn full_page_proposals_link_existing_and_sibling_pages_by_path() {
     );
 }
 
+/// The duplicate-path/title check must see every page in the project, not
+/// just the 100-page recency window the reviewer briefing carries: a page
+/// older than that window still owns its path and title.
+#[tokio::test]
+async fn duplicate_check_covers_pages_outside_the_briefing_window() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, ws, proj, session) = fixture(&tmp).await;
+    // 101 durable pages: the oldest is pushed out of the 100-page briefing.
+    for i in 0..101 {
+        seed(
+            &wiki,
+            ws,
+            proj,
+            &format!("gotchas/lesson-{i:03}.md"),
+            &format!("Lesson {i:03}"),
+            &format!("# Lesson {i:03}\n\nBody {i}.\n"),
+        )
+        .await;
+    }
+    let response = json!({
+        "summary": "review",
+        "proposals": [
+            {
+                "path": "gotchas/new-path.md",
+                "title": "Lesson 000",
+                "kind": "gotcha",
+                "operation": "create",
+                "edit_mode": "full_page",
+                "confidence": 0.9,
+                "rationale": "repeated lesson",
+                "evidence": [PROMPT],
+                "body_markdown": "# Lesson 000\n\nA duplicate of the oldest page."
+            }
+        ],
+        "rejected_candidates": []
+    });
+    let report = run_auto_improve_review(
+        &store.reader,
+        &ScriptedLlm(response),
+        ws,
+        proj,
+        session,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        report.proposals.is_empty(),
+        "a title owned by a page outside the briefing window must still be refused: {:?}",
+        report
+            .proposals
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        report
+            .rejected_candidates
+            .iter()
+            .any(|c| c.reason == "duplicate_existing_title"),
+        "expected duplicate_existing_title, got {:?}",
+        report
+            .rejected_candidates
+            .iter()
+            .map(|c| c.reason.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// The full-project duplicate index keeps the reviewer's `sessions/`
+/// exclusion: a session page's title does not block a durable page.
+#[tokio::test]
+async fn session_page_titles_do_not_block_a_durable_proposal() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, ws, proj, session) = fixture(&tmp).await;
+    seed(
+        &wiki,
+        ws,
+        proj,
+        "sessions/earlier.md",
+        "Rotate logs daily",
+        "# Rotate logs daily\n\nSession summary.\n",
+    )
+    .await;
+    let response = json!({
+        "summary": "review",
+        "proposals": [
+            {
+                "path": "gotchas/rotate-logs-daily.md",
+                "title": "Rotate logs daily",
+                "kind": "gotcha",
+                "operation": "create",
+                "edit_mode": "full_page",
+                "confidence": 0.9,
+                "rationale": "repeated lesson",
+                "evidence": [PROMPT],
+                "body_markdown": "# Rotate logs daily\n\nCheck daily rotation."
+            }
+        ],
+        "rejected_candidates": []
+    });
+    let report = run_auto_improve_review(
+        &store.reader,
+        &ScriptedLlm(response),
+        ws,
+        proj,
+        session,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report
+            .proposals
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gotchas/rotate-logs-daily.md"],
+        "rejected: {:?}",
+        report
+            .rejected_candidates
+            .iter()
+            .map(|c| c.reason.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test]
 async fn a_patch_repoints_only_the_reviewer_s_own_text() {
     let tmp = TempDir::new().unwrap();

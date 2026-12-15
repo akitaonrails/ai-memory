@@ -6438,11 +6438,8 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 project_id,
                 reply,
             } => {
-                let result = crate::auto_improve::ensure_scheduler_state(
-                    &mut conn,
-                    workspace_id,
-                    project_id,
-                );
+                let result =
+                    crate::auto_improve::ensure_scheduler_state(&conn, workspace_id, project_id);
                 send_or_warn(reply, result, "ensure_auto_improve_scheduler_state");
             }
             WriteCmd::ClaimAutoImproveSchedulerSession {

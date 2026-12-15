@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
@@ -770,6 +771,16 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
     (values_clause, sql_params)
 }
 
+/// Drop fused hits whose authority row could not be resolved. Without it a
+/// hit is returned with the placeholder `ModelGenerated` trust class and no
+/// `tool_result` demotion, which is worse than dropping the hit.
+fn retain_hits_with_authority(
+    out: &mut Vec<(PageHit, Option<SearchExplain>)>,
+    authorities: &std::collections::HashMap<PageId, PageAuthority>,
+) {
+    out.retain(|(hit, _)| authorities.contains_key(&hit.id));
+}
+
 fn rerank_page_hits(
     candidates: Vec<(PageHit, PageAuthority)>,
     limit: usize,
@@ -848,6 +859,8 @@ fn fuse_page_candidate_streams(
             .partial_cmp(&b.0.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+            // Versions can share a path. Break ties before assigning FTS ranks.
+            .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
     });
     out.truncate(limit);
     out
@@ -4917,6 +4930,9 @@ impl ReaderPool {
         // factor keeps maintained pages' bounded advantage at T, plus the
         // bounded `tool_result` trust multiplier (#2164).
         let tool_result_weight = self.tuning.effective_tool_result_weight();
+        // Same rule as the hybrid path: a fused id whose version row the
+        // authority read did not return would keep the placeholder trust class.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let (factor, trust_weight) =
@@ -6547,6 +6563,9 @@ impl ReaderPool {
         query: TokenCallQuery,
     ) -> StoreResult<TokenUsageReport> {
         self.with_conn(move |conn| {
+            // A live response can arrive between the scope totals, matching
+            // counts, page and tool lookups. Keep the whole report on one snapshot.
+            let tx = conn.unchecked_transaction()?;
             let (mode, actor) = match owner {
                 OwnerFilter::Any => (0, String::new()),
                 OwnerFilter::User(a) => (1, a),
@@ -6559,7 +6578,7 @@ impl ReaderPool {
             let session_bytes = session.map(|id| id.as_bytes().to_vec());
             let params =
                 rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor, session_bytes];
-            let mut report = conn.query_row(
+            let mut report = tx.query_row(
                 &format!(
                     "SELECT COUNT(*), COALESCE(SUM(c.input_tokens), 0), \
                          COALESCE(SUM(c.output_tokens), 0), \
@@ -6598,13 +6617,13 @@ impl ReaderPool {
             let filtered_params = rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor,
                 session_bytes, search, query.signals_only, report.call_count, mean.saturating_mul(3),
                 query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool];
-            (report.matching_calls,report.matching_tokens) = conn.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
+            (report.matching_calls,report.matching_tokens) = tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
             let order = match query.order {
                 TokenCallOrder::Largest => format!("{total} DESC, c.observed_at DESC"),
                 TokenCallOrder::Recent => format!("COALESCE(c.response_at,c.observed_at) DESC, {total} DESC"),
             };
             let offset = query.offset.min(i64::MAX as usize);
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT c.call_id, s.id, s.agent_kind, COALESCE(c.model, 'Not reported'), \
                         c.input_tokens, c.output_tokens, c.cache_write_tokens, \
                         c.cache_read_tokens, c.observed_at, c.turn_id,c.native_response_id,c.response_at {filtered} \
@@ -6642,7 +6661,7 @@ impl ReaderPool {
             }
             if !keys.is_empty() {
                 let pairs=std::iter::repeat_n("(?,?)",report.calls.len()).collect::<Vec<_>>().join(",");
-                let mut tools=conn.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
+                let mut tools=tx.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
                 let rows=tools.query_map(params_from_iter(keys),|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<bool>>(5)?)))?;
                 for row in rows {
                     let (sid,call_id,id,name,relation,is_error)=row?;
@@ -10505,6 +10524,11 @@ impl ReaderPool {
             std::collections::HashMap::new()
         };
         let tool_result_weight = tuning.effective_tool_result_weight();
+        // A hit the authority query could not resolve (deleted, or rotated
+        // non-latest, between the stream read and this lookup) has no trust
+        // class and no authority factor: keeping it would return it labelled
+        // `ModelGenerated` and skip the tool_result demotion. Drop it instead.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -10578,6 +10602,8 @@ impl ReaderPool {
                 // two streams each contribute a rank-1 hit) previously fell
                 // back to HashMap iteration order.
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+                // Match the multi-scope merge order before truncating tied versions.
+                .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
         });
         out.truncate(limit);
         // Label the superseded versions among the final hits so the caller can
@@ -11457,10 +11483,25 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn snapshot_to(&self, dest_path: PathBuf) -> StoreResult<()> {
         self.with_conn(move |conn| {
-            conn.backup(rusqlite::MAIN_DB, &dest_path, rusqlite::backup::NO_PROGRESS)
-                .map_err(StoreError::from)
+            Self::snapshot_connection_to(conn, &dest_path, &AtomicBool::new(false))
         })
         .await
+    }
+
+    /// Copy from an already checked-out reader, for callers holding the
+    /// wiki and ledger locks inside [`Self::with_conn`]. The copy stops
+    /// between steps once `cancelled` is set, so a caller whose request
+    /// went away does not keep those locks for the rest of a long copy.
+    ///
+    /// # Errors
+    /// Propagates errors reading the source or writing the snapshot, and
+    /// returns an [`std::io::ErrorKind::Interrupted`] error when cancelled.
+    pub fn snapshot_connection_to(
+        conn: &Connection,
+        dest_path: &Path,
+        cancelled: &AtomicBool,
+    ) -> StoreResult<()> {
+        snapshot_database(conn, dest_path, cancelled, |_| {})
     }
 
     /// Assemble a [`BriefingSnapshot`] — pure SQL aggregation across
@@ -14182,8 +14223,8 @@ impl ReaderPool {
 
     /// Latest unexpired page summaries for the legacy JSON recent route.
     ///
-    /// The caller authorizes the scope IDs. Requiring the exact URL names
-    /// keeps the same name matching as [`Self::list_unexpired_pages`].
+    /// The caller authorizes the scope IDs and passes their stored names,
+    /// which keeps the same name matching as [`Self::list_unexpired_pages`].
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -15227,6 +15268,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_operation: auto_improve_group_counts(
                     conn,
@@ -15234,6 +15276,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     None,
                 )?,
                 proposals_by_edit_mode: auto_improve_group_counts(
@@ -15243,6 +15286,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -15251,6 +15295,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 maintenance_proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -15258,6 +15303,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     Some("kind IN ('curator_report', 'auto_improve_report')"),
                 )?,
                 top_targets: auto_improve_group_counts(
@@ -15266,11 +15312,9 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
-                    Some("kind NOT IN ('curator_report', 'auto_improve_report')"),
-                )?
-                .into_iter()
-                .take(usize::try_from(top_limit).unwrap_or(usize::MAX))
-                .collect(),
+                    Some(top_limit),
+                    None,
+                )?,
                 rejections_by_reason: auto_improve_rejection_group_counts(
                     conn,
                     "r.reason",
@@ -18478,6 +18522,7 @@ fn auto_improve_group_counts(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     since_created_at: i64,
+    limit: Option<i64>,
     extra_where: Option<&str>,
 ) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
     let learning_filter = "kind NOT IN ('curator_report', 'auto_improve_report')";
@@ -18486,14 +18531,17 @@ fn auto_improve_group_counts(
         "SELECT COALESCE({column}, '(none)') AS key, COUNT(*) AS count
          FROM auto_improve_proposals
          WHERE workspace_id = ?1 AND project_id = ?2 AND staged_at >= ?3 AND {filter}
-         GROUP BY key ORDER BY count DESC, key ASC"
+         GROUP BY key ORDER BY count DESC, key ASC LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
         params![
             workspace_id.as_bytes(),
             project_id.as_bytes(),
-            since_created_at
+            since_created_at,
+            // SQLite treats a negative limit as unbounded. Only target paths
+            // are a top-N list. The other breakdowns must include every group.
+            limit.unwrap_or(-1)
         ],
         telemetry_count_from_row,
     )?;
@@ -19325,6 +19373,43 @@ fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     }
 }
 
+fn snapshot_database(
+    conn: &Connection,
+    dest_path: &Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(rusqlite::backup::Progress),
+) -> StoreResult<()> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let tx = conn.unchecked_transaction()?;
+    // BEGIN is deferred. Read the source before the first backup step so
+    // subsequent WAL commits cannot restart the copy between steps (#2900).
+    tx.query_row("PRAGMA main.schema_version", [], |_| Ok(()))?;
+    let mut dest = Connection::open(dest_path)?;
+    let backup = Backup::new_with_names(&tx, rusqlite::MAIN_DB, &mut dest, rusqlite::MAIN_DB)?;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "database snapshot cancelled",
+            )));
+        }
+        let step = backup.step(100)?;
+        progress(backup.progress());
+        let code = match step {
+            StepResult::More => continue,
+            StepResult::Done => break,
+            StepResult::Busy => rusqlite::ffi::SQLITE_BUSY,
+            // `Locked`, and any result a later rusqlite adds.
+            _ => rusqlite::ffi::SQLITE_LOCKED,
+        };
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into());
+    }
+    drop(backup);
+    tx.commit()?;
+    Ok(())
+}
+
 fn open_read_only(path: &Path) -> StoreResult<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -19336,6 +19421,223 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hits_without_an_authority_row_are_dropped() {
+        use super::{
+            PageAuthority, PageHit, PageId, PagePath, SearchExplain, TrustClass,
+            retain_hits_with_authority,
+        };
+
+        // A fused hit whose authority row could not be resolved (the page
+        // was deleted or rotated non-latest between the stream read and the
+        // authority lookup) has no trust class and no demotion factor;
+        // retaining it would return it labelled ModelGenerated.
+        let keep_id = PageId::new();
+        let drop_id = PageId::new();
+        let mut out: Vec<(PageHit, Option<SearchExplain>)> = vec![
+            (
+                PageHit {
+                    id: keep_id,
+                    path: PagePath::new("notes/keep.md").unwrap(),
+                    title: "Keep".into(),
+                    snippet: String::new(),
+                    rank: -1.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+            (
+                PageHit {
+                    id: drop_id,
+                    path: PagePath::new("notes/drop.md").unwrap(),
+                    title: "Drop".into(),
+                    snippet: String::new(),
+                    rank: -2.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+        ];
+        let mut authorities = std::collections::HashMap::new();
+        authorities.insert(
+            keep_id,
+            PageAuthority::from_stored(
+                "notes/keep.md",
+                "note",
+                "semantic",
+                false,
+                "{}",
+                TrustClass::ModelGenerated,
+            ),
+        );
+        retain_hits_with_authority(&mut out, &authorities);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.id, keep_id);
+    }
+
+    #[test]
+    fn online_snapshot_keeps_its_first_read_across_wal_commits() {
+        use rusqlite::{Connection, backup::Progress};
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let dest = tmp.path().join("backup.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        // Force multiple 100-page backup steps, regardless of page size.
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(value INTEGER, padding BLOB);
+                 INSERT INTO probe SELECT 0, zeroblob(200 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let mut wrote = false;
+        let mut remaining = Vec::new();
+        super::snapshot_database(&reader, &dest, &AtomicBool::new(false), |step: Progress| {
+            remaining.push(step.remaining);
+            if step.remaining > 0 && !wrote {
+                wrote = true;
+                writer.execute("UPDATE probe SET value = 1", []).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(wrote);
+        // A restarted copy starts over, so its remaining count goes back up.
+        assert!(
+            remaining.windows(2).all(|pair| pair[1] < pair[0]),
+            "the copy restarted: {remaining:?}"
+        );
+        let value = |conn: &Connection| {
+            conn.query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert!(reader.is_autocommit());
+        assert_eq!(value(&reader), 1);
+        assert_eq!(value(&Connection::open(&dest).unwrap()), 0);
+        // A failed copy must also return the reader to the pool unpinned.
+        assert!(
+            super::ReaderPool::snapshot_connection_to(&reader, tmp.path(), &AtomicBool::new(false))
+                .is_err()
+        );
+        assert!(reader.is_autocommit());
+    }
+
+    /// #2900: a cancelled backup stops at the next step instead of copying
+    /// the rest of the database while its caller keeps the wiki locks.
+    #[test]
+    fn online_snapshot_stops_between_steps_once_cancelled() {
+        use rusqlite::Connection;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(padding BLOB);
+                 INSERT INTO probe SELECT zeroblob(500 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut steps = 0;
+        let err = super::snapshot_database(
+            &reader,
+            &tmp.path().join("backup.sqlite"),
+            &cancelled,
+            |_| {
+                steps += 1;
+                cancelled.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, crate::StoreError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted),
+            "{err}"
+        );
+        assert_eq!(steps, 1);
+        assert!(reader.is_autocommit());
+
+        // Control: an uncancelled copy of the same store completes.
+        let dest = tmp.path().join("complete.sqlite");
+        super::ReaderPool::snapshot_connection_to(&reader, &dest, &AtomicBool::new(false)).unwrap();
+        let rows: i64 = Connection::open(&dest)
+            .unwrap()
+            .query_row("SELECT count(*) FROM probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn token_usage_totals_and_responses_share_a_snapshot() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::TokenCall;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let sid = session(&store, ws, project).await;
+        let call = TokenCall {
+            call_id: "concurrent".into(),
+            input_tokens: 100,
+            output_tokens: 30,
+            cache_read_tokens: 20,
+            cache_write_tokens: 10,
+            model: None,
+            context: None,
+        };
+
+        // The filtered count is the first query to read call_id.
+        // Commit a live response between those reads without relying on timing.
+        let mut pending = Some((Arc::clone(&store), call));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "token_calls",
+                    column_name: "call_id",
+                } = context.action
+                    && let Some((store, call)) = pending.take()
+                {
+                    runtime
+                        .block_on(store.writer.upsert_token_calls(sid, vec![call]))
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let read = || {
+            store
+                .reader
+                .token_usage_report(ws, project, OwnerFilter::Any)
+        };
+        let before = read().await.unwrap();
+        let after = read().await.unwrap();
+        let totals = |r: &super::TokenUsageReport| {
+            (
+                r.call_count,
+                r.matching_calls,
+                r.matching_tokens,
+                r.calls.len(),
+            )
+        };
+        assert_eq!(totals(&before), (0, 0, 0, 0));
+        assert_eq!(totals(&after), (1, 1, 160, 1));
+        assert_eq!(after.calls[0].call_id, "concurrent");
+    }
 
     #[tokio::test]
     async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
