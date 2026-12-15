@@ -20,6 +20,11 @@ version in [`docs/changelog/`](docs/changelog/):
   matches alone. It ships inert at `0.0` because the right value is
   corpus- and model-specific and must be measured on your eval set. (#2938)
 
+- Added the `embedding_timeout_secs` setting (`AI_MEMORY_EMBEDDING_TIMEOUT_SECS`)
+  for the per-request timeout of the HTTP embedders (`openai`, `openai-compat`,
+  `voyage`, `google`, `copilot`). They used a fixed 120 seconds (300 for
+  `copilot`) that no setting changed. Unset keeps those defaults. (#2922)
+
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to
   the profile's `config.yaml` with a backup. Hermes still handles hook

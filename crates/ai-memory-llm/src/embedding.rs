@@ -144,6 +144,12 @@ pub async fn embed_search_query(embedder: &dyn Embedder, query: &str) -> Option<
     }
 }
 
+/// Default per-request timeout for HTTP embedders. 120s tolerates a
+/// cold-load of the embedding model on a local engine (Ollama unload →
+/// reload can take ~30s); operators override it through
+/// `EmbedderConfig::timeout_secs` (`embedding_timeout_secs` in config).
+pub(crate) const DEFAULT_EMBEDDER_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// OpenAI Embeddings API (`text-embedding-3-small` by default, 1536 dim).
 pub struct OpenAiEmbedder {
     client: reqwest::Client,
@@ -151,6 +157,7 @@ pub struct OpenAiEmbedder {
     base_url: String,
     model: String,
     dim: u32,
+    timeout: Duration,
     query_prefix: String,
     document_prefix: String,
 }
@@ -169,12 +176,12 @@ impl OpenAiEmbedder {
         // degrades gracefully to FTS5 + entity + graph (see server.rs).
         let client = reqwest::Client::builder()
             .redirect(crate::redirect::same_origin_redirects())
-            .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {
             client,
             api_key,
             base_url: "https://api.openai.com".into(),
+            timeout: DEFAULT_EMBEDDER_TIMEOUT,
             model: model.into(),
             dim,
             query_prefix: String::new(),
@@ -186,6 +193,14 @@ impl OpenAiEmbedder {
     #[must_use]
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = url.into();
+        self
+    }
+
+    /// Override the per-request timeout (default
+    /// [`DEFAULT_EMBEDDER_TIMEOUT`], 120s).
+    #[must_use]
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout = Duration::from_secs(secs);
         self
     }
 
@@ -349,6 +364,7 @@ async fn openai_style_embed(
     api_key: Option<&SecretString>,
     model: &str,
     dim: u32,
+    timeout: Duration,
     text: &str,
 ) -> LlmResult<Vec<f32>> {
     let input = truncate_for_embedding(text, OPENAI_EMBED_MAX_TOKENS);
@@ -366,7 +382,7 @@ async fn openai_style_embed(
     let mut attempt = 0u32;
     let mut waited = Duration::ZERO;
     loop {
-        let mut builder = client.post(&url);
+        let mut builder = client.post(&url).timeout(timeout);
         if let Some(key) = api_key {
             builder = builder.bearer_auth(key.expose_secret());
         }
@@ -432,6 +448,7 @@ impl Embedder for OpenAiEmbedder {
             Some(&self.api_key),
             &self.model,
             self.dim,
+            self.timeout,
             text,
         )
         .await
@@ -445,6 +462,7 @@ impl Embedder for OpenAiEmbedder {
             Some(&self.api_key),
             &self.model,
             self.dim,
+            self.timeout,
             &prefixed,
         )
         .await
@@ -458,6 +476,7 @@ impl Embedder for OpenAiEmbedder {
             Some(&self.api_key),
             &self.model,
             self.dim,
+            self.timeout,
             &prefixed,
         )
         .await
@@ -476,6 +495,7 @@ pub struct OpenAiCompatEmbedder {
     base_url: String,
     model: String,
     dim: u32,
+    timeout: Duration,
     /// Prepended to every query text before embedding (before truncation).
     /// Empty by default: symmetric models (most OpenAI-compatible servers)
     /// see no behaviour change. Asymmetric models need a query-side
@@ -509,7 +529,6 @@ impl OpenAiCompatEmbedder {
         // after an Ollama model unload can take ~30s.
         let client = reqwest::Client::builder()
             .redirect(crate::redirect::same_origin_redirects())
-            .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {
             client,
@@ -517,9 +536,18 @@ impl OpenAiCompatEmbedder {
             base_url: base_url.into(),
             model: model.into(),
             dim,
+            timeout: DEFAULT_EMBEDDER_TIMEOUT,
             query_prefix: String::new(),
             document_prefix: String::new(),
         })
+    }
+
+    /// Override the per-request timeout (default
+    /// [`DEFAULT_EMBEDDER_TIMEOUT`], 120s).
+    #[must_use]
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout = Duration::from_secs(secs);
+        self
     }
 
     /// Set the strings prepended to query / document text before embedding,
@@ -568,6 +596,7 @@ impl Embedder for OpenAiCompatEmbedder {
             self.api_key.as_ref(),
             &self.model,
             self.dim,
+            self.timeout,
             text,
         )
         .await
@@ -581,6 +610,7 @@ impl Embedder for OpenAiCompatEmbedder {
             self.api_key.as_ref(),
             &self.model,
             self.dim,
+            self.timeout,
             &prefixed,
         )
         .await
@@ -594,6 +624,7 @@ impl Embedder for OpenAiCompatEmbedder {
             self.api_key.as_ref(),
             &self.model,
             self.dim,
+            self.timeout,
             &prefixed,
         )
         .await
@@ -607,6 +638,7 @@ pub struct VoyageEmbedder {
     base_url: String,
     model: String,
     dim: u32,
+    timeout: Duration,
 }
 
 impl VoyageEmbedder {
@@ -622,7 +654,6 @@ impl VoyageEmbedder {
         // degrades gracefully to FTS5 + entity + graph (see server.rs).
         let client = reqwest::Client::builder()
             .redirect(crate::redirect::same_origin_redirects())
-            .timeout(Duration::from_secs(120))
             .build()?;
         Ok(Self {
             client,
@@ -630,7 +661,16 @@ impl VoyageEmbedder {
             base_url: "https://api.voyageai.com".into(),
             model: model.into(),
             dim,
+            timeout: DEFAULT_EMBEDDER_TIMEOUT,
         })
+    }
+
+    /// Override the per-request timeout (default
+    /// [`DEFAULT_EMBEDDER_TIMEOUT`], 120s).
+    #[must_use]
+    pub fn with_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout = Duration::from_secs(secs);
+        self
     }
 
     /// Override the base URL.
@@ -687,6 +727,7 @@ impl Embedder for VoyageEmbedder {
             let resp = self
                 .client
                 .post(&url)
+                .timeout(self.timeout)
                 .bearer_auth(self.api_key.expose_secret())
                 .json(&req)
                 .send()
@@ -846,6 +887,27 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_embedders_default_to_120s_and_honor_with_timeout_secs() {
+        // The configured request timeout must reach embedders, not only
+        // chat providers: today every HTTP embedder hardcodes 120s in its
+        // client builder and ignores ProviderConfig::request_timeout_secs.
+        let openai = OpenAiEmbedder::new(SecretString::from("k"), "m", 8).unwrap();
+        assert_eq!(openai.timeout, Duration::from_secs(120));
+        let openai = openai.with_timeout_secs(7);
+        assert_eq!(openai.timeout, Duration::from_secs(7));
+
+        let compat = OpenAiCompatEmbedder::new("http://127.0.0.1:11434/v1", None, "m", 8).unwrap();
+        assert_eq!(compat.timeout, Duration::from_secs(120));
+        let compat = compat.with_timeout_secs(9);
+        assert_eq!(compat.timeout, Duration::from_secs(9));
+
+        let voyage = VoyageEmbedder::new(SecretString::from("k"), "m", 8).unwrap();
+        assert_eq!(voyage.timeout, Duration::from_secs(120));
+        let voyage = voyage.with_timeout_secs(11);
+        assert_eq!(voyage.timeout, Duration::from_secs(11));
+    }
 
     fn header(value: &'static str) -> reqwest::header::HeaderValue {
         reqwest::header::HeaderValue::from_static(value)

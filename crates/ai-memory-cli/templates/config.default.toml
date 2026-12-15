@@ -410,6 +410,13 @@ log_level = "info"
 #   embedding_query_prefix    = "query: "
 #   embedding_document_prefix = "passage: "
 
+# Per-request timeout, in seconds, for the HTTP embedders (`openai`,
+# `openai-compat`, `voyage`, `google`, `copilot`). Unset keeps each one's own
+# default: 120 s, or 300 s for `copilot`. A search waits this long for its query
+# vector before it falls back to FTS5, so it is separate from llm_timeout_secs.
+# Env equivalent: `AI_MEMORY_EMBEDDING_TIMEOUT_SECS`.
+#   embedding_timeout_secs = 30
+
 # Reserve API keys for the embedding provider above, by environment-variable
 # name. When a key reports exhausted credit, quota or a rate limit, the next one
 # embeds with the same provider, model and dimension, so stored vectors stay
