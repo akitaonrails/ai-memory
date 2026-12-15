@@ -302,6 +302,30 @@ fn launchd_agent_plist_is_a_valid_property_list() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_agent_sets_a_soft_file_limit_for_busy_servers() {
+    let output = Command::new("plutil")
+        .args([
+            "-extract",
+            "SoftResourceLimits.NumberOfFiles",
+            "raw",
+            "-expect",
+            "integer",
+            "-o",
+            "-",
+        ])
+        .arg(repo_root().join(LAUNCHD_AGENT_PLIST))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65536");
+}
+
 #[test]
 fn macos_release_tarball_ships_the_launchd_agent_plist() {
     let release = read_repo(".github/workflows/release.yml");

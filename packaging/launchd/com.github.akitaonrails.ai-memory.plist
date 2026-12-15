@@ -42,6 +42,14 @@
   <key>ProcessType</key>
   <string>Interactive</string>
 
+  <!-- The inherited soft limit can be 256. Concurrent MCP connections and
+       wiki files share that budget with SQLite and the watcher (#2936). -->
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+
   <!-- launchd creates these files but not their parent directory. -->
   <key>StandardOutPath</key>
   <string>__HOME__/Library/Logs/ai-memory/stdout.log</string>

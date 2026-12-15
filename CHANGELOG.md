@@ -35,6 +35,10 @@ version in [`docs/changelog/`](docs/changelog/):
   the native hook, and the shell and PowerShell bundles now prefer the first
   non-empty `workspacePaths` entry and fall back to `cwd` only when there is
   none. (#2888)
+- Raised the soft open-file limit to 65,536 in the macOS LaunchAgent
+  template. Busy servers could exhaust the inherited 256 descriptors and
+  repeatedly log `Too many open files`. Existing agents need an updated
+  plist and a reload. (#2936)
 - Counted messages held for editing toward the 256-message inbox limit. A
   held message left the pending count, so a sender could fill the freed slot,
   and saving or discarding the edit then put the inbox over the limit, with no

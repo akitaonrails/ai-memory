@@ -304,6 +304,16 @@ naming them would only add two more paths to substitute. `bind` comes from that
 config, defaulting to `127.0.0.1:49374`. Re-render and reload the plist if you
 move the binary.
 
+The packaged LaunchAgent requests a soft limit of 65,536 open files for the
+server. A busy server can exhaust the 256 descriptors it otherwise inherits
+on some Macs and log `Too many open files (os error 24)` (#2936). This setting
+leaves the hard limit and other jobs unchanged.
+
+Replacing the binary alone leaves an older plist in place. For an agent
+installed with the commands above, run
+`launchctl bootout gui/$(id -u)/com.github.akitaonrails.ai-memory` before
+rendering and bootstrapping the updated plist. Keep any custom settings.
+
 Verify it came up:
 
 ```bash
