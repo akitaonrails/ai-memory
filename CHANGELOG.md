@@ -154,6 +154,9 @@ version in [`docs/changelog/`](docs/changelog/):
   concept, so the export now names the page to rename, as it does for a concept
   at a reserved filename. (#2863)
 
+- Reduced memory use in `auto-improve-report` by fetching only the
+  requested number of top target paths from SQLite. Counts and tie
+  ordering are unchanged. (#2918)
 - Matched `path_prefix` literally in `memory_query` and `/api/v1/search`, as
   `memory_recent` already did. Both used to trim the value, so a prefix such as
   `reports/weekly ` also matched `reports/weekly-summary.md` and, with a small

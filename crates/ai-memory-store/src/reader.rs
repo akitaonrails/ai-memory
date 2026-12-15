@@ -14793,6 +14793,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_operation: auto_improve_group_counts(
                     conn,
@@ -14800,6 +14801,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     None,
                 )?,
                 proposals_by_edit_mode: auto_improve_group_counts(
@@ -14809,6 +14811,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -14817,6 +14820,7 @@ impl ReaderPool {
                     project_id,
                     since_created_at,
                     None,
+                    None,
                 )?,
                 maintenance_proposals_by_kind: auto_improve_group_counts(
                     conn,
@@ -14824,6 +14828,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
+                    None,
                     Some("kind IN ('curator_report', 'auto_improve_report')"),
                 )?,
                 top_targets: auto_improve_group_counts(
@@ -14832,11 +14837,9 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     since_created_at,
-                    Some("kind NOT IN ('curator_report', 'auto_improve_report')"),
-                )?
-                .into_iter()
-                .take(usize::try_from(top_limit).unwrap_or(usize::MAX))
-                .collect(),
+                    Some(top_limit),
+                    None,
+                )?,
                 rejections_by_reason: auto_improve_rejection_group_counts(
                     conn,
                     "r.reason",
@@ -17976,6 +17979,7 @@ fn auto_improve_group_counts(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     since_created_at: i64,
+    limit: Option<i64>,
     extra_where: Option<&str>,
 ) -> rusqlite::Result<Vec<AutoImproveTelemetryCount>> {
     let learning_filter = "kind NOT IN ('curator_report', 'auto_improve_report')";
@@ -17984,14 +17988,17 @@ fn auto_improve_group_counts(
         "SELECT COALESCE({column}, '(none)') AS key, COUNT(*) AS count
          FROM auto_improve_proposals
          WHERE workspace_id = ?1 AND project_id = ?2 AND staged_at >= ?3 AND {filter}
-         GROUP BY key ORDER BY count DESC, key ASC"
+         GROUP BY key ORDER BY count DESC, key ASC LIMIT ?4"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
         params![
             workspace_id.as_bytes(),
             project_id.as_bytes(),
-            since_created_at
+            since_created_at,
+            // SQLite treats a negative limit as unbounded. Only target paths
+            // are a top-N list. The other breakdowns must include every group.
+            limit.unwrap_or(-1)
         ],
         telemetry_count_from_row,
     )?;
