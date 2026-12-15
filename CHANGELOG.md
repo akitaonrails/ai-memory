@@ -125,6 +125,12 @@ version in [`docs/changelog/`](docs/changelog/):
   two more pages to finish an open tool turn. If the window still ends inside
   one, a `SessionEnd` or managed-run import records a loss note, so the drop
   is no longer silent. (#2880)
+- Delivered a lifecycle event directly when the native hook cannot write its
+  local spool, instead of dropping it. DeepSeek Harness runs hook commands in
+  a sandbox that confines their writes to the workspace, so every DSH event was
+  skipped. The hook makes one bounded attempt with the event's own credential;
+  an event that attempt cannot deliver is still skipped with the existing
+  warning. (#2952)
 
 ## [3.7.5] - 2026-12-12
 
