@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Made the example eval scorer `score_proposal.sh` run with the BWK awk that
+  ships with macOS. That awk refused to parse the script, so every proposal
+  was rejected as an eval-gate error (`eval_gate_error`). BusyBox awk gives
+  the same output as before. (#2956)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
