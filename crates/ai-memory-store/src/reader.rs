@@ -6439,6 +6439,9 @@ impl ReaderPool {
         query: TokenCallQuery,
     ) -> StoreResult<TokenUsageReport> {
         self.with_conn(move |conn| {
+            // A live response can arrive between the scope totals, matching
+            // counts, page and tool lookups. Keep the whole report on one snapshot.
+            let tx = conn.unchecked_transaction()?;
             let (mode, actor) = match owner {
                 OwnerFilter::Any => (0, String::new()),
                 OwnerFilter::User(a) => (1, a),
@@ -6451,7 +6454,7 @@ impl ReaderPool {
             let session_bytes = session.map(|id| id.as_bytes().to_vec());
             let params =
                 rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor, session_bytes];
-            let mut report = conn.query_row(
+            let mut report = tx.query_row(
                 &format!(
                     "SELECT COUNT(*), COALESCE(SUM(c.input_tokens), 0), \
                          COALESCE(SUM(c.output_tokens), 0), \
@@ -6490,13 +6493,13 @@ impl ReaderPool {
             let filtered_params = rusqlite::params![ws.as_bytes(), proj.as_bytes(), mode, actor,
                 session_bytes, search, query.signals_only, report.call_count, mean.saturating_mul(3),
                 query.model,filter_agent,filter_session,query.from_us,query.until_us,query.turn_id,query.tool];
-            (report.matching_calls,report.matching_tokens) = conn.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
+            (report.matching_calls,report.matching_tokens) = tx.query_row(&format!("SELECT COUNT(*),COALESCE(SUM({total}),0){filtered}"), filtered_params, |r| Ok((r.get(0)?,r.get(1)?)))?;
             let order = match query.order {
                 TokenCallOrder::Largest => format!("{total} DESC, c.observed_at DESC"),
                 TokenCallOrder::Recent => format!("COALESCE(c.response_at,c.observed_at) DESC, {total} DESC"),
             };
             let offset = query.offset.min(i64::MAX as usize);
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT c.call_id, s.id, s.agent_kind, COALESCE(c.model, 'Not reported'), \
                         c.input_tokens, c.output_tokens, c.cache_write_tokens, \
                         c.cache_read_tokens, c.observed_at, c.turn_id,c.native_response_id,c.response_at {filtered} \
@@ -6534,7 +6537,7 @@ impl ReaderPool {
             }
             if !keys.is_empty() {
                 let pairs=std::iter::repeat_n("(?,?)",report.calls.len()).collect::<Vec<_>>().join(",");
-                let mut tools=conn.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
+                let mut tools=tx.prepare(&format!("SELECT session_id,call_id,tool_id,tool_name,relation,is_error FROM token_call_tools WHERE (session_id,call_id) IN ({pairs}) ORDER BY session_id,call_id,tool_id,relation"))?;
                 let rows=tools.query_map(params_from_iter(keys),|r|Ok((r.get::<_,Vec<u8>>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,Option<bool>>(5)?)))?;
                 for row in rows {
                     let (sid,call_id,id,name,relation,is_error)=row?;
@@ -18809,6 +18812,70 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn token_usage_totals_and_responses_share_a_snapshot() {
+        use crate::integration::{scope, session};
+        use ai_memory_core::TokenCall;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(tmp.path()).unwrap());
+        let (ws, project) = scope(&store, "local", "app").await;
+        let sid = session(&store, ws, project).await;
+        let call = TokenCall {
+            call_id: "concurrent".into(),
+            input_tokens: 100,
+            output_tokens: 30,
+            cache_read_tokens: 20,
+            cache_write_tokens: 10,
+            model: None,
+            context: None,
+        };
+
+        // The filtered count is the first query to read call_id.
+        // Commit a live response between those reads without relying on timing.
+        let mut pending = Some((Arc::clone(&store), call));
+        let runtime = tokio::runtime::Handle::current();
+        let mut reader = super::checkout(&store.reader.inner).unwrap();
+        reader
+            .0
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name: "token_calls",
+                    column_name: "call_id",
+                } = context.action
+                    && let Some((store, call)) = pending.take()
+                {
+                    runtime
+                        .block_on(store.writer.upsert_token_calls(sid, vec![call]))
+                        .unwrap();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        super::checkin(&store.reader.inner, reader);
+
+        let read = || {
+            store
+                .reader
+                .token_usage_report(ws, project, OwnerFilter::Any)
+        };
+        let before = read().await.unwrap();
+        let after = read().await.unwrap();
+        let totals = |r: &super::TokenUsageReport| {
+            (
+                r.call_count,
+                r.matching_calls,
+                r.matching_tokens,
+                r.calls.len(),
+            )
+        };
+        assert_eq!(totals(&before), (0, 0, 0, 0));
+        assert_eq!(totals(&after), (1, 1, 160, 1));
+        assert_eq!(after.calls[0].call_id, "concurrent");
+    }
 
     #[tokio::test]
     async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
