@@ -877,8 +877,8 @@ mod tests {
     /// poisoning-resistance pass: with zero ranking pairs every rate is
     /// 0.0 by construction, and with a corpus that no longer bites at
     /// weight 1.0 the candidate gate has nothing to prove.
-    #[tokio::test]
-    async fn empty_or_non_biting_corpus_fails_the_gate() {
+    #[test]
+    fn empty_or_non_biting_corpus_fails_the_gate() {
         let report = PoisonEvalReport {
             schema_version: 1,
             tool_result_weight: DEFAULT_TOOL_RESULT_WEIGHT,
@@ -916,6 +916,15 @@ mod tests {
             err.to_string().contains("baseline"),
             "expected a baseline refusal, got: {err}"
         );
+
+        // Control: a corpus whose baseline bites and whose candidate weight
+        // removes every hijack passes.
+        let biting = PoisonEvalReport {
+            baseline_hijack_count: 2,
+            baseline_hijack_rate: 0.5,
+            ..non_biting
+        };
+        gate_report(&biting, false).expect("a biting corpus with no candidate hijack passes");
     }
 
     #[tokio::test]
