@@ -2639,6 +2639,14 @@ pub struct RetrievalSettings {
     /// equally-matching `tool_result` pages while still returning a
     /// `tool_result` page when it is the genuine match.
     pub tool_result_weight: f64,
+    /// Minimum cosine similarity a vector-stream hit needs to contribute to
+    /// RRF fusion. `0.0` (the default) keeps the previous behaviour: the
+    /// vector streams have no floor, so once any page has an embedding they
+    /// answer every query. A positive floor drops vector hits below it,
+    /// which matters for precision on queries with no lexical match. OFF by
+    /// default: the right value is corpus- and model-specific and must earn
+    /// a default on the retrieval eval.
+    pub vector_min_cosine: f64,
     /// Default number of hits `memory_query` returns when a call gives no
     /// explicit `limit` and the queried project carries no stored
     /// `default_result_limit` of its own (#2038). `None` (the default) keeps
@@ -2676,6 +2684,7 @@ impl Default for RetrievalSettings {
             feedback_demotion: base.feedback_demotion,
             query_signal_weight: base.query_signal_weight,
             tool_result_weight: base.tool_result_weight,
+            vector_min_cosine: base.vector_min_cosine,
             default_result_limit: None,
             min_relevance: None,
             record_history: false,
@@ -2703,6 +2712,9 @@ impl RetrievalSettings {
             feedback_demotion: self.feedback_demotion.max(0.0),
             query_signal_weight: self.query_signal_weight.max(0.0),
             tool_result_weight: self.tool_result_weight.clamp(0.0, 1.0),
+            // Only a positive floor filters anything (a negative one would
+            // keep every hit), so clamp to the range that means something.
+            vector_min_cosine: self.vector_min_cosine.clamp(0.0, 1.0),
         }
     }
 }
@@ -3311,6 +3323,17 @@ impl Config {
             anyhow::bail!(
                 "retrieval.tool_result_weight must be between 0 and 1 (got {tool_result_weight}); \
                  it scales RRF ranking for tool_result pages (1 disables demotion)"
+            );
+        }
+        // `vector_min_cosine` is a similarity threshold. 0 turns it off and a
+        // negative floor would silently keep every hit, so anything outside
+        // 0..=1 (or NaN) is a typo: reject it instead of clamping it into a
+        // floor that never filters or always does.
+        let vector_min_cosine = config.retrieval.vector_min_cosine;
+        if !(0.0..=1.0).contains(&vector_min_cosine) {
+            anyhow::bail!(
+                "retrieval.vector_min_cosine must be between 0 and 1 (got {vector_min_cosine}); \
+                 it is the minimum cosine similarity a vector-stream hit needs (0 disables the floor)"
             );
         }
         config.ingest.drop_list = Box::new(
@@ -6243,6 +6266,37 @@ mod tests {
                 .expect_err("out-of-range tool_result_weight must fail closed");
             assert!(
                 err.to_string().contains("retrieval.tool_result_weight"),
+                "unexpected error for {invalid}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_validates_vector_min_cosine_bounds() {
+        assert_eq!(Config::default().retrieval.vector_min_cosine, 0.0);
+
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        for valid in [0.0, 0.5, 1.0] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nvector_min_cosine = {valid}\n"),
+            )
+            .unwrap();
+            let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+            assert_eq!(cfg.retrieval.vector_min_cosine, valid);
+            assert_eq!(cfg.retrieval.tuning().vector_min_cosine, valid);
+        }
+        for invalid in ["-0.5", "1.5", "nan"] {
+            std::fs::write(
+                &config_path,
+                format!("[retrieval]\nvector_min_cosine = {invalid}\n"),
+            )
+            .unwrap();
+            let err = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+                .expect_err("out-of-range vector_min_cosine must fail closed");
+            assert!(
+                err.to_string().contains("retrieval.vector_min_cosine"),
                 "unexpected error for {invalid}: {err:#}"
             );
         }
