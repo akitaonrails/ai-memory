@@ -95,6 +95,9 @@ version in [`docs/changelog/`](docs/changelog/):
   it, and `export-okf` writes a link to a page in the same directory or below
   with a leading `./`. `[[wikilinks]]` still resolve from the project root.
   (#2839)
+- Stopped `agentmemory-export` from silently dropping a summary when two
+  summaries name the same session. The importer now reports the duplicate
+  session ID before writing a manifest or sending any pages. (#2912)
 - Preserved literal `[[...]]` in nested and indented code blocks and
   multiline code spans during agentmemory vault imports. Reimporting
   an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
