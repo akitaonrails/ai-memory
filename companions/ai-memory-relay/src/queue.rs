@@ -477,19 +477,27 @@ impl Queue {
         cost_of: impl Fn(&PendingItem) -> usize,
     ) -> Result<Batch> {
         let limit = limit.clamp(1, crate::identity::MAX_BATCH_ITEMS);
+        // Check pending_session before fetching a body. An offline session can
+        // have thousands of queued events, but only its head is eligible.
         let mut stmt = self.conn.prepare(
             "SELECT seq, ingest_key, event_id, agent, event, session_id, body_json,
                     body_bytes, first_seen_ms, first_attempt_ms
-             FROM pending ORDER BY seq ASC",
+             FROM pending AS candidate
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM pending AS earlier
+                 WHERE earlier.agent = candidate.agent
+                   AND earlier.session_id = candidate.session_id
+                   AND earlier.seq < candidate.seq
+             )
+             ORDER BY seq ASC",
         )?;
         let mut rows = stmt.query([])?;
-        let mut seen: HashSet<(String, String)> = HashSet::new();
         let mut batch = Batch::default();
         let mut spent = 0usize;
-        while let Some(row) = rows.next()? {
-            if batch.items.len() >= limit {
+        while batch.items.len() < limit {
+            let Some(row) = rows.next()? else {
                 break;
-            }
+            };
             let item = PendingItem {
                 seq: row.get(0)?,
                 ingest_key: row.get(1)?,
@@ -502,11 +510,7 @@ impl Queue {
                 first_seen_ms: row.get(8)?,
                 first_attempt_ms: row.get(9)?,
             };
-            let session = item.session();
-            if !seen.insert(session.clone()) {
-                continue;
-            }
-            if deferred.contains(&session) {
+            if deferred.contains(&item.session()) {
                 continue;
             }
             if is_expired(item.first_attempt_ms, now_ms) {
