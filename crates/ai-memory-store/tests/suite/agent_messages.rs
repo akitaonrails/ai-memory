@@ -1739,6 +1739,38 @@ async fn expired_mail_does_not_fill_the_inbox() {
         .expect("expired mail frees its slot");
 }
 
+/// An expired message is absent from the sender's outbox. Cancelling by
+/// ID or clearing the outbox must leave it for the recipient's sweep.
+#[tokio::test]
+async fn cancel_skips_expired_mail_before_the_forget_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let a = project(&store, "team", "sender").await;
+    let b = project(&store, "team", "receiver").await;
+    let send = |mut m: NewAgentMessage| {
+        m.expires_at = in_an_hour();
+        store.writer.insert_message(m)
+    };
+    let stale = send(message(a, b, "stale")).await.unwrap();
+    let notice = send(broadcast(a, b, "old notice")).await.unwrap();
+    let live = send(message(a, b, "still pending")).await.unwrap();
+    expire_now(&store, stale);
+    expire_now(&store, notice);
+
+    let cancel = |id| store.writer.cancel_messages(a.0, a.1, id);
+    assert_eq!(cancel(Some(stale)).await.unwrap(), 0);
+    assert_eq!(cancel(None).await.unwrap(), 1);
+    expire_now(&store, live);
+    for mode in [PurgeMode::Preview, PurgeMode::Commit] {
+        let count = store
+            .writer
+            .purge_expired_messages(b.0, b.1, now_us(), mode)
+            .await
+            .unwrap();
+        assert_eq!(count, 2, "mail cancelled before expiry remains history");
+    }
+}
+
 /// The forget sweep's message pass deletes only this inbox's expired pending
 /// mail (#2857): a preview counts without deleting, a claimed message past
 /// its expiry is history and stays, and another project's expired mail is
