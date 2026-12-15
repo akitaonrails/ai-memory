@@ -111,7 +111,7 @@ version in [`docs/changelog/`](docs/changelog/):
   redirects a wikilink to a page's final path. A link to `#restart` now
   opens that section instead of the top of the page. If a filename such as
   `runbook#1.md` would link to a different page, the original link stays
-  unchanged. (#2869)
+  unchanged. (#2896)
 
 - Refused an `export-okf` of a project with a page ending in `.MD` or `.Md`
   instead of succeeding without it. OKF treats only a lowercase `.md` name as a
