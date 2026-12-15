@@ -45,6 +45,10 @@ version in [`docs/changelog/`](docs/changelog/):
   so the two could not be told apart by id. The usage boundary keeps `8n`,
   the inbox cap is now `8o`, and a repository test fails on any duplicated
   row id. (#2904)
+- Refused a cleartext `http://` Copilot `proxy-ep` when deriving the API
+  base URL from a token. The derived endpoint receives the Copilot bearer,
+  so an http proxy-ep downgraded it to plaintext; derivation now refuses
+  and the caller falls back to the https default. (#2905)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
