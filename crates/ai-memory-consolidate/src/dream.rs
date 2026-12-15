@@ -422,11 +422,13 @@ pub async fn run_dream_pass(
     }
 
     // Only pages that are cold and not already a compacted/merged residue are
-    // eligible — a terminal residue is never re-merged.
+    // eligible — a terminal residue is never re-merged. A page with an
+    // `expires_at` is left out too: the survivor keeps only its own
+    // frontmatter, so merging would move facts across a TTL boundary.
     let mut eligible: std::collections::HashMap<PageId, ColdEntry> =
         std::collections::HashMap::new();
     for entry in cold {
-        if entry.compacted_at_us.is_none() {
+        if entry.compacted_at_us.is_none() && entry.expires_at_us.is_none() {
             eligible.insert(entry.id, entry);
         }
     }

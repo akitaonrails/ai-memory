@@ -1090,3 +1090,65 @@ async fn dream_merge_delinks_an_unresolvable_cross_scope_link() {
         "no dangling cross-project edge was minted: {dangling:?}"
     );
 }
+
+#[tokio::test]
+async fn a_page_with_an_expiry_never_joins_a_dream_merge() {
+    let expires_at = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(24 * 30))
+        .unwrap()
+        .to_string();
+    for expiring in ["sessions/a.md", "sessions/b.md"] {
+        let fx = seed_fixture(true).await;
+        for (path, body) in [("sessions/a.md", DUP_A), ("sessions/b.md", DUP_B)] {
+            let mut frontmatter = serde_json::json!({"title": path});
+            if path == expiring {
+                frontmatter["expires_at"] = serde_json::json!(expires_at);
+            }
+            fx.wiki
+                .write_page(WritePageRequest {
+                    workspace_id: fx.ws,
+                    project_id: fx.proj,
+                    path: PagePath::new(path).unwrap(),
+                    frontmatter,
+                    body: body.to_string(),
+                    tier: Tier::Episodic,
+                    pinned: false,
+                    title: Some(path.to_string()),
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+            backdate_latest(&fx, path, COLD_DAYS);
+        }
+
+        let llm = FakeMergeLlm::new();
+        let calls = llm.calls.clone();
+        let report = run_dream_pass(
+            &fx.store.reader,
+            &fx.wiki,
+            Some(&llm),
+            fx.ws,
+            fx.proj,
+            &DecayParams::default(),
+            0.0,
+            &dream_on(),
+            &DreamCancel::new(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            report.clusters_merged, 0,
+            "{expiring} has an expiry, so the pair must not merge: {report:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no merge was asked for");
+        assert_eq!(latest_body(&fx, "sessions/a.md"), DUP_A);
+        assert_eq!(latest_body(&fx, "sessions/b.md"), DUP_B);
+        assert!(latest_frontmatter(&fx, expiring).contains_key("expires_at"));
+    }
+}

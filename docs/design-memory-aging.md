@@ -225,7 +225,10 @@ Everything in A works with no provider and does not require ranking changes.
   A2's extractive rules; the *LLM* rewrite of a cluster is B2, opt-in. Every
   replacement is conditional on its selected source version. If any source
   changed before the write, the whole dedup batch stays unapplied in the report;
-  those selected pages are not evicted or compacted by the same sweep.
+  those selected pages are not evicted or compacted by the same sweep. A page
+  with an `expires_at` never joins a cluster, here or in B2: the survivor keeps
+  only its own frontmatter, so a merge would make temporary facts permanent or
+  put permanent ones on another page's TTL.
 - *Schema delta:* none beyond A2's marker; merge provenance goes in `page_evidence`
   (`source_kind`) and supersession.
 - *Invariants:* #2 (cluster on the already-materialized cold set, one batch write);
