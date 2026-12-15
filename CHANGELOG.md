@@ -147,6 +147,9 @@ version in [`docs/changelog/`](docs/changelog/):
   and so is a title that no page or several pages carry. Other pages written in
   the same batch or proposed in the same review count, so links between them
   resolve too. (#2869)
+- Fixed token usage filters rejecting multibyte model and tool names
+  on the project and session dashboards. Clicking a captured tool name
+  longer than 128 bytes could return HTTP 400. (#2946)
 
 - Preserved queries and fragments when consolidation or auto-improve
   redirects a wikilink to a page's final path. A link to `#restart` now
