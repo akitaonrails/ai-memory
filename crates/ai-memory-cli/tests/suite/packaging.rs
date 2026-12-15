@@ -490,6 +490,43 @@ fn docker_source_build_uses_vendored_tailwind() {
     );
 }
 
+/// The process-guard env seams (`AI_MEMORY_TEST_FORCE_SIBLING_PIDS`,
+/// `AI_MEMORY_TEST_NO_PROCESS_GUARD`) exist so the destructive-command tests
+/// can exercise the refusal path without a real sibling. They must not be
+/// reachable in a release build: any process that can set an env var would
+/// otherwise be able to switch the live-writer guard off.
+#[test]
+fn process_guard_test_seams_are_gated_to_debug_builds() {
+    let source = read_repo("crates/ai-memory-cli/src/process_guard.rs");
+    let code_lines: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim().starts_with("//"))
+        .collect();
+    let joined = code_lines.join("\n");
+    let mut seen_seam = false;
+    for (idx, line) in code_lines.iter().enumerate() {
+        if !line.contains("AI_MEMORY_TEST_") {
+            continue;
+        }
+        seen_seam = true;
+        // The gate sits in the enclosing statement, which rustfmt may wrap
+        // over a few lines; look at the surrounding window.
+        let start = idx.saturating_sub(4);
+        let end = (idx + 2).min(code_lines.len());
+        let window = code_lines[start..end].join("\n");
+        assert!(
+            window.contains("test_seams_enabled()"),
+            "line {} reads a test seam without the debug-build gate:\n{window}",
+            idx + 1
+        );
+    }
+    assert!(seen_seam, "expected the process_guard seams to still exist");
+    assert!(
+        joined.matches("test_seams_enabled()").count() >= 2,
+        "both seams must consult the debug-build gate"
+    );
+}
+
 #[test]
 fn docker_context_excludes_operator_deployment_files() {
     let dockerignore = read_repo(".dockerignore");

@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Honoured the process-guard test seams only in debug builds. The
+  `AI_MEMORY_TEST_NO_PROCESS_GUARD` and `AI_MEMORY_TEST_FORCE_SIBLING_PIDS`
+  env vars switch the live-writer guard off for `reset`, `restore`,
+  `reindex`, and `uninstall --purge-data`; a release binary must not let
+  any caller do that with an env var. Both seams now sit behind a
+  `debug_assertions` gate, and the existing e2e tests (which run the debug
+  test binary) keep working.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

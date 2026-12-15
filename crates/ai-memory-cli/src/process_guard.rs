@@ -13,6 +13,14 @@ use sysinfo::System;
 /// Binary name to match against `/proc/*/comm` (or platform equivalent).
 pub const BIN_NAME: &str = crate::install_layout::BINARY_NAME;
 
+/// Whether the process-guard test seams are compiled in. They exist so the
+/// destructive-command tests can exercise the refusal path without a real
+/// sibling, and they are only honoured in a debug build: a release binary
+/// must not let a caller switch the live-writer guard off with an env var.
+const fn test_seams_enabled() -> bool {
+    cfg!(debug_assertions) || cfg!(test)
+}
+
 /// Return PIDs of *other* `ai-memory` processes (excluding the current
 /// process and any threads of it).
 #[must_use]
@@ -27,7 +35,9 @@ pub fn sibling_processes() -> Vec<sysinfo::Pid> {
     // existing `AI_MEMORY_TEST_NO_PROCESS_GUARD` opt-out below: neither is
     // reachable in a normal shipped run because neither is ever set outside
     // a test harness's own env.
-    if let Ok(raw) = std::env::var("AI_MEMORY_TEST_FORCE_SIBLING_PIDS") {
+    if test_seams_enabled()
+        && let Ok(raw) = std::env::var("AI_MEMORY_TEST_FORCE_SIBLING_PIDS")
+    {
         return raw
             .split(',')
             .filter(|s| !s.trim().is_empty())
@@ -44,7 +54,9 @@ pub fn sibling_processes() -> Vec<sysinfo::Pid> {
     //   - `AI_MEMORY_TEST_NO_PROCESS_GUARD` — a spawned `ai-memory` a test
     //     launches reads it from its env and skips. The dedicated, `#[ignore]`d
     //     guard test launches WITHOUT it, so the guard itself stays covered.
-    if cfg!(test) || std::env::var_os("AI_MEMORY_TEST_NO_PROCESS_GUARD").is_some() {
+    if cfg!(test)
+        || (test_seams_enabled() && std::env::var_os("AI_MEMORY_TEST_NO_PROCESS_GUARD").is_some())
+    {
         return Vec::new();
     }
     let mut sys = System::new();
