@@ -672,6 +672,51 @@ fn a_batch_carries_one_head_per_session_in_enqueue_order() {
 }
 
 #[test]
+fn selection_does_not_decode_bodies_behind_a_session_head() {
+    let root = fixture("select-heads");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let head = valid("first", "claude-code", "session-start", "s-a");
+    let tail = valid("second", "claude-code", "session-end", "s-a");
+    let other = valid("other", "codex", "session-start", "s-b");
+    queue
+        .enqueue(&[head.clone(), tail.clone(), other], 100)
+        .unwrap();
+
+    // Keep the same bytes but make a premature String decode fail. This
+    // checks that the queue skips the tail without a timing assertion.
+    let conn = rusqlite::Connection::open(queue.path()).unwrap();
+    conn.execute(
+        "UPDATE pending SET body_json = CAST(body_json AS BLOB) WHERE ingest_key = ?1",
+        [&tail.ingest_key],
+    )
+    .unwrap();
+    let batch = queue
+        .select_batch(3, 1024, 200, &Default::default(), |_| 1)
+        .unwrap();
+    assert_eq!(
+        batch
+            .items
+            .iter()
+            .map(|item| item.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "other"]
+    );
+
+    conn.execute(
+        "UPDATE pending SET body_json = CAST(body_json AS TEXT) WHERE ingest_key = ?1",
+        [&tail.ingest_key],
+    )
+    .unwrap();
+    queue.confirm(&[(head.ingest_key, "stored")], 200).unwrap();
+    let batch = queue
+        .select_batch(3, 1024, 201, &Default::default(), |_| 1)
+        .unwrap();
+    assert_eq!(batch.items[0].body_json, tail.body_json);
+    assert_eq!(batch.items[0].event_id, "second");
+}
+
+#[test]
 fn a_failed_head_defers_its_own_session_without_stalling_an_untried_one() {
     let root = fixture("poison-head");
     let server = stub(vec![
