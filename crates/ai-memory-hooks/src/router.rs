@@ -123,6 +123,7 @@ type IngestGateMap = HashMap<(ProjectId, String), Weak<IngestGate>>;
 #[derive(Clone, Default)]
 pub struct IngestGates {
     entries: Arc<tokio::sync::Mutex<IngestGateMap>>,
+    ledger: Arc<IngestGate>,
 }
 
 impl IngestGates {
@@ -146,6 +147,28 @@ impl IngestGates {
             }
         };
         gate.lock_owned().await
+    }
+
+    // The git adapter serializes writes behind the snapshot lock. Queue
+    // asynchronously so a long backup ties up at most one blocking thread
+    // and leaves the runtime free to serve other requests (#2900).
+    async fn append_ledger(
+        &self,
+        ingest: Option<tokio::sync::OwnedMutexGuard<()>>,
+        append: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, tokio::task::JoinError> {
+        let turn = self.ledger.clone().lock_owned().await;
+        // A started blocking task outlives a canceled request. Keep both
+        // guards with the write so a retry cannot race it.
+        let (ingest, result) = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            (ingest, append())
+        })
+        .await?;
+        if let Err(e) = result {
+            warn!(error = %e, "log.md append failed");
+        }
+        Ok(ingest)
     }
 }
 
@@ -7055,7 +7078,7 @@ async fn process_authorized(
     // `other` (see `HookEvent::to_observation_kind`), so the recap never takes
     // it for a boundary of the session's own compaction.
     let subagent_compaction = is_subagent_compaction(&env);
-    let (admission, log_title, _ingest_guard) = loop {
+    let (admission, log_title, ingest_guard) = loop {
         // Rebuild both records on retry: the store validates and persists this
         // exact scope pair atomically with the keyed observation claim.
         let new_session = NewSession {
@@ -7349,17 +7372,15 @@ async fn process_authorized(
         );
     }
 
-    // Append the log line to the per-project log.md.
-    if let Err(e) = log::append_event(
-        &state.wiki,
-        ws,
-        proj,
-        Timestamp::now(),
-        env.event,
-        log_title.as_str(),
-    ) {
-        warn!(error = %e, "log.md append failed");
-    }
+    let wiki = state.wiki.clone();
+    let when = Timestamp::now();
+    let event = env.event;
+    let _ingest_guard = state
+        .ingest_gates
+        .append_ledger(ingest_guard, move || {
+            log::append_event(&wiki, ws, proj, when, event, &log_title)
+        })
+        .await?;
 
     // On PreCompact, refresh `sessions/<id>.md` so the wiki captures
     // the working state before the agent's compaction throws it out
@@ -13976,6 +13997,55 @@ pub(crate) mod tests {
         assert_eq!(after.observations, ended.observations);
         assert_eq!(after.pages_all, ended.pages_all);
         assert_eq!(state.ingest_metrics.snapshot().last_persisted_ms, Some(456));
+    }
+
+    #[tokio::test]
+    async fn canceled_ledger_append_keeps_both_gates_until_the_write_finishes() {
+        let gates = IngestGates::default();
+        let project = ProjectId::new();
+        let guard = gates.lock(project, "event").await;
+        let key = tokio::sync::OwnedMutexGuard::mutex(&guard).clone();
+        let worker = std::thread::current().id();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+
+        let writer = gates.clone();
+        let delivery = tokio::spawn(async move {
+            writer
+                .append_ledger(Some(guard), move || {
+                    // On a current-thread runtime an inline write would
+                    // prevent the waiter below from releasing it.
+                    assert_ne!(std::thread::current().id(), worker);
+                    entered.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        assert!(!delivery.is_finished());
+        delivery.abort();
+        assert!(delivery.await.unwrap_err().is_cancelled());
+        assert!(key.try_lock().is_err());
+        assert!(gates.ledger.try_lock().is_err());
+
+        release.send(()).unwrap();
+        let _retry = key.lock().await;
+        let _turn = gates.ledger.lock().await;
+    }
+
+    #[tokio::test]
+    async fn ledger_io_error_leaves_the_ingest_gate_held_for_downstream_effects() {
+        let gates = IngestGates::default();
+        let guard = gates.lock(ProjectId::new(), "event").await;
+        let key = tokio::sync::OwnedMutexGuard::mutex(&guard).clone();
+        let held = gates
+            .append_ledger(Some(guard), || Err(std::io::Error::other("write failed")))
+            .await
+            .unwrap();
+        assert!(key.try_lock().is_err());
+        drop(held);
+        assert!(key.try_lock().is_ok());
     }
 
     #[tokio::test]
