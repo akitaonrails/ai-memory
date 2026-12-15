@@ -219,8 +219,9 @@ are excluded. Review `--show-body` before every live import of a document whose
 visibility rules matter.
 
 DOCX and PPTX extraction preserves explicit run-level line breaks, including
-DOCX carriage returns and formatted PPTX breaks, and DOCX tabs. Paired XML
-start/end tags and self-closing tags produce the same separators.
+DOCX carriage returns and formatted PPTX breaks. Both ordinary and
+positional DOCX tabs become tab characters. Paired XML start/end tags and
+self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
