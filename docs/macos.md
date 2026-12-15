@@ -309,8 +309,9 @@ server. A busy server can exhaust the 256 descriptors it otherwise inherits
 on some Macs and log `Too many open files (os error 24)` (#2936). This setting
 leaves the hard limit and other jobs unchanged.
 
-Replacing the binary alone leaves an older plist in place. For an agent
-installed with the commands above, run
+Replacing the binary alone leaves an older plist in place. Re-running
+`ai-memory setup` rewrites a LaunchAgent that differs from the packaged one
+and restarts it. For an agent installed with the commands above, run
 `launchctl bootout gui/$(id -u)/com.github.akitaonrails.ai-memory` before
 rendering and bootstrapping the updated plist. Keep any custom settings.
 
