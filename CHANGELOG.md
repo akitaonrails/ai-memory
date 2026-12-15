@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   light set (NoNewPrivileges, PrivateTmp, ProtectHome, ProtectSystem,
   ReadWritePaths), so an AUR/RPM install kept a much wider kernel surface
   than the same binary on NixOS; the system manager can apply the
-  capability and kernel directives the user unit cannot (#2781).
+  capability and kernel directives the user unit cannot (#2781). (#2930)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
