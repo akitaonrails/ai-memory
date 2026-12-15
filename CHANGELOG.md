@@ -113,6 +113,9 @@ version in [`docs/changelog/`](docs/changelog/):
   in A/B mode when the selection leaves no questions to score. (#2914)
 - Kept project dashboard filters, sort order, and pagination when switching
   tabs so the next refresh still shows the selected results. (#2864)
+- Kept local wikilinks portable when `export-okf` selects a project by its
+  repository-derived name. The export now matches links against the stored
+  project name, just as the wiki does. (#2917)
 - Stopped `export-okf` from linking to absent directories in the bundle
   index after their last page was deleted. (#2866)
 - Fixed `ai-memory-wikisync sync` refusing an unchanged export when the
