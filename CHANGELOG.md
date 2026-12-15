@@ -105,6 +105,9 @@ version in [`docs/changelog/`](docs/changelog/):
   written to the spool but never read back out of it, so the front door now
   refuses to allocate for it, on both the native payload path and the
   Antigravity `statusline` path. (#2858)
+- Kept the open-session filter and event-count sort order when paging
+  through responses on the project dashboard. Changing response pages
+  used to reset the Sessions table to all sessions in recent order. (#2941)
 - Refused a symlinked or junctioned transcript on Windows. The opener now
   opens the reparse point itself and rejects a symbolic link or junction,
   which closes the check-to-open window the Unix device/inode comparison

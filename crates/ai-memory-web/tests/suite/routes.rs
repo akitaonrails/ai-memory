@@ -4774,6 +4774,77 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
     }
 }
 
+/// The response pager's links refresh the Sessions table from the same URL,
+/// so they must carry the open-session filter and event sort (#2941).
+#[tokio::test]
+async fn project_response_pages_keep_the_session_view() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let sid = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let calls: Vec<_> = (0..51)
+        .map(|i| ai_memory_core::TokenCall {
+            context: None,
+            call_id: format!("response-{i}"),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: Some("test-model".into()),
+        })
+        .collect();
+    store.writer.upsert_token_calls(sid, calls).await.unwrap();
+    let app = router(store.reader.clone(), wiki);
+    let next_href = |html: String| {
+        let html = html.replace("&amp;", "&");
+        let end = html
+            .find("&calls_offset=50#token-usage")
+            .expect("a second response page");
+        let start = html[..end].rfind('"').unwrap() + 1;
+        html[start..end].to_owned()
+    };
+
+    let (status, html) = get_text(
+        &app,
+        "/w/default/scratch?tab=tokens&state=open&sort=events",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let href = next_href(html);
+    assert!(
+        href.contains("/scratch?tab=tokens&state=open&sort=events&calls_q="),
+        "{href}"
+    );
+
+    let (status, html) = get_text(&app, "/w/default/scratch?tab=tokens", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let href = next_href(html);
+    assert!(href.contains("/scratch?tab=tokens&calls_q="), "{href}");
+}
+
 /// A session with no reported usage shows "—", never a zeroed total — the
 /// dashboard must not imply a session cost nothing when it simply never
 /// reported.

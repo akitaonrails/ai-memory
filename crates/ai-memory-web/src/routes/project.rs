@@ -276,14 +276,17 @@ async fn render(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         None => ai_memory_store::TokenUsageReport::default(),
     };
-    let token_usage = crate::operations::usage_panel(
-        i18n,
-        report,
-        &workspace,
-        &project,
-        &query,
-        &format!("{}?tab=tokens", project_href(&workspace, &project)),
-    );
+    // Paging responses also refreshes the Sessions table from this URL.
+    let mut usage_base = format!("{}?tab=tokens", project_href(&workspace, &project));
+    let (open_only, sort_events) = session_view;
+    if open_only {
+        usage_base.push_str("&state=open");
+    }
+    if sort_events {
+        usage_base.push_str("&sort=events");
+    }
+    let token_usage =
+        crate::operations::usage_panel(i18n, report, &workspace, &project, &query, &usage_base);
     let agents = match &scope {
         Some(scope) => state
             .reader
