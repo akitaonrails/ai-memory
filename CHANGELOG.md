@@ -21,6 +21,10 @@ version in [`docs/changelog/`](docs/changelog/):
   pass. A merged survivor kept only its own frontmatter, so merging a page
   that expires with one that does not made the temporary facts permanent, or
   put the permanent ones on the other page's expiry. (#2901)
+- Printed `ai-memory search` snippets as the page text. The command showed the
+  HTML that `/admin/search` returns, so a match appeared as
+  `<mark>term</mark>` and quotes, ampersands and angle brackets as `&#39;`,
+  `&amp;` and `&lt;`. `--json` still returns the server's HTML. (#2909)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
