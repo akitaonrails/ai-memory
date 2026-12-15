@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Stopped namespacing a `scope: "profile"` write under `_slots/` when
+  `[slots] per_user` is on. The write went to `profile/_slots/u-<you>/…`
+  while the profile read and delete used `profile/_slots/…`, so the delete
+  answered `deleted: true` and left the entry in place. A profile page is
+  not a slot, so the path is now used as given. (#2948)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

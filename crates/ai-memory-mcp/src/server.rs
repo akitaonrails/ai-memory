@@ -5913,13 +5913,12 @@ impl AiMemoryServer {
             .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?;
         path.ensure_portable()
             .map_err(|e| McpError::invalid_params(format!("invalid path: {e}"), None))?;
-        let path = self.place_slot_write(path, &parts).await?;
         let scope = args.scope.as_deref().map(str::trim);
         let profile_scope = scope == Some("profile");
         let path = if profile_scope {
             profile_page_path(path)?
         } else {
-            path
+            self.place_slot_write(path, &parts).await?
         };
         // `scope: "global"` writes `default/_global`, the single-user profile.
         ai_memory_core::page::ensure_profile_metadata_placement(
@@ -25768,6 +25767,72 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_profile_slot_entry_is_written_read_and_deleted_at_one_path() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, server, joao, _maria) = global_gate_fixture(&tmp).await;
+        let server = server
+            .with_profile(profile_on(ai_memory_core::profile::ProfileShare::Auto))
+            .with_per_user_slots(true);
+        let as_joao = || {
+            let mut parts = parts_as_user(joao);
+            parts.extensions.insert(ai_memory_core::ActorContext {
+                user: Some("joao".into()),
+                ..ai_memory_core::ActorContext::default()
+            });
+            parts
+        };
+
+        let written = server
+            .memory_write_page(
+                Parameters(profile_entry("_slots/focus.md", Some("profile"))),
+                OptionalParts(as_joao()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written_path(&written), "profile/_slots/focus.md");
+
+        let read = |server: AiMemoryServer| async move {
+            server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some("_slots/focus.md".into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: Some("profile".into()),
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(as_joao()),
+                )
+                .await
+        };
+        read(server.clone())
+            .await
+            .expect("the entry reads back at the path it was written to");
+
+        let deleted = server
+            .memory_delete_page(
+                Parameters(DeletePageArgs {
+                    scope: Some("profile".into()),
+                    path: "_slots/focus.md".into(),
+                    project: None,
+                    workspace: None,
+                    expected_page_id: None,
+                }),
+                OptionalParts(as_joao()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_tool_json(deleted)["deleted"], true);
+        read(server)
+            .await
+            .expect_err("the deleted entry no longer reads");
     }
 
     /// Squatting: before joao has a profile, maria names his private profile
