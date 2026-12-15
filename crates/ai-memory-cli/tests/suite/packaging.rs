@@ -254,6 +254,27 @@ fn systemd_system_unit_applies_the_full_sandbox_hardening() {
             "the system unit must carry {directive}"
         );
     }
+    // Every directive the NixOS sandbox sets must stay in the FHS system
+    // unit, so a new Nix-only hardening line fails here instead of drifting.
+    let nix = read_repo("nix/systemd-sandbox.nix");
+    let nix_keys: Vec<&str> = nix
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .filter(|key| key.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    assert!(
+        nix_keys.len() >= 20,
+        "parsed too few Nix sandbox keys: {nix_keys:?}"
+    );
+    for key in nix_keys {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{key}="))),
+            "the system unit must carry the Nix sandbox directive {key}"
+        );
+    }
 }
 
 // Each of these makes systemd drop capabilities from the bounding set, which an
