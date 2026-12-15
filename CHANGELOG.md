@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Failed the poison eval gate on an empty corpus or a baseline that no
+  longer bites. With zero ranking pairs every rate was 0.0 by
+  construction, so a truncated or mismatched fixture exited 0 as a
+  verified poisoning-resistance pass; a corpus that stopped hijacking at
+  `tool_result_weight = 1.0` also passed silently because the baseline
+  bite was asserted only in a unit test, not in the gate. Both cases now
+  fail with an explicit reason.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
