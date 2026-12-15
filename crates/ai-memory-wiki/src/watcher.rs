@@ -1870,12 +1870,12 @@ pub(crate) fn is_manifest_filename(page_path: &PagePath) -> bool {
     // nested one either), while a case variant is refused only at the
     // project root, where APFS/NTFS resolve `_META.md` to the manifest
     // (#462). A nested `notes/_Meta.md` stays an ordinary page.
-    let path = page_path.as_str();
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    if basename == "_meta.md" {
-        return true;
-    }
-    !path.contains('/') && ai_memory_core::portable_page_key(path) == "_meta.md"
+    page_path
+        .as_str()
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name == "_meta.md")
+        || crate::wiki::aliases_scope_manifest(page_path)
 }
 
 /// Returns `true` for markdown files that are NOT wiki pages and must be
