@@ -427,8 +427,9 @@ pub(crate) async fn pop(
     )
     .await?;
     let claiming_user = owner_stamp(&state, actor.as_ref()).await?;
-    let claiming_agent = declared_agent
-        .or(session.map(|(_, agent)| agent))
+    let claiming_agent = session
+        .map(|(_, agent)| agent)
+        .or(declared_agent)
         .or_else(|| {
             actor
                 .as_ref()
