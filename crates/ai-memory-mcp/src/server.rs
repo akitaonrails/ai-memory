@@ -25835,6 +25835,75 @@ mod tests {
             .expect_err("the deleted entry no longer reads");
     }
 
+    /// Upgrade path for #2948: an entry the old order left at
+    /// `profile/_slots/u-<me>/…` stays reachable by naming that path in
+    /// profile scope, so nothing written before the fix is stranded.
+    #[tokio::test]
+    async fn a_profile_slot_entry_left_under_the_old_namespaced_path_stays_reachable() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, server, joao, _maria) = global_gate_fixture(&tmp).await;
+        let server = server
+            .with_profile(profile_on(ai_memory_core::profile::ProfileShare::Auto))
+            .with_per_user_slots(true);
+        let as_joao = || {
+            let mut parts = parts_as_user(joao);
+            parts.extensions.insert(ai_memory_core::ActorContext {
+                user: Some("joao".into()),
+                ..ai_memory_core::ActorContext::default()
+            });
+            parts
+        };
+        // The bytes the pre-fix write produced for `_slots/focus.md`.
+        let legacy = "_slots/u-joao/focus.md";
+        let written = server
+            .memory_write_page(
+                Parameters(profile_entry(legacy, Some("profile"))),
+                OptionalParts(as_joao()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written_path(&written), "profile/_slots/u-joao/focus.md");
+
+        let read = |server: AiMemoryServer| async move {
+            server
+                .memory_read_page(
+                    Parameters(ReadPageArgs {
+                        query: None,
+                        path: Some(legacy.into()),
+                        project: None,
+                        project_id: None,
+                        workspace: None,
+                        scope: Some("profile".into()),
+                        include_related: false,
+                        related_depth: None,
+                        max_chars: None,
+                    }),
+                    OptionalParts(as_joao()),
+                )
+                .await
+        };
+        read(server.clone())
+            .await
+            .expect("the legacy entry reads at its namespaced path");
+        let deleted = server
+            .memory_delete_page(
+                Parameters(DeletePageArgs {
+                    scope: Some("profile".into()),
+                    path: legacy.into(),
+                    project: None,
+                    workspace: None,
+                    expected_page_id: None,
+                }),
+                OptionalParts(as_joao()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_tool_json(deleted)["deleted"], true);
+        read(server)
+            .await
+            .expect_err("the legacy entry is gone after the delete");
+    }
+
     /// Squatting: before joao has a profile, maria names his private profile
     /// project in an explicit write. Creating it would make her its creator
     /// and lock joao out for good, so it is refused before anything exists.

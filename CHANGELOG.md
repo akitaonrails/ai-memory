@@ -17,7 +17,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `[slots] per_user` is on. The write went to `profile/_slots/u-<you>/…`
   while the profile read and delete used `profile/_slots/…`, so the delete
   answered `deleted: true` and left the entry in place. A profile page is
-  not a slot, so the path is now used as given. (#2948)
+  not a slot, so the path is now used as given. An entry written before
+  this fix stays at `profile/_slots/u-<you>/…`; read or delete it by naming
+  `_slots/u-<you>/…` with `scope: "profile"`. (#2948, #2949)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
