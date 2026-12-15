@@ -254,6 +254,13 @@ pub struct EmbedderConfig {
     /// Nemotron-3-Embed / base E5 — not every model needs one; see
     /// `query_prefix`'s doc comment).
     pub document_prefix: String,
+    /// Per-request HTTP timeout in seconds, threaded to HTTP embedders
+    /// (`openai`, `openai-compat`, `voyage`, `google`, `copilot`) the same
+    /// way `ProviderConfig::request_timeout_secs` reaches chat providers.
+    /// `None` keeps each embedder's own default (120s for the hosted HTTP
+    /// embedders; the Copilot default for `copilot`). The `local` embedder
+    /// runs in-process and ignores it.
+    pub timeout_secs: Option<u64>,
 }
 
 /// Construct an `Arc<dyn Embedder>` from the config.
@@ -274,12 +281,18 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
             }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
             Arc::new(e)
         }
         EmbedderChoice::Voyage => {
             let mut e = VoyageEmbedder::new(config.api_key, config.model, config.dim)?;
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
+            }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
             }
             Arc::new(e)
         }
@@ -288,6 +301,9 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             if let Some(url) = config.base_url {
                 e = e.with_base_url(url);
             }
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
             Arc::new(e)
         }
         EmbedderChoice::OpenAiCompat => {
@@ -295,10 +311,12 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
                 .base_url
                 .ok_or_else(|| LlmError::NotConfigured("AI_MEMORY_EMBEDDING_BASE_URL".into()))?;
             let api_key = (!config.api_key.expose_secret().is_empty()).then_some(config.api_key);
-            Arc::new(
-                OpenAiCompatEmbedder::new(base, api_key, config.model, config.dim)?
-                    .with_prefixes(config.query_prefix, config.document_prefix),
-            )
+            let mut e = OpenAiCompatEmbedder::new(base, api_key, config.model, config.dim)?
+                .with_prefixes(config.query_prefix, config.document_prefix);
+            if let Some(secs) = config.timeout_secs {
+                e = e.with_timeout_secs(secs);
+            }
+            Arc::new(e)
         }
         #[cfg(feature = "local-embeddings")]
         EmbedderChoice::Local => {
@@ -312,7 +330,12 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
             let auth = config.copilot_auth.ok_or_else(|| {
                 LlmError::NotConfigured("copilot embedding provider requires Copilot auth".into())
             })?;
-            Arc::new(CopilotEmbedder::new(auth, config.model, config.dim)?)
+            let e = CopilotEmbedder::new(auth, config.model, config.dim)?;
+            let e = match config.timeout_secs {
+                Some(secs) => e.with_timeout_secs(secs),
+                None => e,
+            };
+            Arc::new(e)
         }
     };
     Ok(arc)
@@ -1001,6 +1024,7 @@ mod tests {
             defaulted: false,
             query_prefix: String::new(),
             document_prefix: String::new(),
+            timeout_secs: None,
         };
         let err = match build_embedder(cfg) {
             Ok(_) => panic!("unknown local model must be rejected"),

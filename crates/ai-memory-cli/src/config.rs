@@ -4060,6 +4060,7 @@ impl Config {
             defaulted,
             query_prefix,
             document_prefix,
+            timeout_secs: Some(self.llm_timeout_secs),
         }))
     }
 
