@@ -848,6 +848,8 @@ fn fuse_page_candidate_streams(
             .partial_cmp(&b.0.rank)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+            // Versions can share a path. Break ties before assigning FTS ranks.
+            .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
     });
     out.truncate(limit);
     out
@@ -10363,6 +10365,8 @@ impl ReaderPool {
                 // two streams each contribute a rank-1 hit) previously fell
                 // back to HashMap iteration order.
                 .then_with(|| a.0.path.as_str().cmp(b.0.path.as_str()))
+                // Match the multi-scope merge order before truncating tied versions.
+                .then_with(|| a.0.id.as_bytes().cmp(b.0.id.as_bytes()))
         });
         out.truncate(limit);
         // Label the superseded versions among the final hits so the caller can
