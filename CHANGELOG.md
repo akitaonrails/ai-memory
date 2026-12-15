@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   each `.md` page with an unbounded `fs::read_to_string`, the one read
   path in the importer without a size budget; every sibling read
   (conversation file, document source, vault file, export) already caps
-  first. An oversized page now fails with a size error naming the file.
+  first. An oversized page now fails with a size error naming the file. (#2928)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
