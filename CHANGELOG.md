@@ -82,7 +82,7 @@ version in [`docs/changelog/`](docs/changelog/):
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
 - Stopped `ai-memory-eval retrieval` from writing an empty report or panicking
-  in A/B mode when the selection leaves no questions to score.
+  in A/B mode when the selection leaves no questions to score. (#2914)
 - Kept project dashboard filters, sort order, and pagination when switching
   tabs so the next refresh still shows the selected results. (#2864)
 - Stopped `export-okf` from linking to absent directories in the bundle
