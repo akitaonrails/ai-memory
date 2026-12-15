@@ -41,7 +41,7 @@ version in [`docs/changelog/`](docs/changelog/):
   bound when repeated. (#2884)
 - Kept the relay's session-to-agent mapping for the full retry window
   when a delayed duplicate enqueue records a timestamp older than the
-  latest delivery attempt. (#2316)
+  latest delivery attempt. (#2940)
 - Refused page writes at the project's `_meta.md` scope manifest. A
   `memory_write_page` call with `path: "_meta.md"` replaced the manifest with
   an ordinary page, and `reindex` then failed for the whole wiki because the
