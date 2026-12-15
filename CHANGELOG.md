@@ -17,7 +17,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `ExistingPageIndex` was built from the reviewer briefing, which is
   recency-capped at 100 pages, so a proposal could reuse the path or title
   of any page older than that window and pass validation. The index now
-  also includes the full latest-unexpired listing for the project.
+  also includes the full latest-unexpired listing for the project. (#2927)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
