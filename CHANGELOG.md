@@ -58,6 +58,12 @@ version in [`docs/changelog/`](docs/changelog/):
   misconfigured path (multi-GB file, FIFO, symlink target) allocated
   unbounded memory at first provider use; reads now fail with a size
   error, mirroring the API key file reader. (#2907)
+- Scrubbed page bodies and frontmatter on the checkpoint restore path.
+  `restore_page_markdown` was the one wiki write path that did not run the
+  sanitizer, and checkpoint blobs capture external edits too (`commit_all`
+  walks the working tree), so a hand-edited file carrying a secret was
+  restored verbatim into the row, FTS and embeddings. Restore now scrubs
+  like `write_page` and `apply_batch` do. (#2924)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
