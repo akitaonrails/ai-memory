@@ -41,7 +41,7 @@ version in [`docs/changelog/`](docs/changelog/):
   bound when repeated. (#2884)
 - Serialized overlapping `SessionEnd` deliveries for the same session.
   Two ends with different or missing ingest keys could offer another
-  automatic handoff after a successor had already accepted the first.
+  automatic handoff after a successor had already accepted the first. (#2947)
 - Refused page writes at the project's `_meta.md` scope manifest. A
   `memory_write_page` call with `path: "_meta.md"` replaced the manifest with
   an ordinary page, and `reindex` then failed for the whole wiki because the
