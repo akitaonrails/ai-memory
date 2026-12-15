@@ -17,9 +17,10 @@ version in [`docs/changelog/`](docs/changelog/):
   to resume. A multi-agent v2 sub-agent rollout that was the newest file for the
   checkout was chosen, and Codex refused it with `cannot resume an unloaded
   multi-agent v2 sub-agent through its parent`, so every later launch failed
-  until a newer top-level session existed. A rollout whose `session_meta` has
-  `source.subagent` or `thread_source: "subagent"` is no longer a session of its
-  own, so the newest top-level rollout is resumed. (#2951)
+  until a newer top-level session existed. A rollout whose `session_meta` marks
+  a sub-agent (`source.subagent` or `thread_source: "subagent"`) or an internal
+  Guardian reviewer or memory consolidation thread is no longer a session of
+  its own, so the newest top-level rollout is resumed. (#2951, #2953)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

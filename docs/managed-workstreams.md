@@ -657,6 +657,15 @@ managed workstream. If the linked thread exits without acknowledging its
 context after `/new`, the wrapper explains that the intended thread must be
 selected explicitly on the next managed run.
 
+Codex writes a rollout for each sub-agent it spawns, and for internal threads
+such as the Guardian reviewer, in the same day directory as the session that
+started them. Their `session_meta` names the role (`source.subagent` or
+`source.internal`, or a `thread_source` of `subagent`, `guardian_review` or
+`memory_consolidation`). ai-memory never lists, adopts, resumes or imports one
+of these as a session of its own, so a sub-agent written last does not replace
+the top-level session as the one `ai-memory run codex` resumes. Codex refuses to
+resume a multi-agent v2 sub-agent directly in any case (#2951).
+
 When the linked session is missing and the checkout still holds another
 session of that harness, an interactive launch that names its harness still
 starts fresh but also names the newest one and the native selector that
