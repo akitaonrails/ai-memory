@@ -227,6 +227,12 @@ version in [`docs/changelog/`](docs/changelog/):
   plain `recent` route, and the web project page, page view and mailbox,
   matched the URL's name exactly and showed nothing for an alias that the
   routes keyed by project id already followed. (#2955)
+- Delivered a lifecycle event directly when the native hook cannot write its
+  local spool, instead of dropping it. DeepSeek Harness runs hook commands in
+  a sandbox that confines their writes to the workspace, so every DSH event was
+  skipped. The hook makes one bounded attempt with the event's own credential;
+  an event that attempt cannot deliver is still skipped with the existing
+  warning. (#2952)
 
 ## [3.7.5] - 2026-12-12
 

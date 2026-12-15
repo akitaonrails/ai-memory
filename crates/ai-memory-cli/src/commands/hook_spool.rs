@@ -561,6 +561,28 @@ impl SpoolEntry {
     }
 }
 
+/// Deliver one event straight to its endpoint, for a hook whose spool cannot
+/// be written: a harness sandbox that confines a hook's writes to the
+/// workspace denies the data directory, and the event would otherwise be lost
+/// on the spot (#2952). One bounded attempt with the entry's own credential;
+/// nothing is retried, because the spool is where a retry would wait. Returns
+/// whether the server acknowledged the event.
+pub async fn deliver_unspooled(entry: &SpoolEntry, data_dir: &Path, timeout: Duration) -> bool {
+    let connect_timeout = timeout.min(CONNECT_TIMEOUT);
+    let client = build_client_with_connect_timeout(connect_timeout);
+    let bearer = entry_bearer(entry, &client, data_dir, &mut None).await;
+    post_hook_with_connect_timeout(
+        &client,
+        &entry.url,
+        &entry.body,
+        bearer.as_deref(),
+        timeout,
+        connect_timeout,
+    )
+    .await
+        == PostOutcome::Delivered
+}
+
 /// Outcome of a drain pass.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DrainResult {

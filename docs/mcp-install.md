@@ -783,6 +783,19 @@ Two bridge constraints shape DSH capture:
   ask the model to. DSH sessions are stored as `agent=dsh`, never as
   `claude-code`.
 
+DSH can run hook commands in its process sandbox under the deployment's
+default policy rather than the session's permission mode. Under the default
+`workspace-write` policy, a write outside the workspace, such as
+`<data-dir>/hook-spool`, is refused (seen with DSH 0.3.0-rc.2 on Windows).
+When the native hook cannot write its spool, it sends
+each event straight to the server once, within the hook's time budget,
+instead of dropping it (#2952). An event that this direct attempt cannot
+deliver (server down or saturated) is lost, because there is no spool to retry
+it from, and the hook prints `ai-memory hook warning: failed to spool
+lifecycle event; capture for this event was skipped` to stderr while still
+exiting 0. For durable capture, run the DSH deployment with a sandbox policy
+that lets hooks write the ai-memory data directory.
+
 ---
 
 ## Prime Agent
