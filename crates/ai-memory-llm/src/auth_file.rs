@@ -38,6 +38,17 @@ pub(crate) fn read_capped(path: &Path) -> Result<Vec<u8>, CappedReadError> {
     Ok(buf)
 }
 
+/// [`read_capped`] for the shared auth file, with its error wording.
+fn read_auth_file(path: &Path) -> LlmResult<Vec<u8>> {
+    read_capped(path).map_err(|error| match error {
+        CappedReadError::TooLarge => LlmError::Auth(format!(
+            "auth file {} exceeds {MAX_CREDENTIAL_FILE_BYTES} bytes",
+            path.display()
+        )),
+        CappedReadError::Io(e) => LlmError::Auth(format!("read auth file {}: {e}", path.display())),
+    })
+}
+
 pub(crate) fn load_entry<T>(path: &Path, key: &str) -> LlmResult<Option<T>>
 where
     T: DeserializeOwned,
@@ -45,22 +56,7 @@ where
     if !path.exists() {
         return Ok(None);
     }
-    let bytes = match read_capped(path) {
-        Ok(bytes) => bytes,
-        Err(CappedReadError::TooLarge) => {
-            return Err(LlmError::Auth(format!(
-                "auth file {} exceeds {} bytes",
-                path.display(),
-                MAX_CREDENTIAL_FILE_BYTES
-            )));
-        }
-        Err(CappedReadError::Io(e)) => {
-            return Err(LlmError::Auth(format!(
-                "read auth file {}: {e}",
-                path.display()
-            )));
-        }
-    };
+    let bytes = read_auth_file(path)?;
     let mut value = serde_json::from_slice::<serde_json::Value>(&bytes)
         .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?;
     let Some(entry) = value.as_object_mut().and_then(|obj| obj.remove(key)) else {
@@ -102,22 +98,7 @@ where
     T: Serialize,
 {
     let mut root = if path.exists() {
-        let bytes = match read_capped(path) {
-            Ok(bytes) => bytes,
-            Err(CappedReadError::TooLarge) => {
-                return Err(LlmError::Auth(format!(
-                    "auth file {} exceeds {} bytes",
-                    path.display(),
-                    MAX_CREDENTIAL_FILE_BYTES
-                )));
-            }
-            Err(CappedReadError::Io(e)) => {
-                return Err(LlmError::Auth(format!(
-                    "read auth file {}: {e}",
-                    path.display()
-                )));
-            }
-        };
+        let bytes = read_auth_file(path)?;
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .map_err(|e| LlmError::Auth(format!("parse auth file {}: {e}", path.display())))?
     } else {

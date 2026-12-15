@@ -495,7 +495,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth.json");
         fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
-        let error = read_credentials(&path).err().expect("oversized auth file");
+        let Err(error) = read_credentials(&path) else {
+            panic!("an oversized auth file must be refused");
+        };
         let shown = error.to_string();
         assert!(shown.contains("exceeds"), "expected size refusal: {shown}");
     }
