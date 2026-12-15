@@ -62,7 +62,7 @@ pub struct MergeProjectFile {
 /// filesystem. `Wiki::read_scope_meta` opens `<project root>/_meta.md`, and
 /// APFS and NTFS resolve `_META.md` or `_Meta.md` to that same file, so the
 /// rule folds case the way those filesystems do, on every platform (#462).
-fn aliases_scope_manifest(path: &PagePath) -> bool {
+pub(crate) fn aliases_scope_manifest(path: &PagePath) -> bool {
     !path.as_str().contains('/') && ai_memory_core::portable_page_key(path.as_str()) == "_meta.md"
 }
 
@@ -78,7 +78,7 @@ fn manifest_path_error(path: &PagePath) -> WikiError {
 /// file named `_meta.md` that the watcher and `reindex_all` never index
 /// (#2882).
 fn refuse_scope_manifest(path: &PagePath) -> WikiResult<()> {
-    if aliases_scope_manifest(path) || is_manifest_filename(path) {
+    if is_manifest_filename(path) {
         return Err(manifest_path_error(path));
     }
     Ok(())
