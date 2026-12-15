@@ -1001,7 +1001,7 @@ brief_on_project_change = false
 # genuine match (#2164).
 #
 # vector_min_cosine is the minimum cosine similarity a vector-stream hit
-# needs to contribute to RRF fusion (-1.0..=1.0, out of range is rejected at
+# needs to contribute to RRF fusion (0.0..=1.0, out of range is rejected at
 # startup). 0.0 (the default) keeps the previous behaviour: the vector
 # streams have no floor, so once any page has an embedding they answer every
 # query. A positive value drops dissimilar vector hits, which matters for

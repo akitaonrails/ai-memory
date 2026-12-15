@@ -19,6 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `0.5`) drops vector hits below it from RRF fusion while leaving lexical
   matches alone. It ships inert at `0.0` because the right value is
   corpus- and model-specific and must be measured on your eval set. (#2938)
+
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to
   the profile's `config.yaml` with a backup. Hermes still handles hook

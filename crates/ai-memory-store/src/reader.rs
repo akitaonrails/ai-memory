@@ -1303,7 +1303,8 @@ pub struct HybridSearchOutcome {
     pub timings: Option<StreamTimings>,
     /// Whether page FTS, the entity stream or the observation stream found a
     /// page in any scope. When false, every hit came from the vector streams
-    /// (which have no similarity floor) or their graph neighbours, so the
+    /// (which have no similarity floor unless `vector_min_cosine` sets one)
+    /// or their graph neighbours, so the
     /// compiled wiki holds nothing that matches the query's own terms.
     pub lexical_match: bool,
     /// Owning `(workspace_id, project_id)` of each returned hit by `PageId`,
@@ -10225,7 +10226,8 @@ impl ReaderPool {
         };
 
         // Whether a stream that matches the query's own terms found a page.
-        // The vector streams have no similarity floor, so once any page has
+        // Unless `vector_min_cosine` sets a floor, the vector streams have
+        // none, so once any page has
         // an embedding they answer every query, and graph expansion follows
         // their seeds: a result without one of these is not a match.
         let lexical_match =

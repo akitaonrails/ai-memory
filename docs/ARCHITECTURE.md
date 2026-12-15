@@ -1626,6 +1626,9 @@ tool_result_weight = 0.85          # bounded authority multiplier (0.0..=1.0; 1.
                                    # (#2164), keeping operator_authored and model_generated
                                    # pages ahead of equally-matching tool-output pages while
                                    # preserving sole-matching tool_result recall.
+# vector_min_cosine = 0.0          # similarity floor for the vector and abstract-vector
+#                                  # streams (0.0..=1.0): a hit below it neither fuses nor
+#                                  # seeds graph expansion. 0.0 is off (no floor).
 
 [search.fts]                      # FTS5 query-preparation tuning (contrast with [retrieval]:
                                   # this is not a ranking signal). Omit the whole section for

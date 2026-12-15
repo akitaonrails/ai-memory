@@ -267,9 +267,9 @@ async fn vector_cosine_floor_drops_dissimilar_hits_when_enabled() {
             ws,
             proj,
             "anything".to_string(),
-            qv,
-            provider,
-            model,
+            qv.clone(),
+            provider.clone(),
+            model.clone(),
             dim,
             10,
             None,
@@ -282,6 +282,30 @@ async fn vector_cosine_floor_drops_dissimilar_hits_when_enabled() {
         paths,
         ["notes/a.md"],
         "the floor must drop the orthogonal vector hit"
+    );
+
+    // The floor gates only the vector streams: a lexical match on the
+    // orthogonal page still answers.
+    let hits = store
+        .reader
+        .hybrid_search(
+            ws,
+            proj,
+            "bravo".to_string(),
+            qv,
+            provider,
+            model,
+            dim,
+            10,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|h| h.path.as_str() == "notes/b.md"),
+        "an FTS match must survive the vector floor: {:?}",
+        hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>()
     );
 }
 

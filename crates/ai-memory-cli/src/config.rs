@@ -2712,9 +2712,9 @@ impl RetrievalSettings {
             feedback_demotion: self.feedback_demotion.max(0.0),
             query_signal_weight: self.query_signal_weight.max(0.0),
             tool_result_weight: self.tool_result_weight.clamp(0.0, 1.0),
-            // Cosine lives in [-1, 1]; a value outside that can never be
-            // reached by a real hit, so clamp to the reachable range.
-            vector_min_cosine: self.vector_min_cosine.clamp(-1.0, 1.0),
+            // Only a positive floor filters anything (a negative one would
+            // keep every hit), so clamp to the range that means something.
+            vector_min_cosine: self.vector_min_cosine.clamp(0.0, 1.0),
         }
     }
 }
@@ -3325,14 +3325,14 @@ impl Config {
                  it scales RRF ranking for tool_result pages (1 disables demotion)"
             );
         }
-        // `vector_min_cosine` is a similarity threshold; anything outside
-        // cosines' reachable [-1, 1] range (or NaN) can never be evaluated
-        // honestly, so reject it loudly instead of clamping a typo into a
-        // permanently-on or permanently-off floor.
+        // `vector_min_cosine` is a similarity threshold. 0 turns it off and a
+        // negative floor would silently keep every hit, so anything outside
+        // 0..=1 (or NaN) is a typo: reject it instead of clamping it into a
+        // floor that never filters or always does.
         let vector_min_cosine = config.retrieval.vector_min_cosine;
-        if !(-1.0..=1.0).contains(&vector_min_cosine) {
+        if !(0.0..=1.0).contains(&vector_min_cosine) {
             anyhow::bail!(
-                "retrieval.vector_min_cosine must be between -1 and 1 (got {vector_min_cosine}); \
+                "retrieval.vector_min_cosine must be between 0 and 1 (got {vector_min_cosine}); \
                  it is the minimum cosine similarity a vector-stream hit needs (0 disables the floor)"
             );
         }
@@ -6277,7 +6277,7 @@ mod tests {
 
         let tmp = TempDir::new().unwrap();
         let config_path = tmp.path().join("config.toml");
-        for valid in [-1.0, 0.0, 0.5, 1.0] {
+        for valid in [0.0, 0.5, 1.0] {
             std::fs::write(
                 &config_path,
                 format!("[retrieval]\nvector_min_cosine = {valid}\n"),
@@ -6287,7 +6287,7 @@ mod tests {
             assert_eq!(cfg.retrieval.vector_min_cosine, valid);
             assert_eq!(cfg.retrieval.tuning().vector_min_cosine, valid);
         }
-        for invalid in [-1.01, 1.5] {
+        for invalid in ["-0.5", "1.5", "nan"] {
             std::fs::write(
                 &config_path,
                 format!("[retrieval]\nvector_min_cosine = {invalid}\n"),
