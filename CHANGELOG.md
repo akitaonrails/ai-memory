@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   120s in its client builder instead. `EmbedderConfig::timeout_secs`
   (wired from `Config::llm_timeout_secs`) now reaches the OpenAI,
   OpenAI-compatible, Voyage, Google, and Copilot embedders, with the
-  previous 120s kept as the default when unset.
+  previous 120s kept as the default when unset. (#2922)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
