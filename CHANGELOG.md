@@ -98,7 +98,7 @@ version in [`docs/changelog/`](docs/changelog/):
   instead of leaving them behind. (#2870)
 - Preserved `served_from: "db-fallback"` in `read-page --json` and showed
   the source in text output when a missing Markdown file makes the server
-  return the indexed copy. Reads from disk keep their existing output.
+  return the indexed copy. Reads from disk keep their existing output. (#2943)
 - Included project-relative paths alongside existing titles in consolidation
   prompts so the model can link to a known page even when its title
   differs from the filename. When the model still links a page by its title,
