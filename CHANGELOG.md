@@ -85,7 +85,7 @@ version in [`docs/changelog/`](docs/changelog/):
   tabs so the next refresh still shows the selected results. (#2864)
 - Kept local wikilinks portable when `export-okf` selects a project by its
   repository-derived name. The export now matches links against the stored
-  project name, just as the wiki does.
+  project name, just as the wiki does. (#2917)
 - Stopped `export-okf` from linking to absent directories in the bundle
   index after their last page was deleted. (#2866)
 - Kept the optional wiki deletion check from skipping real deletions when
