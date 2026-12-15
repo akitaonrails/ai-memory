@@ -13,9 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Renumbered the duplicated `8n` row in `docs/security-boundaries.md` to
-  `8o`. The per-response usage boundary shared the messaging inbox cap's
-  row id, so the two boundaries could not be told apart by id. (#2904)
+- Renumbered the duplicated `8n` row in `docs/security-boundaries.md`. The
+  messaging inbox cap row reused the id of the per-response usage boundary,
+  so the two could not be told apart by id. The usage boundary keeps `8n`,
+  the inbox cap is now `8o`, and a repository test fails on any duplicated
+  row id. (#2904)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
