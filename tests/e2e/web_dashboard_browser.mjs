@@ -593,7 +593,8 @@ async function main() {
       await cdp.evaluate('document.getElementById("compose-shortcut").click()');
       assert.equal(new URL(await cdp.evaluate('location.href')).searchParams.get('workspace'), 'other');
       await cdp.evaluate(`document.querySelector('[data-mailbox-workspace="team"][data-mailbox-project="app"]').click()`);
-      await until(() => cdp.evaluate(`document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
+      // The server renders the rows before the stylesheet sets the links' height.
+      await until(() => cdp.evaluate(`document.readyState==='complete'&&document.querySelector('.page-heading strong')?.textContent==='team / app'&&document.querySelectorAll('.mail-row[data-state=pending]').length===1`), 'Queue link must open the named project');
       for (const width of [320,390,768]) {
         await cdp.send('Emulation.setDeviceMetricsOverride', {width,height:960,deviceScaleFactor:1,mobile:width<640});
         assert(await cdp.evaluate(`document.documentElement.scrollWidth<=innerWidth&&Array.from(document.querySelectorAll('.mailbox-link')).every(a=>{const r=a.getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.height>=44;})`), 'Mailbox links overflow or are too small');
