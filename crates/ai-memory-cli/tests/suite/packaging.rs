@@ -219,6 +219,43 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+/// The system manager can apply the full sandbox the NixOS module already
+/// ships (`nix/systemd-sandbox.nix`); the user manager cannot. The packaged
+/// FHS system unit carried only the light set, so a compromised server on an
+/// AUR/RPM install kept a much wider kernel surface than the same binary on
+/// NixOS.
+#[test]
+fn systemd_system_unit_applies_the_full_sandbox_hardening() {
+    let system = read_repo("packaging/systemd/ai-memory.service");
+    for directive in [
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "MemoryDenyWriteExecute=true",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "RestrictNamespaces=true",
+        "RestrictRealtime=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "PrivateDevices=true",
+        "RemoveIPC=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectKernelLogs=true",
+        "ProtectControlGroups=true",
+        "ProtectClock=true",
+        "ProtectHostname=true",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+    ] {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "the system unit must carry {directive}"
+        );
+    }
+}
+
 // Each of these makes systemd drop capabilities from the bounding set, which an
 // unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
 // exits 218/CAPABILITIES before the binary runs (#2781).
