@@ -117,6 +117,13 @@ version in [`docs/changelog/`](docs/changelog/):
   `scripts/check-aur-pkgbuild-hashes.sh` before publishing, which fails
   unless every `sha256sums` line of both PKGBUILDs holds a real SHA-256,
   matching the Scoop job's format validation. (#2932)
+- Removed the inline `-H` bearer fallback from the shell hook capture
+  path. When the data dir could not take the staged `0600` header file,
+  `hooks/_lib.sh` fell back to `curl -H "Authorization: Bearer …"`, which
+  put the bearer back in `ps` argv, against the rule #552 introduced. The
+  header file is now staged through `mktemp` under `TMPDIR` when the data
+  dir is missing or read-only, so the bearer never reaches argv and the
+  event still authenticates. (#2933)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
