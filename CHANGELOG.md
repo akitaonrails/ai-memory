@@ -88,6 +88,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Kept the optional wiki deletion check from skipping real deletions when
   live pages with non-Markdown or temporary filenames counted toward its
   missing-page threshold. (#929, #2865)
+- Fixed token usage filters rejecting multibyte model and tool names
+  on the project and session dashboards. Clicking a captured tool name
+  longer than 128 bytes could return HTTP 400.
 - Kept the binary path in the Antigravity CLI `statusLine.command` when
   `ai-memory upgrade` refreshes it, resolving it the way the lifecycle hooks
   in the same refresh do. Upgrades rewrote it to a bare `ai-memory.exe` (or
