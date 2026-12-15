@@ -49,6 +49,10 @@ version in [`docs/changelog/`](docs/changelog/):
   base URL from a token. The derived endpoint receives the Copilot bearer,
   so an http proxy-ep downgraded it to plaintext; derivation now refuses
   and the caller falls back to the https default. (#2905)
+- Scrubbed provider text before the openai-compat tolerant-fallback debug
+  log. The head/tail excerpt was cut from raw provider output, which can
+  echo prompt content; it now goes through the built-in sanitizer first,
+  like provider error bodies. (#2906)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
