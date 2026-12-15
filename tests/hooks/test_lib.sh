@@ -2440,8 +2440,8 @@ count_in() {
 }
 LIB_SH="$(dirname "$0")/../../hooks/_lib.sh"
 LIB_PS="$(dirname "$0")/../../hooks/lib/ai-memory-hook.ps1"
-assert_eq "posix capture POST budget stays 0.2s" "3" "$(count_in "$LIB_SH" '--max-time 0.2')"
-assert_eq "posix context-fetch budget stays 1.0s" "3" "$(count_in "$LIB_SH" '--max-time 1.0')"
+assert_eq "posix capture POST budget stays 0.2s" "2" "$(count_in "$LIB_SH" '--max-time 0.2')"
+assert_eq "posix context-fetch budget stays 1.0s" "2" "$(count_in "$LIB_SH" '--max-time 1.0')"
 assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--max-time 2.0')"
 assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
 assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
@@ -2449,11 +2449,15 @@ assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LI
 # --- invariant: the env-token bearer never becomes a curl argv ------------
 # `AI_MEMORY_AUTH_TOKEN` used to be interpolated into an inline
 # `-H "Authorization: Bearer ..."`, which `ps` shows for the life of the POST.
-# Both capture sites now stage the bearer in a 0600 file that the `-H @file`
-# branch reads (#552); only a read-only data dir keeps an inline header.
+# Both capture sites stage the bearer in a 0600 file that the `-H @file`
+# branch reads (#552); there is no inline fallback for a read-only data dir.
 assert_eq "no capture call passes an inline bearer" "0" "$(count_in "$LIB_SH" '-H "Authorization: Bearer')"
 assert_eq "both capture sites stage a bearer header" "2" "$(count_in "$LIB_SH" 'Authorization: Bearer %s')"
-assert_eq "both capture sites reuse the staged file" "2" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+# A read-only data dir used to fall back to an inline `-H` header, which puts
+# the bearer in curl's argv; the fallback is gone, so the file branch is the
+# only way the env-token bearer travels.
+assert_eq "no capture site keeps an inline bearer fallback" "0" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+assert_eq "no capture site carries an inline header variable" "0" "$(count_in "$LIB_SH" '_aminline')"
 
 ENVTOK_DIR="$TMP/env-token"
 mkdir -p "$ENVTOK_DIR"

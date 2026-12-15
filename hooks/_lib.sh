@@ -1208,27 +1208,19 @@ ai_memory_post_hook() {
     _ambody=$(cat)
     _amhdr=$(ai_memory_auth_header_file || printf '')
     _amenvhdr=''
-    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Stage the bearer in a 0600 header file so it never reaches curl's
-        # argv (#552), then let the file branch below carry it. The inline
-        # header stays as the fallback for a read-only data dir, because an
-        # unauthenticated request would come back 4xx, which the spool
-        # deliberately does not retry.
+        # argv (#552), then let the file branch below carry it. A read-only
+        # data dir used to fall back to an inline `-H` header, which put the
+        # bearer back in `ps`; there is no inline fallback any more. Without
+        # the file the request goes out unauthenticated (4xx), which the
+        # spool deliberately does not retry, and the event is dropped.
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
-        else
-            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
         fi
     fi
-    if [ -n "$_aminline" ]; then
-        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
-            -w '%{http_code}' -X POST "$_amurl" \
-            -H "Content-Type: application/json" \
-            -H "$_aminline" \
-            --data-binary @- 2>/dev/null) || _amcode=000
-    elif [ -n "$_amhdr" ]; then
+    if [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
         # appears in curl's argv the way an inline `-H` would (#552).
         _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
@@ -1288,22 +1280,17 @@ ai_memory_get_handoff() {
     fi
     _amhdr=$(ai_memory_auth_header_file)
     _amenvhdr=''
-    _aminline=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
         # Same staging as `ai_memory_post_hook`: keep the bearer out of argv
-        # (#552), falling back to an inline header only when the data dir
-        # cannot take the file.
+        # (#552). No inline fallback: without the file the request goes out
+        # unauthenticated and the server answers 4xx, which this function
+        # already drops (only 2xx bodies are printed).
         _amenvhdr=$(ai_memory_env_token_header_file || printf '')
         if [ -n "$_amenvhdr" ]; then
             _amhdr="$_amenvhdr"
-        else
-            _aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"
         fi
     fi
-    if [ -n "$_aminline" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" \
-            -H "$_aminline") || return $?
-    elif [ -n "$_amhdr" ]; then
+    if [ -n "$_amhdr" ]; then
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
