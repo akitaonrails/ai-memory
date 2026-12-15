@@ -13732,8 +13732,8 @@ impl ReaderPool {
 
     /// Latest unexpired page summaries for the legacy JSON recent route.
     ///
-    /// The caller authorizes the scope IDs. Requiring the exact URL names
-    /// keeps the same name matching as [`Self::list_unexpired_pages`].
+    /// The caller authorizes the scope IDs and passes their stored names,
+    /// which keeps the same name matching as [`Self::list_unexpired_pages`].
     ///
     /// # Errors
     /// Propagates any SQL or pool error.

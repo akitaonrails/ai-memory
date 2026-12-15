@@ -125,6 +125,11 @@ version in [`docs/changelog/`](docs/changelog/):
   two more pages to finish an open tool turn. If the window still ends inside
   one, a `SessionEnd` or managed-run import records a loss note, so the drop
   is no longer silent. (#2880)
+- Made every `/api/v1` and web project route answer the same for a project
+  named by its canonical or legacy alias. The page list, single-page read and
+  plain `recent` route, and the web project page, page view and mailbox,
+  matched the URL's name exactly and showed nothing for an alias that the
+  routes keyed by project id already followed. (#2955)
 
 ## [3.7.5] - 2026-12-12
 
