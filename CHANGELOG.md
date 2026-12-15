@@ -17,7 +17,8 @@ version in [`docs/changelog/`](docs/changelog/):
   A fused hit that the authority query no longer returns (the page was
   deleted, or rotated non-latest, between the stream read and the lookup)
   kept the placeholder `ModelGenerated` trust class and skipped the
-  `tool_result` demotion; it is now dropped instead. (#2935)
+  `tool_result` demotion; it is now dropped instead, on the default hybrid
+  path and on the `as_of` audit path. (#2935)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

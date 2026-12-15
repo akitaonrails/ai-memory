@@ -4922,6 +4922,9 @@ impl ReaderPool {
         // factor keeps maintained pages' bounded advantage at T, plus the
         // bounded `tool_result` trust multiplier (#2164).
         let tool_result_weight = self.tuning.effective_tool_result_weight();
+        // Same rule as the hybrid path: a fused id whose version row the
+        // authority read did not return would keep the placeholder trust class.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let (factor, trust_weight) =
