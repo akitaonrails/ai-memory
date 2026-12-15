@@ -6703,10 +6703,11 @@ async fn web_project_page_without_a_project_renders_an_empty_mailbox() {
     }
 }
 
-/// The mailbox matches the URL's exact project name, as the page list does,
-/// so a legacy alias never shows another project's mail beside no pages.
+/// A project alias opens the project it names: its pages, its mail and the
+/// page view, with links written under the stored name, so the page list and
+/// mailbox agree with the routes keyed by the resolved ids (#2955).
 #[tokio::test]
-async fn web_mailbox_does_not_follow_a_project_alias() {
+async fn web_project_pages_follow_a_project_alias() {
     let (tmp, store, wiki) = setup().await;
     let ws = store
         .writer
@@ -6723,6 +6724,9 @@ async fn web_mailbox_does_not_follow_a_project_alias() {
         .get_or_create_project(ws, "acme-api", None)
         .await
         .unwrap();
+    wiki.write_page(wiki_req(ws, acme, "notes/a.md", "# Aliased page\n\nbody"))
+        .await
+        .unwrap();
     send_mail(&store, (ws, sender), (ws, acme), "Aliased mail", "body").await;
     rusqlite::Connection::open(tmp.path().join("db").join(ai_memory_store::DB_FILENAME))
         .unwrap()
@@ -6731,23 +6735,28 @@ async fn web_mailbox_does_not_follow_a_project_alias() {
             [acme.as_bytes().to_vec()],
         )
         .unwrap();
-    // Control: the alias does resolve, so the test bites without the fix.
-    let resolved = ai_memory_store::lookup_existing_scope(&store.reader, "default", "api")
-        .await
-        .unwrap();
-    assert_eq!(resolved.project_id, acme);
 
     let web = router(store.reader.clone(), wiki.clone());
-    let (status, body) = get_text(&web, "/w/default/api", None).await;
+    for name in ["api", "acme-api"] {
+        let (status, body) = get_text(&web, &format!("/w/default/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert!(body.contains("Aliased mail"), "{name}: {body}");
+        assert!(
+            body.contains("w/default/acme-api/p/notes/a.md"),
+            "{name}: {body}"
+        );
+
+        let (status, body) = get_text(&web, &format!("/w/default/{name}/p/notes/a.md"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert!(body.contains("Aliased page"), "{name}: {body}");
+    }
+
+    // Control: a name that resolves to no project still renders empty.
+    let (status, body) = get_text(&web, "/w/default/other", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.contains("Aliased mail"), "{body}");
-    assert!(
-        body.contains("No pending messages for this project."),
-        "{body}"
-    );
-
-    let (_, body) = get_text(&web, "/w/default/acme-api", None).await;
-    assert!(body.contains("Aliased mail"), "{body}");
+    let (status, _) = get_text(&web, "/w/default/other/p/notes/a.md", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ── Accessibility basics: skip link, labelled search inputs, breadcrumb semantics ──
@@ -7681,19 +7690,99 @@ async fn search_alias_fixture() -> (
     (tmp, store, wiki, ws, project)
 }
 
+/// The project in an `/api/v1` URL resolves through its stored name or an
+/// alias (here the stored `api` and the identity's `acme-api`), and every
+/// route answers the same for each spelling: the page reads keyed by name
+/// used to list nothing for an alias while the id-keyed routes followed it
+/// (#2955).
 #[tokio::test]
-async fn legacy_recent_uses_the_exact_project_name() {
+async fn api_routes_agree_on_a_project_alias() {
     let (_tmp, store, wiki, _, _) = search_alias_fixture().await;
     let app = api_router(store.reader.clone(), wiki);
-    let (status, body) = get_body(&app, "/workspaces/default/projects/api/recent?limit=1").await;
-    assert_eq!(status, StatusCode::OK);
-    let rows: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(rows[0]["path"], "notes/alias.md");
+    for name in ["api", "acme-api"] {
+        let base = format!("/workspaces/default/projects/{name}");
+        for route in [
+            format!("{base}/pages"),
+            format!("{base}/recent"),
+            format!("{base}/recent?updated_since=2000-01-01T00:00:00Z"),
+            format!("{base}/pages/notes/alias.md"),
+            format!("{base}/graph"),
+        ] {
+            let (status, body) = get_body(&app, &route).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert!(body.contains("notes/alias.md"), "{route}: {body}");
+        }
+    }
+    // Control: a name that is neither the stored name nor an alias is refused.
+    for route in [
+        "/workspaces/default/projects/other/pages",
+        "/workspaces/default/projects/other/recent",
+        "/workspaces/default/projects/other/pages/notes/alias.md",
+    ] {
+        let (status, body) = get_body(&app, route).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+    }
+}
 
-    let (status, body) =
-        get_body(&app, "/workspaces/default/projects/acme-api/recent?limit=1").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, "[]");
+/// Following an alias never skips the grant: in a restricted project an
+/// outsider naming it by either spelling is refused on the page routes of
+/// `/api/v1` and the web, while a granted reader gets the page (#2955).
+#[tokio::test]
+async fn project_alias_page_reads_require_a_grant() {
+    use ai_memory_core::{NewUser, UserRole};
+    use ai_memory_store::{AccessMode, GrantLevel};
+
+    let (_tmp, store, wiki, _, project) = search_alias_fixture().await;
+    store
+        .writer
+        .set_access_mode(project, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let mut users = Vec::new();
+    for username in ["reader", "outsider"] {
+        users.push(
+            store
+                .writer
+                .create_human_user(
+                    NewUser {
+                        username: username.into(),
+                        name: None,
+                        email: None,
+                    },
+                    UserRole::User,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    store
+        .writer
+        .grant_memory(users[0], project, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let api = api_router(store.reader.clone(), wiki.clone());
+    let web = router(store.reader.clone(), wiki);
+    for name in ["api", "acme-api"] {
+        for (app, uri) in [
+            (&api, format!("/workspaces/default/projects/{name}/pages")),
+            (&api, format!("/workspaces/default/projects/{name}/recent")),
+            (
+                &api,
+                format!("/workspaces/default/projects/{name}/pages/notes/alias.md"),
+            ),
+            (&web, format!("/w/default/{name}")),
+            (&web, format!("/w/default/{name}/p/notes/alias.md")),
+        ] {
+            let (status, body) = get_text(app, &uri, Some(users[1])).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            assert!(!body.contains("aliaslookupword"), "{uri}: {body}");
+            let (status, body) = get_text(app, &uri, Some(users[0])).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.contains("notes/alias.md"), "{uri}: {body}");
+        }
+    }
 }
 
 #[tokio::test]

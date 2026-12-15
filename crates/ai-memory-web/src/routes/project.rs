@@ -60,6 +60,7 @@ pub(crate) async fn handler(
         Ok(authorized) => authorized,
         Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
     };
+    let project = super::stored_project_name(&state, &workspace, project, authorized).await;
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
         &i18n, &state, workspace, project, caller, authorized, owner, query,
@@ -464,10 +465,10 @@ async fn sessions(
 
 /// The project whose pages this page lists, or `None` when there is none.
 ///
-/// Matches the exact name, as `list_unexpired_pages` does, so an alias that
-/// resolves to another project cannot put that project's mail beside these
-/// pages. A URL that names no project renders an empty mailbox, as it renders
-/// no pages.
+/// Matches the exact stored name the page list reads by
+/// ([`super::stored_project_name`]), so the mail shown is always the listed
+/// pages' project's. A URL that names no project renders an empty mailbox, as
+/// it renders no pages.
 async fn mailbox_scope(
     state: &WebState,
     workspace: &str,

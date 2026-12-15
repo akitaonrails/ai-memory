@@ -222,6 +222,11 @@ version in [`docs/changelog/`](docs/changelog/):
   every harness. The native hook now judges a tool call's arguments from the
   directory the command ran in as well as the directory the event routes by,
   and keeps the stricter decision. (GHSA-ggr4-c8cm-jj9p)
+- Made every `/api/v1` and web project route answer the same for a project
+  named by its canonical or legacy alias. The page list, single-page read and
+  plain `recent` route, and the web project page, page view and mailbox,
+  matched the URL's name exactly and showed nothing for an alias that the
+  routes keyed by project id already followed. (#2955)
 
 ## [3.7.5] - 2026-12-12
 

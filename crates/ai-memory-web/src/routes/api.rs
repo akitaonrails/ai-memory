@@ -106,8 +106,8 @@ fn with_no_store(resp: Response) -> Response {
 /// Force the browser to revalidate a response that carries an `ETag`.
 ///
 /// `no-cache` lets the browser keep the body but never reuse it without first
-/// revalidating with `If-None-Match`. The single-page read runs `authorize_read`
-/// before it compares the tag, so a viewer without a grant gets 403 rather than
+/// revalidating with `If-None-Match`. The single-page read resolves and
+/// authorizes the project before it compares the tag, so a viewer without a grant gets 403 rather than
 /// a 304 served from the browser's copy, while a granted viewer still saves the
 /// body transfer on an unchanged page.
 fn with_revalidate(resp: Response) -> Response {
@@ -260,7 +260,7 @@ async fn pages_handler(
     Path((workspace, project)): Path<(String, String)>,
 ) -> Result<Response, Response> {
     let caller = super::caller_from_auth(level, viewer);
-    let _ = lookup_project(&state, &workspace, &project, caller).await?;
+    let (_, _, project) = lookup_named_project(&state, &workspace, &project, caller).await?;
     let pages = state
         .reader
         .list_unexpired_pages(&workspace, &project)
@@ -277,9 +277,7 @@ async fn page_handler(
     Path((workspace, project, path)): Path<(String, String, String)>,
 ) -> Result<Response, Response> {
     let caller = super::caller_from_auth(level, viewer);
-    super::authorize_read(&state, caller, &workspace, &project)
-        .await
-        .map_err(scope_error_response)?;
+    let (_, _, project) = lookup_named_project(&state, &workspace, &project, caller).await?;
     let meta = state
         .reader
         .page_meta(&workspace, &project, &path)
@@ -815,7 +813,8 @@ async fn recent_handler(
     Query(query): Query<RecentQuery>,
 ) -> Result<Response, Response> {
     let caller = super::caller_from_auth(level, viewer);
-    let (workspace_id, project_id) = lookup_project(&state, &workspace, &project, caller).await?;
+    let (workspace_id, project_id, project) =
+        lookup_named_project(&state, &workspace, &project, caller).await?;
     let limit = query.limit.clamp(1, 100);
     if query.updated_since.is_none() && query.cursor.is_none() {
         let pages = state
@@ -1533,6 +1532,28 @@ async fn lookup_project(
         }
         other => scope_error_response(other),
     })
+}
+
+/// [`lookup_project`] and the project's stored name.
+///
+/// The resolver also accepts a project's `canonical_name` or `legacy_name`,
+/// as MCP tools do, and every route keyed by the resolved ids follows it. The
+/// routes that read pages by name use the stored one, so an alias lists the
+/// same pages there instead of none (#2955).
+async fn lookup_named_project(
+    state: &WebState,
+    workspace: &str,
+    project: &str,
+    caller: ScopeCaller,
+) -> Result<(WorkspaceId, ProjectId, String), Response> {
+    let (workspace_id, project_id) = lookup_project(state, workspace, project, caller).await?;
+    let name = state
+        .reader
+        .project_name_by_id(workspace_id, project_id)
+        .await
+        .map_err(internal_error)?
+        .ok_or_else(|| not_found(format!("project '{project}' not found")))?;
+    Ok((workspace_id, project_id, name))
 }
 
 async fn enrich_hits(
