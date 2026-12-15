@@ -14,6 +14,7 @@
 #   5. Re-renders the marketplace plugins (plugins/, .claude-plugin/,
 #      .agents/plugins/) so every plugin version is X.Y.Z and every catalog
 #      entry points at the vX.Y.Z tag this release creates.
+#   5b. Pins the ai-memory image in the docker/ compose templates to X.Y.Z.
 #   6. Moves CHANGELOG.md [Unreleased] entries to a new [X.Y.Z] section
 #      dated today.
 #   7. Commits those files as "release: vX.Y.Z".
@@ -133,6 +134,30 @@ cargo update --workspace --offline 2>/dev/null || cargo update --workspace
 echo "==> Re-rendering the marketplace plugins for ${VERSION}"
 cargo run --quiet --locked --bin ai-memory -- render-plugins --out "$REPO_ROOT"
 
+# ── pin the compose templates to this release ─────────────────────────────
+
+# The shipped compose templates pin the ai-memory image to the release tag
+# (#2931); a packaging test fails when they disagree with Cargo.toml.
+COMPOSE_TEMPLATES=(
+  "$REPO_ROOT/docker/docker-compose.prod.yml.example"
+  "$REPO_ROOT/docker/compose.tls.caddy.yml"
+  "$REPO_ROOT/docker/compose.tls.cloudflared.yml"
+)
+echo "==> Pinning the compose templates to akitaonrails/ai-memory:${VERSION}"
+python3 - "$VERSION" "${COMPOSE_TEMPLATES[@]}" <<'PYEOF'
+import pathlib, re, sys
+
+version, *files = sys.argv[1:]
+pattern = re.compile(r'^(\s*image:\s*akitaonrails/ai-memory:)\S+$', re.MULTILINE)
+for name in files:
+    path = pathlib.Path(name)
+    text = path.read_text()
+    new_text, count = pattern.subn(lambda m: m.group(1) + version, text)
+    if count != 1:
+        sys.exit(f"ERROR: expected one ai-memory image line in {name}, found {count}")
+    path.write_text(new_text)
+PYEOF
+
 # ── update CHANGELOG.md ────────────────────────────────────────────────────
 
 echo "==> Updating CHANGELOG.md"
@@ -192,7 +217,7 @@ fi
 # ── commit + tag ───────────────────────────────────────────────────────────
 
 echo "==> Committing release files"
-git add "$CARGO_TOML" "$CHANGELOG" Cargo.lock \
+git add "$CARGO_TOML" "$CHANGELOG" Cargo.lock "${COMPOSE_TEMPLATES[@]}" \
   "$REPO_ROOT/plugins" "$REPO_ROOT/.claude-plugin" "$REPO_ROOT/.agents/plugins"
 git commit -m "release: ${TAG}"
 

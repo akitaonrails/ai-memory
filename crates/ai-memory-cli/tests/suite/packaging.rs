@@ -504,17 +504,30 @@ fn docker_compose_templates_do_not_track_latest() {
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|rest| rest.strip_suffix('"'))
         .expect("workspace Cargo.toml has a version line");
+    let release = read_repo("bin/release");
     for file in [
         "docker/docker-compose.prod.yml.example",
         "docker/compose.tls.caddy.yml",
         "docker/compose.tls.cloudflared.yml",
     ] {
+        // `bin/release` rewrites the pin, or the release commit fails this
+        // test the moment Cargo.toml is bumped.
+        assert!(
+            release.contains(&format!("$REPO_ROOT/{file}")),
+            "bin/release must pin {file} to the release version"
+        );
         let text = read_repo(file);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with("image:") || !trimmed.contains("akitaonrails/ai-memory") {
-                continue;
-            }
+        let image_lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("image:") && line.contains("akitaonrails/ai-memory"))
+            .collect();
+        assert_eq!(
+            image_lines.len(),
+            1,
+            "{file} must name the ai-memory image exactly once: {image_lines:?}"
+        );
+        for trimmed in image_lines {
             assert!(
                 !trimmed.ends_with(":latest"),
                 "{file} tracks a mutable ai-memory tag: {trimmed}"

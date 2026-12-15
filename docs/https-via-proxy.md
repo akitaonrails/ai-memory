@@ -71,13 +71,14 @@ involvement after first start.
 
 ### Compose template
 
-Copy `docker/compose.tls.caddy.yml` to your deploy directory. The
-relevant block is:
+Copy `docker/compose.tls.caddy.yml` to your deploy directory. It pins the
+ai-memory image to the release it shipped with; to upgrade, change the tag
+and run `docker compose up -d`. The relevant block is:
 
 ```yaml
 services:
   ai-memory:
-    image: akitaonrails/ai-memory:latest
+    image: akitaonrails/ai-memory:<version>
     container_name: ai-memory
     restart: unless-stopped
     expose:
@@ -283,12 +284,13 @@ install step.
 
 ### Compose template
 
-Copy `docker/compose.tls.cloudflared.yml`. The relevant block:
+Copy `docker/compose.tls.cloudflared.yml`. Like the Caddy template, it pins
+the ai-memory image to a release tag. The relevant block:
 
 ```yaml
 services:
   ai-memory:
-    image: akitaonrails/ai-memory:latest
+    image: akitaonrails/ai-memory:<version>
     container_name: ai-memory
     restart: unless-stopped
     expose:
