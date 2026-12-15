@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   put the bearer back in `ps` argv, against the rule #552 introduced. The
   request now goes out unauthenticated when staging fails (the server
   answers 4xx, which the spool does not retry), so the bearer never
-  reaches argv.
+  reaches argv. (#2933)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
