@@ -18,7 +18,7 @@ version in [`docs/changelog/`](docs/changelog/):
   sanitizer, and checkpoint blobs capture external edits too (`commit_all`
   walks the working tree), so a hand-edited file carrying a secret was
   restored verbatim into the row, FTS and embeddings. Restore now scrubs
-  like `write_page` and `apply_batch` do.
+  like `write_page` and `apply_batch` do. (#2924)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
