@@ -1847,6 +1847,13 @@ impl Wiki {
         restore_trust: RestoreTrust,
     ) -> WikiResult<PageId> {
         refuse_scope_manifest(&path)?;
+        // Defence-in-depth: checkpoint blobs capture external edits too
+        // (`commit_all` walks the working tree), so a hand-edited file that
+        // carried a secret would otherwise be restored verbatim into the row,
+        // FTS and embeddings. Every sibling write path scrubs at this
+        // boundary; restore is a write path.
+        md.body = self.sanitizer.scrub(&md.body);
+        scrub_frontmatter_strings(&mut md.frontmatter, &self.sanitizer);
         let (id, body, abstract_text) = {
             let _guard = self.mutation_lock.read().await;
             // Restore shares the writer/reindex lock, including the disk read
@@ -6930,6 +6937,48 @@ mod tests {
         assert!(meta.pinned);
         let md = wiki.read_page(ws, proj, &path).unwrap();
         assert_eq!(md.body.trim(), "old");
+    }
+
+    #[tokio::test]
+    async fn restore_page_from_checkpoint_scrubs_secrets_at_the_wiki_boundary() {
+        // Checkpoint blobs capture external edits too (commit_all walks the
+        // working tree), so a hand-edited file carrying a secret can be
+        // restored unscrubbed into the row, FTS and embeddings unless the
+        // restore path scrubs like every other wiki write path does.
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let path = PagePath::new("notes/leaky-restore.md").unwrap();
+        let abs = wiki.abs_path(ws, proj, &path);
+        std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        std::fs::write(
+            &abs,
+            "---\ntitle: Leaky\n---\nwe pasted ANTHROPIC_API_KEY=sk-ant-leak-1234567890abcdef \
+             and the canary sk-canary-LEAK_ME_PLEASE_xxxxxxxxxxxx into the notes",
+        )
+        .unwrap();
+        let rev = wiki.commit_all("checkpoint").unwrap().unwrap().to_string();
+        wiki.delete_page(ws, proj, &path, None, None).await.unwrap();
+
+        wiki.restore_page_from_checkpoint(ws, proj, path.clone(), &rev)
+            .await
+            .unwrap();
+
+        let md = wiki.read_page(ws, proj, &path).unwrap();
+        assert!(
+            md.body.contains("[REDACTED:"),
+            "expected redaction in restored body: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("sk-ant-leak"),
+            "anthropic key leaked into restored page: {}",
+            md.body
+        );
+        assert!(
+            !md.body.contains("LEAK_ME_PLEASE"),
+            "canary leaked into restored page: {}",
+            md.body
+        );
     }
 
     #[tokio::test]
