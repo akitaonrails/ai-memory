@@ -537,6 +537,20 @@ pub fn ensure_scheduler_state(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
 ) -> StoreResult<()> {
+    ensure_scheduler_state_in(conn, workspace_id, project_id)
+}
+
+/// [`ensure_scheduler_state`] against an open transaction, so project
+/// creation can commit the scheduler row atomically with the project row
+/// (invariant: derived state commits with the data).
+///
+/// # Errors
+/// Returns an error when the underlying SQLite statements fail.
+pub fn ensure_scheduler_state_in(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
     let watermark_ended_at = conn.query_row(
         "SELECT COALESCE(MAX(ended_at), 0) FROM sessions \

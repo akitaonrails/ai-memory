@@ -746,10 +746,13 @@ pub fn get_or_create_project_as(
             }
         }
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    // The scheduler-state row commits in the same transaction as the
+    // project row: a crash between a separate commit and this insert used to
+    // leave a project with no scheduler state until a later call healed it.
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state_in(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     if created {
         warn_project_name_in_other_workspaces(name, &also_in);
     }
@@ -898,10 +901,10 @@ pub(crate) fn resolve_project_name_for_write(
         .err(),
         None => None,
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state_in(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     warn_project_name_in_other_workspaces(requested, &also_in);
     Ok(ProjectNameWriteResolution {
         project_id: id,
@@ -1249,10 +1252,10 @@ pub fn resolve_project_by_identity(
             }
         }
     };
-    tx.commit()?;
-    if resolution.created() && scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if resolution.created() && scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state_in(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     Ok((id, resolution))
 }
 
@@ -11755,6 +11758,56 @@ pub(crate) mod tests {
                 )
             });
         }
+    }
+
+    /// The scheduler-state row commits in the same transaction as the
+    /// project row: a failure creating it must leave no project behind, and
+    /// a success must leave both. Before the fix the project committed first
+    /// and the scheduler row was a separate statement, so a crash between
+    /// them left a project with no scheduler state.
+    #[test]
+    fn scheduler_state_commits_with_the_project_creation() {
+        let (_tmp, mut conn, ws, _proj) = fresh_db();
+        // Make the scheduler-state insert fail once: the project creation
+        // must roll back with it, not commit alone.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_scheduler_state BEFORE INSERT ON auto_improve_scheduler_state \
+             BEGIN SELECT RAISE(ABORT, 'forced scheduler state failure'); END;",
+        )
+        .unwrap();
+        let err = get_or_create_project(&mut conn, &ws, "atomic-scope", None)
+            .expect_err("the forced scheduler-state failure must abort project creation");
+        assert!(
+            err.to_string().contains("forced scheduler state failure"),
+            "expected the scheduler-state failure, got: {err}"
+        );
+        let projects_after_failure: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE name = 'atomic-scope'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            projects_after_failure, 0,
+            "project row must not survive a failed scheduler-state insert"
+        );
+
+        conn.execute_batch("DROP TRIGGER fail_scheduler_state;")
+            .unwrap();
+        let project_id = get_or_create_project(&mut conn, &ws, "atomic-scope", None).unwrap();
+        let scheduler_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_improve_scheduler_state \
+                 WHERE workspace_id = ?1 AND project_id = ?2",
+                params![ws.as_bytes(), project_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler_rows, 1,
+            "a successful creation must leave both rows committed"
+        );
     }
 
     #[test]

@@ -13,6 +13,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Committed the auto-improve scheduler-state row in the same transaction
+  as the project row. Project creation used to commit first and insert
+  the scheduler state afterwards, so a crash in between left a project
+  with no scheduler state until a later call healed it. The three project
+  creation paths now insert it inside the transaction.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
