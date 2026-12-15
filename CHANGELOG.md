@@ -95,6 +95,8 @@ version in [`docs/changelog/`](docs/changelog/):
   reranker options or server environment overrides from the baseline. (#2916)
 - Documented how to point a memory page at a project ledger kept outside Git
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
+- Kept response counts, token totals and rows on the project and session
+  dashboards consistent when a new response arrives while the report loads. (#2939)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the
   whole event into memory before parsing it. A payload past 10 MiB could be
   written to the spool but never read back out of it, so the front door now
