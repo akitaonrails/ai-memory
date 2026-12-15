@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `docker-compose.prod.yml.example` and both TLS templates tracked the
   mutable tag, so `docker compose pull` silently upgraded a host holding
   bearer tokens. The templates now carry the current release version, and
-  a packaging test keeps the tag in step with `Cargo.toml`.
+  a packaging test keeps the tag in step with `Cargo.toml`. (#2931)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
