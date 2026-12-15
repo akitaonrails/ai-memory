@@ -896,6 +896,39 @@ fn an_offline_session_pin_survives_its_first_delivery_window() {
 }
 
 #[test]
+fn a_delayed_duplicate_enqueue_cannot_shorten_the_delivery_pin() {
+    let root = fixture("delayed-enqueue-pin");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let mut producer = Queue::open(&dir).unwrap();
+    let event = valid("first", "claude-code", "session-start", "shared");
+    queue.enqueue(std::slice::from_ref(&event), 100).unwrap();
+
+    // The producer samples the clock before waiting for the SQLite writer.
+    // Its duplicate can commit after the flush stamps a newer delivery.
+    let sampled_at = 150;
+    let delivered_at = 200;
+    queue
+        .stamp_attempt(std::slice::from_ref(&event.ingest_key), delivered_at)
+        .unwrap();
+    let duplicate = producer
+        .enqueue(std::slice::from_ref(&event), sampled_at)
+        .unwrap();
+    assert_eq!(duplicate.recognized, 1);
+    queue
+        .confirm(&[(event.ingest_key, "stored")], delivered_at)
+        .unwrap();
+
+    let now = sampled_at + identity::RETRY_WINDOW_MS + 1;
+    queue.prune(now).unwrap();
+    assert_eq!(queue.stats(now).unwrap().receipts, 1);
+    assert_eq!(queue.stats(now).unwrap().known_sessions, 1);
+    let expired = delivered_at + identity::RETRY_WINDOW_MS + 1;
+    queue.prune(expired).unwrap();
+    assert_eq!(queue.stats(expired).unwrap().known_sessions, 0);
+}
+
+#[test]
 fn delivery_attempt_refreshes_only_its_matching_agent_pin_monotonically() {
     let root = fixture("attempt-pin");
     let dir = bind(&root, "http://127.0.0.1:9/");
