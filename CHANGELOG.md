@@ -314,6 +314,11 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Filtered out expired messages before paginating pending mail in the web
+  inbox and outbox. A page of expired mail could hide a live message even
+  when the notification count showed one waiting. Full history keeps expired
+  messages until the next forget sweep. (#2857)
+
 - Preserved the later cooldown deadline when overlapping embedding requests
   fail on the same API key, so a shorter retry hint does not send traffic
   back to the key early. (#2776)

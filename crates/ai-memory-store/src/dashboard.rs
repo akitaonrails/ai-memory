@@ -191,9 +191,14 @@ impl ReaderPool {
                 MessageBox::Inbox => "to_project_id",
                 MessageBox::Outbox => "from_project_id",
             };
+            // Only the pending view tracks deliverable mail. The unfiltered
+            // history and the editing view must keep their rows until removal.
+            let pending_at = (state == Some(MessageState::Pending))
+                .then(|| jiff::Timestamp::now().as_microsecond());
             let mut stmt = conn.prepare(&format!(
                 "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
                  AND (?5 IS NULL OR state=?5) \
+                 AND (?6 IS NULL OR expires_at IS NULL OR expires_at > ?6) \
                  ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4",
                 crate::ops::MESSAGE_COLUMNS
             ))?;
@@ -204,6 +209,7 @@ impl ReaderPool {
                     limit.clamp(1, 100) as i64,
                     offset.min(i64::MAX as usize) as i64,
                     state.map(|s| s.as_str()),
+                    pending_at,
                 ],
                 crate::ops::row_to_agent_message,
             )?;

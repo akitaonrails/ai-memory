@@ -24,8 +24,10 @@ uses `Cache-Control: no-store`, and contains no message body or subject.
 Notification links open `/web/inbox?workspace=...&project=...&state=pending`.
 The optional `state` filter (`pending`, `claimed`, `cancelled`, or empty for
 all) is applied before history pagination, and unknown states are refused.
-Received mail defaults to `pending` when `state` is omitted, and an empty
-`state=` shows all history. Sent mail defaults to all states.
+Received mail defaults to `pending` when `state` is omitted. In either mailbox,
+the pending filter excludes expired messages before pagination. An empty
+`state=` shows all history, including expired messages until the next forget
+sweep removes them. Sent mail defaults to all states.
 
 Project and session HTML views accept `calls_q` (a literal model, harness or
 response substring, at most 256 characters), `calls_sort=tokens|recent`,
