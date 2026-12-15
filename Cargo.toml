@@ -189,6 +189,9 @@ unicode_categories = "0.1"
 shlex = "1.3"
 # Markdown parsing; the web crate adds the `html` feature.
 pulldown-cmark = { version = "0.13", default-features = false }
+# Server-side Mermaid renderer for /web wiki pages. `default-features = false`
+# drops its CLI and the PNG backend (resvg), which loads system fonts.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 # Linux/macOS filesystem calls (cli only, behind a target cfg).
 rustix = { version = "1.1.6", features = ["fs"] }
 

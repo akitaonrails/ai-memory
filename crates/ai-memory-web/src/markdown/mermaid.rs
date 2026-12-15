@@ -78,7 +78,12 @@ struct Image {
 
 fn image(source: &str) -> Option<Image> {
     // Limit parser input before expansion and graph size before layout.
-    if source.len() > MAX_SOURCE
+    // The renderer's fast text metrics cover ASCII only: any other character
+    // makes it scan the system fonts and copy one into `$XDG_CACHE_HOME/mmdr`
+    // (or `~/.cache/mmdr`), a filesystem write on a page read. Non-ASCII
+    // diagrams stay code until the renderer can measure them without that.
+    if !source.is_ascii()
+        || source.len() > MAX_SOURCE
         || source.lines().count() > 128
         || source.contains("%%{")
         || source.matches('&').count() > 32
@@ -93,6 +98,10 @@ fn image(source: &str) -> Option<Image> {
         .split_whitespace()
         .next()?
         .trim_end_matches(';');
+    // Entity-relationship diagrams are left out: their renderer measures
+    // attribute text with real font metrics whatever `fast_text_metrics`
+    // says, which scans the system fonts and copies them into
+    // `$XDG_CACHE_HOME/mmdr` (or `~/.cache/mmdr`) on a page read.
     if !matches!(
         kind,
         "graph"
@@ -101,7 +110,6 @@ fn image(source: &str) -> Option<Image> {
             | "classDiagram"
             | "stateDiagram"
             | "stateDiagram-v2"
-            | "erDiagram"
     ) {
         return None;
     }
@@ -152,11 +160,10 @@ mod tests {
     fn supported_diagrams_render() {
         for source in [
             "graph TD\n    A --> B",
-            "flowchart LR\n    A[Início] --> B[Fim]",
+            "flowchart LR\n    A[Start] --> B[End]",
             "sequenceDiagram\n    A->>B: Hello",
             "classDiagram\n    Page --> Project",
             "stateDiagram-v2\n    [*] --> Ready",
-            "erDiagram\n    PROJECT ||--o{ PAGE : contains",
         ] {
             assert!(image(source).is_some(), "{source}");
         }
@@ -168,6 +175,8 @@ mod tests {
             "flowchart LR\nA -->",
             "flowchart TD\nsubgraph unclosed\nA --> B",
             "not a diagram",
+            "flowchart LR\n    A[Início] --> B[Fim]",
+            "erDiagram\n    PROJECT ||--o{ PAGE : contains",
             "graph TD\nA --> B\nstyle A fill:url(https://example.invalid)",
             "graph TD\nA --> B\nclick A \"https://example.invalid\"",
             "%%{init: {}}%%\nflowchart LR\nA --> B",
@@ -186,5 +195,62 @@ mod tests {
         assert_eq!(out.matches("<figure").count(), MAX_DIAGRAMS);
         assert_eq!(out.matches("language-mermaid").count(), MAX_DIAGRAMS + 1);
         assert!(out.ends_with("</code></pre>\n"));
+    }
+
+    /// A page read must not touch the filesystem. The renderer keeps a font
+    /// cache under `$XDG_CACHE_HOME/mmdr` (else `$HOME/.cache/mmdr`), written
+    /// whenever it falls back to real font metrics. The child process points
+    /// both at an empty directory and renders every supported kind, with the
+    /// labels and members that reach text measurement, plus the two inputs
+    /// that write it: a non-ASCII label and an entity-relationship diagram
+    /// with attributes.
+    #[test]
+    fn rendering_writes_no_font_cache() {
+        const CHILD_MARKER: &str = "AI_MEMORY_TEST_MERMAID_FONT_CACHE_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            let fences = [
+                "flowchart LR\n    A[Start] -->|label| B{Choice}\n    B --> C((Done))",
+                "graph TD\n    subgraph one\n    A --> B\n    end",
+                "sequenceDiagram\n    A->>B: Hello there\n    B->>A: Reply",
+                "classDiagram\n    class Page {\n        +String title\n        +render() bool\n    }\n    Page --> Project",
+                "stateDiagram-v2\n    [*] --> Ready\n    Ready --> Done : finish",
+                "flowchart LR\n    A[Início] --> B[Olá]",
+                "erDiagram\n    PROJECT {\n        string name PK\n        int id FK\n    }\n    PROJECT ||--o{ PAGE : contains",
+            ];
+            let body: String = fences
+                .iter()
+                .map(|fence| format!("```mermaid\n{fence}\n```\n\n"))
+                .collect();
+            let mut out = String::new();
+            let locale = Localizer::new(Language::English);
+            html::push_html(&mut out, diagrams(Parser::new(&body), &locale));
+            // Every supported kind above must reach the renderer.
+            assert!(out.matches("<figure").count() >= fences.len() - 2, "{out}");
+            println!("mermaid-font-cache-child-rendered");
+            return;
+        }
+
+        let cache = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("markdown::mermaid::tests::rendering_writes_no_font_cache")
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("XDG_CACHE_HOME", cache.path())
+            .env("HOME", cache.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("mermaid-font-cache-child-rendered"),
+            "child test failed:\nstdout: {stdout}\nstderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written: Vec<_> = std::fs::read_dir(cache.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert!(written.is_empty(), "rendering wrote {written:?}");
     }
 }

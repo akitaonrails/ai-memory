@@ -162,9 +162,12 @@ Expanda **Ver código Mermaid** para copiar o código. O download da página
 preserva o Markdown original.
 
 O navegador aceita um subconjunto da sintaxe Mermaid para fluxogramas e
-diagramas de sequência, classes, estados e entidade-relacionamento. Blocos
+diagramas de sequência, classes e estados. Blocos
 incompatíveis, erros de sintaxe detectados, estilos personalizados, diretivas de inicialização e
-nós clicáveis aparecem como código. Isso também acontece quando as duas
+nós clicáveis aparecem como código. Diagramas com texto fora do ASCII (letras
+acentuadas, por exemplo) também aparecem como código, porque medir esse texto
+faria o renderizador ler as fontes do sistema e gravar um cache de fontes a
+cada visualização. Isso também acontece quando as duas
 vagas de renderização estão ocupadas. Cada página tenta desenhar até oito
 diagramas. Cada um pode ter até 8 KiB de código, 128 linhas, 32 caracteres
 `&`, 64 nós, 96 arestas e 12 subgrafos. O SVG pode ter até 8192 pixels

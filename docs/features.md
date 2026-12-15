@@ -161,10 +161,12 @@ JavaScript, network requests to diagram services or migration are needed.
 Expand **View Mermaid source** to copy the code. Page downloads keep the
 original Markdown.
 
-The viewer supports a subset of Mermaid flowcharts, sequence, class, state
-and entity-relationship diagrams. It leaves unsupported blocks, detected
+The viewer supports a subset of Mermaid flowcharts, sequence, class and
+state diagrams. It leaves unsupported blocks, detected
 syntax errors and diagrams with custom styles, initialization directives or clickable
-nodes as code. The same fallback applies when both rendering slots are
+nodes as code. Diagrams containing non-ASCII text (accented letters, for
+example) also stay code, because measuring that text would make the renderer
+read the system fonts and write a font cache on a page view. The same fallback applies when both rendering slots are
 busy. Each page tries up to eight diagrams, each limited to 8 KiB of source,
 128 lines, 32 ampersands, 64 nodes, 96 edges and 12 subgraphs. The SVG
 must fit within 8192 pixels on each axis and 256 KiB.

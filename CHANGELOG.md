@@ -13,8 +13,9 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
-- Added local rendering of Mermaid diagrams in wiki pages, with expandable
-  source and a code fallback for unsupported diagrams. (#2908)
+- Added local rendering of Mermaid flowchart, sequence, class and state
+  diagrams in wiki pages, with expandable source and a code fallback for
+  unsupported diagrams, including any with non-ASCII text. (#2908)
 
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to

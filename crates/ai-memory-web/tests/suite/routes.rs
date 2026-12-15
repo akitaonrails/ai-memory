@@ -8216,7 +8216,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    A->>B: Olá
+    A->>B: Hello
 ```
 
 ```mermaid
