@@ -146,10 +146,8 @@ pub async fn embed_search_query(embedder: &dyn Embedder, query: &str) -> Option<
 
 /// Default per-request timeout for HTTP embedders. 120s tolerates a
 /// cold-load of the embedding model on a local engine (Ollama unload →
-/// reload can take ~30s); operators can override it via
-/// `ProviderConfig::request_timeout_secs`, threaded through
-/// `EmbedderConfig::timeout_secs`. Chat providers always honoured that
-/// setting; embedders hardcoding it was the inconsistency this fixes.
+/// reload can take ~30s); operators override it through
+/// `EmbedderConfig::timeout_secs` (`embedding_timeout_secs` in config).
 pub(crate) const DEFAULT_EMBEDDER_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// OpenAI Embeddings API (`text-embedding-3-small` by default, 1536 dim).

@@ -813,6 +813,14 @@ pub struct Config {
     /// `AI_MEMORY_EMBEDDING_DOCUMENT_PREFIX` (same raw-env overlay as
     /// `embedding_query_prefix`).
     pub embedding_document_prefix: Option<String>,
+    /// Per-request timeout, in seconds, for the HTTP embedders (`openai`,
+    /// `openai-compat`, `voyage`, `google`, `copilot`). Unset keeps each
+    /// embedder's own default: 120s for the hosted and OpenAI-compatible
+    /// embedders (room for a local engine to reload an unloaded model) and
+    /// the Copilot client's 300s. A search waits this long for the query
+    /// vector before it degrades to FTS5, so it is kept apart from
+    /// `llm_timeout_secs`. Set with `AI_MEMORY_EMBEDDING_TIMEOUT_SECS`.
+    pub embedding_timeout_secs: Option<u64>,
     /// `embedding_fallback_api_key_envs`: names of environment variables
     /// holding reserve API keys for the configured embedding provider, tried
     /// in order after its own key when that key reports exhausted credit or
@@ -1909,6 +1917,7 @@ impl Default for Config {
             embedding_base_url: None,
             embedding_query_prefix: None,
             embedding_document_prefix: None,
+            embedding_timeout_secs: None,
             embedding_fallback_api_key_envs: Vec::new(),
             decay: DecaySettings::default(),
             maintenance: MaintenanceSettings::default(),
@@ -3518,6 +3527,14 @@ impl Config {
         }
         // Zero would time out every rerank before the provider is called,
         // silently turning reranking off while it still reports as enabled.
+        // Zero would time out every embedding request before it is sent,
+        // leaving hybrid search on FTS5 while it still reports as enabled.
+        if config.embedding_timeout_secs == Some(0) {
+            anyhow::bail!(
+                "embedding_timeout_secs must be at least 1 second (got 0); \
+                 AI_MEMORY_EMBEDDING_TIMEOUT_SECS is read in seconds"
+            );
+        }
         if config.rerank_timeout_secs == 0 {
             anyhow::bail!(
                 "rerank_timeout_secs must be at least 1 second (got {}); \
@@ -4214,7 +4231,7 @@ impl Config {
             defaulted,
             query_prefix,
             document_prefix,
-            timeout_secs: Some(self.llm_timeout_secs),
+            timeout_secs: self.embedding_timeout_secs,
         }))
     }
 
@@ -7899,6 +7916,40 @@ input_token_safety_margin = {margin}
         std::fs::write(&config_path, "rerank_timeout_secs = 60\n").unwrap();
         let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
         assert_eq!(cfg.rerank_timeout_secs, 60);
+    }
+
+    /// Unset keeps every embedder's own default (`None` reaches the
+    /// factory); a configured value reaches `EmbedderConfig`, and zero is
+    /// refused at load.
+    #[test]
+    fn load_round_trips_the_embedding_timeout_and_rejects_zero() {
+        let tmp = TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(&config_path, "embedding_provider = \"openai-compat\"\nembedding_base_url = \"http://127.0.0.1:11434/v1\"\nembedding_model = \"m\"\nembedding_dim = 8\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        assert_eq!(cfg.embedding_timeout_secs, None);
+        let embedder = cfg.embedder_config().unwrap().unwrap();
+        assert_eq!(
+            embedder.timeout_secs, None,
+            "unset must keep the embedder default"
+        );
+
+        std::fs::write(&config_path, "embedding_provider = \"openai-compat\"\nembedding_base_url = \"http://127.0.0.1:11434/v1\"\nembedding_model = \"m\"\nembedding_dim = 8\nembedding_timeout_secs = 15\nllm_timeout_secs = 900\n").unwrap();
+        let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
+        let embedder = cfg.embedder_config().unwrap().unwrap();
+        assert_eq!(
+            embedder.timeout_secs,
+            Some(15),
+            "the embedding timeout, not llm_timeout_secs, reaches the embedder"
+        );
+
+        std::fs::write(&config_path, "embedding_timeout_secs = 0\n").unwrap();
+        let error = Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+            .expect_err("a zero embedding timeout must fail closed");
+        assert!(
+            error.to_string().contains("embedding_timeout_secs"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]

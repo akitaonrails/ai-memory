@@ -258,9 +258,8 @@ pub struct EmbedderConfig {
     /// Nemotron-3-Embed / base E5 — not every model needs one; see
     /// `query_prefix`'s doc comment).
     pub document_prefix: String,
-    /// Per-request HTTP timeout in seconds, threaded to HTTP embedders
-    /// (`openai`, `openai-compat`, `voyage`, `google`, `copilot`) the same
-    /// way `ProviderConfig::request_timeout_secs` reaches chat providers.
+    /// Per-request HTTP timeout in seconds for the HTTP embedders
+    /// (`openai`, `openai-compat`, `voyage`, `google`, `copilot`).
     /// `None` keeps each embedder's own default (120s for the hosted HTTP
     /// embedders; the Copilot default for `copilot`). The `local` embedder
     /// runs in-process and ignores it.
@@ -1086,6 +1085,7 @@ mod tests {
             defaulted: false,
             query_prefix: String::new(),
             document_prefix: String::new(),
+            timeout_secs: None,
         }
     }
 
