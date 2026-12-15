@@ -770,6 +770,16 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
     (values_clause, sql_params)
 }
 
+/// Drop fused hits whose authority row could not be resolved. Without it a
+/// hit is returned with the placeholder `ModelGenerated` trust class and no
+/// `tool_result` demotion, which is worse than dropping the hit.
+fn retain_hits_with_authority(
+    out: &mut Vec<(PageHit, Option<SearchExplain>)>,
+    authorities: &std::collections::HashMap<PageId, PageAuthority>,
+) {
+    out.retain(|(hit, _)| authorities.contains_key(&hit.id));
+}
+
 fn rerank_page_hits(
     candidates: Vec<(PageHit, PageAuthority)>,
     limit: usize,
@@ -10290,6 +10300,11 @@ impl ReaderPool {
             std::collections::HashMap::new()
         };
         let tool_result_weight = tuning.effective_tool_result_weight();
+        // A hit the authority query could not resolve (deleted, or rotated
+        // non-latest, between the stream read and this lookup) has no trust
+        // class and no authority factor: keeping it would return it labelled
+        // `ModelGenerated` and skip the tool_result demotion. Drop it instead.
+        retain_hits_with_authority(&mut out, &authorities);
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -18809,6 +18824,63 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hits_without_an_authority_row_are_dropped() {
+        use super::{
+            PageAuthority, PageHit, PageId, PagePath, SearchExplain, TrustClass,
+            retain_hits_with_authority,
+        };
+
+        // A fused hit whose authority row could not be resolved (the page
+        // was deleted or rotated non-latest between the stream read and the
+        // authority lookup) has no trust class and no demotion factor;
+        // retaining it would return it labelled ModelGenerated.
+        let keep_id = PageId::new();
+        let drop_id = PageId::new();
+        let mut out: Vec<(PageHit, Option<SearchExplain>)> = vec![
+            (
+                PageHit {
+                    id: keep_id,
+                    path: PagePath::new("notes/keep.md").unwrap(),
+                    title: "Keep".into(),
+                    snippet: String::new(),
+                    rank: -1.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+            (
+                PageHit {
+                    id: drop_id,
+                    path: PagePath::new("notes/drop.md").unwrap(),
+                    title: "Drop".into(),
+                    snippet: String::new(),
+                    rank: -2.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: TrustClass::ModelGenerated,
+                },
+                None,
+            ),
+        ];
+        let mut authorities = std::collections::HashMap::new();
+        authorities.insert(
+            keep_id,
+            PageAuthority::from_stored(
+                "notes/keep.md",
+                "note",
+                "semantic",
+                false,
+                "{}",
+                TrustClass::ModelGenerated,
+            ),
+        );
+        retain_hits_with_authority(&mut out, &authorities);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0.id, keep_id);
+    }
 
     #[tokio::test]
     async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
