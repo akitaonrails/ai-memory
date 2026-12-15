@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rejected `asOf` with `global: true` or `scopes` in `query`. The client used
+  to drop the historical cutoff and return current results. (#1519)
+
 - Kept the refreshed `capabilities()` result cached when an earlier probe
   finishes after the refresh.
 

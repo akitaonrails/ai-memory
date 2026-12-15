@@ -117,6 +117,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `reports/weekly ` also matched `reports/weekly-summary.md` and, with a small
   `limit`, could push the only literal match out of the results. A blank
   prefix still means no filter. (#2876)
+- Rejected `asOf` with `global: true` or `scopes` in the TypeScript SDK.
+  The client used to drop the date and return current results for a
+  historical query. (#1519)
 - Kept public tool results when a paged transcript import ends between a tool
   call and its result. A hook-attached `Stop` reads one page, so a page that
   ended on a call left the result to the next `Stop` or `SessionEnd`, which

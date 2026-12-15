@@ -450,6 +450,8 @@ export interface MultiProjectQueryArgs extends QueryBase {
   scope?: never;
   /** Not global. */
   global?: false;
+  /** Historical queries require a single project. */
+  asOf?: never;
   /** Also return superseded versions. */
   includeSuperseded?: boolean;
   /** Ask the server's LLM (if configured) for a cited answer over the hits. */
@@ -466,6 +468,8 @@ export interface GlobalQueryArgs extends QueryBase {
   scope?: never;
   /** Not allowed: a global query takes no scope. */
   scopes?: never;
+  /** Historical queries require a single project. */
+  asOf?: never;
 }
 
 /** Arguments of {@link AiMemoryClient.query}. */
