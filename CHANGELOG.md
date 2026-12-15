@@ -13,6 +13,8 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Preserved positional tabs in DOCX imports so values separated by a
+  `w:ptab` in Word no longer run together in the extracted text.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
