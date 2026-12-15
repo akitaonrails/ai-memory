@@ -273,6 +273,12 @@ fn launchd_agent_plist_is_home_independent_and_unthrottled() {
     assert!(agent.contains("<key>RunAtLoad</key>\n  <true/>"));
     assert!(agent.contains("<key>KeepAlive</key>\n  <true/>"));
 
+    // launchd's inherited soft limit can be 256 descriptors, which a busy
+    // server exhausts (#2936). The macOS-only plutil test checks the type.
+    assert!(agent.contains(
+        "<key>SoftResourceLimits</key>\n  <dict>\n    <key>NumberOfFiles</key>\n    <integer>65536</integer>\n  </dict>"
+    ));
+
     // launchctl addresses the job by Label, so a Label that disagrees with the
     // filename silently invalidates every bootout/kickstart command we publish.
     let label = Path::new(LAUNCHD_AGENT_PLIST)
@@ -300,6 +306,30 @@ fn launchd_agent_plist_is_a_valid_property_list() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn launchd_agent_sets_a_soft_file_limit_for_busy_servers() {
+    let output = Command::new("plutil")
+        .args([
+            "-extract",
+            "SoftResourceLimits.NumberOfFiles",
+            "raw",
+            "-expect",
+            "integer",
+            "-o",
+            "-",
+        ])
+        .arg(repo_root().join(LAUNCHD_AGENT_PLIST))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "65536");
 }
 
 #[test]
