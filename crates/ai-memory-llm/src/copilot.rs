@@ -1373,6 +1373,15 @@ mod tests {
             ),
             None
         );
+        // The bearer then goes to the https default, never the advertised
+        // cleartext host.
+        assert_eq!(
+            resolve_copilot_api_base_url(
+                None,
+                "tid=abc;proxy-ep=http://proxy.individual.githubcopilot.com;exp=1:mac"
+            ),
+            DEFAULT_COPILOT_API_BASE_URL
+        );
     }
 
     #[test]
