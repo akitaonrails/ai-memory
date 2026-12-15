@@ -118,6 +118,9 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
   rewrote commands containing non-ASCII paths with escapes and line breaks.
   Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
+- Stabilized the order of equally ranked versions of the same page in
+  `memory_query` with `include_superseded=true`. Repeating a limited query
+  could return a different version even when no pages changed. (#2942)
 - Resolved ordinary Markdown links on a nested page the same way in the web
   view and in the link index. A link starting with `./` or `../` resolves from
   the page's directory. A bare link such as `b.md` or `concepts/b.md` opens the
