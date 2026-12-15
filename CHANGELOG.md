@@ -13,8 +13,6 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
-- Preserved positional tabs in DOCX imports so values separated by a
-  `w:ptab` in Word no longer run together in the extracted text.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
@@ -80,6 +78,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Preserved literal `[[...]]` in nested and indented code blocks and
   multiline code spans during agentmemory vault imports. Reimporting
   an unedited page repairs examples rewritten by earlier versions. (#2748, #2861)
+- Preserved positional tabs in DOCX imports so values separated by a
+  `w:ptab` in Word no longer run together in the extracted text. (#2911)
 - Fixed `list-projects` listing every workspace when `--workspace` was
   empty or contained only whitespace. Omit the flag to list all
   workspaces. (#1774, #2879)
