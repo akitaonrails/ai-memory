@@ -23,6 +23,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `memory_lint` run reported the report itself as a broken link and each run
   returned one more finding than the last. The finding kind, severity and
   page list an LLM returns are escaped the same way. (#2886)
+- Moved hook log writes off the async runtime so a backup holding the
+  wiki snapshot lock no longer blocks a runtime worker per waiting hook.
+  Each hook still waits for its log write before continuing. (#2900, #2919)
 - Titled a page read from the database fallback the way the disk read does.
   When the page file was missing, `memory_read_page` returned a blank
   frontmatter `title` as `""` instead of the body's H1, and `/admin/read-page`
