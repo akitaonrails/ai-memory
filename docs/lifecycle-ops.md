@@ -1411,10 +1411,12 @@ Config edits and hook ledger appends are not atomic transactions with DB
 capture; the backup does not turn them into one. Staging needs temporary disk
 space for the database and an uncompressed archive, plus the compressed output.
 Allow time for staging when scheduling a large backup. There is no fixed
-time limit. Hook processing can wait on the ledger lock, and events may
-accumulate in the client spool. Prefer a quiet period for large stores.
-Cancelling the request leaves the locks in place until the staging worker
-finishes.
+time limit: the copy takes as long as the database's size needs. Hook
+processing can wait on the ledger lock, and events may accumulate in the
+client spool. Prefer a quiet period for large stores. When the request goes
+away (the client is stopped or disconnects), the worker stops at its next
+check, between SQLite copy steps or before it stages the wiki tree, and
+releases the locks. A wiki tree already being staged finishes first.
 
 The CLI replaces `--to` after receiving the full response and checking its gzip
 signature. An interrupted download or a body without that signature keeps the

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
@@ -256,6 +257,17 @@ pub struct MoveSessionOutcome {
     pub summary: MoveSessionSummary,
     /// Disposition of the on-disk session page file.
     pub file: SessionPageFile,
+}
+
+/// Raises its flag when dropped. A blocking worker that outlives a
+/// cancelled request checks it to release the locks it holds early.
+#[derive(Default)]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Wiki filesystem handle.
@@ -662,7 +674,7 @@ impl Wiki {
     /// # Errors
     /// Propagates snapshot, confinement, archive, I/O and reader-pool failures.
     pub async fn snapshot_archive(&self, reader: &ReaderPool) -> WikiResult<std::fs::File> {
-        self.snapshot_archive_with(reader, || {}).await
+        self.snapshot_archive_with(reader, |_| {}).await
     }
 
     async fn snapshot_archive_with<F>(
@@ -671,10 +683,14 @@ impl Wiki {
         after_database: F,
     ) -> WikiResult<std::fs::File>
     where
-        F: FnOnce() + Send + 'static,
+        F: FnOnce(&AtomicBool) + Send + 'static,
     {
         let guard = self.mutation_lock.clone().write_owned().await;
         let wiki = self.clone();
+        // Dropping this future (the client went away) tells the worker to
+        // stop at its next checkpoint instead of finishing the copy (#2900).
+        let cancel = CancelOnDrop::default();
+        let cancelled = Arc::clone(&cancel.0);
         reader
             .with_conn(move |conn| {
                 // The blocking task owns both guards, including after cancellation.
@@ -684,8 +700,15 @@ impl Wiki {
                     wiki.inspect_wiki_tree()?;
                     let staging = tempfile::tempdir()?;
                     let database = staging.path().join("memory.sqlite");
-                    ReaderPool::snapshot_connection_to(conn, &database)?;
-                    after_database();
+                    ReaderPool::snapshot_connection_to(conn, &database, &cancelled)?;
+                    after_database(&cancelled);
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "backup cancelled before staging the wiki",
+                        )
+                        .into());
+                    }
                     let mut file = tempfile::tempfile()?;
                     let mut archive = tar::Builder::new(&mut file);
                     archive.mode(tar::HeaderMode::Deterministic);
@@ -5437,9 +5460,10 @@ mod tests {
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    assert!(!cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5518,6 +5542,8 @@ mod tests {
         );
     }
 
+    /// The worker keeps the guard until it reaches a checkpoint, then sees
+    /// the cancellation and stops instead of staging the archive (#2900).
     #[tokio::test]
     async fn cancelling_online_snapshot_retains_the_mutation_guard_in_its_worker() {
         let tmp = TempDir::new().unwrap();
@@ -5525,13 +5551,15 @@ mod tests {
         let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (started, ready) = tokio::sync::oneshot::channel();
+        let (seen, observed) = std::sync::mpsc::channel();
         let snapshot_wiki = wiki.clone();
         let reader = store.reader.clone();
         let snapshot = tokio::spawn(async move {
             snapshot_wiki
-                .snapshot_archive_with(&reader, move || {
+                .snapshot_archive_with(&reader, move |cancelled| {
                     let _ = started.send(());
                     let _ = wait.recv();
+                    let _ = seen.send(cancelled.load(Ordering::Relaxed));
                 })
                 .await
         });
@@ -5551,6 +5579,12 @@ mod tests {
         let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), guard)
             .await
             .unwrap();
+        assert!(
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            "the worker must learn that its request was cancelled"
+        );
     }
 
     #[tokio::test]
