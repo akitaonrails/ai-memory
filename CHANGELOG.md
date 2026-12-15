@@ -100,6 +100,16 @@ version in [`docs/changelog/`](docs/changelog/):
   ReadWritePaths), so an AUR/RPM install kept a much wider kernel surface
   than the same binary on NixOS; the system manager can apply the
   capability and kernel directives the user unit cannot (#2781). (#2930)
+- Pinned the ai-memory image tag in the shipped Docker Compose templates
+  instead of `:latest`. `docs/deploy.md` already tells operators to pin a
+  version so an update is a deliberate change of tag, but
+  `docker-compose.prod.yml.example` and both TLS templates tracked the
+  mutable tag, so `docker compose pull` silently upgraded a host holding
+  bearer tokens. The templates now carry the current release version,
+  `bin/release` rewrites the tag on every bump, and a packaging test keeps
+  it in step with `Cargo.toml`. `ai-memory upgrade` now says when a compose
+  file keeps the container on a pinned tag after pulling a newer image,
+  instead of implying the server moved. (#2931)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

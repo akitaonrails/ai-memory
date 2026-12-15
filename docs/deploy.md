@@ -41,6 +41,8 @@ $EDITOR bin/deploy.env                # fill SERVER / DEPLOY_DIR / IMAGE
 
 cp docker/docker-compose.prod.yml.example docker/docker-compose.prod.yml
 $EDITOR docker/docker-compose.prod.yml   # set the image tag + adjust ports if needed
+                                         # (it pins the current release; for bin/deploy
+                                         # use the same tag as IMAGE, e.g. :homelab)
 
 cp docker/.env.production.example docker/.env.production
 $EDITOR docker/.env.production        # fill credentials; pick an LLM provider (model override optional)

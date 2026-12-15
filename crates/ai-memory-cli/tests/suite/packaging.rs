@@ -578,6 +578,58 @@ fn docker_source_build_uses_vendored_tailwind() {
     );
 }
 
+/// The shipped compose templates are what an operator copies to a homelab
+/// host holding bearer tokens and LLM keys. A mutable `:latest` tag on
+/// ai-memory itself turns `docker compose pull` into an unreviewed upgrade,
+/// and the release already publishes a versioned tag (`docs/deploy.md` says
+/// to pin a version rather than `latest`); the templates should pin it
+/// rather than track the floating tag.
+#[test]
+fn docker_compose_templates_do_not_track_latest() {
+    let cargo = read_repo("Cargo.toml");
+    let workspace_version = cargo
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("workspace Cargo.toml has a version line");
+    let release = read_repo("bin/release");
+    for file in [
+        "docker/docker-compose.prod.yml.example",
+        "docker/compose.tls.caddy.yml",
+        "docker/compose.tls.cloudflared.yml",
+    ] {
+        // `bin/release` rewrites the pin, or the release commit fails this
+        // test the moment Cargo.toml is bumped.
+        assert!(
+            release.contains(&format!("$REPO_ROOT/{file}")),
+            "bin/release must pin {file} to the release version"
+        );
+        let text = read_repo(file);
+        let image_lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("image:") && line.contains("akitaonrails/ai-memory"))
+            .collect();
+        assert_eq!(
+            image_lines.len(),
+            1,
+            "{file} must name the ai-memory image exactly once: {image_lines:?}"
+        );
+        for trimmed in image_lines {
+            assert!(
+                !trimmed.ends_with(":latest"),
+                "{file} tracks a mutable ai-memory tag: {trimmed}"
+            );
+            // The pinned tag must be the version the workspace ships, so
+            // the template does not drift from Cargo.toml between releases.
+            assert!(
+                trimmed.ends_with(&format!(":{workspace_version}")),
+                "{file} pins a tag that is not the workspace version: {trimmed}"
+            );
+        }
+    }
+}
+
 #[test]
 fn docker_context_excludes_operator_deployment_files() {
     let dockerignore = read_repo(".dockerignore");
