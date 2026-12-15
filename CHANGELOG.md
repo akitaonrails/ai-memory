@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   factor, so global search, project search, hybrid search, recent pages,
   entity hits, and graph neighbours could not tell a pinned page from an
   unpinned one. `PageAuthority` now carries the flag and hit construction
-  copies it; `list_pinned_pages` was already correct.
+  copies it; `list_pinned_pages` was already correct. (#2923)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
