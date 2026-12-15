@@ -264,6 +264,8 @@ character references retain their original spelling.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
   and reserved/internal destination prefixes are rejected. Duplicate generated
   destination paths abort planning.
+- Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
+  error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
