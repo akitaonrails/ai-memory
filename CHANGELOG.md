@@ -13,6 +13,13 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Folded case in the watcher's scope-manifest check the way the writer
+  does. `is_manifest_filename` compared `_meta.md` exactly, so on a
+  case-sensitive filesystem a project-root `_META.md` or `_Meta.md` was
+  indexed as a page at a path the writer refuses to manage, and on
+  APFS/NTFS the check only matched when the OS happened to report the
+  lowercase name. The watcher now refuses an exact `_meta.md` at any depth
+  and a case variant at the project root, matching `refuse_scope_manifest`.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
