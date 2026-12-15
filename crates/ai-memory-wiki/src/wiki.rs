@@ -6952,7 +6952,7 @@ mod tests {
         std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
         std::fs::write(
             &abs,
-            "---\ntitle: Leaky\n---\nwe pasted ANTHROPIC_API_KEY=sk-ant-leak-1234567890abcdef \
+            "---\ntitle: Leaky ghp_FAKEFAKE0123FAKEFAKE0123FAKEFAKE0123\n---\nwe pasted ANTHROPIC_API_KEY=sk-ant-leak-1234567890abcdef \
              and the canary sk-canary-LEAK_ME_PLEASE_xxxxxxxxxxxx into the notes",
         )
         .unwrap();
@@ -6978,6 +6978,15 @@ mod tests {
             !md.body.contains("LEAK_ME_PLEASE"),
             "canary leaked into restored page: {}",
             md.body
+        );
+        let frontmatter = md.frontmatter.to_string();
+        assert!(
+            !frontmatter.contains("ghp_"),
+            "token leaked into restored frontmatter: {frontmatter}"
+        );
+        assert!(
+            frontmatter.contains("Leaky"),
+            "restore kept the title: {frontmatter}"
         );
     }
 
