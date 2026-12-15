@@ -218,6 +218,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Serialized overlapping `SessionEnd` deliveries for the same session.
   Two ends with different or missing ingest keys could offer another
   automatic handoff after a successor had already accepted the first. (#2947)
+- Applied `[capture] ignore_paths` to shell calls run from a subdirectory for
+  every harness. The native hook now judges a tool call's arguments from the
+  directory the command ran in as well as the directory the event routes by,
+  and keeps the stricter decision. (GHSA-ggr4-c8cm-jj9p)
 
 ## [3.7.5] - 2026-12-12
 
