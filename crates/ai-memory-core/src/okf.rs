@@ -202,7 +202,7 @@ pub fn parse_okf_timestamp(raw: &str) -> Option<jiff::Timestamp> {
         let date = raw.parse::<jiff::civil::Date>().ok()?;
         return date
             .at(0, 0, 0, 0)
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .ok()
             .map(|z| z.timestamp());
     }

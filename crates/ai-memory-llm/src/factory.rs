@@ -4,6 +4,7 @@
 //! concrete `Arc<dyn LlmProvider>`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -19,6 +20,7 @@ use crate::OpenAiProvider;
 use crate::OpenCodeProvider;
 use crate::auth::{AuthRequirement, CopilotAuth, ProviderAuth};
 use crate::embedding::{Embedder, OpenAiCompatEmbedder, OpenAiEmbedder, VoyageEmbedder};
+use crate::embedding_key_fallback::EmbeddingKeyFallback;
 use crate::error::{LlmError, LlmResult};
 use crate::google::GoogleEmbedder;
 use crate::openai::{REQUEST_ID_HEADER, REQUEST_METADATA_HEADERS};
@@ -153,8 +155,10 @@ pub struct ProviderConfig {
     /// Optional reasoning / thinking effort. Each provider maps this to
     /// its native request field (OpenAI `reasoning_effort`, OpenRouter
     /// `reasoning`, xAI Grok `reasoning_effort`, Anthropic
-    /// `output_config.effort`, Codex `reasoning.effort`). `None` omits
-    /// the field so the model default applies. Gemini and Copilot ignore it.
+    /// `output_config.effort`, Codex `reasoning.effort`, Gemini / Vertex
+    /// `generationConfig.thinkingConfig`). `None` leaves the provider default
+    /// (for Gemini / Vertex: `thinkingBudget: 0` on 2.5/3.5/3.8 Flash
+    /// non-lite, omitted elsewhere). Copilot and Cursor ignore it.
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// Operator-supplied HTTP headers sent on every chat request. Gateways
     /// that require a caller-identifying header (OpenCode asks for
@@ -341,6 +345,40 @@ pub fn build_embedder(config: EmbedderConfig) -> LlmResult<Arc<dyn Embedder>> {
     Ok(arc)
 }
 
+/// Construct the embedder `config` describes, plus one more per reserve key,
+/// behind an [`EmbeddingKeyFallback`]. Every reserve embedder copies
+/// `config` except for its key, so all of them share the stored
+/// `(provider, model, dim)` identity. With no reserve keys this is exactly
+/// [`build_embedder`].
+///
+/// ```ignore
+/// let embedder = build_embedder_with_key_fallbacks(config, vec![reserve_key], DEFAULT_QUOTA_COOLDOWN)?;
+/// ```
+///
+/// # Errors
+/// Same as [`build_embedder`], for the primary or any reserve key.
+pub fn build_embedder_with_key_fallbacks(
+    config: EmbedderConfig,
+    fallback_api_keys: Vec<SecretString>,
+    quota_cooldown: Duration,
+) -> LlmResult<Arc<dyn Embedder>> {
+    if fallback_api_keys.is_empty() {
+        return build_embedder(config);
+    }
+    let mut embedders = Vec::with_capacity(fallback_api_keys.len() + 1);
+    embedders.push(build_embedder(config.clone())?);
+    for api_key in fallback_api_keys {
+        embedders.push(build_embedder(EmbedderConfig {
+            api_key,
+            ..config.clone()
+        })?);
+    }
+    Ok(Arc::new(EmbeddingKeyFallback::new(
+        embedders,
+        quota_cooldown,
+    )?))
+}
+
 /// Default dim for known embedding models. Used when the operator omits
 /// `AI_MEMORY_EMBEDDING_DIM`. `openai-compat` has no safe default and returns
 /// zero; new callers should use [`try_default_embedding_dim`] when accepting
@@ -460,6 +498,7 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             Ok(Arc::new(
                 provider
                     .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
                     .with_extra_headers(extra_headers),
             ))
         }
@@ -472,6 +511,7 @@ pub fn build_provider(config: ProviderConfig) -> LlmResult<Arc<dyn LlmProvider>>
             Ok(Arc::new(
                 provider
                     .with_timeout_secs(timeout)
+                    .with_reasoning_effort(config.reasoning_effort)
                     .with_extra_headers(extra_headers),
             ))
         }
@@ -1032,5 +1072,49 @@ mod tests {
         };
         assert!(matches!(err, LlmError::NotConfigured(_)), "{err}");
         assert!(err.to_string().contains("unknown-local-model"), "{err}");
+    }
+
+    fn google_embedder_config(dim: u32) -> EmbedderConfig {
+        EmbedderConfig {
+            provider: EmbedderChoice::Google,
+            model: "gemini-embedding-2-preview".into(),
+            dim,
+            api_key: SecretString::from("primary-key"),
+            base_url: None,
+            models_dir: None,
+            copilot_auth: None,
+            defaulted: false,
+            query_prefix: String::new(),
+            document_prefix: String::new(),
+        }
+    }
+
+    #[test]
+    fn reserve_embedding_keys_keep_the_primary_stored_identity() {
+        let plain = build_embedder(google_embedder_config(768)).unwrap();
+        let with_reserves = build_embedder_with_key_fallbacks(
+            google_embedder_config(768),
+            vec![SecretString::from("reserve-key")],
+            crate::DEFAULT_QUOTA_COOLDOWN,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                with_reserves.provider(),
+                with_reserves.model_identity(),
+                with_reserves.dim()
+            ),
+            (plain.provider(), plain.model_identity(), plain.dim())
+        );
+    }
+
+    #[test]
+    fn reserve_embedding_keys_fail_construction_like_the_primary() {
+        let result = build_embedder_with_key_fallbacks(
+            google_embedder_config(0),
+            vec![SecretString::from("reserve-key")],
+            crate::DEFAULT_QUOTA_COOLDOWN,
+        );
+        assert!(matches!(result, Err(LlmError::NotConfigured(_))));
     }
 }

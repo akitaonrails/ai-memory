@@ -661,7 +661,7 @@ mod slow {
     async fn native_upgrade_replaces_binary_and_sibling_hooks_from_fixture() {
         let asset = host_asset_name().to_string();
         let archive = Arc::new(build_release_archive());
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let checksum_body = format!("{hash}  {asset}\n");
         let fixture = ReleaseFixture {
             asset: asset.clone(),
@@ -736,7 +736,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -858,7 +858,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,
@@ -1085,7 +1085,7 @@ mod slow {
         let asset = host_asset_name().to_string();
         let replacement = fs::read(BIN).expect("read replacement binary");
         let archive = Arc::new(build_release_archive_with_binary(&replacement));
-        let hash = format!("{:x}", Sha256::digest(archive.as_ref()));
+        let hash = ai_memory_core::lower_hex(Sha256::digest(archive.as_ref()));
         let fixture = ReleaseFixture {
             checksum_body: format!("{hash}  {asset}\n"),
             asset,

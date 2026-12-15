@@ -13,7 +13,7 @@ use ai_memory_core::{
     ManagedProjectCandidatesResponse, ManagedProjectScope, ManagedRunContextResponse, ManagedRunId,
     ManagedRunStatus, ManagedWorkstreamSummary, NativeSessionIdentity, NewWorkstreamEvent,
     PrepareManagedRunRequest, PrepareManagedRunResponse, RenameManagedWorkstreamRequest,
-    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId,
+    RenamedManagedWorkstream, Sanitizer, WorkstreamEventKind, WorkstreamId, lower_hex,
 };
 use ai_memory_store::{
     FinishWorkstreamRun, LegacyWorkstreamFingerprints, PrepareWorkstreamRun, ReaderPool,
@@ -399,6 +399,7 @@ async fn prepare_run(
             | AgentKind::AntigravityCli
             | AgentKind::CopilotCli
             | AgentKind::GeminiCli
+            | AgentKind::QwenCode
     ) {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1749,7 +1750,7 @@ fn write_segment(
         bytes.push(b'\n');
     }
     let digest = Sha256::digest(&bytes);
-    let digest_hex = format!("{digest:x}");
+    let digest_hex = lower_hex(digest);
     let relative = PathBuf::from("workstreams")
         .join(workstream_id.to_string())
         .join("segments")
@@ -1938,6 +1939,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4162,6 +4164,15 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn qwen_code_is_accepted_explicitly_but_not_in_the_automatic_pool() {
+        assert_explicit_only_managed_harness(
+            AgentKind::QwenCode,
+            "129fb520-b2ec-4e15-abf0-5f066da4c94b",
+        )
+        .await;
+    }
+
     async fn assert_explicit_only_managed_harness(agent: AgentKind, native_session_id: &str) {
         let temp = TempDir::new().unwrap();
         let store = Store::open(temp.path()).unwrap();
@@ -5538,6 +5549,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

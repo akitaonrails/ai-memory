@@ -1,0 +1,178 @@
+# Design: first-party Hermes memory-provider plugin
+
+Status: accepted, implementation in progress. Tracks #2183 (follow-up to #172).
+
+## Problem
+
+Hermes is listed as a supported harness, but the integration ai-memory
+generates assumes the `ai-memory` binary sits next to Hermes: the generated
+hooks shell out to it once per lifecycle event, and the generated MCP entry
+runs `ai-memory mcp-bridge` over stdio. When Hermes runs in its official
+`nousresearch/hermes-agent` container and ai-memory runs as its own container,
+the binary is not in the Hermes image. An operator then has to bake a custom
+Hermes image with the binary copied in (rebuilt for every Hermes and ai-memory
+release) or download the right architecture into the data volume and point each
+hook at an absolute path. Nothing installs or updates the binary, upgrading the
+server repeats the manual step, and a binary/server version skew has no stated
+safety guarantee. Each hook event also starts a fresh process (six entries, a
+20-second timeout each).
+
+Hermes has a memory-provider plugin API that needs only HTTP: a server URL, a
+token, and an HTTP client. A community plugin by @MrLuciano already uses it
+(`MrLuciano/ai-memory-hermes-plugin`). This design ships a first-party plugin
+that talks to a remote ai-memory server over its public HTTP and MCP surfaces,
+so a containerized Hermes needs no ai-memory binary and no custom image.
+
+## Boundary: this is a companion, not core
+
+Per [`companion-crates.md`](companion-crates.md), ai-memory stays a memory
+substrate and companions integrate through public HTTP/MCP surfaces rather than
+patching core. The plugin is a companion:
+
+- it lives in `companions/ai-memory-hermes/`, is not a workspace member, and
+  ships nothing into the server binary or its Docker image;
+- it is written in Python because Hermes's plugin ecosystem is Python
+  (`agent.memory_provider.MemoryProvider`, `pyproject.toml` dependency
+  resolution), matching the rule that another language appears only where its
+  target ecosystem requires it (the TypeScript SDK and the Swift app are the
+  precedents);
+- it reaches the server only through documented public endpoints: `/hook` for
+  lifecycle capture, the MCP-over-HTTP tool endpoint for recall, deliberate
+  writes and the session brief. It never assumes a co-located binary.
+
+Hermes's own developer guide states that bundled first-party providers (those
+under Hermes's `plugins/memory/`) are closed to new additions, so the plugin is
+distributed from this repository and installed into Hermes as a user/package
+plugin, not upstreamed into Hermes.
+
+## Licensing: clean-room, with credit
+
+The issue suggests adopting the community plugin directly. We do not copy it:
+its author has not agreed to relicensing and its license has not been cleared
+for inclusion here. The first-party plugin is written clean-room against two
+things we control or that are publicly documented: Hermes's published
+`MemoryProvider` API and ai-memory's own public HTTP/MCP contract. It credits
+the community plugin as prior art in its README. If its author (`MrLuciano`)
+later wants to contribute their implementation under this repository's license,
+that is a separate, welcome path that supersedes this one.
+
+## Hermes provider API → ai-memory surface
+
+Hermes invokes these `MemoryProvider` hooks (from its developer guide). The
+plugin maps each onto a public ai-memory surface:
+
+| Hermes hook | When | ai-memory surface |
+|---|---|---|
+| `is_available()` | agent init, no network | local config check only (URL present) |
+| `initialize(session_id, **kwargs)` | once at startup | resolve scope from `cwd`/config; derive a stable session id |
+| `system_prompt_block()` | system-prompt assembly | `GET /api/v1/workspaces/{ws}/projects/{p}/briefing` |
+| `prefetch(query, *, session_id)` | before each turn (recall) | `GET /api/v1/search` (ranks like `memory_query`); bounded to Hermes's spill ceiling |
+| `queue_prefetch(query, ...)` | after a turn, pre-warm | same search path, best-effort, on a context thread |
+| `sync_turn(user, assistant, *, session_id, messages)` | after each turn, non-blocking | `POST /hook/batch` lifecycle observation(s) for the turn |
+| `on_session_end(messages)` | conversation end | `POST /hook/batch` session-end event (flush) |
+| `on_memory_write(action, target, content, metadata)` | built-in memory write | optional mirror via MCP `memory_write_page` (phase 4) |
+| `shutdown()` | process exit | drain any in-flight capture |
+
+Reads go through the public read-only `/api/v1` REST surface: `search` ranks
+like `memory_query`, and `briefing` returns the SessionStart brief and any open
+handoff. Both are plain JSON over `httpx`, which matches the "only needs HTTP"
+premise and avoids the MCP streamable-HTTP handshake a reader does not need.
+Capture (`sync_turn`, `on_session_end`) goes through `/hook/batch`, the server's
+only sanitized ingestion path, carrying producer provenance and stable retry
+IDs per the [external lifecycle contract](external-lifecycle.md) so re-sent
+events dedupe. There is no native ai-memory capture running inside Hermes to
+suppress; the plugin is the sole producer. Mirroring Hermes's own built-in
+memory writes (`on_memory_write`) is a deliberate write, which the read-only
+`/api/v1` surface does not cover, so it is a later phase over the MCP tool
+endpoint or `/admin/write-page` and is off by default; the core plugin needs
+only a token-bearing HTTP client.
+
+Threading: capture and `queue_prefetch` run on `spawn_context_thread` so
+`sync_turn` stays non-blocking and the profile context is preserved, as Hermes
+requires. Profile isolation: all paths derive from `kwargs["hermes_home"]` and
+`register()` returns a fresh instance, with no module/class-level state.
+
+## Configuration and setup
+
+`get_config_schema()` declares the fields `hermes memory setup` prompts for:
+
+- `server_url` (required, `url`), for example `http://ai-memory:49374`;
+- `token` (`secret: true`, written to `.env` as `AI_MEMORY_AUTH_TOKEN`): the
+  server bearer, optional for a loopback/anonymous server;
+- `workspace` / `project` (optional): an explicit scope override; otherwise the
+  plugin resolves scope from the Hermes `cwd`/marker like any other client.
+
+`save_config()` writes the non-secret fields; the token stays in Hermes's
+`.env`. No ai-memory binary, config file, or data directory is required on the
+Hermes side.
+
+## Version-skew safety
+
+The public `/hook` and MCP contracts are versioned and backward-compatible
+across server upgrades, which is exactly what the co-located-binary approach
+could not promise. The plugin pins no server version; it degrades gracefully if
+an optional surface is missing (a recall failure returns empty context rather
+than breaking the turn, and a capture failure is logged and dropped, never
+raised into Hermes's turn loop).
+
+## Packaging and install
+
+Directory layout Hermes expects:
+
+```
+companions/ai-memory-hermes/
+  __init__.py        # MemoryProvider implementation + register(ctx)
+  plugin.yaml        # name, version, description, hooks, python_dependencies
+  pyproject.toml     # entry point hermes_agent.memory_providers, httpx dep
+  README.md          # usage + credit to the community plugin as prior art
+  cli.py             # optional: `hermes ai-memory <subcommand>` diagnostics
+  tests/
+```
+
+Install into a container with no custom image:
+
+```
+docker exec hermes hermes plugins install <path-or-package>
+docker exec -it hermes hermes memory setup
+```
+
+or declare it as a catalog/user plugin under `/opt/data/plugins/`. Only HTTP
+reaches out from the Hermes container to the ai-memory container.
+
+## Testing
+
+- Unit: each hook maps to the right request against a stub HTTP server
+  (recall → `GET /api/v1/search`, brief → `GET .../briefing`, `sync_turn` →
+  `POST /hook/batch`), including the non-blocking and failure-is-dropped
+  contracts. Reuse Hermes's `MemoryManager` test harness
+  (`add_provider`/`initialize_all`/`sync_all`/`on_session_end`) where available.
+- Integration: run the plugin against a real local ai-memory server (as the TS
+  SDK's integration tests do), asserting a captured turn becomes an observation
+  and a follow-up `prefetch` recalls it.
+- The companion runs its own gate (`ruff`/`pytest` equivalent) separately from
+  the Rust workspace; nothing in the core workspace depends on it.
+
+## Phased implementation
+
+1. Scaffold `companions/ai-memory-hermes/` with the provider skeleton,
+   `plugin.yaml`, `pyproject.toml`, config schema, README (with credit), and a
+   thin HTTP client wrapping the bearer token.
+2. Recall + brief: `prefetch`/`queue_prefetch`/`system_prompt_block` over
+   `GET /api/v1/search` and `GET .../briefing`, with the spill ceiling and
+   context-thread handling.
+3. Capture: `sync_turn`/`on_session_end` over `POST /hook/batch` with producer
+   provenance and stable retry IDs; failures logged, never raised.
+4. Write mirror (optional, off by default): `on_memory_write` →
+   `memory_write_page`/delete over the MCP tool endpoint or `/admin/write-page`.
+5. Docs: a cookbook entry and the support-matrix note that Hermes-in-Docker no
+   longer needs the binary; keep the hook/MCP recipe documented for the
+   binary-co-located case.
+
+## Alternatives considered
+
+- Keep the community plugin third-party (the #172 outcome): leaves every user
+  to vet and track an external repo.
+- Document a custom-image / bind-mount recipe for the binary: works but stays
+  manual and must be re-done on every upgrade.
+- Upstream a bundled provider into Hermes: Hermes core is closed to new bundled
+  providers.

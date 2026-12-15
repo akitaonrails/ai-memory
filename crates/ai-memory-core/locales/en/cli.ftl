@@ -84,12 +84,40 @@ cli-message-sent-message-from-from-workspace-from-project-to = Sent message { $v
 cli-message-no-pending-mailbox-messages-for-workspace-project = No pending { $value0 } messages for { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Pending { $value0 } messages for { $value1 }/{ $value2 } (oldest first):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }only session { $value0 } can pop it
+cli-message-expires-at = { "    " }expires { $value0 }
+cli-message-broadcast = { "    " }broadcast: every session can pop it once
+cli-message-broadcast-claimed = { "    " }broadcast: you already popped it
+cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag
+cli-message-server-does-not-broadcast = this server does not support --broadcast and queued message { $value0 } as ordinary mail that one session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No pending messages in { $value0 }/{ $value1 }'s inbox.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requires exactly one of --id <MESSAGE_ID> or --all
 cli-message-cancelled-message-in-workspace-project = Cancelled { $value0 } { $value1 ->
         [one] message
        *[other] messages
     } in { $value2 }/{ $value3 }.
+cli-message-purge-none = No finished messages were claimed or cancelled at least { $value0 } { $value0 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-would-remove = Would remove { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago (dry run).
+cli-message-purge-removed = Removed { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removed, { $value3 } kept
+cli-message-purge-last-message = { " " }(last message)
+cli-message-purge-last-message-note = A project marked "last message" holds no mail after this purge, so mail no longer keeps it out of the scheduled empty-project cleanup.
+cli-message-purge-confirm-hint = Nothing was deleted. Run again with --confirm to delete these messages.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: scope { $value0 }/{ $value1 } ({ $value2 } from { $value3 })
 cli-mod-project-candidate-does-not-exist = project candidate does not exist: { $value0 }
 cli-mod-could-not-derive-project-name-from = could not derive project name from { $value0 }
@@ -260,6 +288,8 @@ cli-workstream-search-provenance = Provenance: { $value0 }
 cli-workstreams-warning-the-ai-memory-server-ignored-workstream-pagination-showing-its-first = warning: the ai-memory server ignored workstream pagination; showing its first { $value0 } workstreams. Upgrade the server to list them all.
 cli-write-page-path-was-passed-empty-specify-the-wiki-page-path-to-write = --path was passed empty; specify the wiki page path to write
 cli-write-page-wrote-page-id-under = ✓ wrote { $value0 } (page_id={ $value1 }) under { $value2 }/{ $value3 }
+cli-write-page-allow-text-kept = kept from redaction by --allow-text: { $value0 } ×{ $value1 }
+cli-write-page-allow-text-not-applied = warning: the server did not apply --allow-text (it predates the option), so this page was redacted as usual
 cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr = `--scope project` is only supported for `--agent claude-code`; ai-memory writes no project-local hook file for { $value0 }
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-the-token-co = [ai-memory] warning: could not persist the hook auth token under { $value0 } ({ $value1 }). The token comes from [auth].bearer_token_file and is never embedded in an agent config, so these hooks will not authenticate until the data dir is writable and `install-hooks --apply` is re-run.
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-embedding-it = [ai-memory] warning: could not persist the hook auth token under { $value0 } ({ $value1 }); embedding it in the rendered hook config instead so capture still works. The token is then readable in that file / process argv. To keep it out (recommended), install with a writable host data dir — e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper — or a native `ai-memory` binary.
@@ -360,6 +390,7 @@ cli-doctor-has-no-schema-version-so-every-muse-command-fails-at-startup-add-sche
 cli-doctor-plugin-plugin-id-for-agent = { "  " }plugin: { $value0 } { $value1 } for { $value2 } ({ $value3 }){ "\u000A" }
 cli-doctor-the-agent-plugin-is-version-but-this-binary-is-run-ai-memory-upgrade-it-upda = ⚠ The { $value0 } plugin is { $value1 } but this binary is { $value2 }. Run `ai-memory upgrade` (it updates the Claude Code plugin too) or update the plugin in { $value3 }.{ "\u000A" }
 cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove = ⚠ { $value0 } also has ai-memory settings-file hooks in { $value1 }. { $value2 }. Keep one: remove the ai-memory entries from that file, or run `{ $value3 }`.{ "\u000A" }
+cli-doctor-hook-events-have-no-bounded-timeout-in-value1-run-value2-to-add-one = ⚠ Claude Code hook events without a bounded timeout: { $value0 } in { $value1 }. A starved host can hold a tool call for the harness default. Run `{ $value2 }` to add one.{ "\u000A" }
 cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag = ⚠ The ai-memory routing skills are installed in { $value0 } as well as in the plugin, so { $value1 } loads both copies. Keep one: `ai-memory uninstall --only skills --apply` removes the installed ones.{ "\u000A" }
 cli-doctor-an-ai-memory-mcp-server-is-registered-in-as-well-as-by-the-plugin-so-agent-l = ⚠ An ai-memory MCP server is registered in { $value0 } as well as by the plugin, so { $value1 } lists the memory tools twice. Keep one.{ "\u000A" }
 cli-doctor-setting-is-set-in-your-claude-code-settings-the-plugin-s-hooks-do-not-run-an = ⚠ { $value0 } is set in your Claude Code settings: the plugin's hooks do not run and sessions are not captured.{ "\u000A" }
@@ -697,6 +728,7 @@ cli-presentation-agent-coverage = Agent coverage
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } local ({ $value3 } recent) → { $value4 } captured
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }No captured session: check the external producer and repository policy.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ ran here but nothing was captured — install its hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  if launched by an SDK/ACP host (--setting-sources without `user`, or CLAUDE_AGENT_SDK_*), user-level hooks and plugins do not load; install into the launch folder:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <launch-dir>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } session(s) contain events from multiple capture sources.{ "\u000A" }      Backfill can also mix source metadata; this does not prove duplicate capture.
 cli-presentation-native-memory-file = { "      " }native memory: { $value0 } ({ $value1 } { $value2 ->
         [one] file

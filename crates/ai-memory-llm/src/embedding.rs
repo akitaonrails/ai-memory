@@ -15,6 +15,7 @@
 
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -854,7 +855,7 @@ pub(crate) fn document_prefix_identity(model: &str, document_prefix: &str) -> St
     if document_prefix.is_empty() {
         return model.to_string();
     }
-    let digest = format!("{:x}", Sha256::digest(document_prefix.as_bytes()));
+    let digest = lower_hex(Sha256::digest(document_prefix.as_bytes()));
     format!("{model}+dp1-{}", &digest[..16])
 }
 

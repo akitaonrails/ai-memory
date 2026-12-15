@@ -29,7 +29,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
-use ai_memory_core::{OBSERVATION_BODY_MAX_BYTES, Sanitizer, truncate_utf8_bytes_head_tail};
+use ai_memory_core::{
+    OBSERVATION_BODY_MAX_BYTES, Sanitizer, lower_hex, truncate_utf8_bytes_head_tail,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::assistant_capture::ASSISTANT_MESSAGE_MAX_INPUT_BYTES;
@@ -564,7 +566,7 @@ fn head_fingerprint(file: &mut File) -> std::io::Result<Option<String>> {
         None if filled == buf.len() => &buf[..],
         None => return Ok(None),
     };
-    let digest = format!("{:x}", Sha256::digest(head));
+    let digest = lower_hex(Sha256::digest(head));
     Ok(Some(digest[..16].to_owned()))
 }
 

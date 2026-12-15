@@ -25,7 +25,8 @@ caixa de saída).
 - **Fila de reivindicação única.** Uma mensagem fica `pending` até que uma sessão no projeto de destino
   a retire da fila (→ `claimed`, exatamente uma vez) ou o remetente a cancele
   (→ `cancelled`). Uma segunda retirada da mesma mensagem não retorna nada.
-  Mensagens reivindicadas e canceladas permanecem para auditoria. A limpeza agendada de projetos vazios
+  Mensagens reivindicadas e canceladas permanecem para auditoria até que um operador as remova
+  com `ai-memory message purge` (abaixo). A limpeza agendada de projetos vazios
   preserva tanto o remetente quanto o destinatário enquanto restar qualquer mensagem;
   uma limpeza explícita de projeto ou de espaço de trabalho ainda remove suas mensagens.
 - **Falha fechada em caso de destinatário desconhecido.** O projeto de destino já deve
@@ -54,9 +55,9 @@ de 12 ferramentas):
 
 | Ferramenta | Papel |
 |---|---|
-| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado. O mesmo projeto é um destinatário válido. |
-| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. |
-| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). |
+| `memory_message_send` | Envia para a caixa de entrada de `to_workspace` + `to_project`; o opcional `to_agent` restringe a reivindicação a um harness registrado, e o opcional `to_session` a uma sessão registrada; o opcional `expires_at` encerra a entrega num instante; `broadcast=true` deixa cada sessão retirá-la uma vez. O mesmo projeto é um destinatário válido. |
+| `memory_message_list` | Lista mensagens pendentes. `box="inbox"` (padrão) ou `box="outbox"`. Somente leitura. Passe `after_id` com o último id de uma página para ler a próxima; um id desconhecido ou externo retorna uma página vazia. `claimable_only=true` lista só as mensagens que esta sessão pode retirar. Uma transmissão traz `broadcast: true` e, para a sessão chamadora, `claimed_by_caller`. |
+| `memory_message_pop` | Reivindica a próxima mensagem da caixa de entrada (a mais antiga, ou um `message_id` específico). Clientes estáticos passam `session_id` para receber mensagens endereçadas à sua sessão. |
 | `memory_message_cancel` | Retrata uma mensagem enviada (`message_id`), ou limpa toda a caixa de saída. |
 
 **No Kimi (projeto A), enviando:**
@@ -79,6 +80,126 @@ projeto do remetente como destinatário também. Clientes MCP estáticos podem d
 a sessão do chamador não registrar seu harness; uma sessão registrada tem
 precedência, mas apenas uma que pertença ao projeto de envio (e, em um
 servidor multiusuário, ao operador que está chamando). Qualquer outro id de sessão é ignorado.
+
+### Endereçando uma sessão
+
+`to_agent` escolhe um harness, mas duas sessões do mesmo harness podem
+trabalhar num projeto, por exemplo duas sessões do Codex em branches separados,
+coordenadas por uma sessão do Claude Code. Defina `to_session` com o id de uma
+sessão para que só ela possa reivindicar a mensagem:
+
+- A sessão precisa já estar registrada no projeto destinatário e ser visível
+  para você: num servidor multiusuário, uma sessão sua ou uma sem operador
+  registrado. Uma sessão que não existe, uma de outro projeto e a sessão de
+  outro operador recebem a mesma recusa (`to_session is not a registered
+  session you can see in the recipient project`), e nada entra na fila. A
+  recusa não diz qual dos casos foi, então `to_session` não serve para
+  descobrir quais ids de sessão existem.
+- Com `to_agent` também, a sessão precisa ser daquele harness.
+- Só essa sessão pode retirar a mensagem, pela fila ou por `message_id`. Um
+  cliente com sessão retira como a própria sessão sem passar nada, e nomear um
+  `session_id` diferente é recusado. Um cliente estático passa o id da própria
+  sessão em `session_id`; o servidor só o aceita para uma sessão que o
+  chamador vê naquele projeto. Um pop sem sessão só reivindica mensagens sem
+  sessão de destino.
+- `memory_message_list` retorna `to_session` (null quando qualquer sessão pode
+  reivindicar), para que uma sessão saiba quais mensagens pendentes são suas.
+- Os avisos de caixa de entrada no início e no meio da sessão contam só o que
+  a sessão receptora pode reivindicar: mensagens compartilhadas, as do seu
+  harness e as endereçadas a ela.
+
+Mensagens enviadas antes da 3.8 não têm sessão de destino e são reivindicadas
+exatamente como antes. Uma mensagem endereçada a uma sessão que depois é
+apagada fica na fila sem poder ser reivindicada até o remetente cancelá-la;
+ela nunca vira mensagem compartilhada.
+
+### Listando só o que você pode reivindicar
+
+`memory_message_list` mostra a caixa de entrada inteira, incluindo mensagens
+endereçadas a outros harnesses e sessões. Quando várias sessões dividem a
+caixa de entrada de um projeto, passe `claimable_only: true` (CLI `message list
+--claimable-only`, `claimable_only=true` em `GET /messages`) para ver só o que
+a sessão chamadora pode retirar: mensagens compartilhadas, as do seu harness e
+as da sua sessão, sem as expiradas.
+
+O servidor decide com o mesmo reivindicador e a mesma regra de reivindicação
+do `memory_message_pop`, então a lista filtrada nunca oferece uma mensagem que
+o pop recusaria. Um cliente com sessão é filtrado como a própria sessão. Um
+cliente estático passa `agent` e `session_id` como faria num pop (CLI
+`--agent`, `--session`); um `session_id` que nomeia outra sessão de um chamador
+com sessão, ou uma sessão que o chamador não vê, é recusado do mesmo jeito que
+o pop recusa. O filtro vale só para a caixa de entrada. A resposta traz
+`claimable_only: true` quando o filtro rodou; a CLI recusa uma resposta sem
+isso, que é o que um servidor antigo, que ignora o parâmetro, devolve.
+
+### Mensagens que expiram
+
+Muitas mensagens são avisos de status que ficam velhos em poucas horas ("a
+main agora é `<sha>`", "a revisão terminou"). Defina `expires_at` em
+`memory_message_send` (CLI `--expires-at`, `expires_at` em `/messages/send`)
+para encerrar a entrega num instante. Aceita os mesmos valores do
+`expires_at` de uma página: um instante RFC 3339, ou uma data `AAAA-MM-DD`,
+que significa o fim desse dia em UTC. O valor precisa estar no futuro; um
+valor passado ou ilegível é recusado e nada entra na fila.
+
+A partir desse instante a mensagem:
+
+- some de `memory_message_list` (inbox e outbox), da listagem da CLI, dos
+  cartões de projeto e da vista de pendentes do `/web`, do
+  `pending_message_count` do `memory_briefing` e dos avisos de caixa de
+  entrada no início e no meio da sessão;
+- é pulada pelo pop da fila, e um pop por `message_id` é recusado com
+  `message_expired` (HTTP 409 em `/messages/pop`). Esse motivo só é dado a
+  quem poderia reivindicar a mensagem, então não revela nada sobre mensagens
+  endereçadas a outro harness ou sessão;
+- deixa de contar no limite de 256 mensagens da caixa de entrada;
+- é apagada pela próxima varredura de esquecimento do projeto destinatário,
+  cujo relatório a conta em `expired_messages`. Um dry run conta sem apagar.
+  Mensagens reivindicadas e canceladas ficam para o `message purge`, qualquer
+  que seja a expiração.
+
+As listagens retornam o `expires_at` de cada mensagem (null quando não
+expira). Mensagens enviadas antes da 3.8 não têm expiração e esperam como
+antes.
+
+### Transmissões para todas as sessões
+
+Uma mensagem comum é reivindicada uma vez: a primeira sessão que a retira a
+tira de todas as outras. Alguns avisos valem para toda sessão que trabalha num
+projeto ("a API passou para a v2", "a main está congelada até o release
+sair"). Defina `broadcast: true` em `memory_message_send` (CLI `--broadcast`,
+`broadcast` em `/messages/send`) e cada sessão do projeto destinatário pode
+retirar a mensagem uma vez.
+
+- **Quem recebe.** Toda sessão do projeto destinatário, ou, com `to_agent`,
+  toda sessão daquele harness ali. `to_session` não combina com `broadcast` e
+  é recusado: mensagem para uma sessão só é mensagem endereçada comum.
+- **Como se reivindica.** Um pop registra um recibo para a sessão que
+  reivindica em vez de tirar a mensagem da fila. A mesma sessão nunca a
+  recebe duas vezes, pela fila ou por `message_id`, nem quando dois pops dela
+  correm juntos. Um pop que não nomeia sessão (um cliente estático que não
+  passa `session_id`) não reivindica uma transmissão, porque não há sessão
+  para registrar o recibo.
+- **Quanto dura.** Uma transmissão fica pendente até expirar ou até o
+  remetente cancelá-la. Retirá-la não a encerra, então combine-a com
+  `expires_at`. O cancelamento ou a expiração a encerram para todas as
+  sessões de uma vez, inclusive as que nunca a retiraram. A varredura de
+  esquecimento a apaga depois de expirada, e o `message purge` depois de
+  cancelada; os recibos vão junto.
+- **O que as listagens mostram.** Cada mensagem traz `broadcast`. Quando quem
+  chama é uma sessão registrada no projeto, a transmissão traz também
+  `claimed_by_caller`, verdadeiro depois que essa sessão a retirou.
+  `claimable_only`, os avisos de caixa de entrada e o pop da fila da CLI
+  deixam de fora uma transmissão que a sessão já retirou. O `/web` e a CLI
+  marcam as transmissões.
+
+Um recibo pertence a uma mensagem e a uma sessão e sai com qualquer uma
+delas, então o purge de projeto, o de sessão e o de mensagens encerradas não
+deixam órfãos. Mesclar um projeto em outro leva junto as transmissões e os
+recibos, então uma sessão que retirou uma antes da mesclagem não a recebe de
+novo. O resultado do envio repete `broadcast: true`; a CLI confere isso e,
+quando um servidor antigo ignorou a opção e enfileirou uma mensagem comum,
+mostra a mensagem enfileirada e o comando `message cancel` para retirá-la.
 
 **No Claude (projeto B), recebendo:**
 
@@ -148,11 +269,35 @@ echo "…request…" | ai-memory message send --to-workspace default --to-projec
 
 ai-memory message list                 # this project's inbox (pending)
 ai-memory message list --outbox        # what this project has sent
+ai-memory message list --claimable-only --session <id-da-sua-sessao>
 ai-memory message pop                  # claim the oldest inbox message
 ai-memory message pop --id <message-id>
+ai-memory message send --to-workspace default --to-project project-b \
+    --to-session <session-id> "Rebase your branch on main."
+ai-memory message pop --session <your-session-id>   # mail addressed to you
+ai-memory message send --to-workspace default --to-project project-b \
+    --expires-at 2026-12-31 "Congelem as promoções até o release sair."
+ai-memory message send --to-workspace default --to-project project-b \
+    --broadcast --expires-at 2026-12-31 "A API passou para a v2."
 ai-memory message cancel --id <message-id>
 ai-memory message cancel --all         # clear this project's outbox
+
+ai-memory message purge --older-than-days 30            # preview, every project
+ai-memory message purge --older-than-days 30 --confirm  # delete
+ai-memory message purge --older-than-days 30 --workspace default --project project-b
 ```
+
+`message purge` apaga mensagens reivindicadas e canceladas que terminaram há pelo menos
+`--older-than-days` dias, no servidor inteiro ou, com `--workspace` (e
+`--project`), só as mensagens enviadas de ou para esse escopo. Mensagens pendentes e
+mensagens em edição nunca são removidas. Uma mensagem reivindicada terminou quando foi
+reivindicada, uma cancelada quando foi cancelada; uma mensagem cancelada antes da
+3.8 não registrou a hora do cancelamento, então a hora de criação é usada no lugar.
+Sem `--confirm` o comando não apaga nada e lista, por projeto, quantas
+mensagens removeria e quantas ficam. Um projeto marcado com "última mensagem"
+fica sem mensagens após a limpeza, então suas mensagens deixam de impedir que a
+limpeza agendada de projetos vazios o remova. O comando usa a rota
+`POST /admin/messages/purge`, restrita a root.
 
 A CLI resolve o projeto atual como o escopo do remetente/leitor, da mesma forma
 que o `ai-memory handoffs` faz. Seus limites de texto contam caracteres Unicode
@@ -384,7 +529,8 @@ editar.
 Colocar uma mensagem na fila não inicia nem desperta um agente, nem o autoriza a seguir
 a solicitação. O destinatário verifica sua caixa de entrada de forma independente e avalia a
 solicitação sob as mesmas regras de entrada não confiável que outras mensagens entre projetos. Avisos de início de sessão contam
-apenas mensagens compartilhadas e mensagens endereçadas ao harness receptor.
+apenas mensagens compartilhadas e mensagens endereçadas ao harness ou à sessão receptora.
+Uma mensagem endereçada a uma sessão mostra qual sessão pode coletá-la.
 
 Uma mensagem pertence à caixa de correio do seu projeto. Leitores daquele projeto podem lê-la,
 e um projeto remetente ou destinatário que o visualizador não possa ler é exibido sem

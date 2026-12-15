@@ -18,7 +18,9 @@ import {
   array,
   bool,
   briefing,
+  flag,
   handoff,
+  handoffMetadata,
   list,
   message,
   nullableStr,
@@ -58,6 +60,8 @@ import type {
   ExploreResult,
   FeedbackArgs,
   FeedbackResult,
+  HandoffHistoryArgs,
+  HandoffHistoryResult,
   ListHandoffsArgs,
   ListHandoffsResult,
   ListMessagesArgs,
@@ -631,9 +635,46 @@ export class HandoffsNamespace {
     };
   }
 
-  /** List open handoffs without claiming any. Calls `memory_handoff_list`. */
+  /**
+   * List handoffs without claiming any: open ones by default, or another
+   * `state` with paging. Calls `memory_handoff_list`.
+   */
   async list(args?: ListHandoffsArgs, options?: CallOptions): Promise<ListHandoffsResult> {
-    const where = "handoffs.list";
+    const o = await this.#listWire("handoffs.list", args, false, options);
+    const newer = o["newer_unended_session"];
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
+      newerUnendedSession:
+        newer === undefined || newer === null
+          ? undefined
+          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  /**
+   * Read handoff lifecycle metadata (who wrote and who claimed each one)
+   * without any summary, path or owner text, and without claiming anything.
+   * Calls `memory_handoff_list` with `metadata_only=true`.
+   */
+  async history(args?: HandoffHistoryArgs, options?: CallOptions): Promise<HandoffHistoryResult> {
+    const o = await this.#listWire("handoffs.history", args, true, options);
+    return {
+      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoffMetadata),
+      hasMore: o["has_more"] === true,
+      nextAfter: optStr(o, "next_after", "memory_handoff_list"),
+      raw: o,
+    };
+  }
+
+  async #listWire(
+    where: string,
+    args: ListHandoffsArgs | undefined,
+    metadataOnly: boolean,
+    options: CallOptions | undefined,
+  ): Promise<Raw> {
     const a = argsObject(args, where);
     const scope = this.#core.scope(a.scope, where);
     const decoded = await this.#core.invoke(
@@ -642,20 +683,15 @@ export class HandoffsNamespace {
         ...scopeWire(scope),
         any_owner: a.anyOwner === true ? true : undefined,
         limit: a.limit,
+        state: a.state,
+        accepted_by_session: a.acceptedBySession,
+        after: a.after,
+        metadata_only: metadataOnly ? true : undefined,
       }),
       false,
       options,
     );
-    const o = record(decoded, "memory_handoff_list");
-    const newer = o["newer_unended_session"];
-    return {
-      handoffs: requiredList(o, "handoffs", "memory_handoff_list", handoff),
-      newerUnendedSession:
-        newer === undefined || newer === null
-          ? undefined
-          : sessionActivity(newer, "memory_handoff_list.newer_unended_session"),
-      raw: o,
-    };
+    return record(decoded, "memory_handoff_list");
   }
 
   /**
@@ -752,12 +788,19 @@ export class MessagesNamespace {
     const to = validateScope(a.to, `${where} to`);
     const from = this.#core.scope(a.from, `${where} from`);
     requireText(a.body, "body", where);
+    if (a.expiresAt !== undefined) requireText(a.expiresAt, "expiresAt", where);
+    if (a.broadcast === true && a.toSession !== undefined) {
+      throw new ArgumentError(`${where}: broadcast cannot be combined with toSession`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_send",
       wire({
         to_workspace: to.workspace,
         to_project: to.project,
         to_agent: a.toAgent,
+        to_session: a.toSession,
+        expires_at: a.expiresAt,
+        broadcast: a.broadcast === true ? true : undefined,
         from_workspace: from.workspace,
         from_project: from.project,
         from_agent: a.fromAgent,
@@ -772,6 +815,8 @@ export class MessagesNamespace {
     const o = record(decoded, "memory_message_send");
     return {
       messageId: str(o, "message_id", "memory_message_send"),
+      expiresAt: nullableStr(o, "expires_at", "memory_message_send"),
+      broadcast: flag(o, "broadcast"),
       ...truncation(o),
       raw: o,
     };
@@ -786,9 +831,25 @@ export class MessagesNamespace {
       throw new ArgumentError(`${where}: box must be "inbox" or "outbox"`);
     }
     if (a.afterId !== undefined) requireText(a.afterId, "afterId", where);
+    if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
+    if (a.claimableOnly !== true && (a.agent !== undefined || a.sessionId !== undefined)) {
+      throw new ArgumentError(`${where}: agent and sessionId need claimableOnly`);
+    }
+    if (a.claimableOnly === true && a.box === "outbox") {
+      throw new ArgumentError(`${where}: claimableOnly applies to the inbox only`);
+    }
     const decoded = await this.#core.invoke(
       "memory_message_list",
-      wire({ ...scopeWire(scope), box: a.box, limit: a.limit, after_id: a.afterId }),
+      wire({
+        ...scopeWire(scope),
+        box: a.box,
+        limit: a.limit,
+        after_id: a.afterId,
+        claimable_only: a.claimableOnly === true ? true : undefined,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
       false,
       options,
     );
@@ -806,9 +867,15 @@ export class MessagesNamespace {
     const scope = this.#core.scope(a.scope, where);
     if (a.messageId !== undefined) requireText(a.messageId, "messageId", where);
     if (a.agent !== undefined) requireText(a.agent, "agent", where);
+    if (a.sessionId !== undefined) requireText(a.sessionId, "sessionId", where);
     const decoded = await this.#core.invoke(
       "memory_message_pop",
-      wire({ ...scopeWire(scope), message_id: a.messageId, agent: a.agent }),
+      wire({
+        ...scopeWire(scope),
+        message_id: a.messageId,
+        agent: a.agent,
+        session_id: a.sessionId,
+      }),
       true,
       options,
     );

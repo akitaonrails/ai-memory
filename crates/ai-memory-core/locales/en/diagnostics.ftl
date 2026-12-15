@@ -13,6 +13,11 @@ diag-profile-api-key-unsupported = provider not configured: api_key_env is not s
 diag-building-llm-provider-chains = building LLM provider chains from config
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER or an llm.rerank provider
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requires OPENAI_API_KEY and llm_model
+diag-reranker-decisions-choice-gateway-invalid = AI_MEMORY_RERANKER=decisions-choice with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-gemini-decisions-requires-key = AI_MEMORY_RERANKER=gemini-decisions requires GEMINI_API_KEY or GOOGLE_API_KEY
+diag-reranker-gemini-decisions-gateway-invalid = AI_MEMORY_RERANKER=gemini-decisions with [rerank_endpoint] needs an https url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-invalid = AI_MEMORY_RERANKER=rerank-api needs an https rerank_endpoint.url (or http to a loopback IP) and, for a non-loopback url, rerank_endpoint.api_key_env
+diag-reranker-rerank-api-endpoint-required = AI_MEMORY_RERANKER=rerank-api requires [rerank_endpoint] with url and model (and api_key_env for a non-loopback url); no endpoint or key is inferred
 diag-aborted-no-input = aborted (no input)
 diag-aborted = aborted
 diag-reading = reading { $value0 }
@@ -159,6 +164,7 @@ diag-could-not-locate-for-workbuddy-settings-json = could not locate $HOME for ~
 diag-could-not-locate-for-bob-settings-settings = could not locate $HOME for ~/.bob/settings/settings.json
 diag-could-not-locate-for-qwen-settings-json = could not locate $HOME for ~/.qwen/settings.json
 diag-could-not-locate-for-qoder-settings-json = could not locate $HOME for ~/.qoder/settings.json
+diag-could-not-locate-for-minimax = could not locate $HOME for ~/.minimax
 diag-could-not-locate-for-config-zero-hooks = could not locate $HOME for ~/.config/zero/hooks.json
 diag-could-not-locate-for-zcode-cli-config = could not locate $HOME for ~/.zcode/cli/config.json
 diag-could-not-locate-for-devin-hooks-v1 = could not locate $HOME for ~/.config/devin/hooks.v1.json
@@ -249,6 +255,10 @@ diag-hooks-is-present-in-ibm-bob-settings = `hooks` is present in IBM Bob settin
 diag-serializing-ibm-bob-hook-config = serializing IBM Bob hook config
 diag-hooks-is-present-in-the-qwen-code = `hooks` is present in the Qwen Code settings.json but not an object
 diag-serializing-qwen-code-hook-config = serializing qwen-code hook config
+diag-hooks-is-present-in-the-minimax-code-hooks-json = `hooks` is present in the MiniMax Code hooks.json but not an object
+diag-minimax-code-hooks-json-has-no-plugin-dir = the MiniMax Code hooks.json path has no plugin directory above it
+diag-serializing-mcode-plugin-manifest = serializing mcode plugin manifest
+diag-serializing-mcode-hook-config = serializing mcode hook config
 diag-hooks-is-present-in-the-muse-settings = `hooks` is present in the Muse settings.json but not an object
 diag-serializing-muse-hook-config = serializing Muse hook config
 diag-serializing-devin-hook-config = serializing devin hook config
@@ -616,6 +626,7 @@ diag-scheduled-forget-sweep-had-scope-errors = scheduled forget sweep had { $val
 diag-scheduled-rule-based-lint-had-scope-errors = scheduled rule-based lint had { $value0 } scope errors
 diag-scheduled-llm-lint-had-scope-errors = scheduled LLM lint had { $value0 } scope errors
 diag-building-embedder-from-config = building embedder from config
+diag-embedding-fallback-keys-need-a-provider = embedding_fallback_api_key_envs is set, but embedding_provider is unset, so the keyless local default would run and ignore those keys; set embedding_provider to the provider the keys belong to, or remove embedding_fallback_api_key_envs
 diag-ai-memory-reranker-llm-requires-ai-memory = AI_MEMORY_RERANKER=llm requires AI_MEMORY_LLM_PROVIDER: the reranker judges candidates with the configured LLM provider. Set a provider or unset AI_MEMORY_RERANKER.
 diag-building-llm-provider-chain-from-config = building LLM provider chain from config
 diag-llm-provider-configured-but-chain-construction-returned = LLM provider configured but chain construction returned none
@@ -750,6 +761,7 @@ diag-run-profile-environment-value-for-is-invalid = run profile { $name } enviro
 diag-run-profile-repeats-environment-key-with-different = run profile { $name } repeats environment key { $key } with different ASCII case
 diag-ai-memory-run-exit-prompt-must-be = AI_MEMORY_RUN_EXIT_PROMPT must be true or false
 diag-profile-max-output-tokens-must-be-at = profile.max_output_tokens must be at least 1
+diag-auto-improve-max-output-tokens-must-be-at = auto_improve.max_output_tokens must be at least 1
 diag-profile-min-sessions-must-be-at = profile.min_sessions must be at least 1
 diag-bootstrap-max-concurrent-must-be-at-least = bootstrap_max_concurrent must be at least 1 (got 0); AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT counts concurrent runs
 diag-llm-max-background-per-project-must-be-at-least = llm_max_background_per_project must be at least 1 (got 0); AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT caps concurrent background calls per project
@@ -1092,3 +1104,15 @@ diag-about-to-migrate-the-database-schema-without-a = about to migrate the datab
 diag-restore-skipped-pre-migration-non-data = ai-memory: skipped { $value0 } non-data entry/entries from the pre-migration package
 diag-loading-local-cross-encoder-reranker = loading local cross-encoder reranker (hindsight-ai/hs-rerank-1)
 diag-invalid-page-path = invalid page path: { $value0 }
+
+diag-profile-disconnect-incomplete = profile disconnect did not complete
+
+diag-profile-hook-unsupported = profile hook is not a supported generated command
+
+diag-profile-instruction-quoted = profile instruction ownership marker is quoted
+
+diag-hermes-config-home = could not locate the Hermes home for config.yaml
+diag-hermes-config-merge = cannot merge this Hermes config.yaml without changing existing settings. Run without --apply and merge the preview manually
+diag-hermes-plugin-lifecycle = Hermes plugin detected. Review the existing ai-memory { $event } hook before applying the tool hooks
+diag-hermes-hook-store = Could not store the hook credential. Leaving Hermes config.yaml unchanged.
+diag-hermes-hook-approval = Approve the hooks in Hermes and restart the gateway.

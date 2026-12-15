@@ -10,6 +10,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `messages.send` accepts `broadcast` to queue mail that every session of the
+  recipient project can pop once, refuses it together with `toSession`, and
+  returns `broadcast`. Listed and popped messages expose `broadcast` and, for
+  a session the server recognises, `claimedByCaller`. (#2855)
+- `messages.list` accepts `claimableOnly` (sent as `claimable_only`), with
+  optional `agent` and `sessionId`, to list only the inbox mail this session
+  could claim with `messages.pop`. (#2856)
+- `messages.send` accepts `expiresAt` (sent as `expires_at`), an RFC 3339
+  instant or a `YYYY-MM-DD` date after which the server stops delivering the
+  message, and returns the stored `expiresAt`. Listed and popped messages
+  expose `expiresAt`. (#2857)
+- `handoffs.list` accepts `state`, `acceptedBySession` and `after` and returns
+  `hasMore` and `nextAfter`; the new `handoffs.history` reads the same listing
+  as lifecycle metadata only (`metadata_only`). Handoff rows from both
+  `handoffs.list` and `api.handoffs` expose `fromSessionId` and
+  `acceptedBySession`. (#2733)
 - `pages.patch` accepts `global: true` (sent as `scope: "global"`) to patch a
   page in the reserved global scope, matching `pages.read`. (#2362)
 - `messages.list` accepts `afterId` (sent as `after_id`) to page the pending

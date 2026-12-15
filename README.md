@@ -161,6 +161,7 @@ caveats is in [`docs/support-matrix.md`](docs/support-matrix.md).
 | IBM Bob | Supported |
 | Qwen Code | Supported |
 | Qoder | Supported |
+| MiniMax Code | Supported |
 | VS Code Copilot | MCP-only |
 | Zed | MCP-only |
 | DeepSeek Harness (DSH) | Hooks + MCP |
@@ -418,7 +419,7 @@ docker run -d --name ai-memory \
 # 3. Wire your agent CLI in two commands. The wrapper takes care of
 #    mounts and each client's config-path detection. Re-run with
 #    `--agent codex`, `--agent command-code`, `--agent devin`, `--agent opencode`, `--agent gemini-cli`,
-#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent omp`,
+#    `--agent grok`, `--agent kimi-code`, `--agent kiro-cli`, `--agent copilot-cli`, `--agent droid`, `--agent muse`, `--agent cline`, `--agent qwen-code`, `--agent qoder`, `--agent mcode`, `--agent omp`,
 #    `--agent oh-my-pi`, `--client cursor`,
 #    `--client gemini-cli`, `--client grok`, `--client kiro-cli`,
 #    `--client cline`, `--client freebuff`, etc.
@@ -485,6 +486,7 @@ Pass `--require-server` to fail closed instead.
 ai-memory run claude
 ai-memory run codex --yolo   # same workstream + local Claude history dossier
 ai-memory run gemini         # Gemini CLI managed workstream + read-only transcript import
+ai-memory run qwen           # Qwen Code managed workstream + read-only transcript import
 ai-memory run --profile work claude  # reusable config.toml env/account preset
 ai-memory continue           # resume the newest managed checkout
 # after a dead launcher left its lease behind (same operator only)
@@ -682,7 +684,7 @@ Search modes, entities, feedback, briefings, and the web API are covered in [`do
 ### Interface language
 
 Use `ai-memory --language pt-BR status` or set `AI_MEMORY_LANGUAGE=pt-BR`
-for Brazilian Portuguese. The web interface follows the browser's language
+for Brazilian Portuguese, and `es-AR` for Argentine Spanish. The web interface follows the browser's language
 and offers an independent language selector. See [interface languages](docs/localization.md)
 for configuration, translation boundaries and contributor instructions.
 
@@ -752,8 +754,11 @@ any OpenAI-compatible endpoint (Ollama, LM Studio, vLLM, with optional rotating
 (`all-MiniLM-L6-v2` default, or checksum-pinned `multilingual-e5-small` or `bge-small-en-v1.5`),
 OpenAI, Voyage, Gemini, and keyless OpenAI-compatible endpoints for embeddings;
 and optional post-fusion reranking via zero-API local cross-encoder
-(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, or the native OpenAI
-Decisions Choice backend (`reranker = "decisions-choice"`). Configuration lives
+(`reranker = "local"`, alias `"hs-rerank-1"`), `llm`, the native OpenAI
+Decisions Choice backend (`reranker = "decisions-choice"`, optionally through an
+explicit gateway), Google's Gemini Decisions API (`reranker = "gemini-decisions"`,
+direct `gemini-decision-1` or an explicit gateway), or any Cohere-style `/rerank`
+endpoint (`reranker = "rerank-api"`). Configuration lives
 in [`docs/llm-providers.md`](docs/llm-providers.md).
 
 For optional synthesized query answers, operators can set

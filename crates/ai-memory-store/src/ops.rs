@@ -10,7 +10,7 @@ use ai_memory_core::{
     AgentKind, EntityId, HandoffAcceptance, HandoffId, IdentityKey, LinkTarget, MessageClaim,
     MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage, NewSession, NewSessionUsage,
     ObservationId, ObservationKind, OwnerFilter, PageEvidence, PageEvidenceKind, PageId, PagePath,
-    ProjectId, SessionId, SourceObservations, TrustClass, WorkspaceId,
+    ProjectId, SessionId, SourceObservations, TrustClass, WorkspaceId, lower_hex,
 };
 
 /// Summary returned by [`reorg_sessions`] and exposed via
@@ -77,6 +77,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was admitted for a session that was still open.
     EndOpen {
@@ -84,6 +86,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was admitted after new observations followed an end.
     ReEnd {
@@ -91,6 +95,8 @@ pub enum HookSessionAdmission {
         session: AdmittedSession,
         /// Result of claiming and inserting the observation.
         ingest: IngestObservationOutcome,
+        /// Whether `_ai_memory_session_name` advanced `sessions.display_name`.
+        display_name_updated: bool,
     },
     /// A terminal event was already fully represented by this persisted session.
     AlreadyEnded {
@@ -3688,6 +3694,23 @@ fn begin_session_row(conn: &Connection, session: &NewSession) -> StoreResult<()>
             session.actor_user.as_deref(),
         ],
     )?;
+    // The session-start claim creates its receiver here before the hook's own
+    // first event arrives, so it stamps the conversation lineage too (#2702).
+    // First non-NULL value wins, as on the hook ingest path.
+    stamp_session_lineage(conn, session)?;
+    Ok(())
+}
+
+/// Record a session's conversation lineage the first time a hook carries one
+/// (#2702). The `lineage IS NULL` guard keeps the first key, so a later event
+/// can never move a session (and its automatic baton) into another lineage.
+fn stamp_session_lineage(conn: &Connection, session: &NewSession) -> StoreResult<()> {
+    if let Some(lineage) = session.lineage.as_ref() {
+        conn.execute(
+            "UPDATE sessions SET lineage = ?2 WHERE id = ?1 AND lineage IS NULL",
+            params![session.id.as_bytes(), lineage.as_str()],
+        )?;
+    }
     Ok(())
 }
 
@@ -4342,7 +4365,7 @@ fn recovery_event_identity(obs: &NewObservation, agent: Option<&str>) -> String 
         }
     }
     hasher.update(obs.occurred_at.unwrap_or_default().to_be_bytes());
-    format!("{digest:x}", digest = hasher.finalize())
+    lower_hex(hasher.finalize())
 }
 
 /// Claim a project-scoped ingest key and append its observation atomically.
@@ -4439,6 +4462,11 @@ pub fn insert_observation_keyed(
 /// `moved_from_cwd` marks an explicit native relocation (OpenCode
 /// `session.moved`): when the stored cwd still matches it, the live session
 /// row is rebound to this event's scope and cwd in the same transaction.
+///
+/// The non-retaining shortcut used by the store's own tests; production hook
+/// ingestion goes through [`admit_hook_session_event_retained`] from the
+/// writer so `ingest_retain` is honored.
+#[cfg(test)]
 pub fn admit_hook_session_event(
     conn: &mut Connection,
     session: &NewSession,
@@ -4447,6 +4475,35 @@ pub fn admit_hook_session_event(
     ingest_key: Option<&str>,
     moved_from_cwd: Option<&str>,
     display_name: Option<&ai_memory_core::SessionDisplayName>,
+) -> StoreResult<HookSessionAdmission> {
+    admit_hook_session_event_retained(
+        conn,
+        session,
+        obs,
+        owner_filter,
+        ingest_key,
+        moved_from_cwd,
+        display_name,
+        false,
+    )
+}
+
+/// Like [`admit_hook_session_event`], but `retain` marks this event's ingest
+/// key durable: it is kept for the imported session's lifetime rather than
+/// swept on the 30-day ordinary-key TTL, so a periodic external-corpus
+/// re-import stays idempotent indefinitely (#2626). Retained non-recovery keys
+/// still dedup by key string alone, so an unchanged replay is skipped and only
+/// genuinely new events are written.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_hook_session_event_retained(
+    conn: &mut Connection,
+    session: &NewSession,
+    obs: &NewObservation,
+    owner_filter: &OwnerFilter,
+    ingest_key: Option<&str>,
+    moved_from_cwd: Option<&str>,
+    display_name: Option<&ai_memory_core::SessionDisplayName>,
+    retain: bool,
 ) -> StoreResult<HookSessionAdmission> {
     if obs.session_id != session.id
         || obs.workspace_id != session.workspace_id
@@ -4535,6 +4592,7 @@ pub fn admit_hook_session_event(
                     params![session.id.as_bytes(), origin.as_str()],
                 )?;
             }
+            stamp_session_lineage(&tx, session)?;
             let scope = if session_end {
                 (
                     WorkspaceId::from_slice(&ws)?,
@@ -4566,8 +4624,8 @@ pub fn admit_hook_session_event(
             // back to it when absent (live capture).
             let started_at = session.occurred_at.unwrap_or(now);
             tx.execute(
-                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref(), session.origin.map(|o| o.as_str())],
+                "INSERT INTO sessions (id, workspace_id, project_id, agent_kind, cwd, started_at, actor_user, origin, lineage) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![session.id.as_bytes(), session.workspace_id.as_bytes(), session.project_id.as_bytes(), session.agent_kind.as_str(), session.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()), started_at, session.actor_user.as_deref(), session.origin.map(|o| o.as_str()), session.lineage.as_ref().map(ai_memory_core::SessionLineage::as_str)],
             )?;
             (
                 session.actor_user.clone(),
@@ -4640,6 +4698,17 @@ pub fn admit_hook_session_event(
                 {
                     return Err(StoreError::SessionCollision);
                 }
+                // Upgrade an already-claimed key to retained in place (never
+                // downgrades). This is what makes the fix lossless on upgrade:
+                // keys written by an older importer before this change are
+                // retained the first time the timer re-imports, so they are
+                // never swept and the transcript is never re-duplicated (#2626).
+                if retain {
+                    tx.execute(
+                        "UPDATE ingest_keys SET recovery_retained = 1 WHERE project_id = ?1 AND key = ?2",
+                        params![obs.project_id.as_bytes(), key],
+                    )?;
+                }
                 if done.is_some() {
                     IngestObservationOutcome::AlreadyComplete
                 } else {
@@ -4658,7 +4727,7 @@ pub fn admit_hook_session_event(
                         recovery.then_some(session.agent_kind.as_str()),
                         recovery.then_some(obs.kind.as_str()),
                         event_identity,
-                        i64::from(recovery)
+                        i64::from(recovery || retain)
                     ],
                 )?;
                 IngestObservationOutcome::Inserted(insert_observation_row(&tx, obs)?)
@@ -4690,7 +4759,7 @@ pub fn admit_hook_session_event(
             ],
         )?;
     }
-    if let Some(label) = display_name
+    let display_name_updated = if let Some(label) = display_name
         && matches!(ingest, IngestObservationOutcome::Inserted(_))
     {
         // An observation can follow cwd into another project. Only the owning
@@ -4706,23 +4775,28 @@ pub fn admit_hook_session_event(
                 session.workspace_id.as_bytes(),
                 session.project_id.as_bytes()
             ],
-        )?;
-    }
+        )? > 0
+    } else {
+        false
+    };
     tx.commit()?;
     if !session_end {
         Ok(HookSessionAdmission::Observation {
             session: guard,
             ingest,
+            display_name_updated,
         })
     } else if ended_at.is_some() {
         Ok(HookSessionAdmission::ReEnd {
             session: guard,
             ingest,
+            display_name_updated,
         })
     } else {
         Ok(HookSessionAdmission::EndOpen {
             session: guard,
             ingest,
+            display_name_updated,
         })
     }
 }
@@ -6631,6 +6705,10 @@ fn handoff_fields(h: &NewHandoff) -> StoreResult<HandoffFields> {
 /// Another session that is still open owns its turn-checkpoint baton and
 /// refreshes it itself, so it is spared too: with parallel sessions in one
 /// directory, every completed turn would otherwise retire the others' batons.
+///
+/// Only batons of the same conversation lineage as the source session are
+/// retired (#2702, `IS`, so NULL matches NULL): a concurrent conversation in
+/// the same folder must not lose the baton left for its own continuation.
 fn expire_same_cwd_auto_handoffs(
     conn: &Transaction<'_>,
     h: &NewHandoff,
@@ -6650,6 +6728,7 @@ fn expire_same_cwd_auto_handoffs(
            AND (cwd IS ?3 OR (?7 IS NOT NULL AND \
                 rtrim(replace(cwd, '\\', '/'), '/') = ?7 COLLATE NOCASE)) \
            AND owner_user IS ?4 AND id IS NOT ?5 \
+           AND lineage IS (SELECT src.lineage FROM sessions src WHERE src.id = ?6) \
            AND (from_session_id IS ?6 OR NOT EXISTS ( \
                SELECT 1 FROM sessions s \
                WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL))",
@@ -6735,8 +6814,10 @@ fn insert_handoff_row(
     conn.execute(
         "INSERT INTO handoffs \
          (id, workspace_id, project_id, from_session_id, from_agent, to_agent, cwd, summary, \
-          open_questions, next_steps, files_touched, state, created_at, owner_user, manual) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14)",
+          open_questions, next_steps, files_touched, state, created_at, owner_user, manual, \
+          lineage) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'open', ?12, ?13, ?14, \
+                 CASE WHEN ?14 = 0 THEN (SELECT s.lineage FROM sessions s WHERE s.id = ?4) END)",
         params![
             id.as_bytes(),
             h.workspace_id.as_bytes(),
@@ -6895,7 +6976,8 @@ pub(crate) fn accept_handoff_in_transaction(
                     manual = 0 AND EXISTS (SELECT 1 FROM sessions s \
                             WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                               AND EXISTS (SELECT 1 FROM observations o \
-                                          WHERE o.session_id = s.id AND o.created_at > ?4)) \
+                                          WHERE o.session_id = s.id AND o.created_at > ?4)), \
+                    lineage \
              FROM handoffs \
              WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 AND state = 'open'",
             params![
@@ -6911,11 +6993,12 @@ pub(crate) fn accept_handoff_in_transaction(
                     row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((automatic, cwd, created_at, owner_user, source_busy)) = metadata else {
+    let Some((automatic, cwd, created_at, owner_user, source_busy, lineage)) = metadata else {
         return Ok(false);
     };
     // Startup selection happens on a reader before this claim; the source may
@@ -7000,6 +7083,7 @@ pub(crate) fn accept_handoff_in_transaction(
                 created_at,
                 receiving_cwd.as_deref(),
                 owner_user.as_deref(),
+                lineage.as_deref(),
                 busy_since,
             )?;
             if expired > 0 {
@@ -7040,6 +7124,9 @@ fn validate_identity_storage_key(value: Option<&str>, label: &str) -> StoreResul
 /// after `busy_since`; without a cutoff every open session is spared. A quiet
 /// open session is superseded like an ended one, so abandoned conversations
 /// that never end cannot pile up and surface one by one to later sessions.
+///
+/// The sweep stays inside the claimed baton's conversation lineage (#2702):
+/// claiming one conversation's baton never retires a concurrent one's.
 #[allow(clippy::too_many_arguments)]
 fn expire_superseded_auto_handoffs(
     tx: &Transaction<'_>,
@@ -7050,6 +7137,7 @@ fn expire_superseded_auto_handoffs(
     accepted_created_at: i64,
     receiving_cwd: Option<&str>,
     accepted_owner: Option<&str>,
+    accepted_lineage: Option<&str>,
     busy_since: Option<i64>,
 ) -> StoreResult<usize> {
     let receiving_cwd = receiving_cwd.or(accepted_cwd);
@@ -7063,14 +7151,20 @@ fn expire_superseded_auto_handoffs(
         "SELECT id, cwd, created_at FROM handoffs \
          WHERE workspace_id = ?1 AND project_id = ?2 \
            AND state = 'open' AND from_session_id IS NOT NULL AND manual = 0 \
-           AND owner_user IS ?3 \
+           AND owner_user IS ?3 AND lineage IS ?5 \
            AND NOT EXISTS (SELECT 1 FROM sessions s \
                            WHERE s.id = handoffs.from_session_id AND s.ended_at IS NULL \
                              AND (?4 IS NULL OR EXISTS (SELECT 1 FROM observations o \
                                    WHERE o.session_id = s.id AND o.created_at > ?4)))",
     )?;
     let rows = stmt.query_map(
-        params![workspace_id, project_id, accepted_owner, busy_since],
+        params![
+            workspace_id,
+            project_id,
+            accepted_owner,
+            busy_since,
+            accepted_lineage
+        ],
         |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
@@ -7312,6 +7406,10 @@ pub(crate) fn row_to_agent_message(
             to_agent: row
                 .get::<_, Option<String>>(14)?
                 .map(|s| AgentKind::from_wire(&s)),
+            to_session: row
+                .get::<_, Option<Vec<u8>>>(15)?
+                .map(|bytes| SessionId::from_slice(&bytes))
+                .transpose()?,
             origin: MessageOrigin {
                 from_workspace_id: WorkspaceId::from_slice(&from_ws)?,
                 from_project_id: ProjectId::from_slice(&from_pj)?,
@@ -7340,6 +7438,17 @@ pub(crate) fn row_to_agent_message(
                         "bad claimed_at: {e}"
                     )))
                 })?,
+            expires_at: row
+                .get::<_, Option<i64>>(16)?
+                .map(jiff::Timestamp::from_microsecond)
+                .transpose()
+                .map_err(|e| {
+                    StoreError::Memory(ai_memory_core::MemoryError::MalformedRecord(format!(
+                        "bad expires_at: {e}"
+                    )))
+                })?,
+            broadcast: row.get::<_, i64>(17)? != 0,
+            claimed_by_caller: None,
         })
     })())
 }
@@ -7347,7 +7456,41 @@ pub(crate) fn row_to_agent_message(
 /// The stable column list backing [`row_to_agent_message`].
 pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id, from_agent, \
      from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, claimed_at, \
-     nature, evidence, to_agent";
+     nature, evidence, to_agent, to_session_id, expires_at, broadcast";
+
+/// How many columns [`MESSAGE_COLUMNS`] selects: the index of a column
+/// appended after it.
+pub(crate) const MESSAGE_COLUMN_COUNT: usize = 18;
+
+/// The mail a claimant may claim, as a `WHERE` fragment over an unaliased
+/// `agent_messages`. It binds `:agent` (the claiming harness), `:session` (the
+/// claiming session, or NULL) and `:now` (microseconds).
+///
+/// This is the one definition of "claimable": the three pop guards, the inbox
+/// notice count and `memory_message_list`'s claimable view all read it, so a
+/// listing can never offer a message the pop would refuse. Session-addressed
+/// mail (#2745) needs that session, which NULL never equals, so a claim
+/// without a session sees unaddressed mail only. Expired mail (#2857) is
+/// claimable by nobody. Broadcast mail (#2855) needs a session too, and only
+/// one that has no receipt for it yet.
+pub(crate) const CLAIMABLE_MESSAGE_PREDICATE: &str = "state = 'pending' \
+     AND (expires_at IS NULL OR expires_at > :now) \
+     AND (to_agent IS NULL OR to_agent = :agent) \
+     AND (to_session_id IS NULL OR to_session_id = :session) \
+     AND (broadcast = 0 OR (:session IS NOT NULL AND NOT EXISTS ( \
+          SELECT 1 FROM agent_message_receipts r \
+          WHERE r.message_id = agent_messages.id AND r.session_id = :session)))";
+
+/// For a listing read on behalf of `:viewer`: whether that session already
+/// claimed a broadcast message (#2855), NULL for claim-once mail or without a
+/// viewer. Appended after [`MESSAGE_COLUMNS`].
+pub(crate) const CLAIMED_BY_VIEWER_COLUMN: &str = "CASE WHEN broadcast = 1 AND :viewer IS NOT NULL \
+     THEN EXISTS (SELECT 1 FROM agent_message_receipts r \
+                  WHERE r.message_id = agent_messages.id AND r.session_id = :viewer) END";
+
+/// Pending mail that has not expired, as a `WHERE` fragment binding `:now`.
+/// Listings and counts that are not about one claimant use it (#2857).
+pub(crate) const UNEXPIRED_MESSAGE_PREDICATE: &str = "(expires_at IS NULL OR expires_at > :now)";
 
 /// Send a message into a recipient project's inbox.
 ///
@@ -7366,17 +7509,38 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             "evidence_required: measured messages require non-empty evidence".into(),
         ));
     }
+    if m.broadcast && m.to_session.is_some() {
+        return Err(StoreError::InvalidState(
+            "broadcast mail cannot be addressed to one session".into(),
+        ));
+    }
+    let now = Timestamp::now().as_microsecond();
+    // Defense in depth: the MCP, HTTP and CLI callers already refuse a past
+    // expiry, which would queue mail nobody could ever receive (#2857).
+    let expires_at = m.expires_at.map(Timestamp::as_microsecond);
+    if expires_at.is_some_and(|at| at <= now) {
+        return Err(StoreError::InvalidState(
+            "expires_at must be in the future".into(),
+        ));
+    }
     let tx = conn.transaction()?;
     // Backpressure: bound the recipient's pending depth. A message held for
     // editing counts too, because saving or discarding the edit always returns
     // it to `pending`. Claim paths and notice counts keep selecting `pending`
-    // only, so counting it here never makes held mail claimable. Counting
-    // inside the transaction (single-writer actor) makes the check-then-insert
-    // atomic.
+    // only, so counting it here never makes held mail claimable. Expired mail
+    // no longer counts: it is waiting only for the sweep. Counting inside the
+    // transaction (single-writer actor) makes the check-then-insert atomic.
     let pending: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM agent_messages \
-         WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state IN ('pending', 'editing')",
-        params![m.to_workspace_id.as_bytes(), m.to_project_id.as_bytes()],
+        &format!(
+            "SELECT COUNT(*) FROM agent_messages \
+             WHERE to_workspace_id = :ws AND to_project_id = :proj \
+               AND state IN ('pending', 'editing') AND {UNEXPIRED_MESSAGE_PREDICATE}"
+        ),
+        rusqlite::named_params! {
+            ":ws": m.to_workspace_id.as_bytes(),
+            ":proj": m.to_project_id.as_bytes(),
+            ":now": now,
+        },
         |row| row.get(0),
     )?;
     if pending as u64 >= MAX_PENDING_INBOX_MESSAGES {
@@ -7386,7 +7550,6 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         )));
     }
     let id = MessageId::new();
-    let now = Timestamp::now().as_microsecond();
     // Store-boundary bound (defense in depth): MCP callers already scrub and cap,
     // but the store is the last gate before durable persistence.
     let subject = m.subject.as_deref().map(bound_message_field);
@@ -7397,8 +7560,9 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         "INSERT INTO agent_messages ( \
              id, from_workspace_id, from_project_id, from_agent, from_session_id, \
              from_owner_user, to_workspace_id, to_project_id, subject, body, state, created_at, \
-             nature, evidence, to_agent \
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14)",
+             nature, evidence, to_agent, to_session_id, expires_at, broadcast \
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11, ?12, ?13, ?14, ?15, \
+                   ?16, ?17)",
         params![
             id.as_bytes(),
             m.from_workspace_id.as_bytes(),
@@ -7414,6 +7578,9 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
             m.nature.as_str(),
             evidence,
             m.to_agent.map(|a| a.as_str()),
+            m.to_session.as_ref().map(|s| &s.as_bytes()[..]),
+            expires_at,
+            i64::from(m.broadcast),
         ],
     )?;
     // Audit records the lifecycle event under the recipient scope (the crossing
@@ -7453,20 +7620,28 @@ pub(crate) fn pop_message_in_transaction(
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     validate_identity_storage_key(claim.claiming_user.as_deref(), "message recipient")?;
+    // Every guard below reads `CLAIMABLE_MESSAGE_PREDICATE` with the same
+    // claimant binds, so the queue selection, the metadata guard and the
+    // atomic claim cannot disagree about who may take a message.
+    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
+    let now = Timestamp::now().as_microsecond();
+    let ws = claim.workspace_id.as_bytes();
+    let proj = claim.project_id.as_bytes();
+    let agent = claim.claiming_agent.as_str();
     // Choose the target: an explicit id, or the oldest pending in this inbox.
     let target: Option<MessageId> = match specific_id {
         Some(id) => Some(id),
         None => tx
             .query_row(
-                "SELECT id FROM agent_messages \
-                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
-                   AND (to_agent IS NULL OR to_agent = ?3) \
-                 ORDER BY created_at ASC LIMIT 1",
-                params![
-                    claim.workspace_id.as_bytes(),
-                    claim.project_id.as_bytes(),
-                    claim.claiming_agent.as_str()
-                ],
+                &format!(
+                    "SELECT id FROM agent_messages \
+                     WHERE to_workspace_id = :ws AND to_project_id = :proj \
+                       AND {CLAIMABLE_MESSAGE_PREDICATE} \
+                     ORDER BY created_at ASC LIMIT 1"
+                ),
+                rusqlite::named_params! {
+                    ":ws": ws, ":proj": proj, ":agent": agent, ":session": session, ":now": now,
+                },
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?
@@ -7478,43 +7653,94 @@ pub(crate) fn pop_message_in_transaction(
     };
     // Guard 1: metadata lookup, scoped to the recipient coordinate. A message
     // addressed to another project (or already popped/cancelled) is invisible.
-    let exists: bool = tx
+    let broadcast: Option<bool> = tx
         .query_row(
-            "SELECT 1 FROM agent_messages \
-             WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = 'pending' \
-               AND (to_agent IS NULL OR to_agent = ?4)",
-            params![
-                target.as_bytes(),
-                claim.workspace_id.as_bytes(),
-                claim.project_id.as_bytes(),
-                claim.claiming_agent.as_str(),
-            ],
-            |_| Ok(true),
+            &format!(
+                "SELECT broadcast FROM agent_messages \
+                 WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                   AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
+                ":session": session, ":now": now,
+            },
+            |row| Ok(row.get::<_, i64>(0)? != 0),
         )
-        .optional()?
-        .is_some();
-    if !exists {
+        .optional()?;
+    let Some(broadcast) = broadcast else {
+        // A pop by id of mail this claimant could have taken before it
+        // expired gets a reason instead of an empty result (#2857). The
+        // lookup is the claim predicate with expiry switched off, so it says
+        // nothing about mail addressed to another harness or session.
+        if specific_id.is_some() {
+            let expired = tx
+                .query_row(
+                    &format!(
+                        "SELECT 1 FROM agent_messages \
+                         WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                           AND expires_at <= :cutoff AND {CLAIMABLE_MESSAGE_PREDICATE}"
+                    ),
+                    rusqlite::named_params! {
+                        ":id": target.as_bytes(), ":ws": ws, ":proj": proj, ":agent": agent,
+                        ":session": session, ":now": i64::MIN, ":cutoff": now,
+                    },
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if expired {
+                return Err(StoreError::InvalidState(format!(
+                    "message_expired: message {target} expired and can no longer be popped"
+                )));
+            }
+        }
         return Ok(None);
-    }
-    // Guard 2: atomic compare-and-set. Only one racing session flips
-    // 'pending' -> 'claimed'; a loser changes 0 rows and gets nothing.
-    let now = Timestamp::now().as_microsecond();
-    let session: Option<&[u8]> = claim.claiming_session.as_ref().map(|s| &s.as_bytes()[..]);
-    let changed = tx.execute(
-        "UPDATE agent_messages SET state = 'claimed', claimed_at = ?1, \
-             claimed_by_session = ?2, claimed_by_agent = ?3, claimed_by_user = ?4 \
-         WHERE id = ?5 AND to_workspace_id = ?6 AND to_project_id = ?7 AND state = 'pending' \
-           AND (to_agent IS NULL OR to_agent = ?3)",
-        params![
-            now,
-            session,
-            claim.claiming_agent.as_str(),
-            claim.claiming_user.as_deref(),
-            target.as_bytes(),
-            claim.workspace_id.as_bytes(),
-            claim.project_id.as_bytes(),
-        ],
-    )?;
+    };
+    // Guard 2: atomic compare-and-set. For claim-once mail only one racing
+    // session flips 'pending' -> 'claimed'; a loser changes 0 rows and gets
+    // nothing. Broadcast mail (#2855) stays pending: the claim is this
+    // session's receipt, inserted only while the predicate still holds, and
+    // the (message, session) primary key turns a second claim by the same
+    // session into a no-op, so a session claims it at most once.
+    let changed = if broadcast {
+        tx.execute(
+            &format!(
+                "INSERT OR IGNORE INTO agent_message_receipts \
+                     (message_id, session_id, claimed_at, claimed_by_agent, claimed_by_user) \
+                 SELECT id, :session, :now, :agent, :user FROM agent_messages \
+                 WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+                   AND broadcast = 1 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    } else {
+        tx.execute(
+            &format!(
+                "UPDATE agent_messages SET state = 'claimed', claimed_at = :now, \
+                 claimed_by_session = :session, claimed_by_agent = :agent, \
+                 claimed_by_user = :user \
+             WHERE id = :id AND to_workspace_id = :ws AND to_project_id = :proj \
+               AND broadcast = 0 AND {CLAIMABLE_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":now": now,
+                ":session": session,
+                ":agent": agent,
+                ":user": claim.claiming_user.as_deref(),
+                ":id": target.as_bytes(),
+                ":ws": ws,
+                ":proj": proj,
+            },
+        )?
+    };
     if changed == 0 {
         return Ok(None);
     }
@@ -7542,7 +7768,13 @@ pub(crate) fn pop_message_in_transaction(
             row_to_agent_message,
         )
         .optional()?
-        .transpose()?;
+        .transpose()?
+        .map(|mut message| {
+            if message.broadcast {
+                message.claimed_by_caller = Some(true);
+            }
+            message
+        });
     Ok(message)
 }
 
@@ -7560,19 +7792,24 @@ pub fn cancel_messages(
     let tx = conn.transaction()?;
     let changed = match specific_id {
         Some(id) => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled' \
+            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?4 \
              WHERE id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3 \
                AND state = 'pending'",
             params![
                 id.as_bytes(),
                 from_workspace_id.as_bytes(),
-                from_project_id.as_bytes()
+                from_project_id.as_bytes(),
+                now
             ],
         )?,
         None => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled' \
+            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?3 \
              WHERE from_workspace_id = ?1 AND from_project_id = ?2 AND state = 'pending'",
-            params![from_workspace_id.as_bytes(), from_project_id.as_bytes()],
+            params![
+                from_workspace_id.as_bytes(),
+                from_project_id.as_bytes(),
+                now
+            ],
         )?,
     };
     if changed > 0 {
@@ -7588,6 +7825,202 @@ pub fn cancel_messages(
     }
     tx.commit()?;
     Ok(changed as u64)
+}
+
+/// Which finished messages [`purge_finished_messages`] considers.
+#[derive(Debug, Clone, Copy)]
+pub enum MessagePurgeScope {
+    /// Every project on the server.
+    All,
+    /// Messages sent from or to any project of this workspace.
+    Workspace(WorkspaceId),
+    /// Messages sent from or to this project.
+    Project(WorkspaceId, ProjectId),
+}
+
+/// One project touched by a message purge.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MessagePurgeProject {
+    /// Workspace name.
+    pub workspace: String,
+    /// Project name.
+    pub project: String,
+    /// Messages sent from or to this project that the purge removes.
+    pub removed: u64,
+    /// Messages sent from or to this project that stay. Zero means the purge
+    /// takes the project's last message, which no longer keeps the project out
+    /// of the scheduled empty-project cleanup.
+    pub remaining: u64,
+}
+
+/// What a message purge removed, or would remove.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MessagePurgeSummary {
+    /// Messages removed (or, in a preview, that would be).
+    pub removed: u64,
+    /// Every project those messages were sent from or to, by name.
+    pub projects: Vec<MessagePurgeProject>,
+}
+
+/// Delete claimed and cancelled messages that finished before `cutoff_us`
+/// (#2694), or with [`PurgeMode::Preview`] only report what would go.
+///
+/// Pending and editing messages are never touched. A message finished when it
+/// was claimed (`claimed_at`) or cancelled (`cancelled_at`); a message cancelled
+/// before V119 recorded no cancellation time, so its `created_at` stands in.
+/// The report and the delete run the same filter inside one transaction, and a
+/// preview issues only `SELECT`s.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn purge_finished_messages(
+    conn: &mut Connection,
+    scope: MessagePurgeScope,
+    cutoff_us: i64,
+    mode: PurgeMode,
+) -> StoreResult<MessagePurgeSummary> {
+    let (scope_clause, ws, proj): (&str, Option<[u8; 16]>, Option<[u8; 16]>) = match scope {
+        MessagePurgeScope::All => ("", None, None),
+        MessagePurgeScope::Workspace(ws) => (
+            " AND (from_workspace_id = :ws OR to_workspace_id = :ws)",
+            Some(*ws.as_bytes()),
+            None,
+        ),
+        MessagePurgeScope::Project(ws, proj) => (
+            " AND ((from_workspace_id = :ws AND from_project_id = :proj) \
+                OR (to_workspace_id = :ws AND to_project_id = :proj))",
+            Some(*ws.as_bytes()),
+            Some(*proj.as_bytes()),
+        ),
+    };
+    let filter = format!(
+        "state IN ('claimed', 'cancelled') \
+         AND COALESCE(CASE state WHEN 'claimed' THEN claimed_at ELSE cancelled_at END, \
+                      created_at) < :cutoff{scope_clause}"
+    );
+    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> =
+        vec![(":cutoff", &cutoff_us as &dyn rusqlite::ToSql)];
+    if let Some(ws) = ws.as_ref() {
+        params.push((":ws", ws as &dyn rusqlite::ToSql));
+    }
+    if let Some(proj) = proj.as_ref() {
+        params.push((":proj", proj as &dyn rusqlite::ToSql));
+    }
+
+    let tx = conn.transaction()?;
+    let projects = {
+        let mut stmt = tx.prepare(&format!(
+            "WITH sel AS (
+                 SELECT from_project_id, to_project_id FROM agent_messages WHERE {filter}
+             ),
+             touched(project_id) AS (
+                 SELECT from_project_id FROM sel UNION SELECT to_project_id FROM sel
+             )
+             SELECT w.name, p.name,
+                    (SELECT COUNT(*) FROM sel
+                      WHERE sel.from_project_id = t.project_id OR sel.to_project_id = t.project_id),
+                    (SELECT COUNT(*) FROM agent_messages m
+                      WHERE m.from_project_id = t.project_id OR m.to_project_id = t.project_id)
+             FROM touched t
+             JOIN projects p ON p.id = t.project_id
+             JOIN workspaces w ON w.id = p.workspace_id
+             ORDER BY w.name, p.name"
+        ))?;
+        let rows = stmt.query_map(params.as_slice(), |row| {
+            let removed: u64 = row.get(2)?;
+            let total: u64 = row.get(3)?;
+            Ok(MessagePurgeProject {
+                workspace: row.get(0)?,
+                project: row.get(1)?,
+                removed,
+                remaining: total.saturating_sub(removed),
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let removed = match mode {
+        PurgeMode::Preview => tx.query_row(
+            &format!("SELECT COUNT(*) FROM agent_messages WHERE {filter}"),
+            params.as_slice(),
+            |row| row.get::<_, u64>(0),
+        )?,
+        PurgeMode::Commit => {
+            let removed = tx.execute(
+                &format!("DELETE FROM agent_messages WHERE {filter}"),
+                params.as_slice(),
+            )? as u64;
+            if removed > 0 {
+                audit_with_detail(
+                    &tx,
+                    "purge_messages",
+                    ws.as_ref(),
+                    proj.as_ref(),
+                    None,
+                    None,
+                    Timestamp::now().as_microsecond(),
+                    &format!("removed={removed} cutoff={cutoff_us}"),
+                )?;
+            }
+            removed
+        }
+    };
+    tx.commit()?;
+    Ok(MessagePurgeSummary { removed, projects })
+}
+
+/// Delete pending mail in `(workspace_id, project_id)`'s inbox whose
+/// `expires_at` is at or before `now_us` (#2857), or with
+/// [`PurgeMode::Preview`] only count it. The forget sweep calls this for each
+/// project it sweeps. Claimed, cancelled and held (`editing`) messages are
+/// left alone: claimed and cancelled mail is audit history that `message
+/// purge` owns, and a held message returns to `pending` (and is then swept)
+/// once its edit ends.
+///
+/// # Errors
+/// Propagates SQL errors.
+pub fn purge_expired_messages(
+    conn: &mut Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    now_us: i64,
+    mode: PurgeMode,
+) -> StoreResult<u64> {
+    let filter = "to_workspace_id = :ws AND to_project_id = :proj AND state = 'pending' \
+                  AND expires_at IS NOT NULL AND expires_at <= :now";
+    let params = rusqlite::named_params! {
+        ":ws": workspace_id.as_bytes(),
+        ":proj": project_id.as_bytes(),
+        ":now": now_us,
+    };
+    let tx = conn.transaction()?;
+    let removed = match mode {
+        PurgeMode::Preview => tx.query_row(
+            &format!("SELECT COUNT(*) FROM agent_messages WHERE {filter}"),
+            params,
+            |row| row.get::<_, u64>(0),
+        )?,
+        PurgeMode::Commit => {
+            let removed = tx.execute(
+                &format!("DELETE FROM agent_messages WHERE {filter}"),
+                params,
+            )? as u64;
+            if removed > 0 {
+                audit_with_detail(
+                    &tx,
+                    "expire_messages",
+                    Some(workspace_id.as_bytes()),
+                    Some(project_id.as_bytes()),
+                    None,
+                    None,
+                    Timestamp::now().as_microsecond(),
+                    &format!("removed={removed}"),
+                )?;
+            }
+            removed
+        }
+    };
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// Take a pending message out of its recipient's queue so it can be edited.
@@ -8098,7 +8531,7 @@ pub fn adopt_project_identity(
             || {
                 format!(
                     "{from_name}-split-{}",
-                    jiff::Zoned::now().strftime("%Y%m%d")
+                    jiff::ZonedDateTime::now().strftime("%Y%m%d")
                 )
             },
             |name| name.trim().to_owned(),
@@ -11746,6 +12179,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             };
             begin_session(&mut conn, &session).unwrap_or_else(|e| {
                 panic!(
@@ -12321,6 +12755,7 @@ pub(crate) mod tests {
             cwd: None,
             actor_user: owner.map(str::to_owned),
             origin: None,
+            lineage: None,
         }
     }
 
@@ -15148,6 +15583,179 @@ pub(crate) mod tests {
         }
     }
 
+    fn session_observation_count(conn: &Connection, session: &NewSession) -> u64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+            params![session.id.as_bytes()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// #2626: a retained ingest key survives the 30-day ordinary-key sweep, so
+    /// a periodic external-corpus re-import past the TTL stays idempotent. The
+    /// `retain = false` leg is the control: it proves the bug bites (the aged
+    /// key is swept and the unchanged replay duplicates the observation).
+    #[test]
+    fn retained_ingest_key_survives_the_sweep_so_imports_stay_idempotent_past_the_ttl() {
+        for (retain, expected_after_replay) in [(false, 2u64), (true, 1u64)] {
+            let (_tmp, mut conn, ws, proj) = fresh_db();
+            let session = hook_session(SessionId::new(), ws, proj, None);
+            begin_session(&mut conn, &session).unwrap();
+            let obs = hook_observation(&session);
+            let key = "external-prefix-event";
+
+            admit_hook_session_event_retained(
+                &mut conn,
+                &session,
+                &obs,
+                &OwnerFilter::Any,
+                Some(key),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+            assert_eq!(session_observation_count(&conn, &session), 1);
+
+            // Age the claimed key past the ordinary-key TTL.
+            conn.execute(
+                "UPDATE ingest_keys SET seen_at = seen_at - ?1",
+                params![INGEST_KEY_TTL_MICROS + 1],
+            )
+            .unwrap();
+
+            // A later keyed admit runs the opportunistic sweep first; a
+            // non-retained aged key is deleted here, a retained one is kept.
+            let other = hook_session(SessionId::new(), ws, proj, None);
+            begin_session(&mut conn, &other).unwrap();
+            admit_hook_session_event_retained(
+                &mut conn,
+                &other,
+                &hook_observation(&other),
+                &OwnerFilter::Any,
+                Some("external-other-event"),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+
+            // Re-import the original event verbatim.
+            admit_hook_session_event_retained(
+                &mut conn,
+                &session,
+                &obs,
+                &OwnerFilter::Any,
+                Some(key),
+                None,
+                None,
+                retain,
+            )
+            .unwrap();
+
+            assert_eq!(
+                session_observation_count(&conn, &session),
+                expected_after_replay,
+                "retain = {retain}: expected {expected_after_replay} observation(s) after replay"
+            );
+        }
+    }
+
+    /// #2626 lossless upgrade: a key written by an older importer (retained = 0)
+    /// is upgraded in place the next time the timer re-imports with
+    /// `ingest_retain`, so it is never swept and an upgrade does not
+    /// re-duplicate an in-flight session's transcript.
+    #[test]
+    fn an_unretained_import_key_is_upgraded_in_place_so_upgrades_do_not_reduplicate() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let session = hook_session(SessionId::new(), ws, proj, None);
+        begin_session(&mut conn, &session).unwrap();
+        let obs = hook_observation(&session);
+        let key = "external-legacy-event";
+
+        // Older importer: claims an ordinary, unretained key.
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let retained: i64 = conn
+            .query_row(
+                "SELECT recovery_retained FROM ingest_keys WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, 0);
+
+        // Post-upgrade re-import with ingest_retain upgrades the key in place.
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let retained: i64 = conn
+            .query_row(
+                "SELECT recovery_retained FROM ingest_keys WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            retained, 1,
+            "re-import upgraded the existing key to retained"
+        );
+
+        // The upgraded key now survives the sweep: no re-duplication.
+        conn.execute(
+            "UPDATE ingest_keys SET seen_at = seen_at - ?1",
+            params![INGEST_KEY_TTL_MICROS + 1],
+        )
+        .unwrap();
+        let other = hook_session(SessionId::new(), ws, proj, None);
+        begin_session(&mut conn, &other).unwrap();
+        admit_hook_session_event_retained(
+            &mut conn,
+            &other,
+            &hook_observation(&other),
+            &OwnerFilter::Any,
+            Some("external-other-event-2"),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        admit_hook_session_event_retained(
+            &mut conn,
+            &session,
+            &obs,
+            &OwnerFilter::Any,
+            Some(key),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            session_observation_count(&conn, &session),
+            1,
+            "upgraded key survived the sweep; upgrade did not re-duplicate"
+        );
+    }
+
     fn page(
         ws: ai_memory_core::WorkspaceId,
         proj: ai_memory_core::ProjectId,
@@ -16913,6 +17521,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17014,6 +17623,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17098,6 +17708,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17148,6 +17759,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17212,6 +17824,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -17307,6 +17920,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17514,6 +18128,7 @@ pub(crate) mod tests {
                     cwd: Some(std::path::PathBuf::from(r"C:\GIT\ai-memory")),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -17546,6 +18161,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17591,6 +18207,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17623,6 +18240,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17654,6 +18272,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17689,6 +18308,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17721,6 +18341,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -17769,6 +18390,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -18555,6 +19177,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -19491,6 +20114,7 @@ pub(crate) mod tests {
                 cwd: Some("/repo/src".into()),
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -20764,6 +21388,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -20879,6 +21504,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -20942,6 +21568,9 @@ pub(crate) mod tests {
                         nature: ai_memory_core::MessageNature::Unknown,
                         evidence: None,
                         to_agent: None,
+                        to_session: None,
+                        expires_at: None,
+                        broadcast: false,
                     },
                 )
                 .unwrap();
@@ -21684,6 +22313,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .is_err(),
@@ -21702,6 +22332,7 @@ pub(crate) mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -24576,6 +25207,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();
@@ -24646,6 +25278,7 @@ pub(crate) mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap();

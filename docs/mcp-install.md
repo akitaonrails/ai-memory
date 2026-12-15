@@ -150,9 +150,10 @@ ai-memory's canonical events when possible:
 ### Hermes Agent
 
 ai-memory ships a first-party Hermes integration: lifecycle hooks and an MCP
-entry, both printed for you to merge into the Hermes home's `config.yaml`
+entry. Both commands preview changes to the Hermes home's `config.yaml`
 (`$HERMES_HOME`, else `%LOCALAPPDATA%\hermes` on Windows and `~/.hermes`
-elsewhere), which ai-memory never writes.
+elsewhere). Add `--apply` to either installer to back up the file and add
+missing entries. Use `--config-file` to target a specific profile.
 
 ```bash
 ai-memory install-hooks --agent hermes --server-url "http://homelab:49374"
@@ -167,8 +168,8 @@ wires the tool events and the session lifecycle: `on_session_start`,
 the next primary-session turn, including after a native resume),
 `on_session_end` (a turn boundary, because Hermes fires
 it after every turn) and `on_session_finalize` (the session end). Hermes gates
-user hooks behind its own acceptance prompt (`hooks_auto_accept`), so paste the
-block and let Hermes accept it. [install.md](install.md#hermes-agent-nous-research)
+user hooks behind its own acceptance prompt (`hooks_auto_accept`). Approve
+the hooks in Hermes after installing them. [install.md](install.md#hermes-agent-nous-research)
 has the event table, the `TERMINAL_CWD` routing, the per-profile marker for a
 multiplexing gateway's bots and both ways to close idle gateway sessions
 (`finalize-session` or the server-wide idle sweep).
@@ -178,8 +179,9 @@ multiplexing gateway's bots and both ways to close idle gateway sessions
 with the install's `--data-dir`. The file gets no token: the bridge sends the
 install's own, which matters because Hermes passes MCP servers a filtered
 environment without `AI_MEMORY_AUTH_TOKEN`. Hermes is a static client, so the
-model passes `workspace` and `project` on project-scoped calls. `--apply` is
-refused. Hermes does not read MCP server instructions, so the routing rules
+model passes `workspace` and `project` on project-scoped calls. If that server
+name already has a different entry, `--apply` leaves it alone and asks you
+to merge it by hand. Hermes does not read MCP server instructions, so the routing rules
 reach the model only through the skills in the Hermes home's `skills/` and the
 handoff in the next primary-session turn.
 
@@ -241,7 +243,7 @@ metadata.
 > **One-shot tip:** every snippet below is also reachable from the
 > CLI (add `--tool-profile core` to register the compact 12-tool `/mcp?profile=core` surface):
 > ```bash
-> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
+> ai-memory install-mcp --client gemini-cli   # or claude-code / codex / opencode / cursor / claude-desktop / openclaw / omp / pi / antigravity-cli / grok / kimi-code / kiro-cli / command-code / ibm-bob / qwen-code / qoder / mcode / workbuddy / swival / devin / zero / zcode / copilot-cli / droid / vscode-copilot / zed / muse / dsh / cline / freebuff / prime-agent / hermes
 > ```
 
 ---
@@ -992,10 +994,13 @@ two events to an existing install.
 
 ## Qwen Code
 
-**Status:** MCP and lifecycle hooks are supported. Managed workstreams and
-transcript backfill are not claimed.
+**Status:** MCP and lifecycle hooks are supported. ✅ Managed workstreams
+supported via `ai-memory run qwen` (aliases `qwen-code`, `qwencode`; see
+[`docs/managed-workstreams.md`](managed-workstreams.md)), including transcript
+backfill.
 
-**Config file:** `~/.qwen/settings.json` (user). Qwen also accepts a
+**Config file:** `~/.qwen/settings.json` (user; `$QWEN_HOME/settings.json`
+when `QWEN_HOME` is set). Qwen also accepts a
 project-level `.qwen/settings.json`; pass that path with `--config-file`
 when wanted. MCP servers live under the root `mcpServers` map; hooks live
 under the root `hooks` object of the same file.
@@ -1087,6 +1092,76 @@ native transcript-store contract is documented.
 
 Sources: [Qoder hooks](https://docs.qoder.com/cli/hooks) and
 [Qoder MCP](https://docs.qoder.com/cli/mcp-reference).
+
+---
+
+## MiniMax Code
+
+**Status:** MCP and lifecycle hooks are supported. Managed workstreams and
+transcript backfill are not claimed.
+
+**Data directory:** `$MINIMAX_DATA_DIR`, else `~/.minimax`. **Config file
+(MCP):** `<data dir>/mcp.json`, servers under the root `mcpServers` map.
+**Hooks:** the local plugin `<data dir>/plugins/ai-memory/`
+(`.claude-plugin/plugin.json` and `hooks/hooks.json`). **Skills:** the shared
+`~/.agents/skills`.
+
+```bash
+ai-memory install-mcp --client mcode --apply \
+    --server-url "https://memory.example/mcp" --auth-token "$TOKEN"
+ai-memory install-hooks --agent mcode --apply \
+    --server-url "https://memory.example" --auth-token "$TOKEN"
+```
+
+The alias `minimax-code` is accepted by both commands. mcode reads `stdio`,
+`http`, `streamable-http` and `sse` servers from `mcp.json` and infers the type
+from `command` or `url` when it is missing. ai-memory writes Claude Code's
+`type: "http"` entry with `url` and an `Authorization: Bearer …` header when an
+explicit token is given. When the install's token lives in
+`[auth].bearer_token_file`, `install-mcp` writes the session-less `mcp-bridge`
+stdio entry instead. Either way mcode forwards no session id, so pass explicit
+`workspace` and `project` on project-scoped calls.
+
+mcode loads Claude Code-format plugins from `<data dir>/plugins/<name>/` and
+enables a local plugin without a registration step. Plugin hooks load in the
+TUI, `mcode exec` and `mcode acp`. Only synchronous `type: "command"` handlers
+run; `timeout` must be a whole number of seconds from 1 to 10 (default 5), and
+a handler outside that range is dropped. ai-memory sets 10. The hook process
+gets a cleared environment (`PATH`, `HOME`, the locale and temp variables, plus
+`CLAUDE_PROJECT_DIR`/`MINIMAX_PROJECT_DIR` and the plugin root), so the
+installed command reads its bearer from the token file under the data dir.
+
+The payload is Claude Code's: `hook_event_name`, `session_id` (`mvs_…`),
+`transcript_path`, `cwd`, and per event `prompt`, `tool_name`, `tool_input`,
+`tool_use_id` and `tool_response`. A subagent reports under its parent's
+`session_id`. mcode's own tools keep lowercase names (`bash`, `read`, `write`,
+`edit`, `grep`, `glob`, `task_output`, `run_code`) unless their input fits
+Claude Code's schema, in which case they arrive as `Bash`, `Read`, `Write`,
+`Edit` and `Agent`; capture exclusions handle both. With Programmatic Tool
+Calling, the default in the TUI and `mcode exec`, a `run_code` program's own
+`tools.bash(…)` and `tools.read(…)` calls each fire `PreToolUse` and
+`PostToolUse` (as `Bash` and `Read`, with an absolute `file_path`), while
+`run_code` itself fires only `PreToolUse`. `SessionStart` stdout is added to
+the session inside a `<plugin-hook-context>` block, so a pending handoff is
+delivered there.
+
+**`SessionEnd` fires only when a session is archived, or after 30 idle minutes
+in a running process.** One-shot `mcode exec` runs and an ACP `session/close`
+never fire it, so close a finished session yourself:
+
+```bash
+ai-memory finalize-session --agent mcode
+```
+
+`ai-memory setup` detects mcode when its data directory exists, `backup-agents`
+and `restore-agents` preserve `<data dir>/mcp.json`, `<data dir>/plugins/` and
+shared assets (honoring `MINIMAX_DATA_DIR`), and `ai-memory uninstall` removes
+the MCP entry and deletes `<data dir>/plugins/ai-memory` when owned exclusively
+by ai-memory (preserving shared third-party hooks or custom manifest keys).
+When a payload omits `cwd`, the native hook uses only `MINIMAX_PROJECT_DIR`.
+There is no `ai-memory run mcode` adapter and no native transcript backfill.
+
+Sources: the `@minimax-ai/code` 0.8.3 package ([npm](https://www.npmjs.com/package/@minimax-ai/code)): its README and the hook, plugin and MCP loaders in its bundle, each checked against a live `mcode exec` and `mcode acp` run.
 
 ---
 

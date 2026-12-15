@@ -161,10 +161,13 @@ impl Fixture {
                 to_workspace_id: self.ws,
                 to_project_id: to,
                 to_agent: None,
+                to_session: None,
                 subject: None,
                 body: "mail-body-sentinel".into(),
                 nature: MessageNature::Unknown,
                 evidence: None,
+                expires_at: None,
+                broadcast: false,
             })
             .await
             .unwrap()
@@ -415,4 +418,253 @@ async fn admission_refuses_pop_and_cancel_and_only_root_can_skip_it() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(popped["message"]["body"], "mail-body-sentinel");
+}
+
+/// `to_session` and `session_id` on the routes `ai-memory message` uses
+/// (#2745). A session of another operator and one that does not exist are
+/// refused alike and queue nothing; mail addressed to a session pops only
+/// for a caller naming that session, and only when it can see the session.
+#[tokio::test]
+async fn session_addressed_mail_is_refused_and_claimed_per_visible_session() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    for (native, owner) in [("s-alice", "user:alice"), ("s-bob", "user:bob")] {
+        f.store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::from_native(native),
+                workspace_id: f.ws,
+                project_id: f.open_b,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some(owner.into()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    let addressed = |session: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["to_session"] = json!(session);
+        body
+    };
+
+    let (status, unknown) = f
+        .post(alice, "/messages/send", addressed("never-registered"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
+    let (status, hidden) = f.post(alice, "/messages/send", addressed("s-bob")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{hidden}");
+    assert_eq!(unknown, hidden, "absent and hidden sessions read the same");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f.post(alice, "/messages/send", addressed("s-alice")).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(
+        inbox["messages"][0]["to_session"],
+        ai_memory_core::SessionId::from_native("s-alice").to_string()
+    );
+
+    // Root here carries no operator identity, so alice's session is hidden
+    // from it: naming it is refused, and without it nothing pops.
+    let mut as_alices_session = scope("open-b");
+    as_alices_session["session_id"] = json!("s-alice");
+    let (status, _) = f
+        .post(Some(ROOT), "/messages/pop", as_alices_session.clone())
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (token, mut body) in [(Some(ROOT), scope("open-b")), (alice, scope("open-b"))] {
+        body["message_id"] = json!(id);
+        let (status, popped) = f.post(token, "/messages/pop", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(popped["message"].is_null(), "{popped}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
+
+    // Control: alice, naming her own session, claims it.
+    let (status, popped) = f.post(alice, "/messages/pop", as_alices_session).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(popped["message"]["id"], id);
+}
+
+/// `/messages/send` validates `expires_at` like the MCP tool (#2857): a past
+/// or unparseable value is a 400 that queues nothing; a future one is listed
+/// with its expiry. Once it has passed the message leaves the listing and a
+/// pop by id is a 409 naming the reason.
+#[tokio::test]
+async fn message_expiry_is_validated_listed_and_refused_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    let expiring = |at: &str| {
+        let mut body = send_body("open-a", "open-b");
+        body["expires_at"] = json!(at);
+        body
+    };
+    for refused in ["2020-01-01", "next tuesday"] {
+        let (status, error) = f.post(alice, "/messages/send", expiring(refused)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("expires_at"),
+            "{error}"
+        );
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 0);
+
+    let (status, sent) = f
+        .post(alice, "/messages/send", expiring("2999-01-01"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(
+        inbox["messages"][0]["expires_at"],
+        "2999-01-01T23:59:59.999999Z"
+    );
+
+    rusqlite::Connection::open(f.store.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_messages SET expires_at = ?1",
+            [jiff::Timestamp::now().as_microsecond() - 1],
+        )
+        .unwrap();
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(inbox["messages"], json!([]));
+    let mut by_id = scope("open-b");
+    by_id["message_id"] = json!(id);
+    let (status, error) = f.post(alice, "/messages/pop", by_id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(
+        error["error"].as_str().unwrap().contains("message_expired"),
+        "{error}"
+    );
+}
+
+/// `GET /messages?claimable_only=true` (#2856) filters with the pop's own
+/// claimant: without a session only unaddressed mail is listed, a visible
+/// `session_id` adds its mail, a hidden one is refused, and the response says
+/// the filter ran so an older server's unfiltered answer is detectable.
+#[tokio::test]
+async fn claimable_only_lists_per_visible_session_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    for (native, owner) in [("s-alice", "user:alice"), ("s-bob", "user:bob")] {
+        f.store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::from_native(native),
+                workspace_id: f.ws,
+                project_id: f.open_b,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some(owner.into()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    f.seed(f.open_a, f.open_b).await;
+    let mut addressed = send_body("open-a", "open-b");
+    addressed["to_session"] = json!("s-alice");
+    let (status, sent) = f.post(alice, "/messages/send", addressed).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+
+    let get = |query: &str| {
+        let req = Request::builder()
+            .uri(format!("/messages?workspace=w&project=open-b&{query}"))
+            .header("authorization", format!("Bearer {}", f.alice))
+            .body(Body::empty())
+            .unwrap();
+        reply(f.app.clone(), req)
+    };
+    let (status, plain) = get("box=inbox").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(plain["messages"].as_array().unwrap().len(), 2);
+    assert!(plain.get("claimable_only").is_none());
+
+    let (_, shared_only) = get("claimable_only=true").await;
+    assert_eq!(shared_only["claimable_only"], true);
+    assert_eq!(shared_only["messages"].as_array().unwrap().len(), 1);
+    let (_, own) = get("claimable_only=true&session_id=s-alice").await;
+    assert_eq!(own["messages"].as_array().unwrap().len(), 2);
+    let (status, hidden) = get("claimable_only=true&session_id=s-bob").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{hidden}");
+    let (status, _) = get("session_id=s-alice").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// `POST /messages/send` with `broadcast` (#2855): echoed so a client can
+/// tell an older server's claim-once queueing apart, refused with
+/// `to_session`, and popped once by each visible session through
+/// `/messages/pop`, while a pop without a session gets nothing and a hidden
+/// session is refused.
+#[tokio::test]
+async fn broadcast_is_echoed_refused_with_to_session_and_popped_per_session_over_http() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    for (native, owner) in [
+        ("s-alice", "user:alice"),
+        ("s-alice-2", "user:alice"),
+        ("s-bob", "user:bob"),
+    ] {
+        f.store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id: ai_memory_core::SessionId::from_native(native),
+                workspace_id: f.ws,
+                project_id: f.open_b,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some(owner.into()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut both = send_body("open-a", "open-b");
+    both["broadcast"] = json!(true);
+    both["to_session"] = json!("s-alice");
+    let (status, error) = f.post(alice, "/messages/send", both).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error["error"].as_str().unwrap().contains("broadcast"));
+
+    let (_, plain) = f
+        .post(alice, "/messages/send", send_body("open-a", "open-b"))
+        .await;
+    assert!(plain.get("broadcast").is_none(), "{plain}");
+    let (_, popped) = f.post(alice, "/messages/pop", scope("open-b")).await;
+    assert!(!popped["message"].is_null(), "drain the claim-once mail");
+
+    let mut body = send_body("open-a", "open-b");
+    body["broadcast"] = json!(true);
+    let (status, sent) = f.post(alice, "/messages/send", body).await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["broadcast"], true);
+    let id = sent["message_id"].as_str().unwrap().to_owned();
+
+    let (_, none) = f.post(alice, "/messages/pop", scope("open-b")).await;
+    assert!(none["message"].is_null(), "no session, no claim: {none}");
+    let mut hidden = scope("open-b");
+    hidden["session_id"] = json!("s-bob");
+    let (status, _) = f.post(alice, "/messages/pop", hidden).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for session in ["s-alice", "s-alice-2"] {
+        let mut as_session = scope("open-b");
+        as_session["session_id"] = json!(session);
+        let (status, popped) = f.post(alice, "/messages/pop", as_session.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{popped}");
+        assert_eq!(popped["message"]["id"], id.as_str(), "{session}");
+        assert_eq!(popped["message"]["broadcast"], true);
+        let (_, again) = f.post(alice, "/messages/pop", as_session).await;
+        assert!(again["message"].is_null(), "{session}: {again}");
+    }
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
 }

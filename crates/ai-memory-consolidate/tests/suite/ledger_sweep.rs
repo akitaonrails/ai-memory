@@ -103,7 +103,7 @@ async fn fixture() -> Fixture {
 
 /// `log-YYYY-MM.md` for the month `back` months before the fixture's month.
 fn month_file(back: i64) -> String {
-    let now_utc = now().to_zoned(jiff::tz::TimeZone::UTC);
+    let now_utc = now().to_zoned_datetime(jiff::tz::TimeZone::UTC);
     let index = i64::from(now_utc.year()) * 12 + i64::from(now_utc.month()) - 1 - back;
     format!(
         "log-{:04}-{:02}.md",

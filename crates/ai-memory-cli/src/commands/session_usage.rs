@@ -20,6 +20,8 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use ai_memory_core::lower_hex;
+
 #[path = "session_usage_context.rs"]
 mod response_context;
 
@@ -142,7 +144,7 @@ fn fingerprint(file: &mut std::fs::File, start: u64, len: u64) -> std::io::Resul
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(len).read_to_end(&mut bytes)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(lower_hex(Sha256::digest(bytes)))
 }
 
 /// Read forward in bounded batches, including after a capture gap. The routing
@@ -170,7 +172,7 @@ fn read_live_calls(
     let cursor_path = data_dir
         .join("hook-state")
         .join("token-usage")
-        .join(format!("{:x}.json", Sha256::digest(key)));
+        .join(format!("{}.json", lower_hex(Sha256::digest(key))));
     let mut cursor = std::fs::File::open(&cursor_path)
         .ok()
         .and_then(|file| {
@@ -648,7 +650,7 @@ pub fn locate_codex_rollout(codex_home: &Path, session_id: &str) -> Option<PathB
         }
         if let Ok(time) = jiff::Timestamp::from_millisecond(ms) {
             let day = root.join(
-                time.to_zoned(jiff::tz::TimeZone::UTC)
+                time.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .strftime("%Y/%m/%d")
                     .to_string(),
             );
@@ -748,9 +750,10 @@ struct AntigravityUsageSnapshot {
 #[must_use]
 pub fn antigravity_usage_snapshot_path(data_dir: &Path, session_id: &str) -> PathBuf {
     use sha2::{Digest as _, Sha256};
-    data_dir
-        .join("antigravity-usage")
-        .join(format!("{:x}.json", Sha256::digest(session_id.as_bytes())))
+    data_dir.join("antigravity-usage").join(format!(
+        "{}.json",
+        lower_hex(Sha256::digest(session_id.as_bytes()))
+    ))
 }
 
 /// Parse measured cumulative session token usage from an Antigravity CLI

@@ -584,6 +584,49 @@ describe("query", () => {
 });
 
 describe("handoffs", () => {
+  it("history sends the state, session, cursor and metadata-only flag and pages", async () => {
+    const { server, memory } = setup();
+    const row = {
+      id: payloads.HANDOFF_ID,
+      from_session_id: "5f0c0000-0000-4000-8000-000000000001",
+      from_agent: "claude-code",
+      to_agent: null,
+      state: "accepted",
+      created_at: "2026-10-13T15:11:00.802246Z",
+      accepted_by: "codex",
+      accepted_at: "2026-10-13T16:00:00Z",
+      accepted_by_session: null,
+      manual: false,
+    };
+    server.tools.set("memory_handoff_list", () => ({
+      handoffs: [row],
+      has_more: true,
+      next_after: "cursor-1",
+    }));
+    const page = await memory.handoffs.history({
+      state: "accepted",
+      acceptedBySession: "native-session",
+      after: "cursor-0",
+      limit: 10,
+    });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      state: "accepted",
+      accepted_by_session: "native-session",
+      after: "cursor-0",
+      limit: 10,
+      metadata_only: true,
+    });
+    assert.equal(page.hasMore, true);
+    assert.equal(page.nextAfter, "cursor-1");
+    assert.equal(page.handoffs[0]?.fromSessionId, row.from_session_id);
+    assert.equal(page.handoffs[0]?.acceptedBy, "codex");
+    assert.equal(page.handoffs[0]?.acceptedBySession, null);
+    assert.equal(page.handoffs[0]?.manual, false);
+    assert.ok(!("summary" in (page.handoffs[0] ?? {})));
+  });
+
   it("begin, list, accept and cancel send wire names and decode results", async () => {
     const { server, memory } = setup();
     server.tools.set("memory_handoff_begin", () => ({ handoff_id: payloads.HANDOFF_ID }));
@@ -626,8 +669,12 @@ describe("handoffs", () => {
     const listed = await memory.handoffs.list({ limit: 5 });
     assert.deepEqual(server.lastArgs(), { workspace: "demo", project: "app", limit: 5 });
     assert.equal(listed.handoffs[0]?.summary, "Left off here");
+    assert.equal(listed.handoffs[0]?.fromSessionId, null);
+    assert.equal(listed.handoffs[0]?.acceptedBySession, null);
     assert.equal(listed.newerUnendedSession?.agentKind, "open-code");
     assert.equal(listed.newerUnendedSession?.ended, false);
+    assert.equal(listed.hasMore, false);
+    assert.equal(listed.nextAfter, undefined);
 
     const claimed = await memory.handoffs.accept({ handoffId: payloads.HANDOFF_ID });
     assert.equal(claimed.status, "claimed");
@@ -702,12 +749,40 @@ describe("handoffs", () => {
 });
 
 describe("messages", () => {
+  it("send marks broadcast mail and refuses it with toSession", async () => {
+    const { server, memory } = setup();
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      broadcast: true,
+    }));
+    const sent = await memory.messages.send({ to: OTHER, broadcast: true, body: "for everyone" });
+    assert.equal(server.lastArgs()["broadcast"], true);
+    assert.equal(sent.broadcast, true);
+    await memory.messages.send({ to: OTHER, broadcast: false, body: "ordinary" });
+    assert.equal(server.lastArgs()["broadcast"], undefined);
+    await assert.rejects(
+      memory.messages.send({ to: OTHER, broadcast: true, toSession: "s", body: "b" }),
+      ArgumentError,
+    );
+    server.tools.set("memory_message_list", () => ({
+      messages: [{ ...payloads.messageRow, broadcast: true, claimed_by_caller: true }],
+    }));
+    const listed = await memory.messages.list();
+    assert.equal(listed.messages[0]?.broadcast, true);
+    assert.equal(listed.messages[0]?.claimedByCaller, true);
+  });
+
   it("send uses the client scope as sender and names the recipient", async () => {
     const { server, memory } = setup();
-    server.tools.set("memory_message_send", () => ({ message_id: payloads.MESSAGE_ID }));
+    server.tools.set("memory_message_send", () => ({
+      message_id: payloads.MESSAGE_ID,
+      expires_at: "2026-12-31T23:59:59.999999Z",
+    }));
     const sent = await memory.messages.send({
       to: OTHER,
       toAgent: "codex",
+      toSession: "codex-session-a",
+      expiresAt: "2026-12-31",
       fromAgent: "claude-code",
       body: "please do X",
       subject: "hi",
@@ -718,6 +793,8 @@ describe("messages", () => {
       to_workspace: "demo",
       to_project: "other",
       to_agent: "codex",
+      to_session: "codex-session-a",
+      expires_at: "2026-12-31",
       from_workspace: "demo",
       from_project: "app",
       from_agent: "claude-code",
@@ -727,6 +804,8 @@ describe("messages", () => {
       evidence: "tests/export.test.ts:42",
     });
     assert.equal(sent.messageId, payloads.MESSAGE_ID);
+    assert.equal(sent.expiresAt, "2026-12-31T23:59:59.999999Z");
+    assert.equal(sent.broadcast, false);
     assert.equal(sent.truncated, undefined);
     assert.equal(sent.truncatedFields, undefined);
   });
@@ -759,6 +838,10 @@ describe("messages", () => {
     assert.equal(listed.messages[0]?.nature, "reported");
     assert.equal(listed.messages[0]?.evidence, "source message 42");
     assert.equal(listed.messages[0]?.toAgent, null);
+    assert.equal(listed.messages[0]?.toSession, null);
+    assert.equal(listed.messages[0]?.expiresAt, null);
+    assert.equal(listed.messages[0]?.broadcast, false);
+    assert.equal(listed.messages[0]?.claimedByCaller, undefined);
     const paged = await memory.messages.list({
       box: "outbox",
       limit: 3,
@@ -773,12 +856,30 @@ describe("messages", () => {
     });
     assert.equal(paged.messages[0]?.body, "please do X");
     await assert.rejects(memory.messages.list({ afterId: "" }), ArgumentError);
-    const popped = await memory.messages.pop({ messageId: payloads.MESSAGE_ID, agent: "codex" });
+    await memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "codex-session-a" });
+    assert.deepEqual(server.lastArgs(), {
+      workspace: "demo",
+      project: "app",
+      claimable_only: true,
+      agent: "codex",
+      session_id: "codex-session-a",
+    });
+    await assert.rejects(memory.messages.list({ agent: "codex" }), ArgumentError);
+    await assert.rejects(
+      memory.messages.list({ claimableOnly: true, box: "outbox" }),
+      ArgumentError,
+    );
+    const popped = await memory.messages.pop({
+      messageId: payloads.MESSAGE_ID,
+      agent: "codex",
+      sessionId: "codex-session-a",
+    });
     assert.deepEqual(server.lastArgs(), {
       workspace: "demo",
       project: "app",
       message_id: payloads.MESSAGE_ID,
       agent: "codex",
+      session_id: "codex-session-a",
     });
     assert.equal(popped.message?.state, "claimed");
     assert.equal(popped.securityNotice, "UNTRUSTED");
@@ -1150,11 +1251,14 @@ describe("wire names", () => {
         shared: true,
       }),
       memory.handoffs.list({ anyOwner: true, limit: 1 }),
+      memory.handoffs.history({ state: "accepted", acceptedBySession: "s", after: "c" }),
       memory.handoffs.accept({ handoffId: "h", anyOwner: true }),
       memory.handoffs.cancel({ handoffId: "h", anyOwner: true }),
       memory.messages.send({
         to: OTHER,
         toAgent: "codex",
+        toSession: "s",
+        expiresAt: "2999-01-01",
         from: SCOPE,
         fromAgent: "claude-code",
         body: "b",
@@ -1162,8 +1266,10 @@ describe("wire names", () => {
         nature: "measured",
         evidence: "test:1",
       }),
+      memory.messages.send({ to: OTHER, from: SCOPE, broadcast: true, body: "b" }),
       memory.messages.list({ box: "inbox", limit: 1, afterId: "m" }),
-      memory.messages.pop({ messageId: "m", agent: "codex" }),
+      memory.messages.list({ claimableOnly: true, agent: "codex", sessionId: "s" }),
+      memory.messages.pop({ messageId: "m", agent: "codex", sessionId: "s" }),
       memory.messages.cancel({ messageId: "m" }),
     ];
     await Promise.allSettled(calls);

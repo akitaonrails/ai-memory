@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
+use ai_memory_core::lower_hex;
+
 static CLI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn cli_test_lock() -> MutexGuard<'static, ()> {
@@ -40,7 +42,9 @@ fn command_with_env(home: &Path, cwd: &Path) -> Command {
         .env_remove("GEMINI_CLI_HOME")
         .env_remove("GROK_HOME")
         .env_remove("KIMI_CODE_HOME")
-        .env_remove("KIRO_HOME");
+        .env_remove("KIRO_HOME")
+        .env_remove("QWEN_HOME")
+        .env_remove("MINIMAX_DATA_DIR");
     #[cfg(windows)]
     command
         .env("APPDATA", home.join("AppData/Roaming"))
@@ -162,7 +166,7 @@ fn claude_desktop_config_in(home: &Path) -> PathBuf {
 
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest as _, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    lower_hex(Sha256::digest(bytes))
 }
 
 fn write_agent_archive(path: &Path, entries: serde_json::Value, bodies: &[(&str, &[u8])]) {
@@ -619,6 +623,55 @@ fn gemini_assets_follow_gemini_cli_home_on_backup_and_restore() {
         "# Example Gemini skill"
     );
     assert!(!restored_home.path().join(".gemini").exists());
+}
+
+/// `install-hooks` and `install-mcp` write Qwen Code's settings under
+/// `QWEN_HOME`, so backup reads them there and restore puts them back there.
+#[test]
+fn qwen_assets_follow_qwen_home_on_backup_and_restore() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let qwen_home = home.path().join("active Qwen home");
+    let fixtures = [
+        ("settings.json", r#"{"mcpServers":{}}"#),
+        ("skills/example/SKILL.md", "# Example Qwen skill"),
+    ];
+    for (relative, body) in fixtures {
+        let path = qwen_home.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+    let stale = home.path().join(".qwen/skills/stale/SKILL.md");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(stale, "# Stale skill").unwrap();
+
+    let archive = project.path().join("qwen-home.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("QWEN_HOME", &qwen_home)
+        .args(backup_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&backup, "backup");
+
+    let restored_home = tempfile::tempdir().unwrap();
+    let restored_project = tempfile::tempdir().unwrap();
+    let destination = restored_home.path().join("destination Qwen home");
+    let restore = command_with_env(restored_home.path(), restored_project.path())
+        .env("QWEN_HOME", &destination)
+        .args(restore_agents_args(&archive, "qwen-code"))
+        .output()
+        .unwrap();
+    assert_success(&restore, "restore");
+
+    for (relative, body) in fixtures {
+        assert_eq!(
+            fs::read_to_string(destination.join(relative)).unwrap(),
+            body
+        );
+    }
+    assert!(!restored_home.path().join(".qwen").exists());
+    assert!(!destination.join("skills/stale").exists());
 }
 
 #[test]
@@ -1379,6 +1432,112 @@ fn qoder_backup_round_trips_shared_assets() {
     ] {
         assert_eq!(fs::read_to_string(path).unwrap(), body);
     }
+}
+
+#[test]
+fn mcode_backup_round_trips_relocated_data_dir_and_plugins() {
+    let _guard = cli_test_lock();
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let src_data = home.path().join("src-minimax");
+    let fixtures = [
+        (
+            src_data.join("mcp.json"),
+            r#"{"mcpServers":{"ai-memory":{"type":"http","url":"http://localhost:49374/mcp"}}}"#,
+        ),
+        (
+            src_data.join("plugins/ai-memory/.claude-plugin/plugin.json"),
+            r#"{"name":"ai-memory","version":"3.7.4"}"#,
+        ),
+        (
+            src_data.join("plugins/ai-memory/hooks/hooks.json"),
+            r#"{"hooks":{"SessionStart":[]}}"#,
+        ),
+        (
+            home.path().join(".agents/skills/shared/SKILL.md"),
+            "# Shared global skill",
+        ),
+        (
+            project.path().join(".agents/skills/proj/SKILL.md"),
+            "# Shared project skill",
+        ),
+        (project.path().join("CLAUDE.md"), "# Claude instructions"),
+        (project.path().join("AGENTS.md"), "# Shared instructions"),
+    ];
+    for (path, body) in &fixtures {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    }
+
+    let archive = project.path().join("mcode.tar.gz");
+    let backup = command_with_env(home.path(), project.path())
+        .env("MINIMAX_DATA_DIR", &src_data)
+        .args([
+            "backup-agents",
+            "-o",
+            archive.to_str().unwrap(),
+            "--agents",
+            "mcode",
+            "--include-secrets",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+
+    let restored_home = tempfile::tempdir().unwrap();
+    let restored_project = tempfile::tempdir().unwrap();
+    let dst_data = restored_home.path().join("dst-minimax");
+    let restore = command_with_env(restored_home.path(), restored_project.path())
+        .env("MINIMAX_DATA_DIR", &dst_data)
+        .args([
+            "restore-agents",
+            "-i",
+            archive.to_str().unwrap(),
+            "--agents",
+            "minimax-code",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "restore failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+
+    for (path, body) in [
+        (dst_data.join("mcp.json"), fixtures[0].1),
+        (
+            dst_data.join("plugins/ai-memory/.claude-plugin/plugin.json"),
+            fixtures[1].1,
+        ),
+        (
+            dst_data.join("plugins/ai-memory/hooks/hooks.json"),
+            fixtures[2].1,
+        ),
+        (
+            restored_home.path().join(".agents/skills/shared/SKILL.md"),
+            fixtures[3].1,
+        ),
+        (
+            restored_project.path().join(".agents/skills/proj/SKILL.md"),
+            fixtures[4].1,
+        ),
+        (restored_project.path().join("CLAUDE.md"), fixtures[5].1),
+        (restored_project.path().join("AGENTS.md"), fixtures[6].1),
+    ] {
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            body,
+            "{}",
+            path.display()
+        );
+    }
+    assert!(!restored_home.path().join(".minimax").exists());
 }
 
 #[test]
@@ -2718,7 +2877,7 @@ fn every_documented_skill_root_survives_a_backup_and_restore() {
     let _guard = cli_test_lock();
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let agents = "claude,codex,antigravity,gemini,qwen,qoder,opencode,devin,grok,kimi-code,kiro-cli,copilot-cli";
+    let agents = "claude,codex,antigravity,gemini,qwen,qoder,mcode,opencode,devin,grok,kimi-code,kiro-cli,copilot-cli";
 
     // Section "2. Target Matrix by Agent Harness", Skills column: the
     // (scope, root, file name) every supported harness documents.

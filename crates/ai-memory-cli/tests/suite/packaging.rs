@@ -12,7 +12,7 @@ use std::process::Stdio;
 fn sha256_file(path: &Path) -> String {
     use sha2::{Digest as _, Sha256};
 
-    format!("{:x}", Sha256::digest(std::fs::read(path).unwrap()))
+    ai_memory_core::lower_hex(Sha256::digest(std::fs::read(path).unwrap()))
 }
 
 fn repo_root() -> PathBuf {
@@ -789,6 +789,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -817,6 +818,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "HERMES_HOME",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "PI_CODING_AGENT_DIR",
     ];
     let expected_name_only_relocation_vars = [
@@ -837,6 +839,7 @@ fn docker_wrappers_share_the_same_agent_relocation_allowlist() {
         "HERMES_DATA_DIR_SUFFIX",
         "PRIME_AGENT_CODING_AGENT_DIR",
         "CLINE_MCP_SETTINGS_PATH",
+        "MINIMAX_DATA_DIR",
         "OMP_PROFILE",
         "PI_PROFILE",
         "PI_CODING_AGENT_DIR",
@@ -2153,6 +2156,7 @@ fn run_wrapper_with_fake_docker_env(
         .env_remove("HERMES_DATA_DIR_SUFFIX")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
         .env_remove("CLINE_MCP_SETTINGS_PATH")
+        .env_remove("MINIMAX_DATA_DIR")
         .env_remove("OMP_PROFILE")
         .env_remove("PI_PROFILE")
         .env_remove("PI_CODING_AGENT_DIR")
@@ -4412,6 +4416,7 @@ mod slow {
             ("HERMES_DATA_DIR_SUFFIX", "-work"),
             ("PRIME_AGENT_CODING_AGENT_DIR", "/home/alice/.prime"),
             ("CLINE_MCP_SETTINGS_PATH", "/home/alice/cline.json"),
+            ("MINIMAX_DATA_DIR", "/home/alice/.minimax-work"),
             ("OMP_PROFILE", "work"),
             ("PI_PROFILE", "work"),
             ("PI_CODING_AGENT_DIR", "/home/alice/.pi-agent"),
@@ -5084,6 +5089,10 @@ mod slow {
         let resolved_home_path = std::path::Path::new(&resolved_home);
 
         let prime_dir = resolved_home_path.join(".prime-work").display().to_string();
+        let minimax_dir = resolved_home_path
+            .join(".minimax-work")
+            .display()
+            .to_string();
         let cline_file = format!(
             "{}/nested/../cline/settings.json",
             resolved_home.replace('\\', "/")
@@ -5120,6 +5129,7 @@ mod slow {
                 .env_remove("HERMES_DATA_DIR_SUFFIX")
                 .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
                 .env_remove("CLINE_MCP_SETTINGS_PATH")
+                .env_remove("MINIMAX_DATA_DIR")
                 .env_remove("OMP_PROFILE")
                 .env_remove("PI_PROFILE")
                 .env_remove("PI_CODING_AGENT_DIR")
@@ -5142,6 +5152,7 @@ mod slow {
         let mapped_args = run_ps1(&[
             ("PRIME_AGENT_CODING_AGENT_DIR", &prime_dir),
             ("CLINE_MCP_SETTINGS_PATH", &cline_file),
+            ("MINIMAX_DATA_DIR", &minimax_dir),
             ("PI_CODING_AGENT_DIR", &resolved_home),
             ("CODEX_HOME", "/host-home/.codex-already"),
             ("OMP_PROFILE", "work"),
@@ -5151,6 +5162,10 @@ mod slow {
         assert!(
             mapped_args.contains("PRIME_AGENT_CODING_AGENT_DIR=/host-home/.prime-work"),
             "expected $HOME subpath mapped to /host-home/.prime-work; got {mapped_args}"
+        );
+        assert!(
+            mapped_args.contains("MINIMAX_DATA_DIR=/host-home/.minimax-work"),
+            "expected $HOME subpath mapped to /host-home/.minimax-work; got {mapped_args}"
         );
         assert!(
             mapped_args.contains("CLINE_MCP_SETTINGS_PATH=/host-home/cline/settings.json"),
@@ -5185,6 +5200,7 @@ mod slow {
         for name in [
             "PRIME_AGENT_CODING_AGENT_DIR",
             "CLINE_MCP_SETTINGS_PATH",
+            "MINIMAX_DATA_DIR",
             "OMP_PROFILE",
             "HERMES_DATA_DIR_SUFFIX",
         ] {

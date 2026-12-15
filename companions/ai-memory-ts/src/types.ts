@@ -884,27 +884,88 @@ export interface Handoff {
   readonly createdAt: string | undefined;
   /** Owning operator key, or `null` for a shared or unattributed handoff. */
   readonly owner: string | null;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
+
+/**
+ * A handoff's lifecycle metadata, as `memory_handoff_list` returns it with
+ * `metadata_only=true`: no summary, questions, steps, files, cwd or owner.
+ */
+export interface HandoffMetadata {
+  /** Handoff id. */
+  readonly id: string;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Harness that wrote it. */
+  readonly fromAgent: string;
+  /** Harness it was addressed to, or `null`. */
+  readonly toAgent: string | null;
+  /** `open`, `accepted` or `expired`. */
+  readonly state: string;
+  /** Creation time. */
+  readonly createdAt: string;
+  /** Harness that claimed it, or `null`. */
+  readonly acceptedBy: string | null;
+  /** When it was claimed, or `null`. */
+  readonly acceptedAt: string | null;
+  /** Session that claimed it, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
+  /** True for a handoff written with `memory_handoff_begin`. */
+  readonly manual: boolean;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Lifecycle states `memory_handoff_list` can select. */
+export type HandoffListState = "open" | "accepted" | "expired" | "all";
 
 /** Arguments of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsArgs extends ScopedArgs {
   /** Root-only recovery: also list other operators' handoffs. */
   anyOwner?: boolean;
-  /** Maximum handoffs (default 50, clamped to 200). */
+  /** Maximum handoffs per page (default 50, clamped to 200). */
   limit?: number;
+  /** Lifecycle state to list (server default `open`). */
+  state?: HandoffListState;
+  /** Keep only handoffs this session claimed (canonical or native id). */
+  acceptedBySession?: string;
+  /** The previous page's `nextAfter`. */
+  after?: string;
 }
+
+/** Arguments of {@link HandoffsNamespace.history}. */
+export type HandoffHistoryArgs = ListHandoffsArgs;
 
 /** Result of {@link HandoffsNamespace.list}. */
 export interface ListHandoffsResult {
-  /** Open handoffs this caller may claim. */
+  /** Handoffs in the selected state (open ones by default). */
   readonly handoffs: readonly Handoff[];
   /**
    * A session that never ended and holds newer work than every open handoff,
    * when there is one: read it before relying on an older handoff.
    */
   readonly newerUnendedSession: SessionActivity | undefined;
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
+  /** The server's decoded JSON. */
+  readonly raw: Raw;
+}
+
+/** Result of {@link HandoffsNamespace.history}. */
+export interface HandoffHistoryResult {
+  /** Lifecycle metadata for each matching handoff. */
+  readonly handoffs: readonly HandoffMetadata[];
+  /** True when older matching rows exist past this page. */
+  readonly hasMore: boolean;
+  /** Cursor for the next page, or `undefined` on the last one. */
+  readonly nextAfter: string | undefined;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }
@@ -981,6 +1042,27 @@ export interface SendMessageArgs {
    */
   toAgent?: string;
   /**
+   * Restrict claiming to this one session, already registered in the
+   * recipient project and visible to you. The server refuses an unknown
+   * session and one you cannot see with the same error. With `toAgent`, the
+   * session must be of that harness. Omit for mail any session may claim.
+   */
+  toSession?: string;
+  /**
+   * Stop delivering the message after this instant: an RFC 3339 timestamp or
+   * a `YYYY-MM-DD` date (the end of that day, UTC), in the future. After it
+   * the message is no longer listed or counted, a pop by id is refused, and
+   * the forget sweep deletes it. Omit for mail that waits until popped.
+   */
+  expiresAt?: string;
+  /**
+   * Let every session of the recipient project (of `toAgent`, when set) pop
+   * the message once, instead of the first pop taking it. It stays pending
+   * until it expires or you cancel it, so pair it with `expiresAt`. Cannot be
+   * combined with `toSession`.
+   */
+  broadcast?: boolean;
+  /**
    * The sending harness (for example `claude-code`), for a client whose
    * session metadata does not record it. Carried as the message's `fromAgent`.
    */
@@ -1014,6 +1096,10 @@ export interface FieldTruncation {
 export interface SendMessageResult {
   /** Message id. */
   readonly messageId: string;
+  /** The expiry the server stored, as an RFC 3339 instant, or `null` for none. */
+  readonly expiresAt: string | null;
+  /** Whether the server queued the message as broadcast mail. */
+  readonly broadcast: boolean;
   /**
    * `true` when a size cap cut any of the text you sent; absent when
    * everything fit. The server counts the secret-scrubbed text.
@@ -1047,6 +1133,18 @@ export interface Message {
   readonly fromAgent: string | undefined;
   /** The harness the message is addressed to, or `null` for shared project mail. */
   readonly toAgent: string | null;
+  /** The one session that may claim the message, or `null` when any may. */
+  readonly toSession: string | null;
+  /** When the message stops being delivered, or `null` when it does not expire. */
+  readonly expiresAt: string | null;
+  /** Whether every session may pop the message once (broadcast mail). */
+  readonly broadcast: boolean;
+  /**
+   * For broadcast mail listed or popped as a session recorded in the
+   * recipient project: whether that session already popped it. `undefined`
+   * for ordinary mail, or when the server knows no session for the caller.
+   */
+  readonly claimedByCaller: boolean | undefined;
   /** The sending operator key, or `null`. */
   readonly fromOwner: string | null;
   /** The server's decoded JSON. */
@@ -1064,6 +1162,16 @@ export interface ListMessagesArgs extends ScopedArgs {
    * omit it for the first page. An unknown or foreign id yields an empty page.
    */
   afterId?: string;
+  /**
+   * Inbox only: return just the messages this session could claim with
+   * {@link MessagesNamespace.pop} (shared mail, mail for its harness, mail
+   * for its session). The server applies the pop's own rule.
+   */
+  claimableOnly?: boolean;
+  /** With `claimableOnly`: the receiving harness, as on {@link PopMessageArgs.agent}. */
+  agent?: string;
+  /** With `claimableOnly`: your own session id, as on {@link PopMessageArgs.sessionId}. */
+  sessionId?: string;
 }
 
 /** Result of {@link MessagesNamespace.list}. */
@@ -1084,6 +1192,12 @@ export interface PopMessageArgs extends ScopedArgs {
    * harness can only be claimed by that harness.
    */
   agent?: string;
+  /**
+   * Your own session id, for a client whose requests do not carry it. Mail
+   * addressed to a session can only be claimed by that session; the server
+   * refuses a session you cannot see in this project.
+   */
+  sessionId?: string;
 }
 
 /** Result of {@link MessagesNamespace.pop}. */
@@ -1283,6 +1397,10 @@ export interface ApiHandoff {
   readonly summary: UntrustedText | undefined;
   /** True when the server withheld the prompt-derived fields. */
   readonly redacted: boolean;
+  /** Session that wrote the handoff, or `null` when none was recorded. */
+  readonly fromSessionId: string | null;
+  /** Session that claimed the handoff, or `null` when unclaimed or unrecorded. */
+  readonly acceptedBySession: string | null;
   /** The server's decoded JSON. */
   readonly raw: Raw;
 }

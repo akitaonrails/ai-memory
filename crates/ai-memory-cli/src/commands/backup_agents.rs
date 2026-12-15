@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AgentAssetKind, AgentAssetScope, AgentBackupEntry, AgentBackupManifest, HostInfo,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use ai_memory_core::routing_skills::{COPILOT_SKILL_DIR, GITHUB_SKILL_DIR, SKILLS_DIR};
 use ai_memory_core::sanitize::{SanitizeConfig, Sanitizer};
 use anyhow::{Context, Result};
@@ -508,7 +509,7 @@ pub fn discover_assets(
 
     // 4b. Qwen Code
     if filter_agent(AgentKind::QwenCode) {
-        let qwen_dir = home.join(".qwen");
+        let qwen_dir = crate::commands::install_mcp::qwen_home_at(home, env.var_os("QWEN_HOME"));
         if want_global {
             push_if_file(
                 &mut assets,
@@ -603,6 +604,86 @@ pub fn discover_assets(
                 "AGENTS.md",
                 "project/qoder/AGENTS.md",
             );
+        }
+    }
+
+    // 4d. MiniMax Code (`mcode`)
+    if filter_agent(AgentKind::MinimaxCode) {
+        let mcode_dir = crate::commands::install_mcp::minimax_data_dir_at(
+            home,
+            env.var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+        );
+        if want_global {
+            push_if_file(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::McpConfig,
+                AgentAssetScope::Global,
+                mcode_dir.join("mcp.json"),
+                ".minimax/mcp.json",
+                "mcode/mcp.json",
+            );
+            collect_dir_assets(
+                &mut assets,
+                AgentKind::MinimaxCode,
+                AgentAssetKind::Plugin,
+                AgentAssetScope::Global,
+                &mcode_dir.join("plugins"),
+                ".minimax/plugins",
+                "mcode/plugins",
+            )?;
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Global,
+                    &home.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "mcode/skills/agents",
+                )?;
+            }
+        }
+        if want_project {
+            if !filter_agent(AgentKind::Codex) && !filter_agent(AgentKind::AntigravityCli) {
+                collect_dir_assets(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Skill,
+                    AgentAssetScope::Project,
+                    &cwd.join(".agents").join("skills"),
+                    ".agents/skills",
+                    "project/mcode/skills",
+                )?;
+            }
+            if !filter_agent(AgentKind::ClaudeCode) {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("CLAUDE.md"),
+                    "CLAUDE.md",
+                    "project/mcode/CLAUDE.md",
+                );
+            }
+            if !filter_agent(AgentKind::Codex)
+                && !filter_agent(AgentKind::QwenCode)
+                && !filter_agent(AgentKind::Qoder)
+            {
+                push_if_file(
+                    &mut assets,
+                    AgentKind::MinimaxCode,
+                    AgentAssetKind::Instruction,
+                    AgentAssetScope::Project,
+                    cwd.join("AGENTS.md"),
+                    "AGENTS.md",
+                    "project/mcode/AGENTS.md",
+                );
+            }
         }
     }
 
@@ -1115,7 +1196,7 @@ fn build_archive(
 
         let mut hasher = Sha256::new();
         hasher.update(&final_bytes);
-        let sha256 = format!("{:x}", hasher.finalize());
+        let sha256 = lower_hex(hasher.finalize());
 
         let mut header = Header::new_gnu();
         header.set_size(size);
