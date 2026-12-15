@@ -452,7 +452,8 @@ impl Queue {
         for (session_id, agent) in seen_sessions {
             tx.execute(
                 "INSERT INTO session_agent(session_id, agent, last_seen_ms) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET last_seen_ms = excluded.last_seen_ms",
+                 ON CONFLICT(session_id) DO UPDATE
+                    SET last_seen_ms = MAX(session_agent.last_seen_ms, excluded.last_seen_ms)",
                 params![session_id, agent, now_ms],
             )?;
         }
