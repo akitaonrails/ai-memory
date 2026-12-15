@@ -153,8 +153,10 @@ From that instant the message:
   about mail addressed to another harness or session;
 - no longer counts against the 256-message inbox bound;
 - is deleted by the next forget sweep of the recipient project, whose report
-  counts it as `expired_messages`. A dry run counts without deleting. Claimed
-  and cancelled messages are left to `message purge`, whatever their expiry.
+  counts it as `expired_messages`. A dry run counts without deleting.
+  Cancelling by ID or clearing the outbox skips mail that has already
+  expired. Messages claimed or cancelled before expiry remain in history
+  until `message purge` removes them.
 
 Listings return each message's `expires_at` (null when it does not expire).
 Messages sent before 3.8 have no expiry and wait as before.

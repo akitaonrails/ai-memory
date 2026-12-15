@@ -7792,24 +7792,29 @@ pub fn cancel_messages(
     let tx = conn.transaction()?;
     let changed = match specific_id {
         Some(id) => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?4 \
-             WHERE id = ?1 AND from_workspace_id = ?2 AND from_project_id = ?3 \
-               AND state = 'pending'",
-            params![
-                id.as_bytes(),
-                from_workspace_id.as_bytes(),
-                from_project_id.as_bytes(),
-                now
-            ],
+            &format!(
+                "UPDATE agent_messages SET state = 'cancelled', cancelled_at = :now \
+                 WHERE id = :id AND from_workspace_id = :ws AND from_project_id = :proj \
+                   AND state = 'pending' AND {UNEXPIRED_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":id": id.as_bytes(),
+                ":ws": from_workspace_id.as_bytes(),
+                ":proj": from_project_id.as_bytes(),
+                ":now": now,
+            },
         )?,
         None => tx.execute(
-            "UPDATE agent_messages SET state = 'cancelled', cancelled_at = ?3 \
-             WHERE from_workspace_id = ?1 AND from_project_id = ?2 AND state = 'pending'",
-            params![
-                from_workspace_id.as_bytes(),
-                from_project_id.as_bytes(),
-                now
-            ],
+            &format!(
+                "UPDATE agent_messages SET state = 'cancelled', cancelled_at = :now \
+                 WHERE from_workspace_id = :ws AND from_project_id = :proj \
+                   AND state = 'pending' AND {UNEXPIRED_MESSAGE_PREDICATE}"
+            ),
+            rusqlite::named_params! {
+                ":ws": from_workspace_id.as_bytes(),
+                ":proj": from_project_id.as_bytes(),
+                ":now": now,
+            },
         )?,
     };
     if changed > 0 {

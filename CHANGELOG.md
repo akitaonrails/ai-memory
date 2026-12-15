@@ -339,6 +339,10 @@ version in [`docs/changelog/`](docs/changelog/):
   so a failed run leaves the live store clean and a corrected retry starts
   fresh. (#2658)
 
+- Kept expired mail eligible for the recipient's forget sweep. Cancelling
+  by ID or clearing the outbox used to count expired messages as cancelled
+  and move them into history instead. (#2857)
+
 - A periodic re-import of an external conversation no longer re-duplicates the
   transcript once its ingest keys age past the 30-day ordinary-key TTL. The
   importer now asks the server to retain each event's ingest key for the
