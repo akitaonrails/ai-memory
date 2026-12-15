@@ -94,6 +94,12 @@ version in [`docs/changelog/`](docs/changelog/):
   the scheduler state afterwards, so a crash in between left a project
   with no scheduler state until a later call healed it. The three project
   creation paths now insert it inside the transaction. (#2929)
+- Gave the packaged systemd system unit the same sandbox the NixOS module
+  already ships. `packaging/systemd/ai-memory.service` carried only the
+  light set (NoNewPrivileges, PrivateTmp, ProtectHome, ProtectSystem,
+  ReadWritePaths), so an AUR/RPM install kept a much wider kernel surface
+  than the same binary on NixOS; the system manager can apply the
+  capability and kernel directives the user unit cannot (#2781). (#2930)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

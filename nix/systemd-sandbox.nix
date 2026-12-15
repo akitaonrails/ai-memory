@@ -1,5 +1,6 @@
-# Systemd hardening for the NixOS ai-memory module. Packaged FHS units under
-# `packaging/systemd/` keep their existing lighter hardening.
+# Systemd hardening for the NixOS ai-memory module. The packaged FHS system
+# unit (`packaging/systemd/ai-memory.service`) carries the same directives;
+# its user unit cannot (a user manager fails 218/CAPABILITIES, #2781).
 { lib, ... }:
 
 {

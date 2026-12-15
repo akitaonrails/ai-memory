@@ -219,6 +219,64 @@ fn systemd_units_use_explicit_native_paths() {
     assert!(!user.contains("/var/lib/ai-memory"));
 }
 
+/// The system manager can apply the full sandbox the NixOS module already
+/// ships (`nix/systemd-sandbox.nix`); the user manager cannot. The packaged
+/// FHS system unit carried only the light set, so a compromised server on an
+/// AUR/RPM install kept a much wider kernel surface than the same binary on
+/// NixOS.
+#[test]
+fn systemd_system_unit_applies_the_full_sandbox_hardening() {
+    let system = read_repo("packaging/systemd/ai-memory.service");
+    for directive in [
+        "CapabilityBoundingSet=",
+        "AmbientCapabilities=",
+        "MemoryDenyWriteExecute=true",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "RestrictNamespaces=true",
+        "RestrictRealtime=true",
+        "RestrictSUIDSGID=true",
+        "LockPersonality=true",
+        "PrivateDevices=true",
+        "RemoveIPC=true",
+        "ProtectKernelTunables=true",
+        "ProtectKernelModules=true",
+        "ProtectKernelLogs=true",
+        "ProtectControlGroups=true",
+        "ProtectClock=true",
+        "ProtectHostname=true",
+        "SystemCallArchitectures=native",
+        "UMask=0077",
+    ] {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(directive)),
+            "the system unit must carry {directive}"
+        );
+    }
+    // Every directive the NixOS sandbox sets must stay in the FHS system
+    // unit, so a new Nix-only hardening line fails here instead of drifting.
+    let nix = read_repo("nix/systemd-sandbox.nix");
+    let nix_keys: Vec<&str> = nix
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+        .filter(|key| key.chars().next().is_some_and(char::is_uppercase))
+        .collect();
+    assert!(
+        nix_keys.len() >= 20,
+        "parsed too few Nix sandbox keys: {nix_keys:?}"
+    );
+    for key in nix_keys {
+        assert!(
+            system
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{key}="))),
+            "the system unit must carry the Nix sandbox directive {key}"
+        );
+    }
+}
+
 // Each of these makes systemd drop capabilities from the bounding set, which an
 // unprivileged `systemd --user` manager cannot do: on systemd 259 the unit then
 // exits 218/CAPABILITIES before the binary runs (#2781).
