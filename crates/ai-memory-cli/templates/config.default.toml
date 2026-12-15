@@ -1000,6 +1000,14 @@ brief_on_project_change = false
 # tool-output pages while keeping a tool-origin page reachable when it is the
 # genuine match (#2164).
 #
+# vector_min_cosine is the minimum cosine similarity a vector-stream hit
+# needs to contribute to RRF fusion (-1.0..=1.0, out of range is rejected at
+# startup). 0.0 (the default) keeps the previous behaviour: the vector
+# streams have no floor, so once any page has an embedding they answer every
+# query. A positive value drops dissimilar vector hits, which matters for
+# precision on queries with no lexical match; the right value is corpus- and
+# model-specific, so it ships inert until measured on your eval set.
+#
 # default_result_limit is how many hits memory_query returns when a call gives
 # no explicit `limit` (1..=100; out of range is rejected at startup). Unset
 # keeps the built-in 10. A project can override it for itself with
@@ -1030,6 +1038,7 @@ brief_on_project_change = false
 # feedback_demotion = 0.0
 # query_signal_weight = 0.0
 # tool_result_weight = 0.85
+# vector_min_cosine = 0.0
 # default_result_limit = 10
 # min_relevance = 0.2
 # record_history = false

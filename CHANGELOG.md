@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Added
 
+- Added `[retrieval] vector_min_cosine`, an opt-in similarity floor for the
+  vector streams. The streams had no floor, so once any page had an
+  embedding they answered every query; setting the floor (for example
+  `0.5`) drops vector hits below it from RRF fusion while leaving lexical
+  matches alone. It ships inert at `0.0` because the right value is
+  corpus- and model-specific and must be measured on your eval set.
 - Added `--apply` support to `install-hooks --agent hermes` and
   `install-mcp --client hermes`. Both commands can add missing entries to
   the profile's `config.yaml` with a backup. Hermes still handles hook

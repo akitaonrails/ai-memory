@@ -10154,6 +10154,15 @@ impl ReaderPool {
             timings.vector_ms = elapsed_ms(started);
         }
 
+        // Opt-in similarity floor: a vector hit below it contributes nothing
+        // to fusion (and does not seed graph expansion), which keeps an
+        // orthogonal or unrelated embedding from answering every query.
+        if tuning.vector_min_cosine > 0.0 {
+            let floor = tuning.vector_min_cosine as f32;
+            vec_hits.retain(|(_, _, cosine)| *cosine >= floor);
+            abstract_hits.retain(|(_, _, cosine)| *cosine >= floor);
+        }
+
         let mut seed_seen = std::collections::HashSet::new();
         let mut seed_ids = Vec::new();
         let mut seed_paths = explain.then(Vec::new);

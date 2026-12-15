@@ -183,6 +183,108 @@ async fn session_recall_routing_flips_session_page_ranking() {
     assert_eq!(hits[0].path.as_str(), "notes/fact.md");
 }
 
+/// The vector streams have no similarity floor: with one embedded page the
+/// stream answers every query. An opt-in cosine floor must drop vector hits
+/// below it while leaving lexical matches alone, and stay inert (no
+/// filtering) at its default.
+#[tokio::test]
+async fn vector_cosine_floor_drops_dissimilar_hits_when_enabled() {
+    let (_tmp, mut store, ws, proj) = two_page_store().await;
+    let a = store
+        .writer
+        .upsert_page(page(ws, proj, "notes/a.md", "a", "alpha", Tier::Semantic))
+        .await
+        .unwrap();
+    let b = store
+        .writer
+        .upsert_page(page(ws, proj, "notes/b.md", "b", "bravo", Tier::Semantic))
+        .await
+        .unwrap();
+    let provider = "mock".to_string();
+    let model = "mock-embed".to_string();
+    let dim = 2_u32;
+    // a points at the query ([1,0]); b is orthogonal (cosine 0.0).
+    store
+        .writer
+        .store_embedding(
+            a,
+            f32_vec_to_bytes(&[1.0, 0.0]),
+            provider.clone(),
+            model.clone(),
+            dim,
+        )
+        .await
+        .unwrap();
+    store
+        .writer
+        .store_embedding(
+            b,
+            f32_vec_to_bytes(&[0.0, 1.0]),
+            provider.clone(),
+            model.clone(),
+            dim,
+        )
+        .await
+        .unwrap();
+    let qv = Some(vec![1.0_f32, 0.0]);
+
+    // Default: no floor, both pages answer the vector stream.
+    store.reader.set_retrieval_tuning(RetrievalTuning {
+        observation_stream: false,
+        ..RetrievalTuning::default()
+    });
+    let hits = store
+        .reader
+        .hybrid_search(
+            ws,
+            proj,
+            "anything".to_string(),
+            qv.clone(),
+            provider.clone(),
+            model.clone(),
+            dim,
+            10,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert!(
+        paths.contains(&"notes/b.md"),
+        "default must stay inert: {paths:?}"
+    );
+
+    // Floor above b's cosine (0.0) but below a's (1.0): only a survives.
+    store.reader.set_retrieval_tuning(RetrievalTuning {
+        observation_stream: false,
+        vector_min_cosine: 0.5,
+        ..RetrievalTuning::default()
+    });
+    let hits = store
+        .reader
+        .hybrid_search(
+            ws,
+            proj,
+            "anything".to_string(),
+            qv,
+            provider,
+            model,
+            dim,
+            10,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["notes/a.md"],
+        "the floor must drop the orthogonal vector hit"
+    );
+}
+
 #[tokio::test]
 async fn abstract_vector_stream_is_opt_in() {
     let (_tmp, mut store, ws, proj) = two_page_store().await;
