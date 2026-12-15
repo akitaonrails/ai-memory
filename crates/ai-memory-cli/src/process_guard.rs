@@ -31,10 +31,9 @@ pub fn sibling_processes() -> Vec<sysinfo::Pid> {
     // in-process test (reset / reindex / restore / uninstall --purge-data all
     // call `sibling_processes()` directly, and `cfg!(test)` alone would
     // otherwise force every in-process test onto the "no siblings" branch).
-    // Checked first, and not itself gated by `cfg!(test)`, matching the
-    // existing `AI_MEMORY_TEST_NO_PROCESS_GUARD` opt-out below: neither is
-    // reachable in a normal shipped run because neither is ever set outside
-    // a test harness's own env.
+    // Checked first, and not itself gated by `cfg!(test)` (the spawned test
+    // binary is a debug build, not a test build); like the opt-out below it is
+    // honoured only when `test_seams_enabled()`, so a release binary ignores it.
     if test_seams_enabled()
         && let Ok(raw) = std::env::var("AI_MEMORY_TEST_FORCE_SIBLING_PIDS")
     {
@@ -48,7 +47,7 @@ pub fn sibling_processes() -> Vec<sysinfo::Pid> {
     // Test opt-out. The destructive-command tests would otherwise flake
     // non-deterministically: a dev box (and a parallel test run) almost always
     // has some *other* `ai-memory` process alive, which the real scan rightly
-    // refuses against. Two seams, neither reachable in a normal shipped run:
+    // refuses against. Two seams, neither honoured by a release build:
     //   - `cfg!(test)` — the crate's own in-process unit tests (reset / reindex
     //     / restore) skip the scan.
     //   - `AI_MEMORY_TEST_NO_PROCESS_GUARD` — a spawned `ai-memory` a test
