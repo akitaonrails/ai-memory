@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   indexed as a page at a path the writer refuses to manage, and on
   APFS/NTFS the check only matched when the OS happened to report the
   lowercase name. The watcher now refuses an exact `_meta.md` at any depth
-  and a case variant at the project root, matching `refuse_scope_manifest`.
+  and a case variant at the project root, matching `refuse_scope_manifest`. (#2925)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
