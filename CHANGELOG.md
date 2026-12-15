@@ -141,7 +141,11 @@ version in [`docs/changelog/`](docs/changelog/):
   the addressed session, and the inbox notices count only mail the receiving
   session can claim, and a `message_send` admission webhook receives it as
   `ctx.to_session`. Stored as `agent_messages.to_session_id` (V120); mail
-  sent earlier has none and is claimed as before. (#2745, #2760)
+  sent earlier has none and is claimed as before. A named session claims as
+  its recorded harness over `/messages/pop` and its `claimable_only` listing
+  too, as `memory_message_pop` does, so a declared `agent` cannot collect
+  another harness's mail for it.
+  (#2745, #2760, #2920)
 
 - A repository can now also read shared projects. Set `[recall] extra_scopes =
   "default/org-context, default/org-deploy"` in `.ai-memory.toml` and every

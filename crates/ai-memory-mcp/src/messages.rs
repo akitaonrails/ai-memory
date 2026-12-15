@@ -250,9 +250,10 @@ fn bad_request(error: &str) -> Reply {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": error })))
 }
 
-/// The harness and session a message route claims as: a declared `agent`,
-/// else the declared session's harness, else the actor's, else `other`; the
-/// session must be visible to the caller in `(ws, proj)`. Shared by
+/// The harness and session a message route claims as: the declared session's
+/// harness, else a declared `agent`, else the actor's, else `other`, the order
+/// `memory_message_pop` uses; the session must be visible to the caller in
+/// `(ws, proj)`. Shared by
 /// `/messages/pop` and the `claimable_only` listing.
 async fn claimant(
     state: &MessageState,
@@ -275,8 +276,9 @@ async fn claimant(
         })
         .transpose()?;
     let session = visible_session(state, ws, proj, session_id, actor, "session_id").await?;
-    let claiming_agent = declared_agent
-        .or(session.map(|(_, agent)| agent))
+    let claiming_agent = session
+        .map(|(_, agent)| agent)
+        .or(declared_agent)
         .or_else(|| {
             actor
                 .and_then(|actor| actor.agent.as_deref())

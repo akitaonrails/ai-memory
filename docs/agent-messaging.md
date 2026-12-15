@@ -522,7 +522,9 @@ not show the field.
 The destination harness is stored as `to_agent`. A matching agent claims the
 message with `memory_message_pop`, passing `agent: "codex"` for example when
 session metadata does not identify the harness, or with
-`ai-memory message pop --agent codex`. Both claim guards enforce the target,
+`ai-memory message pop --agent codex`. When the caller's session is known,
+its recorded harness claims and a declared `agent` is ignored, over MCP and
+the HTTP routes alike. Both claim guards enforce the target,
 including a pop by explicit message id. Shared messages from existing MCP and
 CLI senders keep `to_agent: null` and claim as before. The harness selector
 routes a request inside an authorized project. It is not a per-person

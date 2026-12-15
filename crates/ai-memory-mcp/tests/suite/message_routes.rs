@@ -674,3 +674,92 @@ async fn broadcast_is_echoed_refused_with_to_session_and_popped_per_session_over
     }
     assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
 }
+
+#[tokio::test]
+async fn a_named_session_claims_as_its_recorded_harness() {
+    let f = fixture(false).await;
+    let alice = Some(f.alice.as_str());
+    f.store
+        .writer
+        .begin_session(ai_memory_core::NewSession {
+            occurred_at: None,
+            id: ai_memory_core::SessionId::from_native("s-claude"),
+            workspace_id: f.ws,
+            project_id: f.open_b,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: Some("user:alice".into()),
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for (to_agent, body) in [
+        (AgentKind::Codex, "for codex"),
+        (AgentKind::ClaudeCode, "for claude-code"),
+    ] {
+        let id = f
+            .store
+            .writer
+            .insert_message(NewAgentMessage {
+                from_workspace_id: f.ws,
+                from_project_id: f.open_a,
+                from_agent: AgentKind::Other,
+                from_session_id: None,
+                from_owner_user: None,
+                to_workspace_id: f.ws,
+                to_project_id: f.open_b,
+                to_agent: Some(to_agent),
+                to_session: None,
+                subject: None,
+                body: body.into(),
+                nature: MessageNature::Unknown,
+                evidence: None,
+                expires_at: None,
+                broadcast: false,
+            })
+            .await
+            .unwrap();
+        ids.push(id.to_string());
+    }
+
+    let req = Request::builder()
+        .uri("/messages?workspace=w&project=open-b&claimable_only=true&session_id=s-claude&agent=codex")
+        .header("authorization", format!("Bearer {}", f.alice))
+        .body(Body::empty())
+        .unwrap();
+    let (status, listed) = reply(f.app.clone(), req).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed: Vec<_> = listed["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].clone())
+        .collect();
+    assert_eq!(
+        listed,
+        vec![json!(ids[1])],
+        "the listing claims as claude-code too"
+    );
+
+    let mut as_claude_declaring_codex = scope("open-b");
+    as_claude_declaring_codex["session_id"] = json!("s-claude");
+    as_claude_declaring_codex["agent"] = json!("codex");
+
+    let mut codex_mail = as_claude_declaring_codex.clone();
+    codex_mail["message_id"] = json!(ids[0]);
+    let (status, popped) = f.post(alice, "/messages/pop", codex_mail).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        popped["message"].is_null(),
+        "a claude-code session collected codex mail: {popped}"
+    );
+
+    let (status, popped) = f
+        .post(alice, "/messages/pop", as_claude_declaring_codex)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(popped["message"]["id"], ids[1], "{popped}");
+    assert_eq!(f.pending(f.open_b, MessageBox::Inbox).await, 1);
+}
