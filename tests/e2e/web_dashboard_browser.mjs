@@ -448,7 +448,7 @@ async function main() {
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>56</strong>'),'History fixture did not settle');
       await publish([{call_id:'tiny-newest',input_tokens:1,output_tokens:1,model:'unique-tiny-model'}]);
       await until(async()=> (await (await request('/web/w/history/app')).text()).includes('Captured calls</span><strong>57</strong>'),'Small response did not settle');
-      await cdp.goto(href+'?tab=tokens','#token-usage');await selected('tokens');
+      await cdp.goto(href+'?tab=tokens&state=open&sort=events','#token-usage');await selected('tokens');
       assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),50);
       assert(!await cdp.evaluate('document.querySelector(".usage-results").textContent.includes("tiny-newest")'));
       await cdp.evaluate(`document.getElementById('call-sort').value='recent';document.getElementById('call-sort').dispatchEvent(new Event('change',{bubbles:true}))`);
@@ -464,6 +464,8 @@ async function main() {
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===50&&!!document.querySelector("[data-call-page]")'),'Clearing search did not restore the page');
       await cdp.evaluate('document.querySelector("[data-call-page]").click()');
       await until(()=>cdp.evaluate('document.querySelectorAll("[data-call-row]").length===7&&new URL(location.href).searchParams.get("calls_offset")==="50"'),'Response pagination lost results');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("state")'),'open','Paging responses cleared the open-session filter');
+      assert.equal(await cdp.evaluate('new URL(location.href).searchParams.get("sort")'),'events','Paging responses reset the session order');
       await tab('agents');await tab('tokens');
       await cdp.reload();assert.equal(await cdp.evaluate('document.querySelectorAll("[data-call-row]").length'),7);
       assert.equal(await cdp.evaluate('document.getElementById("call-sort").value'),'recent');
