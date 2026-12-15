@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   `reindex`, and `uninstall --purge-data`; a release binary must not let
   any caller do that with an env var. Both seams now sit behind a
   `debug_assertions` gate, and the existing e2e tests (which run the debug
-  test binary) keep working.
+  test binary) keep working. (#2934)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
