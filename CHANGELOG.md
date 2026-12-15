@@ -85,6 +85,8 @@ version in [`docs/changelog/`](docs/changelog/):
   which closes the check-to-open window the Unix device/inode comparison
   already covered. Other reparse points, such as OneDrive placeholders, still
   open normally. (#2859)
+- Reduced CPU work on the database writer by reusing the SQL statements
+  for token usage and tool references across a hook batch. (#2936, #2945)
 - Fixed false Hermes hook approval warnings in `ai-memory doctor` after PyYAML
   rewrote commands containing non-ASCII paths with escapes and line breaks.
   Duplicate keys keep the last value, as PyYAML does. (#2827, #2852)
