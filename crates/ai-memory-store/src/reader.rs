@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ai_memory_core::{
     AgentKind, AgentMessage, AutoImproveProposalId, AutoImproveRunId, FAILED_TOOL_OUTCOME_LINE,
@@ -11077,10 +11078,25 @@ impl ReaderPool {
     /// Propagates any SQL or pool error.
     pub async fn snapshot_to(&self, dest_path: PathBuf) -> StoreResult<()> {
         self.with_conn(move |conn| {
-            conn.backup(rusqlite::MAIN_DB, &dest_path, rusqlite::backup::NO_PROGRESS)
-                .map_err(StoreError::from)
+            Self::snapshot_connection_to(conn, &dest_path, &AtomicBool::new(false))
         })
         .await
+    }
+
+    /// Copy from an already checked-out reader, for callers holding the
+    /// wiki and ledger locks inside [`Self::with_conn`]. The copy stops
+    /// between steps once `cancelled` is set, so a caller whose request
+    /// went away does not keep those locks for the rest of a long copy.
+    ///
+    /// # Errors
+    /// Propagates errors reading the source or writing the snapshot, and
+    /// returns an [`std::io::ErrorKind::Interrupted`] error when cancelled.
+    pub fn snapshot_connection_to(
+        conn: &Connection,
+        dest_path: &Path,
+        cancelled: &AtomicBool,
+    ) -> StoreResult<()> {
+        snapshot_database(conn, dest_path, cancelled, |_| {})
     }
 
     /// Assemble a [`BriefingSnapshot`] — pure SQL aggregation across
@@ -18798,6 +18814,43 @@ fn checkin(inner: &Inner, (conn, generation): (Connection, u64)) {
     }
 }
 
+fn snapshot_database(
+    conn: &Connection,
+    dest_path: &Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(rusqlite::backup::Progress),
+) -> StoreResult<()> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let tx = conn.unchecked_transaction()?;
+    // BEGIN is deferred. Read the source before the first backup step so
+    // subsequent WAL commits cannot restart the copy between steps (#2900).
+    tx.query_row("PRAGMA main.schema_version", [], |_| Ok(()))?;
+    let mut dest = Connection::open(dest_path)?;
+    let backup = Backup::new_with_names(&tx, rusqlite::MAIN_DB, &mut dest, rusqlite::MAIN_DB)?;
+    loop {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "database snapshot cancelled",
+            )));
+        }
+        let step = backup.step(100)?;
+        progress(backup.progress());
+        let code = match step {
+            StepResult::More => continue,
+            StepResult::Done => break,
+            StepResult::Busy => rusqlite::ffi::SQLITE_BUSY,
+            // `Locked`, and any result a later rusqlite adds.
+            _ => rusqlite::ffi::SQLITE_LOCKED,
+        };
+        return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None).into());
+    }
+    drop(backup);
+    tx.commit()?;
+    Ok(())
+}
+
 fn open_read_only(path: &Path) -> StoreResult<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
@@ -18809,6 +18862,102 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn online_snapshot_keeps_its_first_read_across_wal_commits() {
+        use rusqlite::{Connection, backup::Progress};
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let dest = tmp.path().join("backup.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        // Force multiple 100-page backup steps, regardless of page size.
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(value INTEGER, padding BLOB);
+                 INSERT INTO probe SELECT 0, zeroblob(200 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let mut wrote = false;
+        let mut remaining = Vec::new();
+        super::snapshot_database(&reader, &dest, &AtomicBool::new(false), |step: Progress| {
+            remaining.push(step.remaining);
+            if step.remaining > 0 && !wrote {
+                wrote = true;
+                writer.execute("UPDATE probe SET value = 1", []).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(wrote);
+        // A restarted copy starts over, so its remaining count goes back up.
+        assert!(
+            remaining.windows(2).all(|pair| pair[1] < pair[0]),
+            "the copy restarted: {remaining:?}"
+        );
+        let value = |conn: &Connection| {
+            conn.query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert!(reader.is_autocommit());
+        assert_eq!(value(&reader), 1);
+        assert_eq!(value(&Connection::open(&dest).unwrap()), 0);
+        // A failed copy must also return the reader to the pool unpinned.
+        assert!(
+            super::ReaderPool::snapshot_connection_to(&reader, tmp.path(), &AtomicBool::new(false))
+                .is_err()
+        );
+        assert!(reader.is_autocommit());
+    }
+
+    /// #2900: a cancelled backup stops at the next step instead of copying
+    /// the rest of the database while its caller keeps the wiki locks.
+    #[test]
+    fn online_snapshot_stops_between_steps_once_cancelled() {
+        use rusqlite::Connection;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source.sqlite");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 CREATE TABLE probe(padding BLOB);
+                 INSERT INTO probe SELECT zeroblob(500 * page_size) FROM pragma_page_size;",
+            )
+            .unwrap();
+        let reader = super::open_read_only(&path).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let mut steps = 0;
+        let err = super::snapshot_database(
+            &reader,
+            &tmp.path().join("backup.sqlite"),
+            &cancelled,
+            |_| {
+                steps += 1;
+                cancelled.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, crate::StoreError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted),
+            "{err}"
+        );
+        assert_eq!(steps, 1);
+        assert!(reader.is_autocommit());
+
+        // Control: an uncancelled copy of the same store completes.
+        let dest = tmp.path().join("complete.sqlite");
+        super::ReaderPool::snapshot_connection_to(&reader, &dest, &AtomicBool::new(false)).unwrap();
+        let rows: i64 = Connection::open(&dest)
+            .unwrap()
+            .query_row("SELECT count(*) FROM probe", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 
     #[tokio::test]
     async fn scoped_observation_page_counts_and_rows_share_a_snapshot() {
