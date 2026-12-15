@@ -251,6 +251,64 @@ async fn duplicate_check_covers_pages_outside_the_briefing_window() {
     );
 }
 
+/// The full-project duplicate index keeps the reviewer's `sessions/`
+/// exclusion: a session page's title does not block a durable page.
+#[tokio::test]
+async fn session_page_titles_do_not_block_a_durable_proposal() {
+    let tmp = TempDir::new().unwrap();
+    let (store, wiki, ws, proj, session) = fixture(&tmp).await;
+    seed(
+        &wiki,
+        ws,
+        proj,
+        "sessions/earlier.md",
+        "Rotate logs daily",
+        "# Rotate logs daily\n\nSession summary.\n",
+    )
+    .await;
+    let response = json!({
+        "summary": "review",
+        "proposals": [
+            {
+                "path": "gotchas/rotate-logs-daily.md",
+                "title": "Rotate logs daily",
+                "kind": "gotcha",
+                "operation": "create",
+                "edit_mode": "full_page",
+                "confidence": 0.9,
+                "rationale": "repeated lesson",
+                "evidence": [PROMPT],
+                "body_markdown": "# Rotate logs daily\n\nCheck daily rotation."
+            }
+        ],
+        "rejected_candidates": []
+    });
+    let report = run_auto_improve_review(
+        &store.reader,
+        &ScriptedLlm(response),
+        ws,
+        proj,
+        session,
+        cfg(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report
+            .proposals
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gotchas/rotate-logs-daily.md"],
+        "rejected: {:?}",
+        report
+            .rejected_candidates
+            .iter()
+            .map(|c| c.reason.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
 #[tokio::test]
 async fn a_patch_repoints_only_the_reviewer_s_own_text() {
     let tmp = TempDir::new().unwrap();

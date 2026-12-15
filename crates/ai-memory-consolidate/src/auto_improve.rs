@@ -1613,15 +1613,20 @@ impl ExistingPageIndex {
     /// sets. The reviewer briefing is recency-capped (100 pages), so a page
     /// older than that window would otherwise be invisible to the
     /// duplicate-path/title checks and a proposal could duplicate it.
+    /// `sessions/` pages are skipped for the same reason the reviewer's
+    /// briefing drops them: they are never a target, and a session page's
+    /// title must not block a durable page that shares it.
     pub(crate) fn with_project_pages(mut self, pages: &[ai_memory_store::PageSummary]) -> Self {
-        self.paths
-            .extend(pages.iter().map(|page| page.path.clone()));
-        self.titles.extend(
-            pages
-                .iter()
-                .map(|page| normalize_title(&page.title))
-                .filter(|title| !title.is_empty()),
-        );
+        let durable = pages
+            .iter()
+            .filter(|page| !page.path.starts_with("sessions/"));
+        for page in durable {
+            self.paths.insert(page.path.clone());
+            let title = normalize_title(&page.title);
+            if !title.is_empty() {
+                self.titles.insert(title);
+            }
+        }
         self
     }
 
@@ -1712,18 +1717,6 @@ pub(crate) async fn load_patchable_pages(
     Ok(out)
 }
 
-/// Maximum `_global` pages listed for the reviewer's duplicate check.
-const MAX_GLOBAL_TITLES: usize = 100;
-
-/// The reserved `_global` scope's pages, for the reviewer's read-only
-/// duplicate check (#1212). Empty when `include_global_titles` is off, when
-/// the scope does not exist yet, or when the review is of `_global` itself,
-/// whose pages are already the project's own.
-///
-/// `lookup_global_scope` is unauthorized by design: the scope is unioned into
-/// every reader's default reads, so listing its titles here shows the
-/// reviewer nothing a session in this project could not read. No other
-/// project is consulted.
 /// Every latest unexpired page in the project, as path+title rows for the
 /// duplicate check. The reviewer briefing is recency-capped (100 pages), so
 /// the duplicate index is built from the full project listing instead;
@@ -1741,6 +1734,18 @@ pub(crate) async fn load_project_page_index(
         .await?)
 }
 
+/// Maximum `_global` pages listed for the reviewer's duplicate check.
+const MAX_GLOBAL_TITLES: usize = 100;
+
+/// The reserved `_global` scope's pages, for the reviewer's read-only
+/// duplicate check (#1212). Empty when `include_global_titles` is off, when
+/// the scope does not exist yet, or when the review is of `_global` itself,
+/// whose pages are already the project's own.
+///
+/// `lookup_global_scope` is unauthorized by design: the scope is unioned into
+/// every reader's default reads, so listing its titles here shows the
+/// reviewer nothing a session in this project could not read. No other
+/// project is consulted.
 pub(crate) async fn load_global_pages(
     reader: &ReaderPool,
     workspace_id: WorkspaceId,
