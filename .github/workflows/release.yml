@@ -731,6 +731,16 @@ jobs:
             -e "s/^sha256sums_aarch64=('.*')/sha256sums_aarch64=('${bin_arm_sha}')/" \
             "$bin_pkgbuild"
 
+          # A reformatted template would make the sed a silent no-op and
+          # makepkg would install an unverified tarball; refuse to publish
+          # while any placeholder hash survives.
+          for pkgbuild in "$source_pkgbuild" "$bin_pkgbuild"; do
+            if grep -q "SKIP" "$pkgbuild"; then
+              echo "refusing to publish ${pkgbuild}: placeholder SKIP hash left after the rewrite" >&2
+              exit 1
+            fi
+          done
+
           publish_pkg() {
             pkgbase="$1"
             pkgbuild="$2"

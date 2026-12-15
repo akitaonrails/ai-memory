@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused the AUR publish when a placeholder `SKIP` hash survives the
+  rewrite. The release job rewrites the `sha256sums` placeholders with
+  `sed` and pushes; if the template is ever reformatted the sed silently
+  no-ops and makepkg installs an unverified tarball. The job now fails
+  before publishing when either PKGBUILD still contains `SKIP`, matching
+  the Scoop job's format validation.
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next

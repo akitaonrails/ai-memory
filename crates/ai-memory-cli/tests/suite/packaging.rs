@@ -409,6 +409,34 @@ fn const_str_slice_body<'a>(src: &'a str, name: &str) -> &'a str {
     &from[..end]
 }
 
+/// The AUR job rewrites the `sha256sums` placeholders with `sed` and pushes.
+/// If the template is ever reformatted the sed silently no-ops and makepkg
+/// installs an unverified tarball, so the job must refuse to publish while a
+/// `SKIP` hash is still present.
+#[test]
+fn aur_publish_refuses_a_pkgbuild_that_still_has_skip_hashes() {
+    let release = read_repo(".github/workflows/release.yml");
+    let aur_job = release
+        .split("  aur:")
+        .nth(1)
+        .expect("release.yml has an aur job");
+    assert!(
+        aur_job.contains("SKIP"),
+        "the aur job must assert the placeholder hashes were rewritten before publishing"
+    );
+    let sed_pos = aur_job
+        .find("sha256sums_x86_64=")
+        .expect("the aur job rewrites the binary sha256sums");
+    let guard_pos = aur_job
+        .find("grep -q \"SKIP\"")
+        .or_else(|| aur_job.find("SKIP"))
+        .expect("the aur job checks for leftover SKIP");
+    assert!(
+        guard_pos > sed_pos,
+        "the SKIP guard must run after the sed rewrites, not before"
+    );
+}
+
 #[test]
 fn aur_packages_install_all_native_assets() {
     for path in ["packaging/aur/PKGBUILD", "packaging/aur/PKGBUILD-bin"] {
