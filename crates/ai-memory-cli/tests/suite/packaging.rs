@@ -412,29 +412,92 @@ fn const_str_slice_body<'a>(src: &'a str, name: &str) -> &'a str {
 /// The AUR job rewrites the `sha256sums` placeholders with `sed` and pushes.
 /// If the template is ever reformatted the sed silently no-ops and makepkg
 /// installs an unverified tarball, so the job must refuse to publish while a
-/// `SKIP` hash is still present.
+/// placeholder survives. The guard reads only sha256sums lines: the source
+/// PKGBUILD also exports `TAILWIND_SKIP`, so a plain grep for `SKIP` would
+/// refuse every correctly rewritten release.
 #[test]
-fn aur_publish_refuses_a_pkgbuild_that_still_has_skip_hashes() {
+fn aur_publish_runs_the_hash_guard_after_the_rewrite() {
     let release = read_repo(".github/workflows/release.yml");
     let aur_job = release
-        .split("  aur:")
+        .split("\n  aur:\n")
         .nth(1)
         .expect("release.yml has an aur job");
-    assert!(
-        aur_job.contains("SKIP"),
-        "the aur job must assert the placeholder hashes were rewritten before publishing"
-    );
     let sed_pos = aur_job
-        .find("sha256sums_x86_64=")
+        .find("s/^sha256sums_aarch64=")
         .expect("the aur job rewrites the binary sha256sums");
     let guard_pos = aur_job
-        .find("grep -q \"SKIP\"")
-        .or_else(|| aur_job.find("SKIP"))
-        .expect("the aur job checks for leftover SKIP");
+        .find("scripts/check-aur-pkgbuild-hashes.sh\" \"$source_pkgbuild\" \"$bin_pkgbuild\"")
+        .expect("the aur job runs the hash guard on both generated PKGBUILDs");
+    let publish_pos = aur_job
+        .find("publish_pkg ")
+        .expect("the aur job publishes the packages");
     assert!(
-        guard_pos > sed_pos,
-        "the SKIP guard must run after the sed rewrites, not before"
+        sed_pos < guard_pos && guard_pos < publish_pos,
+        "the hash guard must run after the sed rewrites and before publishing"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn aur_hash_guard_refuses_placeholders_and_accepts_rewritten_pkgbuilds() {
+    let script = repo_root().join("scripts/check-aur-pkgbuild-hashes.sh");
+    let run = |files: &[&Path]| {
+        let mut command = Command::new("bash");
+        command.arg(&script).args(files);
+        command.output().unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("PKGBUILD.source");
+    let bin = tmp.path().join("PKGBUILD.bin");
+    let source_template = read_repo("packaging/aur/PKGBUILD");
+    let bin_template = read_repo("packaging/aur/PKGBUILD-bin");
+    assert!(
+        source_template.contains("TAILWIND_SKIP"),
+        "the fixture must keep the SKIP-named variable that a naive grep trips on"
+    );
+
+    std::fs::write(&source, &source_template).unwrap();
+    std::fs::write(&bin, &bin_template).unwrap();
+    let refused = run(&[&source, &bin]);
+    assert!(
+        !refused.status.success(),
+        "unrewritten templates must be refused"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("sha256sums=('SKIP')"), "{stderr}");
+    assert!(stderr.contains("sha256sums_aarch64=('SKIP')"), "{stderr}");
+
+    // The same rewrite the release job's sed performs.
+    let hash = "a".repeat(64);
+    let rewrite = |text: &str| {
+        text.lines()
+            .map(|line| match line.split_once("=('SKIP')") {
+                Some((key, "")) if key.starts_with("sha256sums") => format!("{key}=('{hash}')"),
+                _ => line.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    std::fs::write(&source, rewrite(&source_template)).unwrap();
+    std::fs::write(&bin, rewrite(&bin_template)).unwrap();
+    let accepted = run(&[&source, &bin]);
+    assert!(
+        accepted.status.success(),
+        "rewritten PKGBUILDs must pass: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+
+    // One placeholder left in one file is still a refusal.
+    std::fs::write(
+        &bin,
+        rewrite(&bin_template).replacen(
+            &format!("sha256sums_x86_64=('{hash}')"),
+            "sha256sums_x86_64=('SKIP')",
+            1,
+        ),
+    )
+    .unwrap();
+    assert!(!run(&[&source, &bin]).status.success());
 }
 
 #[test]

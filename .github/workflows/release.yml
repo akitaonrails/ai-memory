@@ -733,13 +733,8 @@ jobs:
 
           # A reformatted template would make the sed a silent no-op and
           # makepkg would install an unverified tarball; refuse to publish
-          # while any placeholder hash survives.
-          for pkgbuild in "$source_pkgbuild" "$bin_pkgbuild"; do
-            if grep -q "SKIP" "$pkgbuild"; then
-              echo "refusing to publish ${pkgbuild}: placeholder SKIP hash left after the rewrite" >&2
-              exit 1
-            fi
-          done
+          # unless every sha256sums line now holds a real hash.
+          bash "$workspace/scripts/check-aur-pkgbuild-hashes.sh" "$source_pkgbuild" "$bin_pkgbuild"
 
           publish_pkg() {
             pkgbase="$1"
