@@ -288,12 +288,22 @@ impl GoogleAdcTokenSource {
 }
 
 fn read_credentials(path: &Path) -> LlmResult<AdcCredentials> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        LlmError::Auth(format!(
-            "read google credentials {}: {e}; {RELOGIN_HINT}",
-            path.display()
-        ))
-    })?;
+    let bytes = match crate::auth_file::read_capped(path) {
+        Ok(bytes) => bytes,
+        Err(crate::auth_file::CappedReadError::TooLarge) => {
+            return Err(LlmError::Auth(format!(
+                "google credentials {} exceeds {} bytes; {RELOGIN_HINT}",
+                path.display(),
+                crate::auth_file::MAX_CREDENTIAL_FILE_BYTES
+            )));
+        }
+        Err(crate::auth_file::CappedReadError::Io(e)) => {
+            return Err(LlmError::Auth(format!(
+                "read google credentials {}: {e}; {RELOGIN_HINT}",
+                path.display()
+            )));
+        }
+    };
     parse_credentials(&bytes).map_err(|reason| {
         LlmError::Auth(format!("google credentials {}: {reason}", path.display()))
     })
@@ -386,6 +396,18 @@ fn sign_assertion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_credentials_file_is_rejected_by_size_not_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(&path, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let error = read_credentials(&path)
+            .err()
+            .expect("oversized credentials file");
+        let shown = error.to_string();
+        assert!(shown.contains("exceeds"), "expected size refusal: {shown}");
+    }
 
     #[test]
     fn unsupported_credential_types_name_the_type() {
