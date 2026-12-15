@@ -92,6 +92,39 @@ fn coding_corpus_ignores_ambient_server_settings_but_keeps_explicit_overrides() 
 }
 
 #[test]
+fn retrieval_rejects_empty_selections_before_running_or_writing_reports() {
+    for extra in [
+        &["--engine", "grep", "--sample", "0"][..],
+        &["--candidate", "--stratify", "0"],
+        &["--sample", "0"],
+        &["--engine", "raw-rag", "--sample", "0"],
+    ] {
+        let out = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))
+            .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".."))
+            .args([
+                "retrieval",
+                "--dataset-variant",
+                "coding-v1",
+                "--server-bin",
+                "does-not-exist",
+            ])
+            .args(extra)
+            .arg("--out")
+            .arg(out.path())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{extra:?}");
+        assert!(
+            stderr.contains("no questions to score"),
+            "{extra:?}: {stderr}"
+        );
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn raw_rag_rejects_invalid_windows_before_loading_models() {
     let out = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_ai-memory-eval"))

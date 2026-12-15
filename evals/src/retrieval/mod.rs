@@ -540,6 +540,11 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
     if let Some(per_type) = args.stratify {
         questions = dataset::stratify(questions, per_type);
     }
+    if questions.is_empty() {
+        bail!(
+            "no questions to score after filtering. Check --question-id, --sample and --stratify. Abstention questions are excluded."
+        );
+    }
     tracing::info!(
         loaded = total_loaded,
         scored = questions.len(),
