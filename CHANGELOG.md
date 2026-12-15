@@ -52,7 +52,7 @@ version in [`docs/changelog/`](docs/changelog/):
   server starts. (#2882)
 - Corrected `ai-memory-eval retrieval --help` to explain which settings
   the candidate inherits. A bare `--candidate` does not copy query filters,
-  reranker options or server environment overrides from the baseline.
+  reranker options or server environment overrides from the baseline. (#2916)
 - Documented how to point a memory page at a project ledger kept outside Git
   and check the reviewed SHA-256 digest on recall, in `docs/usage.md`. (#2875)
 - Bounded the hook's stdin read at the spool entry cap instead of reading the
