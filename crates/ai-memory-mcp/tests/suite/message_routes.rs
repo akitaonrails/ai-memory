@@ -518,6 +518,7 @@ async fn message_expiry_is_validated_listed_and_refused_over_http() {
         .post(alice, "/messages/send", expiring("2999-01-01"))
         .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["expires_at"], "2999-01-01T23:59:59.999999Z");
     let id = sent["message_id"].as_str().unwrap().to_owned();
     let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
     assert_eq!(
@@ -640,14 +641,19 @@ async fn broadcast_is_echoed_refused_with_to_session_and_popped_per_session_over
         .post(alice, "/messages/send", send_body("open-a", "open-b"))
         .await;
     assert!(plain.get("broadcast").is_none(), "{plain}");
+    assert!(plain.get("expires_at").is_none(), "{plain}");
     let (_, popped) = f.post(alice, "/messages/pop", scope("open-b")).await;
     assert!(!popped["message"].is_null(), "drain the claim-once mail");
 
     let mut body = send_body("open-a", "open-b");
     body["broadcast"] = json!(true);
+    body["expires_at"] = json!("2999-01-01T00:00:00.123456789Z");
     let (status, sent) = f.post(alice, "/messages/send", body).await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     assert_eq!(sent["broadcast"], true);
+    assert_eq!(sent["expires_at"], "2999-01-01T00:00:00.123456Z");
+    let (_, inbox) = f.list(&f.alice, "open-b", "inbox").await;
+    assert_eq!(inbox["messages"][0]["expires_at"], sent["expires_at"]);
     let id = sent["message_id"].as_str().unwrap().to_owned();
 
     let (_, none) = f.post(alice, "/messages/pop", scope("open-b")).await;

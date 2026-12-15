@@ -186,7 +186,8 @@ pub struct NewAgentMessage {
 /// Parse a message's `expires_at` the way a page's is parsed (an RFC 3339
 /// instant, or a bare `YYYY-MM-DD` meaning the end of that day in UTC) and
 /// require it to lie after `now`: an expiry already past would queue a message
-/// nobody could ever receive (#2857). Blank input means no expiry.
+/// nobody could ever receive (#2857). Blank input means no expiry. The
+/// returned instant has the same microsecond precision as the stored message.
 ///
 /// # Errors
 /// A human-readable reason when the value is unparseable or not in the future.
@@ -200,6 +201,8 @@ pub fn parse_message_expires_at(raw: &str, now: Timestamp) -> Result<Option<Time
             "invalid expires_at (want RFC3339 or YYYY-MM-DD): {raw}"
         ));
     };
+    // Confirm only the deadline the queue can actually store.
+    let at = Timestamp::from_microsecond(at.as_microsecond()).map_err(|err| err.to_string())?;
     if at <= now {
         return Err(format!("expires_at must be in the future: {raw}"));
     }
@@ -305,6 +308,7 @@ mod tests {
             Ok(Some(_))
         ));
         for refused in [
+            "2026-12-14T12:00:00.000000001Z",
             "2026-12-14T12:00:00Z",
             "2026-12-14T11:59:59Z",
             "2026-12-13",
