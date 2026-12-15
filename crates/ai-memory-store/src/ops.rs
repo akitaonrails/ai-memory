@@ -746,10 +746,13 @@ pub fn get_or_create_project_as(
             }
         }
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    // The scheduler-state row commits in the same transaction as the
+    // project row: a crash between a separate commit and this insert used to
+    // leave a project with no scheduler state until a later call healed it.
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     if created {
         warn_project_name_in_other_workspaces(name, &also_in);
     }
@@ -898,10 +901,10 @@ pub(crate) fn resolve_project_name_for_write(
         .err(),
         None => None,
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     warn_project_name_in_other_workspaces(requested, &also_in);
     Ok(ProjectNameWriteResolution {
         project_id: id,
@@ -1249,10 +1252,10 @@ pub fn resolve_project_by_identity(
             }
         }
     };
-    tx.commit()?;
-    if resolution.created() && scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if resolution.created() && scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     Ok((id, resolution))
 }
 
@@ -11771,6 +11774,88 @@ pub(crate) mod tests {
                 )
             });
         }
+    }
+
+    /// The scheduler-state row commits in the same transaction as the
+    /// project row: a failure creating it must leave no project behind, and
+    /// a success must leave both. Before the fix the project committed first
+    /// and the scheduler row was a separate statement, so a crash between
+    /// them left a project with no scheduler state.
+    #[test]
+    fn scheduler_state_commits_with_the_project_creation() {
+        let (_tmp, mut conn, ws, _proj) = fresh_db();
+        // Make the scheduler-state insert fail once: the project creation
+        // must roll back with it, not commit alone.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_scheduler_state BEFORE INSERT ON auto_improve_scheduler_state \
+             BEGIN SELECT RAISE(ABORT, 'forced scheduler state failure'); END;",
+        )
+        .unwrap();
+        let err = get_or_create_project(&mut conn, &ws, "atomic-scope", None)
+            .expect_err("the forced scheduler-state failure must abort project creation");
+        assert!(
+            err.to_string().contains("forced scheduler state failure"),
+            "expected the scheduler-state failure, got: {err}"
+        );
+        let projects_after_failure: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE name = 'atomic-scope'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            projects_after_failure, 0,
+            "project row must not survive a failed scheduler-state insert"
+        );
+        // The two other creation paths share the same transaction shape.
+        let by_name = resolve_project_name_for_write(
+            &mut conn,
+            &ws,
+            "atomic-by-name",
+            None,
+            false,
+            false,
+            crate::AccessMode::Open,
+        );
+        assert!(by_name.is_err(), "name-for-write creation must abort");
+        let by_identity = resolve_project_by_identity(
+            &mut conn,
+            &ws,
+            &acme_api_identity(),
+            ai_memory_core::repository_identity::IdentityStyle::Path,
+            false,
+            "acme-api",
+            None,
+            None,
+            None,
+            crate::AccessMode::Open,
+        );
+        assert!(by_identity.is_err(), "identity creation must abort");
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE name IN ('atomic-by-name', 'acme-api')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "no creation path may commit the project alone");
+
+        conn.execute_batch("DROP TRIGGER fail_scheduler_state;")
+            .unwrap();
+        let project_id = get_or_create_project(&mut conn, &ws, "atomic-scope", None).unwrap();
+        let scheduler_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_improve_scheduler_state \
+                 WHERE workspace_id = ?1 AND project_id = ?2",
+                params![ws.as_bytes(), project_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler_rows, 1,
+            "a successful creation must leave both rows committed"
+        );
     }
 
     #[test]
@@ -24257,7 +24342,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_after_sweep_is_claimable_after_idle_end() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         // The watermark sits behind the new end, so the claim is past it.
@@ -24377,7 +24462,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_without_sweep_is_claimable_after_idle_end() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         conn.execute(
@@ -24479,7 +24564,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_keeps_a_real_failure_claim() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         conn.execute(
@@ -24558,7 +24643,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_is_reparked_by_a_second_sweep() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
 
