@@ -110,6 +110,13 @@ version in [`docs/changelog/`](docs/changelog/):
   it in step with `Cargo.toml`. `ai-memory upgrade` now says when a compose
   file keeps the container on a pinned tag after pulling a newer image,
   instead of implying the server moved. (#2931)
+- Refused the AUR publish when a placeholder `SKIP` hash survives the
+  rewrite. The release job rewrites the `sha256sums` placeholders with
+  `sed` and pushes; if the template is ever reformatted the sed silently
+  no-ops and makepkg installs an unverified tarball. The job now runs
+  `scripts/check-aur-pkgbuild-hashes.sh` before publishing, which fails
+  unless every `sha256sums` line of both PKGBUILDs holds a real SHA-256,
+  matching the Scoop job's format validation. (#2932)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
