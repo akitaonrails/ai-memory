@@ -19,7 +19,7 @@ version in [`docs/changelog/`](docs/changelog/):
   verified poisoning-resistance pass; a corpus that stopped hijacking at
   `tool_result_weight = 1.0` also passed silently because the baseline
   bite was asserted only in a unit test, not in the gate. Both cases now
-  fail with an explicit reason.
+  fail with an explicit reason. (#2926)
 - Escaped link syntax in finding text written to `_lint/report.md`. A
   feedback reason or LLM finding that quoted a `[[project:path]]` or
   `[label](path)` link was indexed as a link from the report, so the next
