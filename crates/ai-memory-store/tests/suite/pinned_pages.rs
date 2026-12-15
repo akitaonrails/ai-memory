@@ -120,3 +120,87 @@ async fn list_pinned_pages_excludes_superseded_versions() {
         "the current version answers"
     );
 }
+
+/// Search hits must report the stored `pinned` flag instead of discarding
+/// the column they already read for the authority factor: every hit
+/// construction used to hardcode `pinned: false`, so no search consumer
+/// could tell a pinned hit from an unpinned one.
+#[tokio::test]
+async fn search_and_hybrid_hits_preserve_the_pinned_flag() {
+    let (_tmp, store, ws, proj) = seeded().await;
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            proj,
+            "notes/pinned.md",
+            "quixotic pinned body",
+            true,
+        ))
+        .await
+        .unwrap();
+    store
+        .writer
+        .upsert_page(page(
+            ws,
+            proj,
+            "notes/plain.md",
+            "quixotic plain body",
+            false,
+        ))
+        .await
+        .unwrap();
+
+    fn pinned_by_path(hits: &[ai_memory_store::PageHit], path: &str) -> Option<bool> {
+        hits.iter()
+            .find(|h| h.path.as_str() == path)
+            .map(|h| h.pinned)
+    }
+
+    let global = store
+        .reader
+        .search_pages("quixotic".into(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned_by_path(&global, "notes/pinned.md"),
+        Some(true),
+        "global search discards the pinned flag: {:?}",
+        global.iter().map(|h| h.path.as_str()).collect::<Vec<_>>()
+    );
+    assert_eq!(pinned_by_path(&global, "notes/plain.md"), Some(false));
+
+    let scoped = store
+        .reader
+        .search_pages_for_project(ws, proj, "quixotic".into(), 10, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned_by_path(&scoped, "notes/pinned.md"),
+        Some(true),
+        "project search discards the pinned flag"
+    );
+
+    let hybrid = store
+        .reader
+        .hybrid_search(
+            ws,
+            proj,
+            "quixotic".into(),
+            None,
+            String::new(),
+            String::new(),
+            0,
+            10,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pinned_by_path(&hybrid, "notes/pinned.md"),
+        Some(true),
+        "hybrid search discards the pinned flag"
+    );
+    assert_eq!(pinned_by_path(&hybrid, "notes/plain.md"), Some(false));
+}

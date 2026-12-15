@@ -583,6 +583,10 @@ struct PageAuthority {
     session_penalty: f64,
     cap: Option<f64>,
     trust_class: TrustClass,
+    /// The stored `pages.pinned` flag the authority factor already reads.
+    /// Carried so hit construction can report it instead of hardcoding
+    /// `false`, which made every search consumer blind to pinning.
+    pinned: bool,
 }
 
 impl PageAuthority {
@@ -661,6 +665,7 @@ impl PageAuthority {
             session_penalty,
             cap,
             trust_class,
+            pinned,
         }
     }
 
@@ -3800,7 +3805,7 @@ impl ReaderPool {
                         snippet,
                         rank,
                         superseded: false,
-                        pinned: false,
+                        pinned,
                         trust_class,
                     },
                     authority,
@@ -3871,7 +3876,7 @@ impl ReaderPool {
                             title,
                             rank,
                             superseded: false,
-                            pinned: false,
+                            pinned,
                             trust_class,
                         },
                         authority,
@@ -4452,7 +4457,7 @@ impl ReaderPool {
                         snippet,
                         rank,
                         superseded: false,
-                        pinned: false,
+                        pinned,
                         trust_class,
                     },
                     authority,
@@ -4528,7 +4533,7 @@ impl ReaderPool {
                             title,
                             rank,
                             superseded: false,
-                            pinned: false,
+                            pinned,
                             trust_class,
                         },
                         authority,
@@ -4654,7 +4659,7 @@ impl ReaderPool {
                         snippet,
                         rank,
                         superseded: false,
-                        pinned: false,
+                        pinned,
                         trust_class,
                     },
                     authority,
@@ -4732,7 +4737,7 @@ impl ReaderPool {
                             title,
                             rank,
                             superseded: false,
-                            pinned: false,
+                            pinned,
                             trust_class,
                         },
                         authority,
@@ -4918,6 +4923,7 @@ impl ReaderPool {
                     authority.effective_factor_with_trust(authority.factor, tool_result_weight);
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
                 hit.trust_class = authority.trust_class;
+                hit.pinned = authority.pinned;
                 if let Some(explain) = details {
                     explain.authority = Some(factor);
                     explain.trust_weight = trust_weight;
@@ -5499,7 +5505,7 @@ impl ReaderPool {
             let sql = format!(
                 "SELECT id, path, title, \
                         {descriptor} AS snip, \
-                        CAST(updated_at AS REAL) AS rank, trust_class \
+                        CAST(updated_at AS REAL) AS rank, trust_class, pinned \
                  FROM pages \
                  WHERE is_latest = 1{not_expired} \
                  ORDER BY updated_at DESC \
@@ -5516,11 +5522,12 @@ impl ReaderPool {
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let rank: f64 = row.get(4)?;
                 let trust_class: String = row.get(5)?;
-                Ok((id_bytes, path, title, snippet, rank, trust_class))
+                let pinned = row.get::<_, i64>(6)? != 0;
+                Ok((id_bytes, path, title, snippet, rank, trust_class, pinned))
             })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, trust_class) = row?;
+                let (id_bytes, path, title, snippet, rank, trust_class, pinned) = row?;
                 hits.push(PageHit {
                     id: PageId::from_slice(&id_bytes)?,
                     path: PagePath::new(path)?,
@@ -5528,7 +5535,7 @@ impl ReaderPool {
                     snippet,
                     rank,
                     superseded: false,
-                    pinned: false,
+                    pinned,
                     trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
@@ -5661,7 +5668,7 @@ impl ReaderPool {
             let sql = format!(
                 "SELECT id, path, title, \
                         {descriptor} AS snip, \
-                        CAST(updated_at AS REAL) AS rank, trust_class \
+                        CAST(updated_at AS REAL) AS rank, trust_class, pinned \
                  FROM pages \
                  WHERE workspace_id = ?1 AND project_id = ?2 AND is_latest = 1{not_expired}{kept} \
                  ORDER BY updated_at DESC \
@@ -5684,11 +5691,12 @@ impl ReaderPool {
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let rank: f64 = row.get(4)?;
                 let trust_class: String = row.get(5)?;
-                Ok((id_bytes, path, title, snippet, rank, trust_class))
+                let pinned = row.get::<_, i64>(6)? != 0;
+                Ok((id_bytes, path, title, snippet, rank, trust_class, pinned))
             })?;
             let mut hits = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, rank, trust_class) = row?;
+                let (id_bytes, path, title, snippet, rank, trust_class, pinned) = row?;
                 hits.push(PageHit {
                     id: PageId::from_slice(&id_bytes)?,
                     path: PagePath::new(path)?,
@@ -5696,7 +5704,7 @@ impl ReaderPool {
                     snippet,
                     rank,
                     superseded: false,
-                    pinned: false,
+                    pinned,
                     trust_class: crate::ops::parse_trust_class_str(&trust_class),
                 });
             }
@@ -9012,7 +9020,7 @@ impl ReaderPool {
                  SELECT pg.id, pg.path, pg.title, {descriptor} AS snippet, \
                         SUM(1.0 / f.pages) AS weight, \
                         COUNT(*) AS matches, \
-                        json_group_array(f.name) AS names \
+                        json_group_array(f.name) AS names, pg.pinned \
                  FROM freq f \
                  JOIN entity_page_links l ON l.entity_id = f.entity_id \
                  JOIN pages pg ON pg.id = l.page_id \
@@ -9055,11 +9063,12 @@ impl ReaderPool {
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let weight: f64 = row.get(4)?;
                 let names_json: String = row.get(6)?;
-                Ok((id_bytes, path, title, snippet, weight, names_json))
+                let pinned = row.get::<_, i64>(7)? != 0;
+                Ok((id_bytes, path, title, snippet, weight, names_json, pinned))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (id_bytes, path, title, snippet, weight, names_json) = row?;
+                let (id_bytes, path, title, snippet, weight, names_json, pinned) = row?;
                 let mut matched: Vec<String> = serde_json::from_str(&names_json)?;
                 matched.sort_unstable();
                 matched.dedup();
@@ -9071,7 +9080,7 @@ impl ReaderPool {
                         snippet,
                         rank: 0.0,
                         superseded: false,
-                        pinned: false,
+                        pinned,
                         trust_class: TrustClass::ModelGenerated,
                     },
                     weight,
@@ -9236,7 +9245,7 @@ impl ReaderPool {
                    SELECT tp.id AS id, tp.path AS path, tp.title AS title, \
                           {out_descriptor} AS snippet, \
                           seeds.seed_ord * 2 AS stream_ord, tp.updated_at AS updated_at, \
-                          l.link_type AS link_type \
+                          l.link_type AS link_type, tp.pinned AS pinned \
                    FROM seeds \
                    JOIN links l ON l.from_page_id = seeds.seed_id \
                    JOIN pages tp ON tp.id = l.to_page_id \
@@ -9245,13 +9254,13 @@ impl ReaderPool {
                    SELECT fp.id AS id, fp.path AS path, fp.title AS title, \
                           {in_descriptor} AS snippet, \
                           seeds.seed_ord * 2 + 1 AS stream_ord, fp.updated_at AS updated_at, \
-                          l.link_type AS link_type \
+                          l.link_type AS link_type, fp.pinned AS pinned \
                    FROM seeds \
                    JOIN links l ON l.to_page_id = seeds.seed_id \
                    JOIN pages fp ON fp.id = l.from_page_id \
                    WHERE fp.workspace_id = ? AND fp.project_id = ?{in_latest}{in_not_expired}{in_kept} \
                  ) \
-                 SELECT id, path, title, snippet, stream_ord, link_type \
+                 SELECT id, path, title, snippet, stream_ord, link_type, pinned \
                  FROM neighbors \
                  WHERE NOT EXISTS (SELECT 1 FROM seeds s WHERE s.seed_id = neighbors.id) \
                  ORDER BY stream_ord ASC, updated_at DESC, path ASC"
@@ -9266,11 +9275,12 @@ impl ReaderPool {
                 let snippet = page_descriptor(&row.get::<_, String>(3)?, &title);
                 let stream_ord: i64 = row.get(4)?;
                 let link_type: String = row.get(5)?;
-                Ok((id_bytes, path, title, snippet, stream_ord, link_type))
+                let pinned = row.get::<_, i64>(6)? != 0;
+                Ok((id_bytes, path, title, snippet, stream_ord, link_type, pinned))
             })?;
 
             for row in rows {
-                let (id_bytes, path, title, snippet, stream_ord, link_type) = row?;
+                let (id_bytes, path, title, snippet, stream_ord, link_type, pinned) = row?;
                 let id = PageId::from_slice(&id_bytes)?;
                 if !seen.insert(id) {
                     continue;
@@ -9285,7 +9295,7 @@ impl ReaderPool {
                         snippet,
                         rank: 0.0,
                         superseded: false,
-                        pinned: false,
+                        pinned,
                         trust_class: TrustClass::ModelGenerated,
                     },
                     seed_ord,
@@ -10333,6 +10343,7 @@ impl ReaderPool {
                     authority.effective_factor_with_trust(factor, tool_result_weight);
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
                 hit.trust_class = authority.trust_class;
+                hit.pinned = authority.pinned;
                 // `fused` stays the raw RRF sum; without the multiplier
                 // beside it the explain could not account for the rank it
                 // returns, which is the whole point of the surface.
