@@ -125,6 +125,10 @@ version in [`docs/changelog/`](docs/changelog/):
   two more pages to finish an open tool turn. If the window still ends inside
   one, a `SessionEnd` or managed-run import records a loss note, so the drop
   is no longer silent. (#2880)
+- Applied `[capture] ignore_paths` to shell calls run from a subdirectory for
+  every harness. The native hook now judges a tool call's arguments from the
+  directory the command ran in as well as the directory the event routes by,
+  and keeps the stricter decision. (GHSA-ggr4-c8cm-jj9p)
 
 ## [3.7.5] - 2026-12-12
 
