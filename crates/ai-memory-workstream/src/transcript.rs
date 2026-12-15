@@ -5629,6 +5629,12 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
             ),
             ManagedHarness::Codex => {
                 let payload = value.get("payload").unwrap_or(&Value::Null);
+                // Codex refuses `resume` on a multi-agent v2 sub-agent rollout
+                // ("resume the parent first"), so one is never a session of
+                // its own: skipping it lets the newest top-level rollout win.
+                if codex_subagent_meta(payload) {
+                    return Ok(None);
+                }
                 (
                     payload.get("id").and_then(Value::as_str),
                     payload.get("cwd").and_then(Value::as_str),
@@ -5655,6 +5661,17 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
         }
     }
     Ok(None)
+}
+
+/// A Codex `session_meta` payload that marks a spawned sub-agent: either
+/// `source.subagent` (`thread_spawn` with the parent thread) or
+/// `thread_source == "subagent"`.
+fn codex_subagent_meta(payload: &Value) -> bool {
+    payload
+        .get("source")
+        .and_then(|source| source.get("subagent"))
+        .is_some_and(|subagent| !subagent.is_null())
+        || payload.get("thread_source").and_then(Value::as_str) == Some("subagent")
 }
 
 /// Command Code v3 transcripts are self-describing on their first line. Fail
@@ -10862,6 +10879,64 @@ mod tests {
                 .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_session_id, id);
+    }
+
+    /// Codex cannot resume a multi-agent v2 sub-agent rollout directly, so a
+    /// newer sub-agent file must not shadow its parent as the session to resume.
+    #[tokio::test]
+    async fn codex_subagent_rollouts_are_never_a_session_of_their_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let parent = "01a16548-23e9-7cf1-b3d6-ab3405055748";
+        let by_source = "01a16548-23e9-7cf1-b3d6-ab3405055749";
+        let by_thread_source = "01a16548-23e9-7cf1-b3d6-ab340505574a";
+        let compressed_sub = "01a16548-23e9-7cf1-b3d6-ab340505574b";
+        codex_rollout(&store, parent, &cwd, &["hello"]);
+        let day = store.join("2026/10/05");
+        let write_sub = |id: &str, payload: Value| {
+            let path = day.join(format!("rollout-2026-10-05T21-00-00-{id}.jsonl"));
+            let record = json!({"type":"session_meta","payload":payload});
+            fs::write(&path, format!("{record}\n")).unwrap();
+            path
+        };
+        write_sub(
+            by_source,
+            json!({"id":by_source,"cwd":cwd,"source":{"subagent":{"thread_spawn":{
+                "parent_thread_id":parent,"agent_path":"/root/worker"}}}}),
+        );
+        write_sub(
+            by_thread_source,
+            json!({"id":by_thread_source,"cwd":cwd,"thread_source":"subagent"}),
+        );
+        compress_codex_rollout(&write_sub(
+            compressed_sub,
+            json!({"id":compressed_sub,"cwd":cwd,"thread_source":"subagent"}),
+        ));
+
+        let listed =
+            list_native_sessions(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), 10)
+                .await
+                .unwrap();
+        let ids = listed
+            .iter()
+            .map(|session| session.native_session_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [parent]);
+        for sub in [by_source, by_thread_source, compressed_sub] {
+            assert!(
+                !native_session_exists(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), sub)
+                    .unwrap(),
+                "{sub}"
+            );
+        }
+        // Control: an ordinary top-level source (`cli`) is still a session.
+        let top = "01a16548-23e9-7cf1-b3d6-ab340505574c";
+        write_sub(top, json!({"id":top,"cwd":cwd,"source":"cli"}));
+        assert!(
+            native_session_exists(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), top)
+                .unwrap()
+        );
     }
 
     /// The pre-launch baseline of a compressed rollout names the plain path,
