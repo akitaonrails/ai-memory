@@ -1063,7 +1063,11 @@ cursor rather than assuming it belongs to the old session. Claude's `--resume`
 also takes a session name or the absolute path of a transcript; neither is the
 session id, so ai-memory links the id the session reports at start. A
 transcript resumed by path from outside `~/.claude/projects` is linked but not
-imported, because the adapter reads only that directory.
+imported, because the adapter reads only that directory. A fork (Claude's,
+Grok's or Command Code's `--fork-session`, OpenCode's `--fork`) writes a new
+session, so ai-memory no longer expects the run to continue the session it
+forks from. It links the session the fork reports or writes instead, or the id
+Claude's `--session-id` names.
 
 When the linked Claude session is a Claude Code background session that is
 still running in the daemon, Claude refuses `--resume <id>` when another flag
