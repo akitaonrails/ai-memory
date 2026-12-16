@@ -1538,6 +1538,18 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     let ext_tmp = tempfile::tempdir().unwrap();
     let work_dir = tempfile::tempdir().unwrap();
     let bin_dir = tempfile::tempdir().unwrap();
+    // The temp dir sits under the real home on Windows, so `ext_tmp` is only
+    // outside home when the wrapper gets a home of its own.
+    let home_dir = tempfile::tempdir().unwrap();
+    let use_test_home = |cmd: &mut Command| {
+        cmd.env("HOME", home_dir.path())
+            .env("USERPROFILE", home_dir.path());
+        #[cfg(windows)]
+        {
+            let home = home_dir.path().to_str().unwrap();
+            cmd.env("HOMEDRIVE", &home[..2]).env("HOMEPATH", &home[2..]);
+        }
+    };
     let docker_args_file = bin_dir.path().join("docker-args.txt");
     #[cfg(windows)]
     let docker = {
@@ -1592,6 +1604,7 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         ]);
         #[cfg(not(windows))]
         cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-File"]);
+        use_test_home(&mut cmd);
         let out = cmd
             .current_dir(work_dir.path())
             .arg(repo_root().join("bin/ai-memory.ps1"))
@@ -1639,7 +1652,9 @@ fn powershell_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
     assert!(recorded.contains("AI_MEMORY_WRAPPER_EMPTY_BACKUP_STATUS=1"));
     assert!(!work_dir.path().join("empty-local.tar.gz").exists());
 
-    let home = Command::new(ps)
+    let mut home = Command::new(ps);
+    use_test_home(&mut home);
+    let home = home
         .args([
             "-NoLogo",
             "-NoProfile",
