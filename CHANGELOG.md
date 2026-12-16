@@ -156,7 +156,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Reset the wiki watcher's missing-page count when a project leaves a
   workspace. With `reconcile_tombstones_deleted_pages` enabled, moving a
   project back could hide a page from search after a single missing pass,
-  even if the watcher had seen it in the other workspace. (#929)
+  even if the watcher had seen it in the other workspace. (#929, #2988)
 - Kept online backups on one SQLite snapshot so concurrent writes no longer
   restart the database copy. Repeated restarts could keep hook events
   waiting for the ledger lock until the store went quiet. A backup whose
