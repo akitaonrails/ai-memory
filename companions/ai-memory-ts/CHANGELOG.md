@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pages.patch` accepts `pinned` to pin or unpin a page, and `edits` may be
+  omitted or empty when it is set. (#2959)
 - `messages.send` accepts `broadcast` to queue mail that every session of the
   recipient project can pop once, refuses it together with `toSession`, and
   returns `broadcast`. Listed and popped messages expose `broadcast` and, for

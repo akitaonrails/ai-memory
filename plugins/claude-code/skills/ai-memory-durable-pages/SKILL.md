@@ -18,7 +18,8 @@ Use this skill only for deliberate durable wiki mutations. Routine session captu
   atomically for a bulk importer. Every entry must be conditional; do not use
   it for routine notes.
 - `memory_patch_page` atomically changes named Markdown sections in an existing
-  page without re-emitting its frontmatter or unrelated body.
+  page without re-emitting its frontmatter or unrelated body. Its `pinned`
+  argument pins or unpins the page; with `pinned` set, `edits` may be empty.
 - `memory_delete_page` removes a durable wiki page by exact path.
 - `memory_restore_page` lists a page's checkpoints (no `rev`) or writes an
   earlier version back (with `rev`), including a deleted page. It is admin
