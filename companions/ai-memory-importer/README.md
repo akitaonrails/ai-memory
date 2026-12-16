@@ -219,8 +219,9 @@ are excluded. Review `--show-body` before every live import of a document whose
 visibility rules matter.
 
 DOCX and PPTX extraction preserves explicit run-level line breaks, including
-DOCX carriage returns and formatted PPTX breaks, and DOCX tabs. Paired XML
-start/end tags and self-closing tags produce the same separators.
+DOCX carriage returns and formatted PPTX breaks. Both ordinary and
+positional DOCX tabs become tab characters. Paired XML start/end tags and
+self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
@@ -264,6 +265,8 @@ character references retain their original spelling.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
   and reserved/internal destination prefixes are rejected. Duplicate generated
   destination paths abort planning.
+- Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
+  error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
@@ -322,6 +325,8 @@ The agentmemory routes keep the same dry-run default, `--apply` plus
   `session-logs`, `procedures`, `decisions`, `gotchas`, `profile`) or starts
   with `_` or `.` are refused. Every planned path is checked to stay under the
   prefix, and two records that map to one path abort the plan.
+  Each session can have at most one summary. If two summaries share a
+  `sessionId`, resolve the duplicate in the export before importing.
 - Vault folders and entries that are symlinks are refused; hidden entries and
   non-Markdown files are skipped and counted. Pages are capped at 1 MiB each
   and 100,000 per vault; an export file at 256 MiB.

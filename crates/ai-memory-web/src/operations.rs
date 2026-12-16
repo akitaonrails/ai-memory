@@ -191,9 +191,9 @@ impl UsageQuery {
         if from_us
             .zip(until_us)
             .is_some_and(|(from, until)| from >= until)
-            || self.calls_model.len() > 128
+            || self.calls_model.chars().count() > 128
             || self.calls_turn.len() > 128
-            || self.calls_tool.len() > 128
+            || self.calls_tool.chars().count() > 128
         {
             return Err(axum::http::StatusCode::BAD_REQUEST);
         }

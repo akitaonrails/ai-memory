@@ -1865,11 +1865,17 @@ fn is_tempfile(path: &Path) -> bool {
 /// tree is self-describing. It describes the
 /// scope, it is never a wiki page.
 pub(crate) fn is_manifest_filename(page_path: &PagePath) -> bool {
+    // Match the writer's rule exactly (`refuse_scope_manifest`): an exact
+    // `_meta.md` basename is refused at any depth (the indexer never reads a
+    // nested one either), while a case variant is refused only at the
+    // project root, where APFS/NTFS resolve `_META.md` to the manifest
+    // (#462). A nested `notes/_Meta.md` stays an ordinary page.
     page_path
         .as_str()
         .rsplit('/')
         .next()
         .is_some_and(|name| name == "_meta.md")
+        || crate::wiki::aliases_scope_manifest(page_path)
 }
 
 /// Returns `true` for markdown files that are NOT wiki pages and must be
@@ -3023,6 +3029,33 @@ mod tests {
 
         handle.shutdown().await;
         drop(store);
+    }
+
+    /// `_META.md` / `_Meta.md` are the same file as `_meta.md` on APFS and
+    /// NTFS, which is why the writer folds case via `aliases_scope_manifest`
+    /// (#462). The watcher's reserved-name check is exact-match, so a
+    /// case variant on a case-sensitive filesystem is indexed as an ordinary
+    /// page — a row at a path the writer refuses to manage.
+    #[test]
+    fn is_manifest_filename_folds_case_like_the_writer() {
+        for name in ["_meta.md", "_META.md", "_Meta.md", "notes/_meta.md"] {
+            assert!(
+                is_manifest_filename(&PagePath::new(name).unwrap()),
+                "{name} must be treated as the scope manifest"
+            );
+        }
+        for name in [
+            "notes/meta.md",
+            "notes/_Meta.md",
+            "_metadata.md",
+            "_meta.md.bak",
+            "bootstrap.md",
+        ] {
+            assert!(
+                !is_manifest_filename(&PagePath::new(name).unwrap()),
+                "{name} is not the scope manifest"
+            );
+        }
     }
 
     /// Defence: an attacker who can write to wiki/ shouldn't be able

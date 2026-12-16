@@ -239,6 +239,48 @@ fn backup_example_excludes_data_dir_secrets() {
     );
 }
 
+/// Reviews and tests cite `docs/security-boundaries.md` rows by id, so two
+/// boundaries sharing an id make every such citation ambiguous. A later row
+/// reused an existing id twice already (#2294, #2904).
+#[test]
+fn security_boundary_row_ids_are_unique() {
+    let doc = fs::read_to_string(
+        crates_dir()
+            .parent()
+            .expect("crates/ lives in the repository root")
+            .join("docs/security-boundaries.md"),
+    )
+    .expect("read docs/security-boundaries.md");
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    let mut duplicates = Vec::new();
+    for (index, line) in doc.lines().enumerate() {
+        let Some(id) = line
+            .strip_prefix('|')
+            .and_then(|rest| rest.split('|').next())
+            .map(str::trim)
+            .filter(|id| {
+                id.starts_with(|c: char| c.is_ascii_digit())
+                    && id.chars().all(|c| c.is_ascii_alphanumeric())
+            })
+        else {
+            continue;
+        };
+        if let Some(first) = seen.insert(id, index + 1) {
+            duplicates.push(format!("row {id} on lines {first} and {}", index + 1));
+        }
+    }
+    assert!(
+        seen.len() > 50,
+        "parsed only {} row ids; the table format changed under this test",
+        seen.len()
+    );
+    assert!(
+        duplicates.is_empty(),
+        "duplicate row ids: {}",
+        duplicates.join(", ")
+    );
+}
+
 /// Advanced CodeQL setup does not reliably auto-load repository-local model
 /// packs. Keep the explicit Rust analysis path wired to the checked-in pack.
 #[test]

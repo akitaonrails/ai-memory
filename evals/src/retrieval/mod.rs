@@ -184,9 +184,11 @@ pub struct RetrievalArgs {
     date_prefix: DatePrefix,
 
     // ---- candidate config knobs (A/B mode) ----
-    /// Enable A/B mode with a candidate config. Implied by any
-    /// `--candidate-*` knob. With no other candidate knob the candidate
-    /// mirrors the baseline — the determinism check (delta ≈ 0).
+    /// Enable A/B mode. Any `--candidate-*` option also enables it.
+    /// The candidate inherits the baseline's embedding mode, ingest mode
+    /// and date prefix unless overridden. To match the baseline, repeat
+    /// any reranker, server environment and query options with their
+    /// `--candidate-*` equivalents.
     #[arg(long)]
     candidate: bool,
 
@@ -539,6 +541,11 @@ pub async fn run(args: RetrievalArgs) -> Result<()> {
     questions.retain(|q| !q.is_abstention());
     if let Some(per_type) = args.stratify {
         questions = dataset::stratify(questions, per_type);
+    }
+    if questions.is_empty() {
+        bail!(
+            "no questions to score after filtering. Check --question-id, --sample and --stratify. Abstention questions are excluded."
+        );
     }
     tracing::info!(
         loaded = total_loaded,

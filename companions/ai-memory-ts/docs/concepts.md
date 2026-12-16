@@ -105,6 +105,9 @@ takes no scope, and its hits carry `workspace` and `project`. Multi-project hits
 do not say which project they came from; read with an explicit scope if you
 need it.
 
+Use `asOf` with a single project to search at a historical instant. Combining
+it with `global: true` or `scopes` raises `ScopeError` before any request.
+
 Expired pages (past their `expiresAt`) and superseded versions are hidden
 unless `includeExpired` or `includeSuperseded` is set. `kind`, `tier`,
 `pathPrefix`, and `tag` narrow every page stream before ranking. Single-project queries

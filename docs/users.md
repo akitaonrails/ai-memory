@@ -325,7 +325,9 @@ ON:
 - a `memory_write_page` call naming the SHARED slot is namespaced into your
   own prefix, exactly as the engine would (the response reports the path the
   page actually got), and writing into another operator's namespace is refused
-  (admins may still curate any namespace, the shared slot included).
+  (admins may still curate any namespace, the shared slot included). A
+  `scope: "profile"` write is not namespaced: `profile/_slots/…` is not a slot,
+  and the profile read and delete use the path as given.
 
 With it OFF a nested slot path means nothing in particular: every slot goes
 into every brief, exactly as before the feature existed, so turning it back

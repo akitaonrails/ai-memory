@@ -1297,6 +1297,38 @@ async fn reusing_a_destination_for_the_same_project_still_syncs() {
 }
 
 #[tokio::test]
+async fn sync_recognizes_its_own_export_at_the_body_limit() {
+    let mut page = decision();
+    page.body = "x".repeat(ai_memory_wikisync::MAX_BODY_BYTES);
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+    let (_tmp, dest) = temp_dest();
+    let args = sync_args(addr, &dest, None);
+    sync(addr, &dest).await.expect("initial export");
+
+    let path = dest.join("decisions/db.md");
+    let mut exported = fs::read(&path).unwrap();
+    assert!(exported.len() > ai_memory_wikisync::MAX_BODY_BYTES);
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::InSync);
+    assert_eq!(
+        sync(addr, &dest).await.unwrap().status(),
+        CheckStatus::InSync
+    );
+
+    // A fresh checkout has the exported file but no local state.
+    fs::remove_file(state::state_path(&dest)).unwrap();
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::InSync);
+
+    exported.push(b'x');
+    fs::write(path, exported).unwrap();
+    let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+    assert_eq!(check.status(), CheckStatus::Blocked);
+    assert!(sync(addr, &dest).await.is_err());
+    assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn sync_exports_metadata_and_round_trips_without_writes() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
@@ -1548,6 +1580,38 @@ async fn sync_conflicts_until_a_side_is_preferred() {
             .body
             .contains("in the repo")
     );
+}
+
+#[tokio::test]
+async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
+    for tags in [json!(["db", 2026]), json!("db")] {
+        let mut page = decision();
+        page.frontmatter["tags"] = tags.clone();
+        page.pinned = false;
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        let args = sync_args(addr, &dest, None);
+        sync(addr, &dest).await.expect("initial export");
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::InSync);
+
+        let path = dest.join("decisions/db.md");
+        let edit = fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Postgres.", "Edited in Git.");
+        fs::write(&path, &edit).unwrap();
+
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "tags: {tags}");
+        let err = sync(addr, &dest).await.expect_err("would lose tags");
+        assert!(err.to_string().contains("refused"));
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter["tags"],
+            tags
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), edit);
+    }
 }
 
 #[tokio::test]

@@ -1465,7 +1465,9 @@ fn xml_text(xml: &str) -> Result<String> {
             Event::Start(tag) | Event::Empty(tag) if skipped_depth == 0 => {
                 match tag.local_name().as_ref() {
                     "br" | "cr" => push_bounded(&mut output, "\n")?,
-                    "tab" => push_bounded(&mut output, "\t")?,
+                    // A Word positional tab advances the text even without a tab stop.
+                    // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.positionaltab
+                    "tab" | "ptab" => push_bounded(&mut output, "\t")?,
                     // Word can encode a visible hyphen outside its text nodes.
                     // https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.nobreakhyphen
                     "noBreakHyphen" => push_bounded(&mut output, "\u{2011}")?,
@@ -1960,7 +1962,12 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let file = temp.path().join("separators.docx");
         for line_break in ["<w:br/>", "<w:br></w:br>", "<w:cr/>", "<w:cr></w:cr>"] {
-            for tab in ["<w:tab/>", "<w:tab></w:tab>"] {
+            for tab in [
+                "<w:tab/>",
+                "<w:tab></w:tab>",
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"/>"#,
+                r#"<w:ptab w:alignment="right" w:relativeTo="margin" w:leader="none"></w:ptab>"#,
+            ] {
                 let document = format!(
                     r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>First line</w:t>{line_break}<w:t>Host</w:t>{tab}<w:t>8443 token=abcdefghijklmnop</w:t></w:r></w:p><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="left" w:pos="1440"></w:tab></w:tabs></w:pPr><w:r><w:t>Kept</w:t></w:r><w:del><w:r><w:delText>DELETED_SENTINEL</w:delText>{line_break}{tab}</w:r></w:del><w:r><w:instrText>FIELD_SENTINEL</w:instrText><w:t> together</w:t></w:r></w:p></w:body></w:document>"#
                 );

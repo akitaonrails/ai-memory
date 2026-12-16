@@ -672,6 +672,51 @@ fn a_batch_carries_one_head_per_session_in_enqueue_order() {
 }
 
 #[test]
+fn selection_does_not_decode_bodies_behind_a_session_head() {
+    let root = fixture("select-heads");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let head = valid("first", "claude-code", "session-start", "s-a");
+    let tail = valid("second", "claude-code", "session-end", "s-a");
+    let other = valid("other", "codex", "session-start", "s-b");
+    queue
+        .enqueue(&[head.clone(), tail.clone(), other], 100)
+        .unwrap();
+
+    // Keep the same bytes but make a premature String decode fail. This
+    // checks that the queue skips the tail without a timing assertion.
+    let conn = rusqlite::Connection::open(queue.path()).unwrap();
+    conn.execute(
+        "UPDATE pending SET body_json = CAST(body_json AS BLOB) WHERE ingest_key = ?1",
+        [&tail.ingest_key],
+    )
+    .unwrap();
+    let batch = queue
+        .select_batch(3, 1024, 200, &Default::default(), |_| 1)
+        .unwrap();
+    assert_eq!(
+        batch
+            .items
+            .iter()
+            .map(|item| item.event_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "other"]
+    );
+
+    conn.execute(
+        "UPDATE pending SET body_json = CAST(body_json AS TEXT) WHERE ingest_key = ?1",
+        [&tail.ingest_key],
+    )
+    .unwrap();
+    queue.confirm(&[(head.ingest_key, "stored")], 200).unwrap();
+    let batch = queue
+        .select_batch(3, 1024, 201, &Default::default(), |_| 1)
+        .unwrap();
+    assert_eq!(batch.items[0].body_json, tail.body_json);
+    assert_eq!(batch.items[0].event_id, "second");
+}
+
+#[test]
 fn a_failed_head_defers_its_own_session_without_stalling_an_untried_one() {
     let root = fixture("poison-head");
     let server = stub(vec![
@@ -848,6 +893,39 @@ fn an_offline_session_pin_survives_its_first_delivery_window() {
     queue.prune(expired_at).unwrap();
     assert_eq!(queue.stats(expired_at).unwrap().known_sessions, 0);
     assert_eq!(queue.stats(expired_at).unwrap().receipts, 0);
+}
+
+#[test]
+fn a_delayed_duplicate_enqueue_cannot_shorten_the_delivery_pin() {
+    let root = fixture("delayed-enqueue-pin");
+    let dir = bind(&root, "http://127.0.0.1:9/");
+    let mut queue = Queue::open(&dir).unwrap();
+    let mut producer = Queue::open(&dir).unwrap();
+    let event = valid("first", "claude-code", "session-start", "shared");
+    queue.enqueue(std::slice::from_ref(&event), 100).unwrap();
+
+    // The producer samples the clock before waiting for the SQLite writer.
+    // Its duplicate can commit after the flush stamps a newer delivery.
+    let sampled_at = 150;
+    let delivered_at = 200;
+    queue
+        .stamp_attempt(std::slice::from_ref(&event.ingest_key), delivered_at)
+        .unwrap();
+    let duplicate = producer
+        .enqueue(std::slice::from_ref(&event), sampled_at)
+        .unwrap();
+    assert_eq!(duplicate.recognized, 1);
+    queue
+        .confirm(&[(event.ingest_key, "stored")], delivered_at)
+        .unwrap();
+
+    let now = sampled_at + identity::RETRY_WINDOW_MS + 1;
+    queue.prune(now).unwrap();
+    assert_eq!(queue.stats(now).unwrap().receipts, 1);
+    assert_eq!(queue.stats(now).unwrap().known_sessions, 1);
+    let expired = delivered_at + identity::RETRY_WINDOW_MS + 1;
+    queue.prune(expired).unwrap();
+    assert_eq!(queue.stats(expired).unwrap().known_sessions, 0);
 }
 
 #[test]

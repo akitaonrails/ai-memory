@@ -959,7 +959,7 @@ export class AiMemoryClient {
    * scope). Calls `memory_query`.
    *
    * @throws {@link ScopeError} for a scope combined with `global`, or
-   * `scope` combined with `scopes`.
+   * `scope` combined with `scopes`, or `asOf` with `global: true` or `scopes`.
    */
   async query(args: QueryArgs, options?: CallOptions): Promise<QueryResult> {
     const where = "query";
@@ -977,6 +977,11 @@ export class AiMemoryClient {
     };
     let wireArgs: Record<string, unknown>;
     const isGlobal = a.global === true;
+    // Dropping asOf would answer a historical question with current data (#1519).
+    const historical = typeof a.asOf === "string" && a.asOf.trim() !== "";
+    if (historical && (isGlobal || a.scopes !== undefined)) {
+      throw new ScopeError(`${where}: asOf requires a single project`);
+    }
     if (isGlobal) {
       if (a.scope !== undefined || a.scopes !== undefined) {
         throw new ScopeError(`${where}: global: true takes no scope or scopes`);

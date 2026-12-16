@@ -5629,6 +5629,13 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
             ),
             ManagedHarness::Codex => {
                 let payload = value.get("payload").unwrap_or(&Value::Null);
+                // Codex refuses `resume` on a multi-agent v2 sub-agent rollout
+                // ("resume the parent first") and on a live Guardian reviewer,
+                // so neither is a session of its own: skipping it lets the
+                // newest top-level rollout win.
+                if codex_non_top_level_meta(payload) {
+                    return Ok(None);
+                }
                 (
                     payload.get("id").and_then(Value::as_str),
                     payload.get("cwd").and_then(Value::as_str),
@@ -5655,6 +5662,29 @@ fn session_header(harness: ManagedHarness, path: &Path) -> Result<Option<(String
         }
     }
     Ok(None)
+}
+
+/// A Codex `session_meta` payload for a thread Codex itself keeps out of its
+/// interactive session list: a sub-agent (`source.subagent`, with
+/// `thread_spawn`, `review`, `compact`, ... inside) or an internal thread
+/// (`source.internal`: the Guardian reviewer, memory consolidation), or one
+/// whose `thread_source` label names those roles.
+///
+/// Modeled on `SessionSource`, `SubAgentSource` and `ThreadSource` in Codex's
+/// `codex-rs/protocol/src/protocol.rs`, the `INTERACTIVE_SESSION_SOURCES`
+/// list in `codex-rs/rollout/src/lib.rs` and `can_accept_direct_input` in
+/// `codex-rs/app-server/src/request_processors/thread_input.rs`
+/// (<https://github.com/openai/codex>).
+fn codex_non_top_level_meta(payload: &Value) -> bool {
+    let source = payload.get("source");
+    ["subagent", "internal"].into_iter().any(|kind| {
+        source
+            .and_then(|source| source.get(kind))
+            .is_some_and(|value| !value.is_null())
+    }) || matches!(
+        payload.get("thread_source").and_then(Value::as_str),
+        Some("subagent" | "guardian_review" | "memory_consolidation")
+    )
 }
 
 /// Command Code v3 transcripts are self-describing on their first line. Fail
@@ -10862,6 +10892,111 @@ mod tests {
                 .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].native_session_id, id);
+    }
+
+    /// Codex cannot resume a multi-agent v2 sub-agent rollout directly, so a
+    /// newer sub-agent file must not shadow its parent as the session to resume.
+    #[tokio::test]
+    async fn codex_subagent_rollouts_are_never_a_session_of_their_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("sessions");
+        let cwd = temp.path().join("repo");
+        let parent = "01a16548-23e9-7cf1-b3d6-ab3405055748";
+        let by_source = "01a16548-23e9-7cf1-b3d6-ab3405055749";
+        let by_thread_source = "01a16548-23e9-7cf1-b3d6-ab340505574a";
+        let compressed_sub = "01a16548-23e9-7cf1-b3d6-ab340505574b";
+        codex_rollout(&store, parent, &cwd, &["hello"]);
+        let day = store.join("2026/10/05");
+        let write_sub = |id: &str, payload: Value| {
+            let path = day.join(format!("rollout-2026-10-05T21-00-00-{id}.jsonl"));
+            let record = json!({"type":"session_meta","payload":payload});
+            fs::write(&path, format!("{record}\n")).unwrap();
+            path
+        };
+        write_sub(
+            by_source,
+            json!({"id":by_source,"cwd":cwd,"source":{"subagent":{"thread_spawn":{
+                "parent_thread_id":parent,"agent_path":"/root/worker"}}}}),
+        );
+        write_sub(
+            by_thread_source,
+            json!({"id":by_thread_source,"cwd":cwd,"thread_source":"subagent"}),
+        );
+        compress_codex_rollout(&write_sub(
+            compressed_sub,
+            json!({"id":compressed_sub,"cwd":cwd,"thread_source":"subagent"}),
+        ));
+        // The other non-interactive Codex sources: a `/review` sub-agent
+        // (`source.subagent` is a bare string), a Guardian reviewer and a
+        // memory consolidation thread, marked by `source.internal` or by
+        // their `thread_source` label alone.
+        let review = "01a16548-23e9-7cf1-b3d6-ab340505574d";
+        let guardian = "01a16548-23e9-7cf1-b3d6-ab340505574e";
+        let guardian_label = "01a16548-23e9-7cf1-b3d6-ab340505574f";
+        let consolidation = "01a16548-23e9-7cf1-b3d6-ab3405055750";
+        write_sub(
+            review,
+            json!({"id":review,"cwd":cwd,"source":{"subagent":"review"}}),
+        );
+        write_sub(
+            guardian,
+            json!({"id":guardian,"cwd":cwd,"source":{"internal":"guardian"}}),
+        );
+        write_sub(
+            guardian_label,
+            json!({"id":guardian_label,"cwd":cwd,"thread_source":"guardian_review"}),
+        );
+        write_sub(
+            consolidation,
+            json!({"id":consolidation,"cwd":cwd,"source":{"internal":"memory_consolidation"},
+                "thread_source":"memory_consolidation"}),
+        );
+
+        let listed =
+            list_native_sessions(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), 10)
+                .await
+                .unwrap();
+        let ids = listed
+            .iter()
+            .map(|session| session.native_session_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [parent]);
+        for sub in [
+            by_source,
+            by_thread_source,
+            compressed_sub,
+            review,
+            guardian,
+            guardian_label,
+            consolidation,
+        ] {
+            assert!(
+                !native_session_exists(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), sub)
+                    .unwrap(),
+                "{sub}"
+            );
+        }
+        // Controls: top-level sources (`cli`, `exec`, a custom app) and a
+        // user or feature `thread_source` label are still sessions.
+        let top = "01a16548-23e9-7cf1-b3d6-ab340505574c";
+        let exec = "01a16548-23e9-7cf1-b3d6-ab3405055751";
+        let custom = "01a16548-23e9-7cf1-b3d6-ab3405055752";
+        write_sub(
+            top,
+            json!({"id":top,"cwd":cwd,"source":"cli","thread_source":"user"}),
+        );
+        write_sub(exec, json!({"id":exec,"cwd":cwd,"source":"exec"}));
+        write_sub(
+            custom,
+            json!({"id":custom,"cwd":cwd,"source":{"custom":"atlas"},"thread_source":"tui_side_chat"}),
+        );
+        for id in [top, exec, custom] {
+            assert!(
+                native_session_exists(ManagedHarness::Codex, temp.path(), &cwd, Some(&store), id)
+                    .unwrap(),
+                "{id}"
+            );
+        }
     }
 
     /// The pre-launch baseline of a compressed rollout names the plain path,

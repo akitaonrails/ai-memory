@@ -58,6 +58,10 @@ pub fn cleartext_bearer_risk(server_url: &str) -> bool {
 const EXTERNAL_IMPORT_AGENT: &str = "external-import";
 const EXTERNAL_IMPORT_EXTENSION: &str = "ai-memory-importer";
 const MAX_CONVERSATION_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Upper bound on one OMC wiki `.md` page read. The sibling read paths all
+/// cap first (conversation file, document source, vault file, export); the
+/// OMC walk was the one read that buffered the whole file.
+const MAX_OMC_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONVERSATION_MESSAGES: usize = 1_000;
 const MAX_HOOK_BATCH_ITEMS: usize = 256;
 const MAX_RFC3339_TIMESTAMP_BYTES: usize = 64;
@@ -1292,6 +1296,27 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Read one OMC wiki page with a byte cap applied to the read itself (a
+/// `metadata` length races a file that grows between stat and read, the same
+/// reason the API key file reader bounds the read).
+fn read_capped_page(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("read {}", path.display()))?
+        .take(MAX_OMC_PAGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read {}", path.display()))?;
+    if buf.len() as u64 > MAX_OMC_PAGE_BYTES {
+        bail!(
+            "page {} exceeds {MAX_OMC_PAGE_BYTES} bytes; maximum is {MAX_OMC_PAGE_BYTES}",
+            path.display()
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("page {} is not UTF-8", path.display()))
+}
+
 fn plan_omc_wiki(
     dir: &Path,
     workspace: &str,
@@ -1334,8 +1359,7 @@ fn plan_omc_wiki(
             continue;
         }
         reject_manifest_input(manifest.as_deref(), path)?;
-        let content =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let content = read_capped_page(path)?;
         let source_sha256 = sha256_hex(content.as_bytes());
         let parsed = parse_markdown(&content)?;
         let stem = path
@@ -2125,6 +2149,22 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("unsupported tier")
+        );
+    }
+
+    #[test]
+    fn omc_wiki_page_over_the_cap_is_refused_by_size() {
+        let td = tempdir().unwrap();
+        // One byte over the page cap: the read must refuse by size rather
+        // than buffering the whole file into memory.
+        let oversized = "x".repeat((MAX_OMC_PAGE_BYTES + 1) as usize);
+        write(td.path(), "huge.md", &oversized);
+        let error = plan_omc_wiki(td.path(), "w", "p", false, false, None)
+            .expect_err("an oversized OMC page must be refused");
+        let shown = error.to_string();
+        assert!(
+            shown.contains("exceeds") && shown.contains("huge.md"),
+            "expected a size refusal naming the file, got: {shown}"
         );
     }
 

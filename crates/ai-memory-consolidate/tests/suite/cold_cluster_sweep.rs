@@ -733,3 +733,66 @@ async fn merge_stub_drops_the_loser_summary_and_abstract() {
         "and no longer promises the fix that moved to the survivor: {descriptor}"
     );
 }
+
+#[tokio::test]
+async fn a_page_with_an_expiry_never_joins_a_dedup_cluster() {
+    let expires_at = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(24 * 30))
+        .unwrap()
+        .to_string();
+    for expiring in ["sessions/a.md", "sessions/b.md"] {
+        let fx = seed_fixture(true).await;
+        for (path, body) in [("sessions/a.md", DUP_A), ("sessions/b.md", DUP_B)] {
+            let mut frontmatter = serde_json::json!({"title": path});
+            if path == expiring {
+                frontmatter["expires_at"] = serde_json::json!(expires_at);
+            }
+            fx.wiki
+                .write_page(WritePageRequest {
+                    workspace_id: fx.ws,
+                    project_id: fx.proj,
+                    path: PagePath::new(path).unwrap(),
+                    frontmatter,
+                    body: body.to_string(),
+                    tier: Tier::Episodic,
+                    pinned: false,
+                    title: Some(path.to_string()),
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+            backdate_latest(&fx, path, COLD_DAYS);
+        }
+
+        let report = run_sweep_with_hygiene(
+            &fx.store.reader,
+            &fx.store.writer,
+            Some(&fx.wiki),
+            fx.ws,
+            fx.proj,
+            &DecayParams::default(),
+            0.0,
+            ObservationRetention::default(),
+            false,
+            dedup_on(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            report.merged.is_empty(),
+            "{expiring} has an expiry, so the pair must not merge: {:?}",
+            report.merged
+        );
+        assert_eq!(
+            report.evicted.len(),
+            2,
+            "both cold pages are evicted unmerged, as with dedup off"
+        );
+    }
+}

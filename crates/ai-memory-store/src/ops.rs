@@ -746,10 +746,13 @@ pub fn get_or_create_project_as(
             }
         }
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    // The scheduler-state row commits in the same transaction as the
+    // project row: a crash between a separate commit and this insert used to
+    // leave a project with no scheduler state until a later call healed it.
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     if created {
         warn_project_name_in_other_workspaces(name, &also_in);
     }
@@ -898,10 +901,10 @@ pub(crate) fn resolve_project_name_for_write(
         .err(),
         None => None,
     };
-    tx.commit()?;
-    if scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     warn_project_name_in_other_workspaces(requested, &also_in);
     Ok(ProjectNameWriteResolution {
         project_id: id,
@@ -1249,10 +1252,10 @@ pub fn resolve_project_by_identity(
             }
         }
     };
-    tx.commit()?;
-    if resolution.created() && scheduler_state_table_exists(conn)? {
-        crate::auto_improve::ensure_scheduler_state(conn, *workspace_id, id)?;
+    if resolution.created() && scheduler_state_table_exists(&tx)? {
+        crate::auto_improve::ensure_scheduler_state(&tx, *workspace_id, id)?;
     }
+    tx.commit()?;
     Ok((id, resolution))
 }
 
@@ -3951,7 +3954,7 @@ pub fn upsert_token_calls(
             .and_then(|c| c.recorded_at.as_deref())
             .and_then(|s| s.parse::<Timestamp>().ok())
             .map(|t| t.as_microsecond());
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO token_calls \
                  (session_id, call_id, model, input_tokens, output_tokens, \
                   cache_write_tokens, cache_read_tokens, observed_at, turn_id, native_response_id, response_at) \
@@ -3965,24 +3968,40 @@ pub fn upsert_token_calls(
                  turn_id = COALESCE(turn_id, excluded.turn_id), \
                  native_response_id = COALESCE(native_response_id, excluded.native_response_id), \
                  response_at = COALESCE(response_at, excluded.response_at)",
-            params![
-                session_id.as_bytes(),
-                call.call_id,
-                call.model,
-                call.input_tokens.min(1_000_000_000) as i64,
-                call.output_tokens.min(1_000_000_000) as i64,
-                call.cache_write_tokens.min(1_000_000_000) as i64,
-                call.cache_read_tokens.min(1_000_000_000) as i64,
-                now,
-                context.and_then(|c| c.turn_id.as_deref()),
-                context.and_then(|c| c.response_id.as_deref()),
-                response_at,
-            ],
-        )?;
-        if let Some(context) = context {
+        )?
+        .execute(params![
+            session_id.as_bytes(),
+            call.call_id,
+            call.model,
+            call.input_tokens.min(1_000_000_000) as i64,
+            call.output_tokens.min(1_000_000_000) as i64,
+            call.cache_write_tokens.min(1_000_000_000) as i64,
+            call.cache_read_tokens.min(1_000_000_000) as i64,
+            now,
+            context.and_then(|c| c.turn_id.as_deref()),
+            context.and_then(|c| c.response_id.as_deref()),
+            response_at,
+        ])?;
+        if let Some(context) = context
+            && !context.tools.is_empty()
+        {
+            let mut insert_tool = tx.prepare_cached(
+                "INSERT INTO token_call_tools (session_id, call_id, tool_id, tool_name, relation, is_error) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT(session_id, call_id, tool_id, relation) DO UPDATE SET \
+                     tool_name = excluded.tool_name, \
+                     is_error = CASE WHEN is_error = 1 OR excluded.is_error = 1 THEN 1 \
+                                     ELSE COALESCE(excluded.is_error, is_error) END",
+            )?;
             for tool in context.tools.iter().take(16) {
-                tx.execute("INSERT INTO token_call_tools (session_id,call_id,tool_id,tool_name,relation,is_error) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(session_id,call_id,tool_id,relation) DO UPDATE SET tool_name=excluded.tool_name, is_error=CASE WHEN is_error=1 OR excluded.is_error=1 THEN 1 ELSE COALESCE(excluded.is_error,is_error) END",
-                    params![session_id.as_bytes(),call.call_id,tool.id,tool.name,tool.relation.as_str(),tool.is_error])?;
+                insert_tool.execute(params![
+                    session_id.as_bytes(),
+                    call.call_id,
+                    tool.id,
+                    tool.name,
+                    tool.relation.as_str(),
+                    tool.is_error,
+                ])?;
             }
         }
     }
@@ -11757,6 +11776,88 @@ pub(crate) mod tests {
         }
     }
 
+    /// The scheduler-state row commits in the same transaction as the
+    /// project row: a failure creating it must leave no project behind, and
+    /// a success must leave both. Before the fix the project committed first
+    /// and the scheduler row was a separate statement, so a crash between
+    /// them left a project with no scheduler state.
+    #[test]
+    fn scheduler_state_commits_with_the_project_creation() {
+        let (_tmp, mut conn, ws, _proj) = fresh_db();
+        // Make the scheduler-state insert fail once: the project creation
+        // must roll back with it, not commit alone.
+        conn.execute_batch(
+            "CREATE TRIGGER fail_scheduler_state BEFORE INSERT ON auto_improve_scheduler_state \
+             BEGIN SELECT RAISE(ABORT, 'forced scheduler state failure'); END;",
+        )
+        .unwrap();
+        let err = get_or_create_project(&mut conn, &ws, "atomic-scope", None)
+            .expect_err("the forced scheduler-state failure must abort project creation");
+        assert!(
+            err.to_string().contains("forced scheduler state failure"),
+            "expected the scheduler-state failure, got: {err}"
+        );
+        let projects_after_failure: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE name = 'atomic-scope'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            projects_after_failure, 0,
+            "project row must not survive a failed scheduler-state insert"
+        );
+        // The two other creation paths share the same transaction shape.
+        let by_name = resolve_project_name_for_write(
+            &mut conn,
+            &ws,
+            "atomic-by-name",
+            None,
+            false,
+            false,
+            crate::AccessMode::Open,
+        );
+        assert!(by_name.is_err(), "name-for-write creation must abort");
+        let by_identity = resolve_project_by_identity(
+            &mut conn,
+            &ws,
+            &acme_api_identity(),
+            ai_memory_core::repository_identity::IdentityStyle::Path,
+            false,
+            "acme-api",
+            None,
+            None,
+            None,
+            crate::AccessMode::Open,
+        );
+        assert!(by_identity.is_err(), "identity creation must abort");
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE name IN ('atomic-by-name', 'acme-api')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "no creation path may commit the project alone");
+
+        conn.execute_batch("DROP TRIGGER fail_scheduler_state;")
+            .unwrap();
+        let project_id = get_or_create_project(&mut conn, &ws, "atomic-scope", None).unwrap();
+        let scheduler_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM auto_improve_scheduler_state \
+                 WHERE workspace_id = ?1 AND project_id = ?2",
+                params![ws.as_bytes(), project_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            scheduler_rows, 1,
+            "a successful creation must leave both rows committed"
+        );
+    }
+
     #[test]
     fn get_or_create_project_flags_homonym_across_workspaces() {
         let (_tmp, mut conn, _ws, _proj) = fresh_db();
@@ -12239,6 +12340,67 @@ pub(crate) mod tests {
         upsert_token_calls(&mut conn, sid, &[old, call("new", 10)]).unwrap();
         let result: (i64, i64) = conn.query_row("SELECT input_tokens,(SELECT COUNT(*) FROM token_calls WHERE session_id=?1) FROM session_usage WHERE session_id=?1", params![sid.as_bytes()], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert_eq!(result, (30, 2));
+    }
+
+    #[test]
+    fn token_batch_reuses_inserts_and_rebinds_optional_context() {
+        use ai_memory_core::{TokenCall, TokenCallContext, TokenToolRef, TokenToolRelation};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let sid = SessionId::new();
+        begin_session(&mut conn, &hook_session(sid, ws, proj, None)).unwrap();
+        // SQLite authorizes an INSERT when it compiles the statement.
+        // Count prepares rather than timing the writer on a busy CI host.
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&prepares);
+        conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Insert {
+                table_name: "token_calls" | "token_call_tools",
+            } = context.action
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let call = |id: &str, context| TokenCall {
+            call_id: id.into(),
+            model: None,
+            input_tokens: 10,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            context,
+        };
+        let tool = |id: &str, is_error| TokenToolRef {
+            id: id.into(),
+            name: "test".into(),
+            relation: TokenToolRelation::Requested,
+            is_error,
+        };
+        let context = TokenCallContext {
+            turn_id: Some("turn".into()),
+            tools: vec![tool("x", Some(true)), tool("y", None)],
+            ..Default::default()
+        };
+        upsert_token_calls(&mut conn, sid, &[call("a", Some(context)), call("b", None)]).unwrap();
+        assert_eq!(prepares.load(Ordering::Relaxed), 2);
+        let matched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM token_calls c
+                 LEFT JOIN token_call_tools t USING(session_id, call_id)
+                 WHERE c.session_id = ?1 AND (
+                    (c.call_id = 'a' AND c.turn_id = 'turn' AND t.tool_id = 'x' AND t.is_error = 1)
+                 OR (c.call_id = 'a' AND c.turn_id = 'turn' AND t.tool_id = 'y' AND t.is_error IS NULL)
+                 OR (c.call_id = 'b' AND c.turn_id IS NULL AND t.tool_id IS NULL))",
+                [sid.as_bytes()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(matched, 3);
     }
 
     #[test]
@@ -24180,7 +24342,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_after_sweep_is_claimable_after_idle_end() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         // The watermark sits behind the new end, so the claim is past it.
@@ -24300,7 +24462,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_without_sweep_is_claimable_after_idle_end() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         conn.execute(
@@ -24402,7 +24564,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_keeps_a_real_failure_claim() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
         conn.execute(
@@ -24481,7 +24643,7 @@ pub(crate) mod tests {
     #[test]
     fn grok_reopened_by_handoff_is_reparked_by_a_second_sweep() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
-        crate::auto_improve::ensure_scheduler_state(&mut conn, ws, proj).unwrap();
+        crate::auto_improve::ensure_scheduler_state(&conn, ws, proj).unwrap();
         let now = Timestamp::now().as_microsecond();
         let hour = 3_600_000_000;
 
