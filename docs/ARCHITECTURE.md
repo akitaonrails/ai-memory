@@ -1003,7 +1003,10 @@ server. The server therefore keeps the same auth, scope resolver, and tool handl
 HTTP clients. Its upstream leg runs on an older MCP revision, so the bridge
 restores the `resultType: "complete"` field the 2026-07-28 revision requires on
 the `tools/list` and `tools/call` results it forwards; rmcp drops it again for a
-stdio client on an older revision. It has two modes, chosen by the entry that launches it:
+stdio client on an older revision. When a stdio client cancels a tool list or
+call, the bridge stops waiting and lets rmcp cancel the matching upstream
+request. Cancellation does not undo work the server already performed.
+The bridge has two modes, chosen by the entry that launches it:
 
 - session-aware (Claude Code, `install-mcp --client claude-code
   --session-aware`, and every Claude Code entry on a token-file install; and
