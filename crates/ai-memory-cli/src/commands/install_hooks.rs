@@ -22035,6 +22035,9 @@ mod identity_parity_tests {
 
     #[test]
     fn shell_home_route_runtime_fixture_agrees() {
+        if Command::new("sh").arg("-c").arg("true").status().is_err() {
+            return;
+        }
         let tmp = tempfile::TempDir::new().unwrap();
         let home = tmp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
