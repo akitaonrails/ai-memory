@@ -1623,6 +1623,26 @@ struct ImportClient {
     mcp_request_id: AtomicU64,
 }
 
+/// A `404` from `/api/v1` means "absent" only when the API answered it with
+/// its JSON `{"error": …}` body. A server started without `--enable-api` (or
+/// `--enable-web`) answers every `/api/v1` path with a bare `404`; reading
+/// that as "no page here" let an OMC import overwrite existing pages without
+/// `--overwrite`.
+async fn api_reports_absent(resp: reqwest::Response) -> Result<()> {
+    let body: serde_json::Value =
+        mcp::read_capped_json(resp, "/api/v1 not-found", mcp::MAX_RESPONSE_BYTES)
+            .await
+            .unwrap_or(serde_json::Value::Null);
+    if body.get("error").is_some_and(serde_json::Value::is_string) {
+        Ok(())
+    } else {
+        bail!(
+            "the server answered /api/v1 with a bare HTTP 404, so the importer cannot check \
+             existing pages; start `ai-memory serve` with --enable-api (or --enable-web)"
+        )
+    }
+}
+
 impl ImportClient {
     fn new(server_url: &str) -> Result<Self> {
         let (client, warning) =
@@ -1732,8 +1752,15 @@ impl ImportClient {
             .await?;
         if resp.status().is_success() {
             Ok(true)
-        } else if resp.status() == StatusCode::NOT_FOUND && create {
-            Ok(false)
+        } else if resp.status() == StatusCode::NOT_FOUND {
+            api_reports_absent(resp).await?;
+            if create {
+                Ok(false)
+            } else {
+                bail!(
+                    "destination workspace/project must already exist (or pass --create-destination): HTTP 404"
+                )
+            }
         } else {
             bail!(
                 "destination workspace/project must already exist (or pass --create-destination): HTTP {}",
@@ -1777,7 +1804,10 @@ impl ImportClient {
             .await?;
         match resp.status() {
             StatusCode::OK => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
+            StatusCode::NOT_FOUND => {
+                api_reports_absent(resp).await?;
+                Ok(false)
+            }
             s => bail!("page pre-write check failed: HTTP {s}"),
         }
     }
@@ -2206,6 +2236,47 @@ mod tests {
         let pages = plan_omc_wiki(td.path(), "w", "p", false, false, None).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].request.workspace, "w");
+    }
+
+    /// A server without `/api/v1` mounted answers every path with a bare 404.
+    /// That must stop the OMC route instead of reading as "absent", which let
+    /// an import overwrite existing pages without `--overwrite`. The API's own
+    /// JSON 404 still means "absent", with and without `--create-destination`.
+    #[tokio::test]
+    async fn a_bare_404_from_api_v1_is_not_read_as_an_absent_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (status, body) in [
+                ("404 Not Found", ""),
+                ("404 Not Found", ""),
+                ("404 Not Found", "<h1>Not Found</h1>"),
+                ("404 Not Found", r#"{"error":"project 'p' not found"}"#),
+                ("404 Not Found", r#"{"error":"project 'p' not found"}"#),
+                ("404 Not Found", r#"{"error":"page not found"}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_http_request(&mut socket);
+                respond_json(&mut socket, status, body);
+            }
+        });
+        let client = ImportClient::new(&base).unwrap();
+        let mounted = |err: anyhow::Error| {
+            let msg = format!("{err:#}");
+            assert!(msg.contains("--enable-api"), "{msg}");
+        };
+
+        mounted(client.preflight_project("w", "p", true).await.unwrap_err());
+        mounted(client.preflight_project("w", "p", false).await.unwrap_err());
+        mounted(client.page_exists("w", "p", "omc/n.md").await.unwrap_err());
+
+        assert!(!client.preflight_project("w", "p", true).await.unwrap());
+        let missing = client.preflight_project("w", "p", false).await.unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("must already exist"),
+            "{missing:#}"
+        );
+        assert!(!client.page_exists("w", "p", "omc/n.md").await.unwrap());
     }
 
     /// The importer never follows a redirect (#1932). A server answering a
