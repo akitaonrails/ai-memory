@@ -13,6 +13,12 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Refused a Windows device name (`aux.md`, `con.md`, `nul.md`, `com1.md`, …)
+  while `ai-memory-importer` plans a destination path. The server refuses such
+  a page path, but planning accepted it, so a dry run reported success and a
+  live OMC import stopped partway with `HTTP 422`, leaving a half-written
+  manifest and pages that a rerun could only replace with `--overwrite`.
+  (#2976)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses

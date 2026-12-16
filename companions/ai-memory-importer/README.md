@@ -263,8 +263,9 @@ character references retain their original spelling.
 - The OMC route stops on the first live-write error and updates the manifest
   with completed writes and the failed checkpoint.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
-  and reserved/internal destination prefixes are rejected. Duplicate generated
-  destination paths abort planning.
+  and reserved/internal destination prefixes are rejected, as is a path
+  component the server refuses as a Windows device name (`aux.md`, `CON.md`,
+  `com1.md`, …). Duplicate generated destination paths abort planning.
 - Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
   error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
