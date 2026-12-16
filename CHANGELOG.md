@@ -13,6 +13,10 @@ version in [`docs/changelog/`](docs/changelog/):
 
 ### Fixed
 
+- Checked a new session page's title against every latest page in the
+  project. The write-time guard only saw the newest 100 pages, so a session
+  page whose title matched an older page kept the duplicate title and
+  `memory_lint` reported it later. (#2960)
 - Prevented `ai-memory-wikisync sync` from dropping server tags when
   importing a repository edit. Pages with a scalar tag or a list containing
   non-string values still export, but sync now reports `tags` and refuses
