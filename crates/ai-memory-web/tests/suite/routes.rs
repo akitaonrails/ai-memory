@@ -4998,6 +4998,7 @@ async fn project_response_pages_keep_the_session_view() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
