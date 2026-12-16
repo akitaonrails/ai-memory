@@ -1358,6 +1358,7 @@ pub fn approve_proposal(
         &serde_json::json!({ "applied_page_id": page_id.to_string() }),
         now,
     )?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(ApproveAutoImproveProposalResult::Approved { page_id })
 }

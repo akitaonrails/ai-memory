@@ -215,6 +215,7 @@ fn upsert_page_with_lineage_mode(
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     let result_id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(result_id)
 }
@@ -234,6 +235,7 @@ pub fn upsert_page_from_disk(conn: &mut Connection, page: &NewPage) -> StoreResu
         &page.frontmatter_json,
     )?;
     let id = upsert_page_in_tx(&tx, page, now, false)?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(id)
 }
@@ -266,6 +268,7 @@ pub fn upsert_restored_checkpoint_from_disk(
     let mut restored = page.clone();
     restored.trust_class = Some(resolved_trust);
     let id = upsert_page_in_tx(&tx, &restored, now, false)?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(id)
 }
@@ -386,6 +389,7 @@ fn upsert_page_if_with_lineage_mode(
         return Ok(ConditionalUpsert::Mismatch { current });
     }
     let id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(ConditionalUpsert::Upserted(id))
 }
@@ -489,6 +493,7 @@ pub(crate) fn backfill_session_summary(
     if changed == 0 {
         return Ok(mismatch);
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(ConditionalUpsert::Upserted(page_id))
 }
@@ -532,6 +537,7 @@ fn upsert_pages_batch_if_with_lineage_mode(
     for (page, _) in pages {
         ids.push(upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?);
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(ConditionalBatchUpsert::Upserted(ids))
 }
@@ -1370,6 +1376,7 @@ pub fn sweep_hollow_projects(conn: &mut Connection, min_age_days: u32) -> StoreR
             params![ai_memory_core::GLOBAL_SCOPE_PROJECT, cutoff],
         )?;
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(names)
 }
@@ -1660,6 +1667,7 @@ pub fn upsert_pages_batch(conn: &mut Connection, pages: &[NewPage]) -> StoreResu
         let id = upsert_page_in_tx(&tx, page, now, false)?;
         out.push(id);
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(out)
 }
@@ -3073,13 +3081,33 @@ fn replace_links_in_tx(
     from_page_id: &PageId,
     page: &NewPage,
 ) -> StoreResult<()> {
+    replace_page_links(
+        tx,
+        from_page_id,
+        &page.workspace_id,
+        &page.project_id,
+        &page.links,
+    )
+}
+
+/// Replace every outgoing link of `from_page_id`, a page of
+/// `(workspace_id, project_id)`, with `links`, resolving each target's
+/// latest page id. Shared by the page upsert and by the bare-link
+/// re-resolution in [`crate::relink`].
+pub(crate) fn replace_page_links(
+    tx: &Connection,
+    from_page_id: &PageId,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    links: &[LinkTarget],
+) -> StoreResult<()> {
     tx.execute(
         "DELETE FROM links WHERE from_page_id = ?1",
         params![from_page_id.as_bytes()],
     )?;
 
     let mut seen = BTreeSet::new();
-    for link in &page.links {
+    for link in links {
         // The relation joins the dedupe key (and the table's PK): a
         // typed edge and a plain reference to the same target are two
         // different rows, mirroring `link_type` in the schema.
@@ -3093,7 +3121,7 @@ fn replace_links_in_tx(
         if !seen.insert(key) {
             continue;
         }
-        let to_page_id = latest_page_id_for_link(tx, &page.workspace_id, &page.project_id, link)?;
+        let to_page_id = latest_page_id_for_link(tx, workspace_id, project_id, link)?;
         let to_page_blob = to_page_id.as_ref().map(|id| &id.as_bytes()[..]);
         tx.execute(
             "INSERT INTO links \
@@ -3242,7 +3270,7 @@ fn link_workspace_name(link: &LinkTarget) -> Option<&str> {
 /// named project (same workspace when only the project is given). A project-only
 /// `[[_global:path]]` link always resolves in the default workspace.
 fn latest_page_id_for_link(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Connection,
     source_workspace: &WorkspaceId,
     source_project: &ProjectId,
     link: &LinkTarget,
@@ -5875,6 +5903,7 @@ pub fn soft_delete_for_decay_if_latest(
             now,
         )?;
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(affected != 0)
 }
@@ -5951,6 +5980,7 @@ pub fn soft_delete_for_reconcile_if_latest(
             now,
         )?;
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(affected != 0)
 }
@@ -6086,6 +6116,7 @@ fn delete_page_inner(
             &detail,
         )?;
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(rows > 0)
 }
@@ -6222,6 +6253,7 @@ pub fn hard_delete_decayed_page_chain(
             &detail,
         )?;
     }
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(n)
 }
@@ -7841,6 +7873,7 @@ pub fn reorg_sessions(
          WHERE workspace_id = ?1 AND is_latest = 1",
         params![workspace_id.as_bytes(), retire_at],
     )?;
+    crate::relink::settle(&tx)?;
     tx.commit()?;
     Ok(ReorgSummary {
         sessions_moved,
@@ -8700,6 +8733,7 @@ fn delete_pages_without_fts_retokenizing(conn: &mut Connection, ids: &[PageId]) 
         }
     }
 
+    crate::relink::settle(&tx)?;
     tx.commit()?;
 
     // The rows are gone but their tokens are not: an external-content FTS5
@@ -9127,6 +9161,7 @@ pub(crate) fn purge_session_with_owner(
         Timestamp::now().as_microsecond(),
     )?;
 
+    crate::relink::settle(&tx)?;
     tx.commit()?;
 
     if compaction == Compaction::Reclaim {
@@ -9641,6 +9676,7 @@ pub fn purge_project(
         Timestamp::now().as_microsecond(),
     )?;
 
+    crate::relink::settle(&tx)?;
     tx.commit()?;
 
     let compacted = compaction == Compaction::Reclaim;
@@ -9909,6 +9945,7 @@ pub fn delete_workspace(
         rusqlite::params![&wid[..], Timestamp::now().as_microsecond()],
     )?;
 
+    crate::relink::settle(&tx)?;
     tx.commit()?;
 
     if compaction == Compaction::Reclaim {
@@ -10822,6 +10859,7 @@ pub fn merge_project(
         )?;
     }
     if commit {
+        crate::relink::settle(&tx)?;
         tx.commit()?;
     } else {
         tx.rollback()?;
@@ -11296,6 +11334,7 @@ pub fn move_session(
     )?;
 
     if commit {
+        crate::relink::settle(&tx)?;
         tx.commit()?;
     } else {
         tx.rollback()?;

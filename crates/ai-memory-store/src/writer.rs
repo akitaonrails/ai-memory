@@ -1067,6 +1067,7 @@ pub struct WriterHandle {
 
 struct WriterInner {
     tx: Option<mpsc::Sender<WriteCmd>>,
+    link_extractor: crate::relink::ExtractorSlot,
     join: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     before_join: Option<Box<dyn FnOnce() + Send + Sync>>,
@@ -1076,19 +1077,34 @@ impl WriterHandle {
     /// Take ownership of `conn` and spawn the writer thread.
     pub(crate) fn spawn(conn: Connection) -> Self {
         let (tx, rx) = mpsc::channel(1024);
+        let link_extractor = crate::relink::ExtractorSlot::default();
+        let worker_extractor = link_extractor.clone();
         let handle = thread::Builder::new()
             .name("ai-memory-writer".into())
-            .spawn(move || worker_loop(conn, rx))
+            .spawn(move || {
+                crate::relink::bind_writer_thread(worker_extractor);
+                worker_loop(conn, rx);
+            })
             .expect("spawn writer thread");
 
         Self {
             inner: Arc::new(WriterInner {
                 tx: Some(tx),
+                link_extractor,
                 join: Mutex::new(Some(handle)),
                 #[cfg(test)]
                 before_join: None,
             }),
         }
+    }
+
+    /// Install the function that derives a page's links from its Markdown,
+    /// so a page appearing or disappearing re-resolves the bare Markdown
+    /// links that depend on it in the same transaction (#2954). The wiki
+    /// installs its extractor when it is built on this writer; the first
+    /// installation wins, as every wiki installs the same function.
+    pub fn install_link_extractor(&self, extractor: crate::LinkExtractor) {
+        let _ = self.inner.link_extractor.set(extractor);
     }
 
     /// Resolve a workspace by name, creating it atomically if missing.
@@ -6555,6 +6571,9 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 );
                 send_or_warn(reply, result, "list_recent_workstreams");
             }
+        }
+        if let Err(e) = crate::relink::settle_leftovers(&mut conn) {
+            tracing::warn!(error = %e, "bare-link re-resolution of leftover page changes failed");
         }
     }
     tracing::debug!("writer thread exiting cleanly");
